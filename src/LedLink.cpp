@@ -220,6 +220,10 @@ static uint8_t  s_seq = 0;
 static bool     s_found = false;
 static NimBLEAddress s_targetAddr;
 static std::string s_targetAddrStr;      // NVS 記住的 MAC（直連優先）
+// §84b：目標 MAC 來源＋直連自癒計數——NVS 記嘅 MAC 連 4 次都失敗（燈帶換咗／
+// MAC 改咗）⇒ 清 NVS 返掃描；本輪掃描命中嘅 MAC 唔入計（人可能只係 temporarily 唔喺場）。
+static bool     s_addrFromScan = false;
+static uint8_t  s_connectFails = 0;
 
 static void ledSetState(LedState st) { s_state = st; s_stateMs = millis(); }
 
@@ -230,10 +234,12 @@ class LedScanCallbacks : public NimBLEAdvertisedDeviceCallbacks {
         if (s_found) return;
         const std::string name = dev->getName();
         bool hit = false;
-        // 名稱前綴（spec name_prefixes）
-        static const char* kPrefixes[] = {"TITA-LED", "LED-", "Govee", "Lux"};
+        // ★ §84b（2026-10-09 實物定案）：用家提供嘅燈帶廣播名稱係 **IOTBTCD0**。
+        //   舊前綴表冇佢 ⇒ 掃描永遠唔命中（呢條就係「連燈帶冇效」嘅根因之一）。
+        //   比對用前綴 "IOTBTCD"，保留擴充（IOTBTCD1… 同系燈帶直接命中）。
+        static const char* kPrefixes[] = {"IOTBTCD", "TITA-LED", "LED-", "Govee", "Lux"};
         for (const char* p : kPrefixes) {
-            if (name.compare(0, strlen(p), p) == 0) { hit = true; break; }
+            if (name.size() >= strlen(p) && name.compare(0, strlen(p), p) == 0) { hit = true; break; }
         }
         // 或廣播內含候選服務 UUID
         if (!hit) {
@@ -243,6 +249,7 @@ class LedScanCallbacks : public NimBLEAdvertisedDeviceCallbacks {
         if (!hit) return;
         s_targetAddr     = dev->getAddress();
         s_targetAddrStr  = dev->getAddress().toString();
+        s_addrFromScan   = true;   // §84b：本輪命中來源＝掃描（NVS 直連自癒計數只食 NVS 來源）
         s_found          = true;
         Serial.printf("[LED] 候選燈帶: %s (%s rssi=%d)\n", name.c_str(),
                       s_targetAddrStr.c_str(), dev->getRSSI());
@@ -371,15 +378,38 @@ static void ledClientTick() {
     case LED_CONNECTING: {
         if (s_lastConnectAttemptMs && now - s_lastConnectAttemptMs < LED_CONNECT_THROTTLE) break;
         s_lastConnectAttemptMs = now;
+        // §84b：重建前先清殘留 client——舊實作每輪直接覆寫 s_client，弱訊號下
+        //   每 30 s 漏一個 NimBLEClient 物件（內部 SRAM 只剩 ~36 KB，長跑必死）。
+        //   死鎖教訓同款紅線：任何失敗出口都要先 disconnect() 再 deleteClient()。
+        if (s_client) {
+            if (s_client->isConnected()) s_client->disconnect();
+            NimBLEDevice::deleteClient(s_client);
+            s_client = nullptr;
+            s_writeChr = nullptr;
+        }
         s_client = NimBLEDevice::createClient(s_targetAddr);
         if (!s_client) { ledSetState(LED_BACKOFF); break; }
         Serial.printf("[LED] 連線燈帶 %s...\n", s_targetAddrStr.c_str());
-        if (!s_client->connect()) {          // ⚠ 阻塞數百 ms～數秒（低頻動作，可接受）
+        // ⚠ 阻塞（低頻動作，可接受）；§84b 縮到 8 s——預設 30 s 會令 taskReadSerial
+        //   （遙測主鏈）被釘住太耐。
+        if (!s_client->connect(8000)) {
+            if (s_client->isConnected()) s_client->disconnect();   // 防禦：失敗出口唔留半開連結
             NimBLEDevice::deleteClient(s_client);
             s_client = nullptr;
+            s_writeChr = nullptr;
+            // §84b：NVS 直連自癒——記錯 MAC 連 4 次都死 ⇒ 清 NVS、返掃描模式，
+            //   否則 IDLE 永遠行直連分支，換咗燈帶就永遠連唔返。
+            if (!s_addrFromScan && ++s_connectFails >= 4) {
+                Serial.println("[LED] 直連連續 4 次失敗 → 清除 NVS MAC，改回掃描");
+                s_targetAddrStr.clear();
+                s_connectFails = 0;
+                Preferences prefs;
+                if (prefs.begin("ledlink", false)) { prefs.remove("mac"); prefs.end(); }
+            }
             ledSetState(LED_BACKOFF);
             break;
         }
+        s_connectFails = 0;
         if (ledDiscoverWriteChr(s_client)) {
             ledSetState(LED_READY);
             s_backoffMs = LED_BACKOFF_INIT_MS;
@@ -455,9 +485,11 @@ void ledLinkTick() { ledClientTick(); }
 // 由 taskReadSerial（Core 1）以 10 ms 週期呼叫。設計：
 //   · 每 tick 從車況算出「目前最高優先級且成立」的效果；(effect,zone,rgb) 變化才發。
 //   · 一次性效果（迎賓/開機事件）不進仲裁，直接入環。
-//   · 急煞車用滑動視窗（300 ms 內速度降幅 ≥ 閾值），滯後 3 s 重觸發。
-//   · 雙閃 = 左右轉向同時為真（發射器 b26 兩側 code 同 set）。
-//   · 盲區強提醒 = 該側 BSM ∧ 該側轉向燈（IMG_6019 語義）；否則普通提醒。
+//   · 急煞車用滑動視窗（300 ms 內速度降幅 ≥ 閾值）＋ raw76 driverBrake 疊減速門（§84b）。
+//   · 雙閃食 hazardLightRequest 正牌載體（car.isHazardActive，§79/§84b）；bothTurn 為後備。
+//   · 盲區：同側 BSM ∧ 同側打燈（turnLevel!=0 含暗階段）或該側 L2 ⇒ 強提醒；否則普通提醒。
+//   · §84b 跟車機：displayOn=false ⇒ STOP＋亮度 0（待機不落仲裁）；
+//     displayBrightness 0..127 ×2 ⇒ SET_BRIGHTNESS；車燈著 ⇒ 氛圍色恆亮基底、熄 ⇒ STOP。
 //   · 只在 ledLinkIsReady() 時評估，未連線零開銷（只留煞車取樣）。
 // ⚠ 全部觸發條件都是「數據層欄位 → 燈效」的候選映射；燈帶實物與格式定案後
 //   需實車覆核（尤其 apAttention 的弱/強分級目前只有單一旗標，先以弱提醒代）。
@@ -487,6 +519,52 @@ void ledLinkMapSignals(const TeslaCarStatus& car) {
     if (now - s_lastEvalMs < 100) return;      // 10 Hz 評估足夠（燈效是秒級語義）
     s_lastEvalMs = now;
 
+    // 仲裁去重狀態（§84b：上移到車機跟隨段之前——待機邊緣要 reset 佢）。
+    // s_lastFx 除真實 FX id（0..16）外另有兩個 sentinel：SENT_SOLID＝基礎恆亮、
+    // SENT_STOP＝停效果。
+    static uint8_t s_lastFx = 0xFF, s_lastZone = 0xFF;
+    static uint8_t s_lastRgb[3] = {0xFF, 0xFF, 0xFF};
+    enum SentKind : uint8_t { SENT_SOLID = 0xFE, SENT_STOP = 0xFF };
+
+    // ----------------------------------------------------------------------------
+    // §84b 開關燈＋光暗跟車機（用家需求：光暗跟 displayBrightness、開關燈跟車機）
+    //   · 電源閘：car.displayOn（raw76 bit64，車機螢幕電源）＝false ⇒ 燈帶全滅。
+    //     同 main.cpp §81 HUD 本體熄屏閘同一條載體，口径一致。
+    //   · 亮度：car.displayBrightness（raw76 bit67，0..127）×2 ⇒ 0..254，
+    //     同 §81 HUD 面板亮度映射同款口徑，經 CMD_SET_BRIGHTNESS 直送燈帶。
+    //     死區 16/127（×2 後 32/255）先重發，避免細幅震盪食 radio。
+    // ----------------------------------------------------------------------------
+    static bool     s_lastStripOn  = true;
+    static uint8_t  s_lastLevelSent = 0xFF;
+    const bool stripOn = car.displayOn;
+    const uint8_t level = stripOn ? uint8_t(car.displayBrightness * 2u) : 0u;   // 0..127 ⇒ 0..254
+    if (!stripOn) {
+        if (s_lastStripOn) {           // 下降緣：停效果＋亮度歸零，一次過搞掂
+            ledLinkStopAll();
+            uint8_t buf[led::MAX_FRAME];
+            size_t n = led::encodeSetBrightness(buf, sizeof(buf), s_seq++, 0);
+            if (n) ledLinkSend(buf, n);
+            s_lastStripOn = false;
+            s_lastLevelSent = 0;
+            // 重置仲裁快取 ⇒ 車機醒返時同一燈號狀態都會重新推送（燈帶已滅）
+            s_lastFx = SENT_STOP; s_lastZone = led::ZONE_FULL;
+            s_lastRgb[0] = s_lastRgb[1] = s_lastRgb[2] = 0xFF;
+        }
+        return;                        // 待機期間唔評估燈效（仲裁留待甦醒重算）
+    }
+    if (!s_lastStripOn) {              // 上升緣：強制重推亮度＋重估燈效
+        s_lastLevelSent = 0xFF;
+        s_lastFx = SENT_STOP;
+    }
+    s_lastStripOn = true;
+    if (s_lastLevelSent == 0xFF ||
+        (level > s_lastLevelSent ? level - s_lastLevelSent : s_lastLevelSent - level) >= 16) {
+        uint8_t buf[led::MAX_FRAME];
+        size_t n = led::encodeSetBrightness(buf, sizeof(buf), s_seq++, level);
+        if (n) ledLinkSend(buf, n);
+        s_lastLevelSent = level;
+    }
+
     struct Decision { uint8_t fx; uint8_t zone; const uint8_t* rgb; uint16_t prio; };
     auto mk = [](uint8_t f, uint8_t z, const uint8_t* c, uint16_t p) { return Decision{f, z, c, p}; };
     Decision best = mk(led::FX_OFF, led::ZONE_FULL, nullptr, 0xFFFF);   // 無效果佔位
@@ -499,10 +577,21 @@ void ledLinkMapSignals(const TeslaCarStatus& car) {
                          car.frunkOpen || car.trunkOpen;
     const bool bothTurn = car.isTurnLeft && car.isTurnRight;
     const bool moving = car.speed > 3;
+    // §84b：BSM「打燈中」判據用 turnLevel!=0（含暗階段 1/2），唔好食閃爍相位
+    //   bool（TeslaSerial.h §82 註：判「打燈中」用 turnLevel!=0，3＝官方 SNA 排除）。
+    const bool turnAnyL = (car.turnLevelLeft == 1 || car.turnLevelLeft == 2);
+    const bool turnAnyR = (car.turnLevelRight == 1 || car.turnLevelRight == 2);
 
     // prio 數字越小越優先（= 100 − spec.priority）；best.prio 初始 0xFFFF = 無效果
+    // ★ §84b（用家需求「煞車 driverBrakeApply→FX_HARD_BRAKE」）：雙來源——
+    //   ① 純減速窗（300 ms 內降 ≥8，覆蓋 regen／滑行減速）；
+    //   ② raw76 腳煞旗標 car.driverBrake（← driverBrakeApply bit159）＋ 較寬減速門
+    //   （1.2 s 內降 ≥3）。②要疊加減速門係因為紅燈停定 driverBrake 會恆真，
+    //   直接用會將「停車」講成「急煞」。⚠ brakeLightStatus（VDF bit188）未入
+    //   TeslaCarStatus（Raw76Codec 白名單唔在本次改動範圍）⇒ driverBrake 係最接近嘅已證欄位。
     consider(led::FX_HARD_BRAKE, led::ZONE_FULL, led::color::Red,   100 - 85,
-             decelSince(300) >= 8 && moving);                        // 急煞車
+             moving && (decelSince(300) >= 8 ||
+                        (car.driverBrake && decelSince(1200) >= 3)));
     // ★ §75m（需求⑤「確保訊號已完成調整」）：舊條件用 `moving`（speed > 3），但載體
     //   `radarDistanceM` ← payload[10..11] 嘅已證語義係**倒車超聲波**（docs/
     //   RE_2026-09-23_STOCK_V323.md §5：倒車畫面／STOP／cm 單位），NaviUI 亦只在 R 檔
@@ -512,23 +601,42 @@ void ledLinkMapSignals(const TeslaCarStatus& car) {
     //   ⚠ §56 同時已證 V1.70 builder 嘅寫入位址清單**冇** p[10..11] ⇒ `radarValid` 目前
     //   結構性假，呢條燈效現階段仍係死碼；要佢活就要先升發射器 firmware（需求⑤「訊號
     //   已完成調整」嘅其中一格，屬數據來源，唔係燈帶邏輯）。
+    // ★ §85（2026-10-09）解困：raw76 有正牌 AEB 載體 `forwardCollisionWarning`
+    //   （2u@bit224，直通 car.fcwWarning）⇒ 食佢做主條件；2-bit 級別跟盲區同款慣例
+    //   （3=SNA 唔當預警）。倒車超聲波後備條件照留（升咗發射器先會活）。
     consider(led::FX_AEB,        led::ZONE_FULL, led::color::OrangeRed, 100 - 80,
-             car.radarValid && car.radarDistanceM < 0.6f && car.gear == 'R'); // 倒車近距預警
-    // 「即將退出 AP」與「手扶強提醒」需要「弱提醒後仍未扶」的第二級旗標，
-    // 數據層（payload[33..35]）尚無 ⇒ 一律由 AP_WEAK 承載，寧缺勿誤（§12.9 紀律）。
+             car.fcwWarning == 1 || car.fcwWarning == 2 ||
+             (car.radarValid && car.radarDistanceM < 0.6f && car.gear == 'R')); // AEB/預警
+    // 「手扶強提醒」需要「弱提醒後仍未扶」嘅第二級時間旗標，數據層冇 ⇒ AP_STRONG
+    //   唔開（寧缺勿誤，§12.9 紀律）；弱提醒照食 apEngaged ∧ apAttention。
     consider(led::FX_AP_WEAK,    led::ZONE_FULL, led::color::Blue,   100 - 65,
              car.apEngaged && car.apAttention);                       // AP 手扶提醒
-    consider(led::FX_BSM_STRONG, car.isTurnLeft && car.blindSpotLeft ? led::ZONE_LEFT :
-                                 (car.isTurnRight && car.blindSpotRight ? led::ZONE_RIGHT : led::ZONE_FULL),
-             led::color::Red, 100 - 61,
-             (car.isTurnLeft && car.blindSpotLeft) || (car.isTurnRight && car.blindSpotRight));
+    // ★ §84b：AP_EXIT 有正牌載體咗——raw76 `DAS_autopilotState` 8 ABORTING／9 ABORTED
+    //   （直通 car.apStateCode）⇒「即將退出 AP」紅燈。
+    consider(led::FX_AP_EXIT,    led::ZONE_FULL, led::color::Red,    100 - 66,
+             car.apStateCode == 8 || car.apStateCode == 9);           // AP 退出中/已退出
+    // ★ §84b（用家需求「BSM blindSpotLevelLeft/Right→FX_BSM_WARN/STRONG」）：
+    //   官方 2-bit 級別（0 無／1 L1／2 L2／3 SNA，§84 已直通入 car.blindSpotLevel*）。
+    //   STRONG ＝ 該側同打燈（IMG_6019 語義）OR 該側 L2（更近＝更強）；WARN ＝ 任一級別。
+    //   bool 口徑（blindSpot*＝級別 1|2）照用，3=SNA 天然唔會命中。
+    const bool bsmStrongL = (car.blindSpotLeft && turnAnyL)  || (car.blindSpotLevelLeft  == 2);
+    const bool bsmStrongR = (car.blindSpotRight && turnAnyR) || (car.blindSpotLevelRight == 2);
+    consider(led::FX_BSM_STRONG, bsmStrongL ? led::ZONE_LEFT :
+                                 (bsmStrongR ? led::ZONE_RIGHT : led::ZONE_FULL),
+             led::color::Red, 100 - 61, bsmStrongL || bsmStrongR);
     consider(led::FX_BSM_WARN,   car.blindSpotLeft ? led::ZONE_LEFT :
                                  (car.blindSpotRight ? led::ZONE_RIGHT : led::ZONE_FULL),
              led::color::Orange, 100 - 60, car.blindSpotLeft || car.blindSpotRight);
     consider(led::FX_DOOR_OPEN,  led::ZONE_FULL, led::color::Yellow, 100 - 55, anyDoor);
     consider(led::FX_TURN_LEFT,  led::ZONE_LEFT,  led::color::Green, 100 - 50, car.isTurnLeft && !bothTurn);
     consider(led::FX_TURN_RIGHT, led::ZONE_RIGHT, led::color::Green, 100 - 50, car.isTurnRight && !bothTurn);
-    consider(led::FX_HAZARD,     led::ZONE_FULL, led::color::Yellow, 100 - 45, bothTurn);
+    // ★ §84b（用家需求「hazardLightRequest→FX_HAZARD」）：改食 raw76 正牌 4-bit 原因碼
+    //   （car.isHazardActive ＝ hazardLightRequest ∈ [1..8]，§79 已證載體）；
+    //   bothTurn 保留做後備（TS$ 年代嘅左右同閃推斷，同 hazard 喺 raw76 裏邊天然共存）。
+    //   註：isHazardActive 期間 raw76ApplyTo 會把 isTurnLeft/Right 同步置位 ⇒
+    //   轉向考慮項被 !bothTurn 天然擋住，雙閃搶佔唔會漏去單側轉向。
+    consider(led::FX_HAZARD,     led::ZONE_FULL, led::color::Yellow, 100 - 45,
+             car.isHazardActive || bothTurn);
     consider(led::FX_AP_CRUISE,  led::ZONE_FULL, led::color::White,  100 - 40, car.apEngaged);
     consider(led::FX_CHARGE_FLOW, led::ZONE_FULL,
              led::chargeColor(car.batterySoc), 100 - 30,
@@ -546,19 +654,47 @@ void ledLinkMapSignals(const TeslaCarStatus& car) {
              car.isChargingNow);
 
 
-    // 與上次發送比較，變化才發（去抖＋省 radio）
-    static uint8_t s_lastFx = 0xFF, s_lastZone = 0xFF;
-    static uint8_t s_lastRgb[3] = {0xFF, 0xFF, 0xFF};
-    const bool rgbChanged = best.rgb && (best.rgb[0] != s_lastRgb[0] || best.rgb[1] != s_lastRgb[1] ||
-                                         best.rgb[2] != s_lastRgb[2]);
-    if (best.fx != s_lastFx || best.zone != s_lastZone || rgbChanged) {
-        if (best.fx == led::FX_OFF) {
+    // ----------------------------------------------------------------------------
+    // §84b 基礎態（冇事件搶佔）：「開關燈跟車機」——
+    //   車燈著（lightingState==4 近光／highBeamStatus==1 遠光／霧燈，即 car.isHeadlightOn）
+    //   ⇒ 恆亮跟氛圍色（car.ambientLightColor RGB565→888；未設定 0xFFFF／全黑 ⇒ 白）；
+    //   車燈熄 ⇒ STOP。亮度層由上面 SET_BRIGHTNESS 跟車機 displayBrightness，
+    //   呢度只管「色＋開/關」，兩層正交。
+    // ----------------------------------------------------------------------------
+    uint8_t ambientRgb[3];
+    bool wantSolid = false;
+    if (best.fx == led::FX_OFF && car.isHeadlightOn) {
+        wantSolid = true;
+        const uint16_t v = car.ambientLightColor;
+        if (v != 0xFFFF) {
+            ambientRgb[0] = uint8_t((((v >> 11) & 0x1Fu) * 255u + 15u) / 31u);
+            ambientRgb[1] = uint8_t((((v >> 5)  & 0x3Fu) * 255u + 63u) / 63u);
+            ambientRgb[2] = uint8_t((( v        & 0x1Fu) * 255u + 15u) / 31u);
+            if ((ambientRgb[0] | ambientRgb[1] | ambientRgb[2]) == 0)
+                memcpy(ambientRgb, led::color::White, 3);   // 全黑 ⇒ 當未設定，用白
+        } else {
+            memcpy(ambientRgb, led::color::White, 3);
+        }
+    }
+
+    // 與上次發送比較，變化才發（去抖＋省 radio）；s_last* 定義喺車機跟隨段之上。
+    const uint8_t want = (best.fx == led::FX_OFF) ? (wantSolid ? SENT_SOLID : SENT_STOP) : best.fx;
+    const uint8_t* curRgb = (want == SENT_SOLID) ? ambientRgb : best.rgb;
+    const bool rgbChanged = curRgb && (curRgb[0] != s_lastRgb[0] || curRgb[1] != s_lastRgb[1] ||
+                                       curRgb[2] != s_lastRgb[2]);
+    if (want != s_lastFx || best.zone != s_lastZone || rgbChanged) {
+        if (want == SENT_STOP) {
             ledLinkStopAll();
+        } else if (want == SENT_SOLID) {
+            uint8_t buf[led::MAX_FRAME];
+            size_t n = led::encodeSetColor(buf, sizeof(buf), s_seq++, led::ZONE_FULL,
+                                          ambientRgb[0], ambientRgb[1], ambientRgb[2], 300);
+            if (n) ledLinkSend(buf, n);
         } else {
             ledLinkPlayEffect(best.fx, best.zone, best.rgb);
         }
-        s_lastFx = best.fx; s_lastZone = best.zone;
-        if (best.rgb) { s_lastRgb[0] = best.rgb[0]; s_lastRgb[1] = best.rgb[1]; s_lastRgb[2] = best.rgb[2]; }
+        s_lastFx = want; s_lastZone = best.zone;
+        if (curRgb) { s_lastRgb[0] = curRgb[0]; s_lastRgb[1] = curRgb[1]; s_lastRgb[2] = curRgb[2]; }
     }
 }
 

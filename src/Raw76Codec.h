@@ -49,6 +49,9 @@ struct Raw76Snapshot {
     uint8_t  autopilotHandsOnState = 0;
     uint8_t  fusedSpeedLimit = 0;
     bool     accState = false, autoparkReady = false;
+    // §85（2026-10-09）：AEB／車道偏離預警直通（raw76 forwardCollisionWarning
+    //   2u@bit224／laneDepartureWarning 3u@bit226，見 k_vdf 表）。
+    uint8_t  forwardCollisionWarning = 0, laneDepartureWarning = 0;
     // 車身
     uint8_t  doorBits = 0;               // bits0-5 = FL FR RL RR Frunk Trunk（序已證）
     uint8_t  seatbeltBits = 0;           // bits0-4

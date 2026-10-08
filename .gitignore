@@ -1,3 +1,5 @@
 .pio/
+.pio_build_navi/
 .DS_Store
 *.o
+__pycache__/

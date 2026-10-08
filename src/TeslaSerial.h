@@ -281,7 +281,14 @@ struct TeslaCarStatus {
     uint8_t blindSpotLevelRight = 0;  // §84 原始 2-bit 級別 0無/1 L1/2 L2/3 SNA
     uint8_t accelPedalRaw = 0;        // §84 accelPedalPos 0-255 raw（渲染層只作調試參考，唔定案物理量）
     uint8_t apSteeringState = 0;    // 方向盤狀態：0=正常/關閉, 1=ACC巡航(灰色), 2=Autopilot(藍色/彩虹)
+    uint8_t fcwWarning = 0;           // §85 raw76 forwardCollisionWarning 0-3（AEB 預警：背景變紅）
+    uint8_t laneDepWarning = 0;       // §85 raw76 laneDepartureWarning 0-7（未入渲染，供調試）
     bool apHandsOnAlert = false;    // 請輕轉方向盤警報 (Byte 26 R in {3,4,5})
+    // §85⑩⑪（2026-10-09）：渲染層要按 hands-on **分級**做唔同視覺（藍閃＝扶手請求、
+    //   琥珀閃＝最後警告/即退出），bool 表達唔到 ⇒ 直通官方列舉原值。
+    //   口徑：raw76 `DAS_autopilotHandsOnState`（§74 DBC：0 NOT_REQD／1 REQD_DETECTED／
+    //   2 REQD_NOT_DETECTED／3 REQD_VISUAL／4 CHIME_1／5 CHIME_2／6 REQD_SLOWING／15 SNA）。
+    uint8_t apHandsOnCode = 0;
     bool driverBrake = false;       // 駕駛踩腳煞 (Byte 16 bit 31)
     bool brakePark = false;         // 手煞車狀態 (Byte 20 bit 0..2)
     bool tpmsWarning[4] = {false, false, false, false}; // 四輪警報 (FL, FR, RL, RR)

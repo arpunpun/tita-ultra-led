@@ -1,13 +1,26 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-HUD 離車調試介面（§83）— 唔使落車，喺桌面直接模擬 76-byte raw76 幀注入 TITA HUD。
+HUD 離車調試介面（§83／§83.5）— 唔使落車，喺桌面直接模擬 76-byte raw76 幀注入 TITA HUD。
 
 原理：韌體 TeslaSerial §80 嘅 USB 調試通道狀態機（processStreamByte）只以
 `0xA5 0xA5` 兩 byte 作前綴，跟住嘅 76 byte 全部照收做 payload（冇第三粒
 0x5A 檢查 — §83 實測 RXPROBE 印證：多送 0x5A 會做移位一格、解碼全亂）。
 本工具按 Raw76Codec.cpp 嘅 RAW76_FIELDS 位表（LSB-first）即時砌幀，
-10Hz 推送 ⇒ 檔位/車速/舵角/燈/煞車/充電/車門 全部可調，目視驗證 UI 渲染。
+10Hz 推送 ⇒ 檔位/車速/舵角/燈/煞車/充電/車門/亮度/胎壓/AP 全部可調，目視驗證 UI 渲染。
+
+§83.5 新增：
+  * 車機光暗：displayBrightness（位表 7 bit ⇒ 上限 127，非 255）＋ displayOn／
+    isDarkMode／ambientLightColor（16bit RGB565 raw）。
+  * 胎壓 TPMS：協議係 mux（每幀只報一輪）⇒ 本工具每幀循環
+    FL→FR→RL→RR（Raw76Codec.cpp:437 官方編碼 0=FL/1=FR/2=RL/3=RR），
+    pressure raw ×0.025 bar（韌體只收 0<raw<200，見同處守門）。
+    「模擬TPMS發送」唔打勾 ⇒ tpmsPressure=0（raw=0 俾韌體丟棄 ⇒
+    car.tpmsReceived 永遠唔會 set ＝ 無數據態）。
+  * 燈效/AP 測試場景控件：autopilotState、handsOnState、accState、
+    fusedSpeedLimit、forwardCollisionWarning(0-3)、laneDepartureWarning、
+    brakeLightStatus、lightingState(0-7 選單)、highBeamStatus、frontFog、
+    hazard、BSM、horn、sentry、simpleLock、chargeStatus、加热電池、odometer。
 
 用法（⚠ 必須用 brew python：系統 /usr/bin/python3 嘅 Tk 8.5 喺新版 macOS
      係出了名嘅「空白窗」bug；brew python 先要 `brew install python-tk@3.14`）：
@@ -18,13 +31,12 @@ HUD 離車調試介面（§83）— 唔使落車，喺桌面直接模擬 76-byte
 注意：
   * 幀嘅 timeStamp 必須單調遞增（韌體時序守門會丟倒退幀）⇒ 預設「自動時間戳」。
   * 注入期間如果 HUD 同時連緊車嘅 BLE，兩邊會互相蓋寫 — 離車調試請先熄車/斷發射器。
-  * 位表以 src/Raw76Codec.cpp 為準：改咗位表，呢度自動跟。
+  * 位表以 src/Raw76Codec.cpp 為準：改咗位表，呢度自動跟（load_fields 解析 X 宏）。
 """
 import re
 import sys
 import time
 import threading
-import queue
 from pathlib import Path
 
 try:
@@ -68,6 +80,15 @@ def pack_frame(values: dict) -> bytes:
                 buf[b >> 3] |= 1 << (b & 7)
     return bytes(buf)
 
+def unpack_frame(frame: bytes, name: str) -> int:
+    """調試/斷言用：同 C 端 vdfGet 一樣 LSB-first 讀返一个欄。"""
+    bit, width, _signed = FIELDS[name]
+    v = 0
+    for k in range(width):
+        b = bit + k
+        v |= (frame[b >> 3] >> (b & 7) & 1) << k
+    return v
+
 # ---------------------------------------------------------------- 默認车况
 DEFAULTS = {
     "protocolVer": 0, "messageType": 0, "isFastFrame": 0,
@@ -107,13 +128,47 @@ DEFAULTS = {
 
 GEAR_RAW = {"P": 1, "R": 2, "N": 3, "D": 4}
 
+# ---------------------------------------------------------------- TPMS mux
+# 證據（src/Raw76Codec.cpp）：
+#   * :437 註解「官方 location 0FL/1FR/2RL/3RR；UNKNOWN=4 表達唔到（2bit 欄）」。
+#   * :439 守門 `tpmsPressureRaw > 0 && < 200 && tpmsLocation <= 3` 先收，
+#     raw ×0.025 bar（§65 三源＋§74 官方第四證）⇒ 有效區間 raw 1..199
+#     ＝ 0.025..4.975 bar（0.36..72.3 PSI）；raw=0/≥200 俾丟 ⇒ tpmsReceived 唔 set。
+#   * X(tpmsPressure, 386, 8, false)、X(TPMSLocation, 384, 2, false)。
+TPMS_WHEELS = ["FL", "FR", "RL", "RR"]   # index == 協議 location 值
+TPMS_BAR_PER_RAW = 0.025                  # raw × 0.025 = bar
+TPMS_RAW_MAX = 199                        # 韌體只收 <200
+PSI_PER_BAR = 14.503774
+
+def default_tpms_cfg():
+    return {"enabled": True,
+            "pressure": [100, 100, 100, 100],   # raw ×0.025 bar（100=2.5 bar）
+            "soft": [False, False, False, False],
+            "hard": [False, False, False, False]}
+
+def mux_tpms(state: dict, cfg: dict, frame_index: int) -> dict:
+    """每幀只報一輪：location 按 FL→FR→RL→RR 循環，帶埋嗰輪嘅 pressure／警告位。
+    enabled=False ⇒ pressure=0（韌體 raw>0 守門丟幀 ⇒ car 端維持「無數據」）。"""
+    d = dict(state)
+    if not cfg["enabled"]:
+        d.update(TPMSLocation=0, tpmsPressure=0,
+                 tpmsSoftWarning=0, tpmsHardWarning=0)
+        return d
+    i = frame_index % 4
+    d["TPMSLocation"] = i
+    d["tpmsPressure"] = int(cfg["pressure"][i])
+    d["tpmsSoftWarning"] = 1 if cfg["soft"][i] else 0
+    d["tpmsHardWarning"] = 1 if cfg["hard"][i] else 0
+    return d
+
 # ---------------------------------------------------------------- 发送线程
 class Sender(threading.Thread):
-    def __init__(self, port, baud=115200):
+    def __init__(self, port, baud=115200, tpms_cfg=None):
         super().__init__(daemon=True)
         self.ser = serial.Serial(port, baud, timeout=1)
         self.stop_evt = threading.Event()
         self.state = dict(DEFAULTS)
+        self.tpms = tpms_cfg or default_tpms_cfg()
         self.rate = 10.0
         self.auto_ts = True
         self.tx_frames = 0
@@ -124,7 +179,8 @@ class Sender(threading.Thread):
         while not self.stop_evt.is_set():
             if self.auto_ts:
                 self.state["timeStamp"] = int(time.time())
-            self.ser.write(ENVELOPE + pack_frame(self.state))
+            frame = pack_frame(mux_tpms(self.state, self.tpms, self.tx_frames))
+            self.ser.write(ENVELOPE + frame)
             self.tx_frames += 1
             next_t += period()
             dt = next_t - time.monotonic()
@@ -140,9 +196,13 @@ class App:
     def __init__(self, root: tk.Tk):
         self.root = root
         root.title("TITA HUD 離車調試介面（raw76 注入）")
+        root.geometry("1120x820")
         self.sender = None
         self.lock = threading.Lock()
-        self.vars = {}
+        self.vars = {}          # field -> (tkvar, kind, offset, on_value)
+        self.tpms = default_tpms_cfg()
+        self.tpms_vars = []     # [(IntVar/BooleanVar, wheel_idx, kind)]
+        self._refreshers = []   # preset 之後重畫 label
 
         top = ttk.Frame(root); top.pack(fill="x", padx=8, pady=6)
         ttk.Label(top, text="串口:").pack(side="left")
@@ -160,105 +220,260 @@ class App:
         self.stat_lbl = ttk.Label(top, text="未連接")
         self.stat_lbl.pack(side="left", padx=8)
 
-        body = ttk.Frame(root); body.pack(fill="both", expand=True, padx=8)
-        left = ttk.LabelFrame(body, text="行車"); left.pack(side="left", fill="both", expand=True)
-        right = ttk.LabelFrame(body, text="燈光 / 車門 / 充電"); right.pack(side="left", fill="both", expand=True)
+        # —— preset（常駐，唔入 tab）——
+        pf = ttk.Frame(root); pf.pack(fill="x", padx=8)
+        row1 = ttk.Frame(pf); row1.pack(anchor="w")
+        for txt, name in [("P檔充電", "charge"), ("D檔行車", "drive"),
+                          ("R檔倒車", "reverse"), ("夜燈煞車", "night_brake"),
+                          ("全部熄", "zero")]:
+            ttk.Button(row1, text=txt, width=10,
+                       command=lambda n=name: self.preset(n)).pack(side="left", padx=3, pady=1)
+        row2 = ttk.Frame(pf); row2.pack(anchor="w")
+        for txt, name in [("AP 需要扶手", "ap_handson"), ("AP 將退出", "ap_exit"),
+                          ("AEB 預警", "aeb"), ("胎壓警報（FL 低）", "tpms_fl_low"),
+                          ("夜行全燈", "night_lights")]:
+            ttk.Button(row2, text=txt, width=14,
+                       command=lambda n=name: self.preset(n)).pack(side="left", padx=3, pady=1)
 
-        # —— 檔位 ——
-        gf = ttk.Frame(left); gf.pack(anchor="w", pady=2)
+        nb = ttk.Notebook(root); nb.pack(fill="both", expand=True, padx=8, pady=4)
+        drive = ttk.Frame(nb); nb.add(drive, text="行車 / 顯示光暗")
+        lights = ttk.Frame(nb); nb.add(lights, text="燈光 / 車門")
+        tpmsf = ttk.Frame(nb); nb.add(tpmsf, text="胎壓 TPMS")
+        apf = ttk.Frame(nb); nb.add(apf, text="AP / 警示燈效")
+        misc = ttk.Frame(nb); nb.add(misc, text="充電 / 其他")
+
+        # ================================================== 行車 / 顯示
+        gf = ttk.Frame(drive); gf.pack(anchor="w", pady=2)
         ttk.Label(gf, text="檔位").pack(side="left")
         self.gear_var = tk.StringVar(value="P")
         for g in "PRND":
             ttk.Radiobutton(gf, text=g, value=g, variable=self.gear_var,
                             command=self.push).pack(side="left")
 
-        self.slider(left, "車速 km/h", "uiSpeed", 0, 255)
-        self.slider(left, "舵角 °（-360 左 / +360 右）", "steeringAngle", -360, 360, offset=8192)
-        self.slider(left, "續航 km", "uiRange", 0, 1023)
-        self.slider(left, "SOC %", "uSOE", 0, 127)
-        self.slider(left, "加速踏板", "accelPedalPos", 0, 255)
-        self.slider(left, "限速牌（0=冇）", "fusedSpeedLimit", 0, 31)
-        self.check(left, "HOLD", "vehicleHoldTelltaleOn")
-        self.check(left, "踩腳煞 driverBrake", "driverBrakeApply")
-        self.check(left, "手煞 brakePark", "brakePark", one_of=True)
-        self.check(left, "里製單位 mph", "distanceUnits")
+        self.slider(drive, "車速 km/h", "uiSpeed", 0, 255)
+        # 4. ±360 唔係 bug：lock-to-lock 實測 ±356，slider 上限即協議物理限位
+        steer_f = self.slider(drive, "舵角 °（協議上限=方向盤物理限位 -360/＋360）",
+                              "steeringAngle", -360, 360, offset=8192)
+        bf = ttk.Frame(steer_f); bf.pack(side="left", padx=4)
+        ttk.Button(bf, text="−10°", width=5,
+                   command=lambda: self.step("steeringAngle", -10)).pack(side="left")
+        ttk.Button(bf, text="＋10°", width=5,
+                   command=lambda: self.step("steeringAngle", 10)).pack(side="left")
+        self.slider(drive, "續航 km", "uiRange", 0, 1023)
+        self.slider(drive, "SOC %", "uSOE", 0, 127)
+        self.slider(drive, "加速踏板", "accelPedalPos", 0, 255)
+        self.check(drive, "HOLD", "vehicleHoldTelltaleOn")
+        self.check(drive, "踩腳煞 driverBrake", "driverBrakeApply")
+        self.check(drive, "手煞 brakePark", "brakePark", one_of=True)
+        self.check(drive, "里製單位 mph", "distanceUnits")
 
-        # —— 燈光 ——
-        self.check(right, "大燈/近光 lightingState=4", "lightingState", on_value=4)
-        self.check(right, "高燈 highBeamStatus=1", "highBeamStatus", on_value=1)
-        self.check(right, "霧燈 frontFog", "frontFogStatus")
-        self.slider(right, "左轉向（2=著）", "indicatorLeft", 0, 3)
-        self.slider(right, "右轉向（2=著）", "indicatorRight", 0, 3)
-        self.slider(right, "雙閃 hazard", "hazardLightRequest", 0, 15)
-        self.slider(right, "BSM 左", "blindSpotRearLeft", 0, 3)
-        self.slider(right, "BSM 右", "blindSpotRearRight", 0, 3)
+        ttk.Label(drive, text="—— 車機螢幕光暗（§81）——").pack(anchor="w", pady=(8, 0))
+        # 位表 X(displayBrightness,67,7) ⇒ raw 上限 127（唔係 255；韌體 /127 映射）
+        self.slider(drive, "顯示亮度（7bit 欄：0-127 raw，127=最光）",
+                    "displayBrightness", 0, 127)
+        self.check(drive, "顯示開 displayOn", "displayOn")
+        self.check(drive, "深色模式 isDarkMode", "isDarkMode")
+        self.slider(drive, "氛圍燈色 ambientLightColor（16bit RGB565 raw）",
+                    "ambientLightColor", 0, 65535)
 
-        df = ttk.Frame(right); df.pack(anchor="w")
+        # ================================================== 燈光 / 車門
+        self.option(lights, "大燈狀態 lightingState", "lightingState",
+                    [(0, "0 熄"), (1, "1"), (2, "2"), (3, "3"),
+                     (4, "4 近光（韌體 isLowBeam）"), (5, "5"), (6, "6"), (7, "7")])
+        self.spin(lights, "高燈 highBeamStatus（==1 遠光）", "highBeamStatus", 0, 3)
+        self.check(lights, "霧燈 frontFogStatus", "frontFogStatus")
+        self.check(lights, "後霧燈 rearFogStatus", "rearFogStatus")
+        self.spin(lights, "左轉向 indicatorLeft（2=著）", "indicatorLeft", 0, 3)
+        self.spin(lights, "右轉向 indicatorRight（2=著）", "indicatorRight", 0, 3)
+        self.slider(lights, "雙閃 hazardLightRequest", "hazardLightRequest", 0, 15)
+        self.spin(lights, "煞車燈 brakeLightStatus", "brakeLightStatus", 0, 3)
+        self.spin(lights, "BSM 左 blindSpotRearLeft", "blindSpotRearLeft", 0, 3)
+        self.spin(lights, "BSM 右 blindSpotRearRight", "blindSpotRearRight", 0, 3)
+
+        df = ttk.Frame(lights); df.pack(anchor="w", pady=4)
         ttk.Label(df, text="車門").pack(side="left")
         for nm, key in [("FL", "doorStatusFL"), ("FR", "doorStatusFR"),
                         ("RL", "doorStatusRL"), ("RR", "doorStatusRR"),
                         ("前箱", "doorStatusFrunk"), ("尾箱", "doorStatusTrunk")]:
             self.check(df, nm, key, inline=True)
 
-        # —— 充電 ——
-        self.slider(right, "chargeStatus（1-5=充電畫面）", "chargeStatus", 0, 7)
-        self.slider(right, "剩餘充電時間（分鐘）", "chargeHoursRemaining", 0, 4095)
-        self.slider(right, "電壓 raw（×0.1V? 未定案，純渲染唔食）", "battVoltage", 0, 65535)
-        self.slider(right, "電流 raw（signed）", "smoothBattCurrent", -32768, 32767)
+        # ================================================== 胎壓 TPMS
+        ttk.Label(tpmsf, foreground="#555", justify="left", text=(
+            "協議每幀只報一輪（mux）：模拟器自動 FL→FR→RL→RR 循環發送，\n"
+            "10Hz 下 0.4 秒一轉（location 編碼 0=FL/1=FR/2=RL/3=RR，Raw76Codec.cpp:437）。\n"
+            "pressure raw ×0.025 bar；韌體只收 0<raw<200（=4.975 bar），raw=0 ⇒「無數據」。"
+        )).pack(anchor="w", pady=2)
+        cbv = tk.BooleanVar(value=True)
+        ttk.Checkbutton(tpmsf, text="模擬TPMS發送（唔打勾⇒pressure=0＝無數據態）",
+                        variable=cbv, command=self.push_tpms).pack(anchor="w")
+        self.tpms_enable_var = cbv
+        for i, wheel in enumerate(TPMS_WHEELS):
+            row = ttk.Frame(tpmsf); row.pack(fill="x", pady=2)
+            v = tk.IntVar(value=self.tpms["pressure"][i])
+            lbl = ttk.Label(row, text="", width=30)
+            lbl.pack(side="left")
+            s = ttk.Scale(row, from_=1, to=TPMS_RAW_MAX, variable=v,
+                          orient="horizontal", length=280,
+                          command=lambda _e, vi=v, l=lbl, wi=i: self._tpms_lbl(vi, l, wi))
+            s.pack(side="left", fill="x", expand=True)
+            soft = tk.BooleanVar(value=False)
+            hard = tk.BooleanVar(value=False)
+            ttk.Checkbutton(row, text="軟警報", variable=soft,
+                            command=self.push_tpms).pack(side="left", padx=4)
+            ttk.Checkbutton(row, text="硬警報", variable=hard,
+                            command=self.push_tpms).pack(side="left")
+            self.tpms_vars.append((i, v, soft, hard))
+            self._tpms_lbl(v, lbl, i)
+            self._refreshers.append(lambda v=v, l=lbl, wi=i: self._tpms_lbl(v, l, wi))
+        ttk.Label(tpmsf, foreground="#555", text=(
+            "提示：tpmsSoft/Hard bit↔級別次序未定案（韌體只用 soft OR hard 入渲染）；"
+            "另可拉「tpmsTellTale 警告燈」。"
+        )).pack(anchor="w", pady=4)
+        self.spin(tpmsf, "胎壓警告燈 tpmsTellTale", "tpmsTellTale", 0, 3)
 
-        pf = ttk.Frame(right); pf.pack(anchor="w", pady=4)
-        for txt, cmd in [("P檔充電", lambda: self.preset("charge")),
-                         ("D檔行車", lambda: self.preset("drive")),
-                         ("R檔倒車", lambda: self.preset("reverse")),
-                         ("夜燈煞車", lambda: self.preset("night_brake")),
-                         ("全部熄", lambda: self.preset("zero"))]:
-            ttk.Button(pf, text=txt, command=cmd).pack(side="left", padx=3)
+        # ================================================== AP / 警示
+        self.spin(apf, "autopilotState（3/4/5=ACTIVE，2=ACC灰環）", "autopilotState", 0, 15)
+        self.spin(apf, "handsOnState（3/4/5=扶手警示＝藍閃圈）", "autopilotHandsOnState", 0, 15)
+        self.check(apf, "accState（1=巡航著）", "accState")
+        self.slider(apf, "限速牌 fusedSpeedLimit（0=冇）", "fusedSpeedLimit", 0, 31)
+        # AEB 背景變紅場景：forwardCollisionWarning 2bit ⇒ 0-3 全級可揀
+        self.option(apf, "前撞預警 forwardCollisionWarning（=3 AEB 背景變紅）",
+                    "forwardCollisionWarning",
+                    [(0, "0 熄"), (1, "1 低"), (2, "2 中"), (3, "3 高/AEB")])
+        self.spin(apf, "車道偏離 laneDepartureWarning", "laneDepartureWarning", 0, 7)
+        self.check(apf, "倒車預備 autoparkReady", "autoparkReady")
+        ttk.Label(apf, text="—— 其他狀態 ——").pack(anchor="w", pady=(8, 0))
+        self.check(apf, "喇叭 hornSwitchPressed", "hornSwitchPressed")
+        self.spin(apf, "哨兵模式 sentryModeState", "sentryModeState", 0, 7)
+        self.spin(apf, "簡易上鎖 simpleLockStatus", "simpleLockStatus", 0, 3)
+
+        # ================================================== 充電 / 其他
+        self.slider(misc, "chargeStatus（1-5=充電畫面）", "chargeStatus", 0, 7)
+        self.slider(misc, "剩餘充電時間（分鐘，§82 實名）", "chargeHoursRemaining", 0, 4095)
+        self.check(misc, "電池加熱 isHeatingBattery", "isHeatingBattery")
+        self.slider(misc, "電壓 raw（×0.1V? 未定案，純渲染唔食）", "battVoltage", 0, 65535)
+        self.slider(misc, "電流 raw（signed）", "smoothBattCurrent", -32768, 32767)
+        ef = ttk.Frame(misc); ef.pack(anchor="w", pady=4)
+        ttk.Label(ef, text="里程 odometer（32bit raw km）:").pack(side="left")
+        odo = tk.IntVar(value=DEFAULTS["odometer"])
+        ttk.Entry(ef, textvariable=odo, width=12).pack(side="left")
+        self.var("odometer", odo)
+        self.slider(misc, "車頭溫度 temperature raw（純渲染）", "temperature", 0, 2047)
 
         self.push()
 
+    # ---------------- 控件 helpers ----------------
     def ports(self):
         return [p.device for p in serial.tools.list_ports.comports()
                 if "usbmodem" in p.device or "usbserial" in p.device]
 
-    def var(self, key, tkvar, scale=1, offset=0, on_value=1):
-        self.vars[key] = (tkvar, scale, offset, on_value)
+    def var(self, key, tkvar, offset=0):
+        self.vars[key] = (tkvar, "int", offset, 1)
 
     def slider(self, parent, label, key, lo, hi, offset=0):
         f = ttk.Frame(parent); f.pack(fill="x", pady=1)
         v = tk.IntVar(value=DEFAULTS.get(key, 0))
-        ttk.Label(f, text=f"{label}: {v.get()}").pack(side="left")
+        lbl = ttk.Label(f, text=f"{label}: {v.get()}")
+        lbl.pack(side="left")
         s = ttk.Scale(f, from_=lo, to=hi, variable=v, orient="horizontal", length=200,
-                      command=lambda _e: (self.set_lbl(f, label, v), self.push()))
+                      command=lambda _e: (self.set_lbl(lbl, label, v), self.push()))
         s.pack(side="left", fill="x", expand=True)
         self.var(key, v, offset=offset)
-        f._lbl = f.winfo_children()[0]
+        self._refreshers.append(lambda l=lbl, la=label, vi=v: self.set_lbl(l, la, vi))
+        return f
 
-    def set_lbl(self, f, label, v):
-        f._lbl.configure(text=f"{label}: {int(v.get())}")
+    def step(self, key, delta):
+        """±10° 之類的微調步階（試光毯平滑度用）。"""
+        v, _kind, _off, _ov = self.vars[key]
+        v.set(int(v.get()) + delta)
+        self.push()
+
+    def set_lbl(self, lbl, label, v):
+        lbl.configure(text=f"{label}: {int(v.get())}")
+
+    def spin(self, parent, label, key, lo, hi):
+        f = ttk.Frame(parent); f.pack(fill="x", pady=1)
+        v = tk.IntVar(value=DEFAULTS.get(key, 0))
+        lbl = ttk.Label(f, text=label, width=42, anchor="w")
+        lbl.pack(side="left")
+        ttk.Spinbox(f, from_=lo, to=hi, textvariable=v, width=6,
+                    command=self.push).pack(side="left")
+        ttk.Label(f, textvariable=v, width=4).pack(side="left")
+        self.var(key, v)
+        return f
+
+    def option(self, parent, label, key, pairs):
+        f = ttk.Frame(parent); f.pack(fill="x", pady=1)
+        ttk.Label(f, text=label, width=42, anchor="w").pack(side="left")
+        v = tk.IntVar(value=DEFAULTS.get(key, 0))
+        choices = [txt for _num, txt in pairs]
+        cb = ttk.Combobox(f, values=choices, textvariable=None, width=24, state="readonly")
+        cb.set(choices[0])
+        cb.bind("<<ComboboxSelected>>",
+                lambda _e: (v.set(pairs[cb.current()][0]), self.push()))
+        cb.pack(side="left")
+        self.var(key, v)
+        # 預設值同步顯示
+        cur = DEFAULTS.get(key, 0)
+        for idx, (num, _txt) in enumerate(pairs):
+            if num == cur:
+                cb.current(idx)
+        return f
 
     def check(self, parent, label, key, inline=False, on_value=1, one_of=False):
-        v = tk.BooleanVar(value=False)
+        v = tk.BooleanVar(value=bool(DEFAULTS.get(key, 0)))
         kw = dict(side="left") if inline else dict(anchor="w")
         cb = ttk.Checkbutton(parent, text=label, variable=v, command=self.push)
         cb.pack(**kw)
         self.vars[key] = (v, "bool", 0, on_value if not one_of else 1)
 
+    def _tpms_lbl(self, v, lbl, i):
+        raw = int(v.get())
+        bar = raw * TPMS_BAR_PER_RAW
+        lbl.configure(text=f"{TPMS_WHEELS[i]}: {bar:.2f} bar / "
+                           f"{bar * PSI_PER_BAR:.1f} psi (raw {raw})")
+        self.push_tpms()
+
+    # ---------------- 收集 & 發送 ----------------
     def collect(self) -> dict:
         vals = dict(DEFAULTS)
         for key, (v, kind, offset, on_value) in self.vars.items():
-            raw = v.get()
+            try:
+                raw = v.get()
+            except (tk.TclError, ValueError):
+                raw = 0
             if kind == "bool":
                 vals[key] = on_value if raw else 0
             else:
                 vals[key] = int(raw) + offset
-        g = GEAR_RAW.get(self.gear_var.get(), 1)
-        vals["gear"] = g
+        vals["gear"] = GEAR_RAW.get(self.gear_var.get(), 1)
+        # TPMS mux 欄由 Sender 每幀覆寫；呢度擺 base 值保持 dict 完整
+        vals.update(TPMSLocation=0, tpmsPressure=0,
+                    tpmsSoftWarning=0, tpmsHardWarning=0)
         return vals
 
     def push(self):
         if self.sender:
             with self.lock:
                 self.sender.state = self.collect()
+                self.sender.tpms = self.snapshot_tpms()
+
+    def push_tpms(self):
+        for i, v, soft, hard in self.tpms_vars:
+            try:
+                self.tpms["pressure"][i] = max(0, min(TPMS_RAW_MAX, int(v.get())))
+                self.tpms["soft"][i] = bool(soft.get())
+                self.tpms["hard"][i] = bool(hard.get())
+            except (tk.TclError, ValueError):
+                pass
+        self.tpms["enabled"] = bool(self.tpms_enable_var.get())
+        self.push()
+
+    def snapshot_tpms(self):
+        return {"enabled": self.tpms["enabled"],
+                "pressure": list(self.tpms["pressure"]),
+                "soft": list(self.tpms["soft"]),
+                "hard": list(self.tpms["hard"])}
 
     def toggle_conn(self):
         if self.sender:
@@ -272,7 +487,7 @@ class App:
             self.stat_lbl.configure(text="揀咗串口先")
             return
         try:
-            self.sender = Sender(port)
+            self.sender = Sender(port, tpms_cfg=self.snapshot_tpms())
             self.sender.start()
         except Exception as e:
             self.stat_lbl.configure(text=f"連接失敗: {e}")
@@ -287,17 +502,14 @@ class App:
             n = self.sender.tx_frames
             self.sender.rate = self.rate_var.get()
             self.sender.auto_ts = self.ts_var.get()
-            self.stat_lbl.configure(text=f"注入中，frames={n}")
+            self.stat_lbl.configure(
+                text=f"注入中，frames={n}（TPMS 當前輪={TPMS_WHEELS[n % 4]}）")
             time.sleep(0.5)
 
+    # ---------------- preset ----------------
     def preset(self, name):
-        def sq(key, val):
-            if key in self.vars:
-                v = self.vars[key][0]
-                v.set(val)
-        st = dict(self.collect())
-        st.clear()
         base = dict(DEFAULTS)
+        tpms_override = None
         if name == "charge":
             base.update(gear=1, uiSpeed=0, chargeStatus=3, chargeHoursRemaining=170,
                         uSOE=97, uiRange=391, lightingState=0)
@@ -307,19 +519,63 @@ class App:
             base.update(gear=2, uiSpeed=6, steeringAngle=8192 - 240)
         elif name == "night_brake":
             base.update(gear=4, uiSpeed=30, lightingState=4, highBeamStatus=0,
-                        driverBrakeApply=1)
-        # 將 preset 寫返入 GUI vars（透過 slider/check 嘅 IntVar/BooleanVar）
+                        driverBrakeApply=1, brakeLightStatus=1)
+        elif name == "zero":
+            base.update(gear=1, uiSpeed=0, steeringAngle=8192, accelPedalPos=0,
+                        driverBrakeApply=0, brakeLightStatus=0,
+                        lightingState=0, highBeamStatus=0, frontFogStatus=0,
+                        rearFogStatus=0, indicatorLeft=0, indicatorRight=0,
+                        hazardLightRequest=0, blindSpotRearLeft=0,
+                        blindSpotRearRight=0, autopilotState=0,
+                        autopilotHandsOnState=0, accState=0,
+                        forwardCollisionWarning=0, laneDepartureWarning=0,
+                        chargeStatus=0, tpmsTellTale=0)
+            for key, (_v, kind, _o, _ov) in self.vars.items():
+                if kind == "bool" and key not in ("displayOn",):
+                    base[key] = 0
+            tpms_override = {"enabled": False}
+        elif name == "ap_handson":   # AP 扶手提醒＝藍色閃圈場景
+            base.update(gear=4, uiSpeed=65, autopilotState=3,
+                        autopilotHandsOnState=3, accState=1, fusedSpeedLimit=10)
+        elif name == "ap_exit":      # AP 將退出：最高級 hands-on 警報
+            base.update(gear=4, uiSpeed=70, autopilotState=4,
+                        autopilotHandsOnState=5, accState=1)
+        elif name == "aeb":          # AEB 預警＝背景變紅（FCW=3）
+            base.update(gear=4, uiSpeed=45, forwardCollisionWarning=3,
+                        brakeLightStatus=1, autopilotState=0, accState=0)
+        elif name == "tpms_fl_low":  # 胎壓警報：FL 低壓＋硬警報，其他輪正常
+            base.update(tpmsTellTale=1)
+            tpms_override = {"enabled": True,
+                             "pressure": [72, 100, 100, 100],  # FL=1.80 bar
+                             "soft": [False, False, False, False],
+                             "hard": [True, False, False, False]}
+        elif name == "night_lights":  # 夜行全燈
+            base.update(gear=4, uiSpeed=20, displayOn=1, isDarkMode=1,
+                        displayBrightness=40, lightingState=4, highBeamStatus=1,
+                        frontFogStatus=1, rearFogStatus=0, ambientLightColor=0xF800,
+                        brakeLightStatus=0)
+
         self.gear_var.set({1: "P", 2: "R", 3: "N", 4: "D"}.get(base["gear"], "P"))
-        for key, tkv in self.vars.items():
-            v, kind, offset, on_value = tkv
-            if key in base:
-                val = base[key]
-                if kind == "bool":
-                    v.set(bool(val))
-                else:
-                    v.set(val - offset)
-            elif kind != "bool":
-                pass
+        for key, (v, kind, offset, _on_value) in self.vars.items():
+            if key not in base:
+                continue
+            val = base[key]
+            if kind == "bool":
+                v.set(bool(val))
+            else:
+                v.set(int(val) - offset)
+
+        if tpms_override is not None:
+            if "pressure" in tpms_override:
+                for i, v, soft, hard in self.tpms_vars:
+                    v.set(tpms_override["pressure"][i])
+                    soft.set(tpms_override["soft"][i])
+                    hard.set(tpms_override["hard"][i])
+            self.tpms_enable_var.set(tpms_override["enabled"])
+            self.push_tpms()
+
+        for fn in self._refreshers:
+            fn()
         self.push()
 
 

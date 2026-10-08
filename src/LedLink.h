@@ -25,6 +25,7 @@
 //   · 燈帶的 GATT service/char UUID（候補 FFE0/FFE1，見 spec ble 節）
 //   · 燈帶是否吃 TL$（若吃 Govee/B-luxee 私有格式，只需在 ledEncode* 之下
 //     換一層 transport 適配器，呼叫端不動）
+// ✅ §84b（2026-10-09）已定案：掃描目標＝廣播名稱前綴 **IOTBTCD**（實物 IOTBTCD0）。
 // ==============================================================================
 
 #include <cstdint>

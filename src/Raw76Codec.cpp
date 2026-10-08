@@ -216,6 +216,9 @@ bool raw76Extract(const uint8_t* frame, size_t len, Raw76Snapshot& snap) {
     snap.fusedSpeedLimit   = uint8_t(vdfGet(frame, F_fusedSpeedLimit));
     snap.accState          = vdfGet(frame, F_accState) != 0;
     snap.autoparkReady     = vdfGet(frame, F_autoparkReady) != 0;
+    // §85：AEB／LDW 預警直通（表內 2u@224／3u@226）
+    snap.forwardCollisionWarning = uint8_t(vdfGet(frame, F_forwardCollisionWarning));
+    snap.laneDepartureWarning    = uint8_t(vdfGet(frame, F_laneDepartureWarning));
     snap.doorBits          = uint8_t(vdfGet(frame, F_doorStatusFL))
                            | (uint8_t(vdfGet(frame, F_doorStatusFR)) << 1)
                            | (uint8_t(vdfGet(frame, F_doorStatusRL)) << 2)
@@ -379,6 +382,10 @@ void raw76ApplyTo(TeslaCarStatus& car, const Raw76Snapshot& s) {
     // 輔助（藍/彩虹）——apSteeringState 0/1/2 俾渲染層分級圖標（NaviUI AP 環）。
     car.apSteeringState = (car.apEngaged ? 2 : (s.autopilotState == 2 ? 1 : 0));
     car.apHandsOnAlert  = car.apAttention;
+    // §85⑩⑪：hands-on 原值直通（渲染要分級：3/4=扶手請求⇒藍閃、5=CHIME_2 最終警告⇒琥珀閃）。
+    car.apHandsOnCode   = s.autopilotHandsOnState;
+    // §85⑪：官方 `DAS_autopilotState` 嘅 8=ABORTING／9=ABORTED／14=FAULT（§74 DBC 原值）
+    //   一路留喺 car.apStateCode，退出提醒由 apStateCode==8 或 apHandsOnCode>=5 驅動。
     // raw76 冇 TS$ 嘅 p[34] AP 主狀態階梯；用小程序正牌 hands-on {3,4,5} 驅動
     // 原廠 k8–k12「APPLY STEERING／PAY ATTENTION」橫幅（請輕轉方向盤警示）。
     car.apMainState = car.apAttention ? 3 : 0;
@@ -389,6 +396,8 @@ void raw76ApplyTo(TeslaCarStatus& car, const Raw76Snapshot& s) {
     car.brakePark   = (s.brakePark == 1);
     // §84（2026-10-09）：油門踏板 raw 直通（0-255，物理刻度未定案 ⇒ 渲染只作調試參考）。
     car.accelPedalRaw = s.accelPedalPos;
+    car.fcwWarning = s.forwardCollisionWarning;   // §85 AEB 預警直通
+    car.laneDepWarning = s.laneDepartureWarning;
 
     // —— 充電：官方 `BMS_uiChargeStatus` 0..5。§82 對照小程序：>=2 已算充電中；
     //    充滿 = 充電中 且 SOC>=100；剩餘時間官方單位係**分鐘**（VDF 欄名
