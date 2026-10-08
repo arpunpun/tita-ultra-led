@@ -1,0 +1,11 @@
+{
+  "component": true,
+  "usingComponents": {
+    "lighting": "../lighting/index",
+    "gear": "../gear/index",
+    "turnlight": "../turnlight/index",
+    "door-tire": "../door-tire/index",
+    "temp-time": "../temp-time/index",
+    "power": "../power/index"
+  }
+}

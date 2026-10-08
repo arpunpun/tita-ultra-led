@@ -1,0 +1,83 @@
+// Raw76Codec — V1.70 發射器原生 notify（76-byte raw、608 bit、LSB-first）解碼器
+// 權威欄位表：tools/vdf_fields.json（128 欄，出自發射器同系 app 嘅 packer `zka`）。
+// bit 對齊已證：timeStamp 32u@bit32 = Unix 秒（專案記憶 §2）。
+// 守門：tools/check_raw76_alignment.py 逐欄撞本表 ↔ JSON（名/offset/位寬/符號）。
+//
+// 分層紀律（紅線 §1「未定案唔准入渲染」）：
+//   raw76ApplyTo() 只寫「已證定案」欄位入 TeslaCarStatus（＝渲染可食）；
+//   其餘欄位只入 Raw76Snapshot ＋ 1 Hz [RAW76] 取證 log，唔准接進渲染。
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+
+struct TeslaCarStatus;
+
+// 全部 128 欄嘅 raw 抽取快照（未縮放、未仲裁，保原值供取證＋第二程對數）
+struct Raw76Snapshot {
+    bool valid = false;
+    // header/config
+    uint8_t  protocolVer = 0, messageType = 0;
+    bool     isFastFrame = false, distanceUnits = false;
+    bool     drivetrainType = false, tpmsTypeAuto = false, rightHandDrive = false;
+    uint8_t  mapRegion = 0, exteriorColor = 0;
+    uint32_t timeStamp = 0;
+    // 車機螢幕（TS$ 冇、呢條流先有：§2 已證正牌載體）
+    bool     displayOn = false, isSunUp = false, isDarkMode = false;
+    uint8_t  displayBrightness = 0;      // /127
+    uint16_t ambientLightColor = 0;      // RGB565
+    // 行駛
+    uint8_t  gear = 0;                   // 1P/2R/3N/4D；0 INVALID/7 SNA
+    uint8_t  pedalMap = 0;               // 0 CHILL/1 SPORT/2 PERF/3 未定義
+    bool     hornSwitchPressed = false;
+    uint16_t uiSpeed = 0;                // 9-bit；511 = SNA
+    int16_t  steeringAngle01 = 0;        // §82e：u14 raw−8192 ⇒ 0.1°/tic，直行=0（官方 offset −819.2）
+    bool     driverBrakeApply = false;
+    uint8_t  brakePark = 0;
+    uint8_t  accelPedalPos = 0;      // §84 油門踏板位置 0-255 raw（刻度未定案 ⇒ snapshot only）
+    bool     vehicleHoldTelltaleOn = false;
+    bool     vdcTelltaleOn = false, tcTelltaleOn = false;
+    // 燈光／轉向／盲區
+    uint8_t  indicatorLeft = 0, indicatorRight = 0;     // 0/1/2＝熄/暗/亮階段
+    uint8_t  hazardLightRequest = 0;                    // 0 NONE/1 BUTTON/…原因碼
+    uint8_t  blindSpotRearLeft = 0, blindSpotRearRight = 0; // 0無/1 L1/2 L2/3 SNA
+    uint8_t  lightingState = 0, lightSwitch = 0;        // lightSwitch 0 AUTO/1 ON/2 PARKING/3 OFF/4 SNA
+    uint8_t  highBeamRequest = 0, highBeamStatus = 0;
+    bool     autoHighBeamEnabled = false;
+    bool     frontFogStatus = false, courtesyLightRequest = false;
+    // AP
+    uint8_t  autopilotState = 0;         // 3/4/5 = ACTIVE_*（同 TS$ 已證集合逐值吻合）
+    uint8_t  autopilotHandsOnState = 0;
+    uint8_t  fusedSpeedLimit = 0;
+    bool     accState = false, autoparkReady = false;
+    // 車身
+    uint8_t  doorBits = 0;               // bits0-5 = FL FR RL RR Frunk Trunk（序已證）
+    uint8_t  seatbeltBits = 0;           // bits0-4
+    // 能量（刻度部分未定案 ⇒ snapshot only）
+    uint16_t battVoltageRaw = 0;         // /100 V（§2 已證刻度）
+    int16_t  smoothBattCurrentRaw = 0;   // /10 A，有號
+    uint16_t uiRangeRaw = 0;             // §82：英里 raw（km＝round(raw×1.609344)）；0/1023=SNA
+    uint8_t  uSOE = 0;                   // 7-bit %（SoC 唯一權威格）
+    uint8_t  chargeStatus = 0;           // 官方 0..5（3=CHARGING，§72 超充 log 交叉驗證）
+    uint16_t chargeHoursRemaining = 0;   // §82：實際單位＝**分鐘**（VDF 欄名係歷史誤名）
+    bool     isHeatingBattery = false;
+    // TPMS mux（每幀一輪）
+    uint8_t  tpmsLocation = 0, tpmsPressureRaw = 0;     // ×0.025 bar；255=無效
+    bool     tpmsSoftWarning = false, tpmsHardWarning = false; // bit↔級別次序未定案 ⇒ 只 log
+    uint16_t brakeTemp = 0;
+    uint8_t  tempIdx = 0; uint16_t temperatureRaw = 0;
+    int8_t   accelLongitudinal = 0, accelLateral = 0;
+    uint16_t frontPowerRaw = 0, rearPowerRaw = 0;      // 有來源未校準刻度 ⇒ 唔入渲染
+    uint16_t frontTorqueRaw = 0, rearTorqueRaw = 0;
+    uint8_t  frontStatorTempRaw = 0, rearStatorTempRaw = 0;
+    uint32_t kwhChargeTotal = 0, kwhDischargeTotal = 0, odometer = 0;
+};
+
+// len!=76 ⇒ false。抽取全部欄位入 snap（唔改狀態模型）。
+bool raw76Extract(const uint8_t* frame, size_t len, Raw76Snapshot& snap);
+
+// 只把「已證定案」欄位套入狀態模型；未定案欄位一律唔准經本函式流入渲染。
+void raw76ApplyTo(TeslaCarStatus& car, const Raw76Snapshot& snap);
+
+// 時區偏移（分鐘）：raw76 只有 Unix 秒，無偏移欄位 ⇒ 默認 UTC+8（480）。
+// 只影響 car.hour/minute/second；唔影響任何物理量。
+void raw76SetTzOffsetMinutes(int16_t m);

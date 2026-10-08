@@ -1,0 +1,1213 @@
+{
+  "subPackages": [
+    {
+      "root": "packageA/",
+      "plugins": {
+        "logisticsPlugin": {
+          "version": "2.3.0",
+          "provider": "wx9ad912bf20548d92",
+          "subpackage": "/packageA/"
+        }
+      }
+    }
+  ],
+  "entryPagePath": "pages/index/index.html",
+  "pages": [
+    "pages/index/index",
+    "pages/login/index",
+    "pages/wxgrant/index",
+    "pages/report/drive/index",
+    "pages/report/drive_show/index",
+    "pages/member/info/index",
+    "pages/member/feedback/index",
+    "pages/servic/kefu/index",
+    "pages/servic/xieyi/index",
+    "pages/servic/family/index",
+    "pages/servic/gsz/index",
+    "pages/report/charge/index",
+    "pages/report/charge_show/index",
+    "pages/index/location/index",
+    "pages/ranking/index",
+    "pages/servic/mdtp/index",
+    "pages/member/setting/index",
+    "pages/servic/fqfl/index",
+    "pages/servic/kefu1/index",
+    "pages/member/setface/index",
+    "pages/moment/index/index",
+    "pages/moment/info/index",
+    "pages/moment/add/index",
+    "pages/servic/chex/index",
+    "pages/report/simulate/index",
+    "pages/servic/weight/index",
+    "pages/servic/weight/list/list",
+    "pages/shop/index/index",
+    "pages/shop/list/index",
+    "pages/shop/info/index",
+    "pages/shop/cart/index",
+    "pages/shop/address/list/index",
+    "pages/shop/address/edit/index",
+    "pages/shop/order/confirm/index",
+    "pages/shop/order/confirmact/index",
+    "pages/shop/order/list/index",
+    "pages/shop/order/paysuc/index",
+    "pages/servic/kefu2/index",
+    "pages/moment/member/index",
+    "pages/moment/sublist/index",
+    "pages/moment/topic/index",
+    "pages/moment/notice/index",
+    "pages/report/year/index",
+    "pages/report/parking/index",
+    "pages/chargingmap/map/index",
+    "pages/chargingmap/loglist/index",
+    "pages/report/list/index",
+    "pages/report/parking_show/index",
+    "pages/report/daily/index",
+    "pages/shop/search/index",
+    "pages/car/maintain/index",
+    "pages/report/month/index",
+    "pages/raffle/list/index",
+    "pages/raffle/info/index",
+    "pages/raffle/userlist/index",
+    "pages/login/tokenlogin/index",
+    "pages/car/versionlist/list",
+    "pages/member/kit/index",
+    "pages/servic/citymanager/index",
+    "pages/chargingmap/xpeng/info/index",
+    "pages/chargingmap/xpeng/price/index",
+    "pages/chargingmap/xpeng/gun/index",
+    "pages/testdrive/shijia/index",
+    "pages/testdrive/xieyi/index",
+    "pages/testdrive/shijiaback/index",
+    "pages/testdrive/newuser/index",
+    "pages/testdrive/newuserback/index",
+    "components/parkingquestion/index",
+    "pages/chargingprice/list/index",
+    "pages/chargingprice/edit/index",
+    "pages/member/share/index",
+    "pages/member/pointlog/index",
+    "pages/shop/infovip/index",
+    "pages/shop/order/confirmvip/index",
+    "pages/member/notice/list/index",
+    "pages/vip/buy/index",
+    "pages/vip/pointinfo/index",
+    "pages/vip/info/index",
+    "pages/servic/xieyivip/index",
+    "pages/mdhz/sentrylog/list/index",
+    "pages/mdhz/sentrylog/info/index",
+    "pages/servic/mdhzxieyi/index",
+    "pages/car/realtime/index",
+    "pages/servic/kefu3/index",
+    "pages/mdtp/yzm/index",
+    "pages/painting/list/index",
+    "pages/oauth/index",
+    "pages/login/auth2/index",
+    "pages/login/auth2help/index",
+    "pages/battery/index/index",
+    "pages/oauth/authpage/index",
+    "pages/mdhz/sentrylog/bind/index",
+    "pages/vip/goods/index",
+    "packageA/pages/tita/dashboard/index",
+    "packageA/pages/tita/guide/index",
+    "packageA/pages/shop/order/info/index",
+    "packageA/pages/battery/list/index",
+    "packageA/pages/battery/info/index",
+    "packageA/pages/delivery/index/index",
+    "packageA/pages/battery/health/index",
+    "packageA/pages/delivery/statistic/index",
+    "packageA/pages/delivery/list/index",
+    "packageA/pages/battery/help/index",
+    "packageA/pages/sharevip/index",
+    "packageA/pages/member/invite/list",
+    "packageA/pages/promotion/index/index",
+    "packageA/pages/promotion/tuan/index",
+    "packageA/pages/promotion/settled/list",
+    "packageA/pages/promotion/settledorder/list",
+    "packageA/pages/battery/manual/index",
+    "packageA/__plugin__/wx9ad912bf20548d92/pages/address-form-local/main",
+    "packageA/__plugin__/wx9ad912bf20548d92/pages/order-detail/order-detail",
+    "packageA/__plugin__/wx9ad912bf20548d92/pages/localsend/localsend",
+    "packageA/__plugin__/wx9ad912bf20548d92/pages/local-order-detail/local-order-detail",
+    "packageA/__plugin__/wx9ad912bf20548d92/pages/address/address",
+    "packageA/__plugin__/wx9ad912bf20548d92/pages/shipping/shipping",
+    "packageA/__plugin__/wx9ad912bf20548d92/pages/delivery-helper/main",
+    "packageA/__plugin__/wx9ad912bf20548d92/pages/delivery-helper-detail/main"
+  ],
+  "page": {
+    "pages/index/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行小程序",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "enablePullDownRefresh": true,
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/login/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行",
+        "navigationBarBackgroundColor": "#000",
+        "navigationBarTextStyle": "white"
+      }
+    },
+    "pages/wxgrant/index.html": {
+      "window": {
+        "navigationBarTitleText": "登录授权"
+      }
+    },
+    "pages/report/drive/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行小程序-行驶报告",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/report/drive_show/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行小程序-行驶报告",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/member/info/index.html": {
+      "window": {
+        "navigationBarTitleText": "我的",
+        "navigationBarBackgroundColor": "#1A1B24",
+        "navigationBarTextStyle": "white",
+        "enablePullDownRefresh": true
+      }
+    },
+    "pages/member/feedback/index.html": {
+      "window": {
+        "navigationBarTitleText": "意见反馈",
+        "navigationBarBackgroundColor": "#141721",
+        "navigationBarTextStyle": "white",
+        "disableScroll": true
+      }
+    },
+    "pages/servic/kefu/index.html": {
+      "window": {}
+    },
+    "pages/servic/xieyi/index.html": {
+      "window": {
+        "navigationBarTitleText": "隐私声明及使用条款",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white"
+      }
+    },
+    "pages/servic/family/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行",
+        "navigationBarBackgroundColor": "#131216",
+        "navigationBarTextStyle": "white",
+        "disableScroll": true
+      }
+    },
+    "pages/servic/gsz/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行",
+        "navigationBarBackgroundColor": "#131216",
+        "navigationBarTextStyle": "white",
+        "disableScroll": true
+      }
+    },
+    "pages/report/charge/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行小程序-充电报告",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/report/charge_show/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行小程序-充电报告",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/index/location/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行小程序 - 地图服务",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/ranking/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行-排行榜",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "enablePullDownRefresh": true,
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/servic/mdtp/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行-投屏",
+        "navigationBarBackgroundColor": "#131216",
+        "navigationBarTextStyle": "white",
+        "disableScroll": true
+      }
+    },
+    "pages/member/setting/index.html": {
+      "window": {
+        "navigationBarTitleText": "个人设置",
+        "navigationBarBackgroundColor": "#141721",
+        "navigationBarTextStyle": "white",
+        "backgroundColor": "#FF0000"
+      }
+    },
+    "pages/servic/fqfl/index.html": {
+      "window": {
+        "navigationBarTitleText": "",
+        "navigationBarBackgroundColor": "#131216",
+        "navigationBarTextStyle": "white",
+        "disableScroll": true
+      }
+    },
+    "pages/servic/kefu1/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行",
+        "navigationBarBackgroundColor": "#131216",
+        "navigationBarTextStyle": "white",
+        "disableScroll": true
+      }
+    },
+    "pages/member/setface/index.html": {
+      "window": {
+        "navigationBarTitleText": "修改头像昵称",
+        "navigationBarBackgroundColor": "#141721",
+        "navigationBarTextStyle": "white",
+        "disableScroll": true
+      }
+    },
+    "pages/moment/index/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行-论坛",
+        "navigationBarBackgroundColor": "#FFF",
+        "navigationBarTextStyle": "black",
+        "enablePullDownRefresh": true,
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#C0C4CC"
+      }
+    },
+    "pages/moment/info/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行-论坛",
+        "navigationBarBackgroundColor": "#FFF",
+        "navigationBarTextStyle": "black",
+        "enablePullDownRefresh": true,
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#C0C4CC"
+      }
+    },
+    "pages/moment/add/index.html": {
+      "window": {
+        "navigationBarTitleText": "发布",
+        "navigationBarBackgroundColor": "#141721",
+        "navigationBarTextStyle": "white"
+      }
+    },
+    "pages/servic/chex/index.html": {
+      "window": {
+        "navigationBarTitleText": "",
+        "navigationBarBackgroundColor": "#131216",
+        "navigationBarTextStyle": "white",
+        "disableScroll": true
+      }
+    },
+    "pages/report/simulate/index.html": {
+      "window": {
+        "navigationBarTitleText": "模拟数据",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/servic/weight/index.html": {
+      "window": {
+        "navigationBarTitleText": "称重"
+      }
+    },
+    "pages/servic/weight/list/list.html": {
+      "window": {
+        "navigationBarTitleText": "称重列表"
+      }
+    },
+    "pages/shop/index/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行-严选",
+        "enablePullDownRefresh": true,
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/shop/list/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆严选",
+        "enablePullDownRefresh": true
+      }
+    },
+    "pages/shop/info/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行-严选",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/shop/cart/index.html": {
+      "window": {
+        "navigationBarTitleText": "购物车",
+        "enablePullDownRefresh": true,
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/shop/address/list/index.html": {
+      "window": {
+        "navigationBarTitleText": "收货地址",
+        "enablePullDownRefresh": true,
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/shop/address/edit/index.html": {
+      "window": {
+        "navigationBarTitleText": "收货地址",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/shop/order/confirm/index.html": {
+      "window": {
+        "navigationBarTitleText": "确认订单",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/shop/order/confirmact/index.html": {
+      "window": {
+        "navigationBarTitleText": "确认订单",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/shop/order/list/index.html": {
+      "window": {
+        "navigationBarTitleText": "我的订单",
+        "enablePullDownRefresh": true,
+        "navigationBarBackgroundColor": "#282A37",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/shop/order/paysuc/index.html": {
+      "window": {
+        "navigationBarTitleText": "支付成功",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/servic/kefu2/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行",
+        "navigationBarBackgroundColor": "#131216",
+        "navigationBarTextStyle": "white",
+        "disableScroll": true
+      }
+    },
+    "pages/moment/member/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行-论坛",
+        "navigationBarBackgroundColor": "#FFF",
+        "navigationBarTextStyle": "black",
+        "enablePullDownRefresh": true,
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#C0C4CC"
+      }
+    },
+    "pages/moment/sublist/index.html": {
+      "window": {
+        "navigationBarTitleText": "关注/粉丝",
+        "navigationBarBackgroundColor": "#FFF",
+        "navigationBarTextStyle": "black",
+        "enablePullDownRefresh": true,
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#C0C4CC"
+      }
+    },
+    "pages/moment/topic/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行-论坛话题",
+        "navigationBarBackgroundColor": "#FFF",
+        "navigationBarTextStyle": "black",
+        "enablePullDownRefresh": true,
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#C0C4CC"
+      }
+    },
+    "pages/moment/notice/index.html": {
+      "window": {
+        "navigationBarTitleText": "消息",
+        "navigationBarBackgroundColor": "#FFF",
+        "navigationBarTextStyle": "black",
+        "enablePullDownRefresh": true,
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#C0C4CC"
+      }
+    },
+    "pages/report/year/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行小程序",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/report/parking/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行小程序-停车报告",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/chargingmap/map/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行-充电地图",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/chargingmap/loglist/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行-充电详情",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/report/list/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行-我的报告",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/report/parking_show/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行小程序-停车报告",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/report/daily/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/shop/search/index.html": {
+      "window": {
+        "navigationBarTitleText": "商品搜索 - 毛豆严选",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/car/maintain/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行-车态概览",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "enablePullDownRefresh": true,
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/report/month/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行小程序-里程变化",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/raffle/list/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行-幸运抽奖",
+        "enablePullDownRefresh": true,
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/raffle/info/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行-幸运抽奖",
+        "enablePullDownRefresh": true,
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/raffle/userlist/index.html": {
+      "window": {
+        "navigationBarTitleText": "参与用户列表",
+        "enablePullDownRefresh": true,
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/login/tokenlogin/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行",
+        "navigationBarBackgroundColor": "#000",
+        "navigationBarTextStyle": "white"
+      }
+    },
+    "pages/car/versionlist/list.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行-车辆版本",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "enablePullDownRefresh": true,
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/member/kit/index.html": {
+      "window": {
+        "navigationBarTitleText": "Kit授权",
+        "navigationBarBackgroundColor": "#1A1B24",
+        "navigationBarTextStyle": "white"
+      }
+    },
+    "pages/servic/citymanager/index.html": {
+      "window": {
+        "navigationBarTitleText": "",
+        "navigationBarBackgroundColor": "#131216",
+        "navigationBarTextStyle": "white",
+        "disableScroll": true
+      }
+    },
+    "pages/chargingmap/xpeng/info/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行-小鹏充电站",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/chargingmap/xpeng/price/index.html": {
+      "window": {
+        "navigationBarTitleText": "充电价格",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/chargingmap/xpeng/gun/index.html": {
+      "window": {
+        "navigationBarTitleText": "充电枪状态",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/testdrive/shijia/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行-试驾引荐",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/testdrive/xieyi/index.html": {
+      "window": {
+        "navigationBarTitleText": "客户隐私说明",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white"
+      }
+    },
+    "pages/testdrive/shijiaback/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行-回填试驾引荐",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/testdrive/newuser/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行-订车引荐",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/testdrive/newuserback/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行-回填订车引荐",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "components/parkingquestion/index.html": {
+      "window": {
+        "component": true
+      }
+    },
+    "pages/chargingprice/list/index.html": {
+      "window": {
+        "navigationBarTitleText": "电价设置",
+        "navigationBarBackgroundColor": "#141721",
+        "navigationBarTextStyle": "white",
+        "backgroundColor": "#FF0000"
+      }
+    },
+    "pages/chargingprice/edit/index.html": {
+      "window": {
+        "navigationBarTitleText": "设置常用充电站",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/member/share/index.html": {
+      "window": {
+        "navigationBarTitleText": "共享数据",
+        "navigationBarBackgroundColor": "#141721",
+        "navigationBarTextStyle": "white",
+        "backgroundColor": "#FF0000"
+      }
+    },
+    "pages/member/pointlog/index.html": {
+      "window": {
+        "navigationBarTitleText": "积分日志",
+        "navigationBarBackgroundColor": "#141721",
+        "navigationBarTextStyle": "white"
+      }
+    },
+    "pages/shop/infovip/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行-严选",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/shop/order/confirmvip/index.html": {
+      "window": {
+        "navigationBarTitleText": "确认订单",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/member/notice/list/index.html": {
+      "window": {
+        "navigationBarTitleText": "系统通知",
+        "navigationBarBackgroundColor": "#141721",
+        "navigationBarTextStyle": "white"
+      }
+    },
+    "pages/vip/buy/index.html": {
+      "window": {
+        "navigationBarTitleText": "兑换/购买商品",
+        "navigationBarBackgroundColor": "#ffffff",
+        "navigationBarTextStyle": "black",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#f9fafb"
+      }
+    },
+    "pages/vip/pointinfo/index.html": {
+      "window": {
+        "navigationBarTitleText": "关于积分",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white"
+      }
+    },
+    "pages/vip/info/index.html": {
+      "window": {
+        "navigationBarTitleText": "关于毛豆随行会员",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white"
+      }
+    },
+    "pages/servic/xieyivip/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行会员服务协议",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white"
+      }
+    },
+    "pages/mdhz/sentrylog/list/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆哨兵",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/mdhz/sentrylog/info/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行 - 哨兵视频",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236",
+        "disableScroll": true,
+        "pageOrientation": "landscape"
+      }
+    },
+    "pages/servic/mdhzxieyi/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆哨兵使用条款",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white"
+      }
+    },
+    "pages/car/realtime/index.html": {
+      "window": {
+        "navigationBarTitleText": "车辆实时数据"
+      }
+    },
+    "pages/servic/kefu3/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行",
+        "navigationBarBackgroundColor": "#131216",
+        "navigationBarTextStyle": "white",
+        "disableScroll": true
+      }
+    },
+    "pages/mdtp/yzm/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆投屏",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236",
+        "disableScroll": true
+      }
+    },
+    "pages/painting/list/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行-喷漆&涂装",
+        "enablePullDownRefresh": true,
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/oauth/index.html": {
+      "window": {
+        "navigationBarTitleText": "授权登录"
+      }
+    },
+    "pages/login/auth2/index.html": {
+      "window": {
+        "navigationBarTitleText": "备用授权方式",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "enablePullDownRefresh": true,
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/login/auth2help/index.html": {
+      "window": {
+        "navigationBarTitleText": "添加虚拟钥匙",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "enablePullDownRefresh": true,
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/battery/index/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行-电池健康",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/oauth/authpage/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行 - 账号授权",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "enablePullDownRefresh": true,
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/mdhz/sentrylog/bind/index.html": {
+      "window": {
+        "navigationBarTitleText": "绑定毛豆哨兵",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "pages/vip/goods/index.html": {
+      "window": {
+        "navigationBarTitleText": "兑换/购买商品",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "packageA/pages/tita/dashboard/index.html": {
+      "window": {
+        "navigationBarTitleText": "TITA仪表",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236",
+        "pageOrientation": "landscape",
+        "navigationStyle": "custom",
+        "disableScroll": true
+      }
+    },
+    "packageA/pages/tita/guide/index.html": {
+      "window": {
+        "navigationBarTitleText": "发射器设置",
+        "navigationBarBackgroundColor": "#1A1B24",
+        "navigationBarTextStyle": "white",
+        "enablePullDownRefresh": true
+      }
+    },
+    "packageA/pages/shop/order/info/index.html": {
+      "window": {
+        "navigationBarTitleText": "订单详情",
+        "enablePullDownRefresh": true,
+        "navigationBarBackgroundColor": "#282A37",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "packageA/pages/battery/list/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行-检测记录",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "packageA/pages/battery/info/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行-检测详情",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "packageA/pages/delivery/index/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行-交付进度",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "packageA/pages/battery/health/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行-电池健康度",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "packageA/pages/delivery/statistic/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行 - 交付进度",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "packageA/pages/delivery/list/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行 - 交付进度",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "packageA/pages/battery/help/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行-检测方法",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "packageA/pages/sharevip/index.html": {
+      "window": {
+        "navigationBarTitleText": "邀请得会员-毛豆随行",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "packageA/pages/member/invite/list.html": {
+      "window": {
+        "navigationBarTitleText": "我邀请的好友",
+        "navigationBarBackgroundColor": "#141721",
+        "navigationBarTextStyle": "white"
+      }
+    },
+    "packageA/pages/promotion/index/index.html": {
+      "window": {
+        "navigationBarTitleText": "推广订单",
+        "navigationBarBackgroundColor": "#1A1B24",
+        "navigationBarTextStyle": "white",
+        "enablePullDownRefresh": true
+      }
+    },
+    "packageA/pages/promotion/tuan/index.html": {
+      "window": {
+        "navigationBarTitleText": "我的开团",
+        "navigationBarBackgroundColor": "#1A1B24",
+        "navigationBarTextStyle": "white",
+        "enablePullDownRefresh": true
+      }
+    },
+    "packageA/pages/promotion/settled/list.html": {
+      "window": {
+        "navigationBarTitleText": "结算记录",
+        "navigationBarBackgroundColor": "#1A1B24",
+        "navigationBarTextStyle": "white",
+        "enablePullDownRefresh": true
+      }
+    },
+    "packageA/pages/promotion/settledorder/list.html": {
+      "window": {
+        "navigationBarTitleText": "结算订单列表",
+        "navigationBarBackgroundColor": "#1A1B24",
+        "navigationBarTextStyle": "white",
+        "enablePullDownRefresh": true
+      }
+    },
+    "packageA/pages/battery/manual/index.html": {
+      "window": {
+        "navigationBarTitleText": "毛豆随行-电池健康",
+        "navigationBarBackgroundColor": "#161719",
+        "navigationBarTextStyle": "white",
+        "backgroundTextStyle": "dark",
+        "backgroundColor": "#313236"
+      }
+    },
+    "packageA/__plugin__/wx9ad912bf20548d92/pages/address-form-local/main.html": {
+      "window": {
+        "component": true,
+        "navigationStyle": "custom",
+        "renderer": "webview",
+        "disableScroll": true
+      }
+    },
+    "packageA/__plugin__/wx9ad912bf20548d92/pages/order-detail/order-detail.html": {
+      "window": {
+        "navigationBarTitleText": "订单详情",
+        "navigationBarBackgroundColor": "#ededed",
+        "navigationStyle": "custom",
+        "backgroundColor": "#ededed",
+        "renderer": "webview"
+      }
+    },
+    "packageA/__plugin__/wx9ad912bf20548d92/pages/localsend/localsend.html": {
+      "window": {
+        "navigationBarTitleText": "发起同城配送",
+        "navigationBarBackgroundColor": "#ededed",
+        "navigationStyle": "default",
+        "renderer": "webview"
+      }
+    },
+    "packageA/__plugin__/wx9ad912bf20548d92/pages/local-order-detail/local-order-detail.html": {
+      "window": {
+        "navigationBarTitleText": "订单详情",
+        "navigationBarBackgroundColor": "#ededed",
+        "navigationStyle": "default",
+        "backgroundColor": "#ededed",
+        "renderer": "webview"
+      }
+    },
+    "packageA/__plugin__/wx9ad912bf20548d92/pages/address/address.html": {
+      "window": {
+        "component": true,
+        "navigationBarBackgroundColor": "#ededed",
+        "navigationStyle": "default",
+        "backgroundColor": "#ededed",
+        "renderer": "webview"
+      }
+    },
+    "packageA/__plugin__/wx9ad912bf20548d92/pages/shipping/shipping.html": {
+      "window": {
+        "navigationBarBackgroundColor": "#ededed",
+        "navigationBarTitleText": "订单发货",
+        "navigationStyle": "custom",
+        "backgroundColor": "#ededed",
+        "renderer": "webview",
+        "style": "v2",
+        "disableScroll": true
+      }
+    },
+    "packageA/__plugin__/wx9ad912bf20548d92/pages/delivery-helper/main.html": {
+      "window": {
+        "component": true,
+        "navigationBarTitleText": "配送助手",
+        "navigationBarBackgroundColor": "#ededed",
+        "backgroundColor": "#ededed",
+        "renderer": "webview"
+      }
+    },
+    "packageA/__plugin__/wx9ad912bf20548d92/pages/delivery-helper-detail/main.html": {
+      "window": {
+        "component": true,
+        "backgroundColor": "#ededed",
+        "backgroundColorBottom": "#ededed",
+        "navigationStyle": "custom",
+        "renderer": "webview"
+      }
+    }
+  },
+  "permission": {
+    "scope.userLocation": {
+      "desc": "你的位置信息将用于搜索附近的充电站"
+    }
+  },
+  "global": {
+    "window": {
+      "backgroundTextStyle": "light",
+      "navigationBarBackgroundColor": "#fff",
+      "navigationBarTitleText": "毛豆随行",
+      "navigationBarTextStyle": "black"
+    }
+  },
+  "plugins": {
+    "logisticsPlugin": {
+      "version": "2.3.0",
+      "provider": "wx9ad912bf20548d92",
+      "subpackage": "/packageA/"
+    }
+  },
+  "tabBar": {
+    "custom": true,
+    "list": [
+      {
+        "pagePath": "pages/index/index.html",
+        "text": "首页",
+        "iconData": "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAABcklEQVQ4T6WTQUuUURiFn3PHxaBC/oAMFxEI7oxc2CKS0EXgP3ClEbUIBCkXzrxJZFsXRcvoV4QkUoEQLgJBLDdtomgVgYVQ3iMyiTN+fjOBd3nveR8O7zlXnPGoMB+uQl4C3QTOA1/AryDNEdo7qW8FhLvA74HvJC2Q2SYxSHatAdMIob/NkFbAQ9/HHifS9aKz/BpplbqWygGRN0iapaZ3BcCiR8leJtLlckA971JVP/P6UQA88Tn2/JVIPe0c7ICmCb0tAOq+ivyCSBfb7WAe+0bJDtbAH4jKbBsH7sJeR3wjafFECheo6hoP9LMccPgSHvoXZXeT8DdJV6hpq0MP9h+DJpFeYp4S2iXci7iLPQVepZ7uIfkIdNyD8C3wFD0aZ06/Tmlob6OR3iQqd1oBj9zPH7+hquFTIzxSh/vAW6AxQh8PrxsOYv85pE1Czzr+rfBtyMNEZaYJkD9R0QQL+vwfgAHwCpEuHQM6TpULDgD3h4YR0xazzgAAAABJRU5ErkJggg==",
+        "selectedIconData": "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAABcklEQVQ4T6WTQUuUURiFn3PHxaBC/oAMFxEI7oxc2CKS0EXgP3ClEbUIBCkXzrxJZFsXRcvoV4QkUoEQLgJBLDdtomgVgYVQ3iMyiTN+fjOBd3nveR8O7zlXnPGoMB+uQl4C3QTOA1/AryDNEdo7qW8FhLvA74HvJC2Q2SYxSHatAdMIob/NkFbAQ9/HHifS9aKz/BpplbqWygGRN0iapaZ3BcCiR8leJtLlckA971JVP/P6UQA88Tn2/JVIPe0c7ICmCb0tAOq+ivyCSBfb7WAe+0bJDtbAH4jKbBsH7sJeR3wjafFECheo6hoP9LMccPgSHvoXZXeT8DdJV6hpq0MP9h+DJpFeYp4S2iXci7iLPQVepZ7uIfkIdNyD8C3wFD0aZ06/Tmlob6OR3iQqd1oBj9zPH7+hquFTIzxSh/vAW6AxQh8PrxsOYv85pE1Czzr+rfBtyMNEZaYJkD9R0QQL+vwfgAHwCpEuHQM6TpULDgD3h4YR0xazzgAAAABJRU5ErkJggg=="
+      },
+      {
+        "pagePath": "pages/report/daily/index.html",
+        "text": "周/月报",
+        "iconData": "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAABcklEQVQ4T6WTQUuUURiFn3PHxaBC/oAMFxEI7oxc2CKS0EXgP3ClEbUIBCkXzrxJZFsXRcvoV4QkUoEQLgJBLDdtomgVgYVQ3iMyiTN+fjOBd3nveR8O7zlXnPGoMB+uQl4C3QTOA1/AryDNEdo7qW8FhLvA74HvJC2Q2SYxSHatAdMIob/NkFbAQ9/HHifS9aKz/BpplbqWygGRN0iapaZ3BcCiR8leJtLlckA971JVP/P6UQA88Tn2/JVIPe0c7ICmCb0tAOq+ivyCSBfb7WAe+0bJDtbAH4jKbBsH7sJeR3wjafFECheo6hoP9LMccPgSHvoXZXeT8DdJV6hpq0MP9h+DJpFeYp4S2iXci7iLPQVepZ7uIfkIdNyD8C3wFD0aZ06/Tmlob6OR3iQqd1oBj9zPH7+hquFTIzxSh/vAW6AxQh8PrxsOYv85pE1Czzr+rfBtyMNEZaYJkD9R0QQL+vwfgAHwCpEuHQM6TpULDgD3h4YR0xazzgAAAABJRU5ErkJggg==",
+        "selectedIconData": "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAABcklEQVQ4T6WTQUuUURiFn3PHxaBC/oAMFxEI7oxc2CKS0EXgP3ClEbUIBCkXzrxJZFsXRcvoV4QkUoEQLgJBLDdtomgVgYVQ3iMyiTN+fjOBd3nveR8O7zlXnPGoMB+uQl4C3QTOA1/AryDNEdo7qW8FhLvA74HvJC2Q2SYxSHatAdMIob/NkFbAQ9/HHifS9aKz/BpplbqWygGRN0iapaZ3BcCiR8leJtLlckA971JVP/P6UQA88Tn2/JVIPe0c7ICmCb0tAOq+ivyCSBfb7WAe+0bJDtbAH4jKbBsH7sJeR3wjafFECheo6hoP9LMccPgSHvoXZXeT8DdJV6hpq0MP9h+DJpFeYp4S2iXci7iLPQVepZ7uIfkIdNyD8C3wFD0aZ06/Tmlob6OR3iQqd1oBj9zPH7+hquFTIzxSh/vAW6AxQh8PrxsOYv85pE1Czzr+rfBtyMNEZaYJkD9R0QQL+vwfgAHwCpEuHQM6TpULDgD3h4YR0xazzgAAAABJRU5ErkJggg=="
+      },
+      {
+        "pagePath": "pages/report/list/index.html",
+        "text": "行车记录",
+        "iconData": "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAABcklEQVQ4T6WTQUuUURiFn3PHxaBC/oAMFxEI7oxc2CKS0EXgP3ClEbUIBCkXzrxJZFsXRcvoV4QkUoEQLgJBLDdtomgVgYVQ3iMyiTN+fjOBd3nveR8O7zlXnPGoMB+uQl4C3QTOA1/AryDNEdo7qW8FhLvA74HvJC2Q2SYxSHatAdMIob/NkFbAQ9/HHifS9aKz/BpplbqWygGRN0iapaZ3BcCiR8leJtLlckA971JVP/P6UQA88Tn2/JVIPe0c7ICmCb0tAOq+ivyCSBfb7WAe+0bJDtbAH4jKbBsH7sJeR3wjafFECheo6hoP9LMccPgSHvoXZXeT8DdJV6hpq0MP9h+DJpFeYp4S2iXci7iLPQVepZ7uIfkIdNyD8C3wFD0aZ06/Tmlob6OR3iQqd1oBj9zPH7+hquFTIzxSh/vAW6AxQh8PrxsOYv85pE1Czzr+rfBtyMNEZaYJkD9R0QQL+vwfgAHwCpEuHQM6TpULDgD3h4YR0xazzgAAAABJRU5ErkJggg==",
+        "selectedIconData": "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAABcklEQVQ4T6WTQUuUURiFn3PHxaBC/oAMFxEI7oxc2CKS0EXgP3ClEbUIBCkXzrxJZFsXRcvoV4QkUoEQLgJBLDdtomgVgYVQ3iMyiTN+fjOBd3nveR8O7zlXnPGoMB+uQl4C3QTOA1/AryDNEdo7qW8FhLvA74HvJC2Q2SYxSHatAdMIob/NkFbAQ9/HHifS9aKz/BpplbqWygGRN0iapaZ3BcCiR8leJtLlckA971JVP/P6UQA88Tn2/JVIPe0c7ICmCb0tAOq+ivyCSBfb7WAe+0bJDtbAH4jKbBsH7sJeR3wjafFECheo6hoP9LMccPgSHvoXZXeT8DdJV6hpq0MP9h+DJpFeYp4S2iXci7iLPQVepZ7uIfkIdNyD8C3wFD0aZ06/Tmlob6OR3iQqd1oBj9zPH7+hquFTIzxSh/vAW6AxQh8PrxsOYv85pE1Czzr+rfBtyMNEZaYJkD9R0QQL+vwfgAHwCpEuHQM6TpULDgD3h4YR0xazzgAAAABJRU5ErkJggg=="
+      },
+      {
+        "pagePath": "pages/battery/index/index.html",
+        "text": "电池健康",
+        "iconData": "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAABcklEQVQ4T6WTQUuUURiFn3PHxaBC/oAMFxEI7oxc2CKS0EXgP3ClEbUIBCkXzrxJZFsXRcvoV4QkUoEQLgJBLDdtomgVgYVQ3iMyiTN+fjOBd3nveR8O7zlXnPGoMB+uQl4C3QTOA1/AryDNEdo7qW8FhLvA74HvJC2Q2SYxSHatAdMIob/NkFbAQ9/HHifS9aKz/BpplbqWygGRN0iapaZ3BcCiR8leJtLlckA971JVP/P6UQA88Tn2/JVIPe0c7ICmCb0tAOq+ivyCSBfb7WAe+0bJDtbAH4jKbBsH7sJeR3wjafFECheo6hoP9LMccPgSHvoXZXeT8DdJV6hpq0MP9h+DJpFeYp4S2iXci7iLPQVepZ7uIfkIdNyD8C3wFD0aZ06/Tmlob6OR3iQqd1oBj9zPH7+hquFTIzxSh/vAW6AxQh8PrxsOYv85pE1Czzr+rfBtyMNEZaYJkD9R0QQL+vwfgAHwCpEuHQM6TpULDgD3h4YR0xazzgAAAABJRU5ErkJggg==",
+        "selectedIconData": "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAABcklEQVQ4T6WTQUuUURiFn3PHxaBC/oAMFxEI7oxc2CKS0EXgP3ClEbUIBCkXzrxJZFsXRcvoV4QkUoEQLgJBLDdtomgVgYVQ3iMyiTN+fjOBd3nveR8O7zlXnPGoMB+uQl4C3QTOA1/AryDNEdo7qW8FhLvA74HvJC2Q2SYxSHatAdMIob/NkFbAQ9/HHifS9aKz/BpplbqWygGRN0iapaZ3BcCiR8leJtLlckA971JVP/P6UQA88Tn2/JVIPe0c7ICmCb0tAOq+ivyCSBfb7WAe+0bJDtbAH4jKbBsH7sJeR3wjafFECheo6hoP9LMccPgSHvoXZXeT8DdJV6hpq0MP9h+DJpFeYp4S2iXci7iLPQVepZ7uIfkIdNyD8C3wFD0aZ06/Tmlob6OR3iQqd1oBj9zPH7+hquFTIzxSh/vAW6AxQh8PrxsOYv85pE1Czzr+rfBtyMNEZaYJkD9R0QQL+vwfgAHwCpEuHQM6TpULDgD3h4YR0xazzgAAAABJRU5ErkJggg=="
+      },
+      {
+        "pagePath": "pages/member/info/index.html",
+        "text": "我的",
+        "iconData": "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAABcklEQVQ4T6WTQUuUURiFn3PHxaBC/oAMFxEI7oxc2CKS0EXgP3ClEbUIBCkXzrxJZFsXRcvoV4QkUoEQLgJBLDdtomgVgYVQ3iMyiTN+fjOBd3nveR8O7zlXnPGoMB+uQl4C3QTOA1/AryDNEdo7qW8FhLvA74HvJC2Q2SYxSHatAdMIob/NkFbAQ9/HHifS9aKz/BpplbqWygGRN0iapaZ3BcCiR8leJtLlckA971JVP/P6UQA88Tn2/JVIPe0c7ICmCb0tAOq+ivyCSBfb7WAe+0bJDtbAH4jKbBsH7sJeR3wjafFECheo6hoP9LMccPgSHvoXZXeT8DdJV6hpq0MP9h+DJpFeYp4S2iXci7iLPQVepZ7uIfkIdNyD8C3wFD0aZ06/Tmlob6OR3iQqd1oBj9zPH7+hquFTIzxSh/vAW6AxQh8PrxsOYv85pE1Czzr+rfBtyMNEZaYJkD9R0QQL+vwfgAHwCpEuHQM6TpULDgD3h4YR0xazzgAAAABJRU5ErkJggg==",
+        "selectedIconData": "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAABcklEQVQ4T6WTQUuUURiFn3PHxaBC/oAMFxEI7oxc2CKS0EXgP3ClEbUIBCkXzrxJZFsXRcvoV4QkUoEQLgJBLDdtomgVgYVQ3iMyiTN+fjOBd3nveR8O7zlXnPGoMB+uQl4C3QTOA1/AryDNEdo7qW8FhLvA74HvJC2Q2SYxSHatAdMIob/NkFbAQ9/HHifS9aKz/BpplbqWygGRN0iapaZ3BcCiR8leJtLlckA971JVP/P6UQA88Tn2/JVIPe0c7ICmCb0tAOq+ivyCSBfb7WAe+0bJDtbAH4jKbBsH7sJeR3wjafFECheo6hoP9LMccPgSHvoXZXeT8DdJV6hpq0MP9h+DJpFeYp4S2iXci7iLPQVepZ7uIfkIdNyD8C3wFD0aZ06/Tmlob6OR3iQqd1oBj9zPH7+hquFTIzxSh/vAW6AxQh8PrxsOYv85pE1Czzr+rfBtyMNEZaYJkD9R0QQL+vwfgAHwCpEuHQM6TpULDgD3h4YR0xazzgAAAABJRU5ErkJggg=="
+      }
+    ]
+  },
+  "style": "v2",
+  "renderer": {
+    "allUsed": ["webview"],
+    "default": "webview"
+  },
+  "requiredPrivateInfos": ["getLocation", "chooseLocation"],
+  "componentFramework": {
+    "allUsed": ["exparser"],
+    "default": "exparser"
+  }
+}

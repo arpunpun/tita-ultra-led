@@ -1,0 +1,90 @@
+{
+  "renderer": {
+    "allUsed": ["webview"],
+    "default": "webview"
+  },
+  "page": {
+    "__plugin__/wx9ad912bf20548d92/pages/address-form-local/main.html": {
+      "window": {
+        "component": true,
+        "navigationStyle": "custom",
+        "renderer": "webview",
+        "disableScroll": true
+      }
+    },
+    "__plugin__/wx9ad912bf20548d92/pages/order-detail/order-detail.html": {
+      "window": {
+        "navigationBarTitleText": "订单详情",
+        "navigationBarBackgroundColor": "#ededed",
+        "navigationStyle": "custom",
+        "backgroundColor": "#ededed",
+        "renderer": "webview"
+      }
+    },
+    "__plugin__/wx9ad912bf20548d92/pages/localsend/localsend.html": {
+      "window": {
+        "navigationBarTitleText": "发起同城配送",
+        "navigationBarBackgroundColor": "#ededed",
+        "navigationStyle": "default",
+        "renderer": "webview"
+      }
+    },
+    "__plugin__/wx9ad912bf20548d92/pages/local-order-detail/local-order-detail.html": {
+      "window": {
+        "navigationBarTitleText": "订单详情",
+        "navigationBarBackgroundColor": "#ededed",
+        "navigationStyle": "default",
+        "backgroundColor": "#ededed",
+        "renderer": "webview"
+      }
+    },
+    "__plugin__/wx9ad912bf20548d92/pages/address/address.html": {
+      "window": {
+        "component": true,
+        "navigationBarBackgroundColor": "#ededed",
+        "navigationStyle": "default",
+        "backgroundColor": "#ededed",
+        "renderer": "webview"
+      }
+    },
+    "__plugin__/wx9ad912bf20548d92/pages/shipping/shipping.html": {
+      "window": {
+        "navigationBarBackgroundColor": "#ededed",
+        "navigationBarTitleText": "订单发货",
+        "navigationStyle": "custom",
+        "backgroundColor": "#ededed",
+        "renderer": "webview",
+        "style": "v2",
+        "disableScroll": true
+      }
+    },
+    "__plugin__/wx9ad912bf20548d92/pages/delivery-helper/main.html": {
+      "window": {
+        "component": true,
+        "navigationBarTitleText": "配送助手",
+        "navigationBarBackgroundColor": "#ededed",
+        "backgroundColor": "#ededed",
+        "renderer": "webview"
+      }
+    },
+    "__plugin__/wx9ad912bf20548d92/pages/delivery-helper-detail/main.html": {
+      "window": {
+        "component": true,
+        "backgroundColor": "#ededed",
+        "backgroundColorBottom": "#ededed",
+        "navigationStyle": "custom",
+        "renderer": "webview"
+      }
+    }
+  },
+  "pages": {
+    "address-form-local": "__plugin__/wx9ad912bf20548d92/pages/address-form-local/main",
+    "order-detail": "__plugin__/wx9ad912bf20548d92/pages/order-detail/order-detail",
+    "localsend": "__plugin__/wx9ad912bf20548d92/pages/localsend/localsend",
+    "local-order-detail": "__plugin__/wx9ad912bf20548d92/pages/local-order-detail/local-order-detail",
+    "address": "__plugin__/wx9ad912bf20548d92/pages/address/address",
+    "shipping": "__plugin__/wx9ad912bf20548d92/pages/shipping/shipping",
+    "delivery-helper": "__plugin__/wx9ad912bf20548d92/pages/delivery-helper/main",
+    "delivery-helper-detail": "__plugin__/wx9ad912bf20548d92/pages/delivery-helper-detail/main"
+  }
+}
