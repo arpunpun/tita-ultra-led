@@ -370,6 +370,18 @@ static bool teslaHandleCommandChar(uint8_t c) {
 //   '~'/'T'/'S'/'$' 任何 byte，無信封就無法同文字命令可靠分流。
 //   100ms 位元組間逾時：半截封包唔好卡死路由器。
 // ==========================================================================
+// §91④（2026-10-10）：**同位元組補返第三粒 0x5A**（本檔 407 行一直寫「A5A55A 信封」、
+//   TeslaSerial.h:491 註解都寫「已見 A5A5 等 5A」，但實作由 §80 起就冇check過 0x5A
+//   ⇒ 註解同代碼漂移）。枱架取證（`pedal_ramp` log 行 193-216）：2 s 診斷行爆发期間
+//   USB CDC 漏咗一粒 byte ⇒ 下一幀解析 window 移位 1 byte ⇒ `raw76Extract` 照過
+//   （timeStamp 單調閘只講時序，唔講欄位對唔對得切）⇒ 成幀欄位全部錯位：
+//   `[Tesla] Speed: 380 … RawGear: 0 … Basis: OVR-SPEED` ＋ `[DISP] … ls=1 dp=0 br=0`
+//   （380 正係注入嘅 uiRange ⇒ 呢個就係 §5.8 追咗兩輪嘅「欄位竄入」根因）。
+//   補 0x5A 之後：漏 byte ⇒ window 移位 ⇒ 嗰度讀到嘅「第三粒」唔再係 0x5A ⇒ 丟幀並
+//   重新對齊，唔會渲染錯位欄位；偽同機率由 2 粒特定 byte（1/65,536）降到 3 粒
+//   （1/16,777,216）。⚠ 只影響 **USB 調試通道**：實車 BLE notify 直入 `ingestRaw76`，
+//   唔經呢部狀態機 ⇒ 車上路徑零改動。工具端同步改 `hud_simulator.py` 嘅 `ENVELOPE`。
+// ==========================================================================
 void TeslaSerial::processStreamByte(uint8_t c) {
     if (teslaHandleCommandChar(c)) return;
 
@@ -378,6 +390,7 @@ void TeslaSerial::processStreamByte(uint8_t c) {
     //   過唔到檢查，第一粒 payload byte 必被判逾時丟走、時間戳永遠冇機會刷新，
     //   A5A5 信封通道成條死（chicken-and-egg）。修法：信封首 byte（入 state1）同
     //   state1 出口都刷新時間戳 ⇒ 逾時語義變成「信封內相鄰 byte 間隔 >100ms 就丟」。
+    // 狀態：0 IDLE ／ 1 已見 A5 ／ 2 已見 A5A5（等 0x5A，§91④）／ 3 收 76-byte payload
     if (m_streamState == 0) {
         if (c == 0xA5) { m_streamState = 1; m_streamLastByteMs = millis(); }
         return;
@@ -388,7 +401,21 @@ void TeslaSerial::processStreamByte(uint8_t c) {
         m_streamLen = 0;
         return;
     }
-    // state 2：收 payload。逾時或收齊都返 IDLE；收齊 76 byte 先交 ingestRaw76。
+    // §91④ state 2：等第三粒同位 byte。逾時照樣返 IDLE（半截信封唔准卡死路由器）。
+    if (m_streamState == 2) {
+        if (hud_elapsed_ms(m_streamLastByteMs, millis()) > 100) {
+            m_streamState = (c == 0xA5) ? 1 : 0;
+            m_streamLen = 0;
+            return;
+        }
+        m_streamLastByteMs = millis();
+        if (c == 0x5A) { m_streamState = 3; m_streamLen = 0; return; }
+        // 唔係 0x5A ⇒ 呢粒本身可以係新頭嘅第一粒：A5 A5 A5 5A 都要食到（連續 A5 就
+        //   喺度等埋，非 A5 就返 IDLE 由 state0 重新認）。
+        m_streamState = (c == 0xA5) ? 2 : 0;
+        return;
+    }
+    // state 3：收 payload。逾時或收齊都返 IDLE；收齊 76 byte 先交 ingestRaw76。
     if (hud_elapsed_ms(m_streamLastByteMs, millis()) > 100) {
         m_streamState = 0;
         m_streamLen = 0;

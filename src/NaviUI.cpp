@@ -17,8 +17,9 @@
 #include "lv_font_uni_297.h"
 #include "lv_font_uni_270.h"
 #include "lv_font_uni_226.h"
-#include "lv_font_uni_166.h"
 #include "lv_font_uni_105.h"
+#include "lv_font_uni_80.h"    // §91②：充電版面時鐘字級（tools/gen_font_universal.py --size 80）
+#include "lv_bg_modely3d.h"    // §91③：P 檔／充電背景圖（tools/png_to_lvgl565.py 焗 RGB565）
 #include "draw/lv_draw_triangle.h"
 #include "draw/lv_draw_line.h"
 #include "draw/lv_draw_arc.h"
@@ -180,6 +181,11 @@ uint32_t g_navi_fullinv[NAVI_FULLINV_N] = {};
 // 1. 動態全屏背景層 (R檔紅底 / N檔灰閃 / 加速白漸變 / 回收綠漸變)
 static lv_obj_t* s_bg_layer = nullptr;
 
+// 1.05 §91③：Model Y 車身背景圖（P 檔／充電介面专用，最底 layer）。
+//   建立位置就在 s_bg_layer 之後、s_aeb_layer 之前 ⇒ z 序永遠喺所有內容之下。
+static lv_obj_t* s_bg_car_img = nullptr;
+static bool      s_bg_car_on  = false;
+
 // 2. 遠光燈頂部藍色天幕／HIGH BEAM 字樣：§59（2026-09-25 使用者指令＋§3f 翻案）
 //   已整組移除渲染 —— b26 bit4 實測第一程恆 1（車上自動遠光即「長開」），且
 //   原廠語義已翻案（＝車門主/副駕側旗標，見 VERIFY_2026-09-24 §3f）。語義未
@@ -222,11 +228,24 @@ static lv_obj_t* s_p_battery_sub = nullptr;
 //   ＝全螢幕重繪 27–35 ms，逐幀寫必當機）。
 //   · P 檔：SOC 分段能量條 12 格（26×8/格，只在「填滿格數」變化時寫）。
 //   · 充電：能量流動三粒點（12 px，250 ms 相位，只在相位變化時寫）。
+// §91②（2026-10-10 用家：「框加入充電流水線的動畫效果／中間加入閃電符號／
+//   時間顯示縮少／充電量百分比縮少／充電框加粗／改為上方為 0%」）升級：
+//   · 流水：3 粒橫排廢，改做 6 粒**沿環 chased**（10 px，喺 18 px 帶中心 r=224），
+//     12 格圓周／250 ms 步进 ⇒ 3 s 一圈。節拍同 §85 完全一樣（每 250 ms 一次失效
+//     ＝全幀推送一次），**冇新增刷新成本**；圓周座標喺建立段用 cosf/sinf 預算入
+//     `s_charge_flow_slot[]`，更新段只讀表 ⇒ 逐幀零三角函數（同 §88 箭嘴同一手法）。
+//   · 閃電：自畫 `lv_draw_line` 三段（**唔准 polygon**——§75s 非凸崩潰紅線），
+//     68×104 細盒、只有顏色／有冇入電先失效。
+//   · 字級：時鐘 uni_105→**uni_80**（新烘，line box 59）、SOC 270→uni_166（121，
+//     §91③ 再收做 uni_105 ⇒ 166 已唔入映像，見下面 Hero 段）。
 // ============================================================================
 static lv_obj_t* s_p_seg[12] = {nullptr};
 static int       s_p_seg_filled = -1;      // 已填格數快取（-1＝尚未寫過）
-static lv_obj_t* s_charge_flow[3] = {nullptr};
-static int       s_charge_flow_phase = -1; // 亮點相位快取
+static lv_obj_t* s_charge_flow[CHARGE_FLOW_N] = {nullptr};
+static int       s_charge_flow_phase = -1; // 亮點相位快取（-1＝未入電／靜態；建立段已按靜態態摆好）
+// §91② 圓周 12 格嘅**盒左上角**座標（建立段預算；r = 233 − 18/2 = 224 = 帶中心）
+static lv_point_t s_charge_flow_slot[CHARGE_FLOW_SLOTS];
+static bool      s_charge_flow_slot_ready = false;
 static lv_obj_t* s_p_loading_box = nullptr;
 static lv_obj_t* s_p_loading_arc = nullptr;
 static lv_obj_t* s_p_loading_lbl = nullptr;
@@ -247,6 +266,11 @@ static lv_obj_t* s_charge_clock_lbl2 = nullptr;  // §82d：時鐘「MM」
 static lv_obj_t* s_charge_clock_dot1 = nullptr;  // §82d：冒號上點
 static lv_obj_t* s_charge_clock_dot2 = nullptr;  // §82d：冒號下點
 static int       s_charge_ring_soc = -1;   // 進度環快取（-1 = 未寫過；只准喺變更時寫）
+// §91②：中軸閃電符號（自畫 line，顏色／可見度喺更新段先寫一次，寫完先 invalidate 細盒）。
+//   `s_charge_bolt_opa==0` ⇒ draw cb 直接唔畫（未入電＝唔講「緊喺充電」）。
+static lv_obj_t* s_charge_bolt = nullptr;
+static lv_color_t s_charge_bolt_col = LV_COLOR_MAKE(0x00, 0xE6, 0x76);
+static lv_opa_t  s_charge_bolt_opa = 0;
 
 // §75h（2026-10-06，需求①）：進入「充電版面」嘅唯一判準，AP 膠囊上移同主視圖分派共用。
 //   舊寫法 `(car.isChargingPlugged || car.isChargingNow)` 入唔到充電版面：
@@ -1060,6 +1084,81 @@ static void navi_set_bsm_band(bool left, uint8_t v)
     else { navi_show(obj); lv_obj_invalidate(obj); }
 }
 
+// ============================================================================
+// §91②（2026-10-10）P 檔充電版面：閃電符號＋環上流水
+// ----------------------------------------------------------------------------
+// 閃電用**三條線段**自畫（只用 `lv_draw_line`）：§75s 白紙黑字——非凸多邊形喺 sw
+//   renderer 會 Guru Meditation 崩潰，而 ⚡ 本身就係非凸；§88 光毯箭嘴已用同一手法
+//   實證得通。寬 10＋兩端圓帽 ⇒ 墨跡會超出端點 5 px，所以四个端點全部內縮 ≥6 px。
+//   盒 68×104 @ (199,106)：墨跡 x 199+1..199+63 ⇒ 視覺中心 ≈231（≈屏中心 233）；
+//   角落極端 r=hypot(34,127)=131 < 環內緣 215 ⇒ 永不壓環、亦唔會俾圓幕削。
+static void charge_bolt_draw_cb(lv_event_t * e) {
+    if (s_charge_bolt_opa == 0) return;          // 未入電 ⇒ 唔宣稱「緊喺充電」
+    lv_draw_ctx_t* draw_ctx = lv_event_get_draw_ctx(e);
+    lv_obj_t* obj = lv_event_get_target(e);
+    const lv_coord_t ox = obj->coords.x1;
+    const lv_coord_t oy = obj->coords.y1;
+    // 盒內座標（上→中橫折→下）：斜—橫—斜，即通用 ⚡ 筆劃。
+    // §91③：改「千分比 × 盒尺寸」而唔係死像素 ⇒ 同一個回呼喺 68×104（舊中軸）同
+    //   30×46（現行，續航行左側）都啱；只畫 line，唔准 polygon（§75s 凸四邊形紅線）。
+    static const lv_coord_t kx[4] = {853, 294, 647,  88};   // ÷68
+    static const lv_coord_t ky[4] = { 58, 500, 500, 942};   // ÷104
+    const lv_coord_t bw = lv_obj_get_width(obj);
+    const lv_coord_t bh = lv_obj_get_height(obj);
+    lv_draw_line_dsc_t dsc;
+    lv_draw_line_dsc_init(&dsc);
+    dsc.color = s_charge_bolt_col;
+    dsc.width = bw >= 55 ? 10 : 4;
+    dsc.opa = s_charge_bolt_opa;
+    dsc.round_start = 1;
+    dsc.round_end = 1;
+    for (int i = 0; i < 3; i++) {
+        lv_point_t a = { (lv_coord_t)(ox + kx[i] * bw / 1000),
+                         (lv_coord_t)(oy + ky[i] * bh / 1000) };
+        lv_point_t b = { (lv_coord_t)(ox + kx[i + 1] * bw / 1000),
+                         (lv_coord_t)(oy + ky[i + 1] * bh / 1000) };
+        lv_draw_line(draw_ctx, &dsc, &a, &b);
+    }
+}
+
+// 顏色／可見度只在**變更時**寫：opa==0 用 HIDDEN（連繪製都慳）；否则 show＋invalidate
+// （68×104 細盒，但 HUD_FULL_REFRESH=1 ⇒ 一次＝一次全幀推送，所以只能喺邊沿發生）。
+static void navi_set_charge_bolt(lv_color_t col, lv_opa_t opa)
+{
+    if (!s_charge_bolt) return;
+    const uint32_t c32 = lv_color_to32(col);
+    const uint32_t l32 = lv_color_to32(s_charge_bolt_col);
+    if (c32 == l32 && opa == s_charge_bolt_opa) return;
+    s_charge_bolt_col = col;
+    s_charge_bolt_opa = opa;
+    if (opa == 0) {
+        if (!lv_obj_has_flag(s_charge_bolt, LV_OBJ_FLAG_HIDDEN))
+            lv_obj_add_flag(s_charge_bolt, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        if (lv_obj_has_flag(s_charge_bolt, LV_OBJ_FLAG_HIDDEN)) navi_show(s_charge_bolt);
+        lv_obj_invalidate(s_charge_bolt);
+    }
+}
+
+// 環上 12 格座標：建立段預算一次，更新段只讀表（逐幀零三角函數；同 §88 箭嘴同手法）。
+// 角度映射照 lv_draw_arc.c:84–89 ＋ sw/lv_draw_arc.c:237–241：x=cos(θ)·r、y=sin(θ)·r
+// （螢幕 y 向下）⇒ 0°=3 點、**递增＝順時針**，12 點鐘＝270°。slot 0 擺喺 12 點，
+// k 递增即順時針行進 ⇒ 流水方向同進度環填充方向一致（都係 0%→100% 嗰個方向）。
+static void chargeFlowSlotsInit(void)
+{
+    if (s_charge_flow_slot_ready) return;
+    const float cx = 233.0f, cy = 233.0f;
+    const float r = (float)(CHARGE_RING_R_OUT - CHARGE_RING_W / 2);   // 帶中心 = 233−9 = 224
+    const float half = (float)(CHARGE_FLOW_DOT / 2);
+    for (int k = 0; k < CHARGE_FLOW_SLOTS; k++) {
+        const float a = (270.0f + 360.0f / (float)CHARGE_FLOW_SLOTS * (float)k)
+                        * (3.14159265f / 180.0f);
+        s_charge_flow_slot[k].x = (lv_coord_t)(cx + r * cosf(a) - half);
+        s_charge_flow_slot[k].y = (lv_coord_t)(cy + r * sinf(a) - half);
+    }
+    s_charge_flow_slot_ready = true;
+}
+
 static void updateFsdGeometry(float steeringAngleDeg, bool isR) {
     // §82e-2（2026-10-08 USB 實抓）：lock-to-lock 兩邊對稱飽和 −355…+356（1°/tic，
     //   訊號連續無抖）⇒ 實車全行程 ≈ ±360，唔係 §74 推嘅 ±540。±540 刻度下滿舵
@@ -1300,6 +1399,19 @@ void NaviUI::init() {
     lv_obj_set_style_border_width(s_bg_layer, 0, 0);
     lv_obj_set_style_radius(s_bg_layer, LV_RADIUS_CIRCLE, 0);
     lv_obj_center(s_bg_layer);
+
+    // §91③（2026-10-10 用家：「在P檔 及 充電 介面加入背景圖在最底layer」＋mockup）：
+    //   車身渲染圖。建立位置就喺 s_bg_layer 之後、s_aeb_layer 之前 ⇒ z 序永遠喺
+    //   所有數字／圖形／AEB 紅底**之下**，唔需要任何 move_background 手法。
+    //   ⚠  295×225，一次失效＝一次全幀推送（HUD_FULL_REFRESH=1）⇒ 只准喺**檔位
+    //     切換**嗰下 show/hide（見更新段 s_bg_car_on），唔准逐幀寫座標或透明度。
+    //   座標／縮放 derivation 全部喺 NaviUI.h §91③（純 PIL 逐像素實測，唔係睇圖估）。
+    s_bg_car_img = lv_img_create(lv_scr_act());
+    lv_img_set_src(s_bg_car_img, &lv_bg_modely3d);
+    lv_obj_set_size(s_bg_car_img, lv_bg_modely3d.header.w, lv_bg_modely3d.header.h);
+    make_clean_box(s_bg_car_img);
+    lv_obj_set_pos(s_bg_car_img, BG_CAR_X, BG_CAR_Y);
+    lv_obj_add_flag(s_bg_car_img, LV_OBJ_FLAG_HIDDEN);
 
     // §85⑫ AEB 紅色背景層（緊貼 s_bg_layer 之後建立 ⇒ 永遠喺所有數字/圖形**之下**，
     //   正係用家要嘅「背景變紅色」而非前景遮罩）
@@ -1856,22 +1968,42 @@ void NaviUI::init() {
     //     唔准逐幀寫（見更新段 s_charge_ring_soc 快取）。
     s_arc_charging = lv_arc_create(s_p_charging_box);
     lv_obj_set_size(s_arc_charging, 466, 466);
-    lv_arc_set_rotation(s_arc_charging, 90);              // LVGL 0° 喺 3 點鐘 ⇒ +90 使起點落 12 點
+    // §91②：起點語義**修正**（用家「改為上方為 0%」）。LVGL 8 角度映射：0°=3 點、
+    //   90°=6 點（螢幕 y 向下 ⇒ 值递增係順時針）⇒ 12 點鐘係 **270°**。舊註「+90 使
+    //   起點落 12 點」用咗錯模型，實際把 0% 推到正下方，所以用家一直見到「0% 喺底」。
+    lv_arc_set_rotation(s_arc_charging, CHARGE_RING_ROT);
     lv_arc_set_bg_angles(s_arc_charging, 0, 360);
     lv_arc_set_angles(s_arc_charging, 0, 0);
-    lv_obj_set_style_arc_width(s_arc_charging, 8, LV_PART_MAIN);
+    // §91②：加粗 8→CHARGE_RING_W(18)。照 §89 已證語義「筆畫帶=[radius−width, radius]」
+    //   ⇒ 外緣仍黐面板邊（r 215..233），軌跡同進度同寬先睇到「粗框」而唔係「雙線」。
+    lv_obj_set_style_arc_width(s_arc_charging, CHARGE_RING_W, LV_PART_MAIN);
     lv_obj_set_style_arc_color(s_arc_charging, lv_color_make(0x0b, 0x3a, 0x27), LV_PART_MAIN);
     lv_obj_set_style_arc_rounded(s_arc_charging, false, LV_PART_MAIN);
-    lv_obj_set_style_arc_width(s_arc_charging, 8, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_width(s_arc_charging, CHARGE_RING_W, LV_PART_INDICATOR);
     lv_obj_set_style_arc_color(s_arc_charging, lv_color_make(0x00, 0xE6, 0x76), LV_PART_INDICATOR);
     lv_obj_set_style_arc_rounded(s_arc_charging, false, LV_PART_INDICATOR);
     lv_obj_remove_style(s_arc_charging, NULL, LV_PART_KNOB);
     lv_obj_center(s_arc_charging);
 
+    // §91②：閃電符號（自畫 line 段；opa 0 ⇒ 一開始唔畫亦唔佔位）。
+    //   §91③ 改位：由「中軸 68×104、時鐘之下 SOC 之上」搬到**續航行左側**（30×46），
+    //   即 mockup 嗰條「⚡ +612 km」。x/y 每幀按文字寬度重算太貴 ⇒ 同續航一樣
+    //   只喺內容/顏色變更時寫（見更新段 navi_set_charge_bolt + navi_set_pos）。
+    s_charge_bolt = lv_obj_create(s_p_charging_box);
+    lv_obj_set_size(s_charge_bolt, CHARGE_BOLT_W, CHARGE_BOLT_H);
+    make_clean_box(s_charge_bolt);
+    lv_obj_set_style_bg_opa(s_charge_bolt, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_charge_bolt, 0, 0);
+    lv_obj_set_pos(s_charge_bolt, 120, CHG_Y_RANGE + 3);
+    lv_obj_add_flag(s_charge_bolt, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_event_cb(s_charge_bolt, charge_bolt_draw_cb, LV_EVENT_DRAW_MAIN, nullptr);
+
     s_charge_val_label = lv_label_create(s_p_charging_box);
-    // §85 需求②：充電 Hero 同 P 檔／車速統一 uni_270（舊 297 初值＋執行期 226，
-    //   三個畫面三種大細 ⇒ 用家所見「冇系統感」）。
-    lv_obj_set_style_text_font(s_charge_val_label, &lv_font_uni_270, 0);
+    // §91③（照用家 mockup）：充電 Hero 由 uni_270→**uni_105**——上面要留位給時鐘、
+    //   下面係背景車身（y=200 起），197 高嘅 270 級字放唔落。呢度唔係「縮細就收」：
+    //   uni_166 先試過（§91②），但佢要额外拉 101,620 B 字模入映像，而 166 嘅墨底
+    //   233 已經插進車身帶 ⇒ 105 先係「放得落＋唔多食 flash」嘅唯一檔位。
+    lv_obj_set_style_text_font(s_charge_val_label, &lv_font_uni_105, 0);
     lv_obj_set_style_text_color(s_charge_val_label, lv_color_make(0x00, 0xE6, 0x76), 0);
     lv_label_set_text(s_charge_val_label, "");
     // §82c：s_charge_pct_label（48px「%」）已整條刪除——用家實車拍板「刪除%符號」，
@@ -1889,7 +2021,10 @@ void NaviUI::init() {
     lv_obj_set_style_text_letter_space(s_charge_spec_label, 2, 0);
     lv_obj_set_style_text_color(s_charge_spec_label, lv_color_make(0x00, 0xE6, 0x76), 0);
     lv_label_set_text(s_charge_spec_label, "");
-    lv_obj_align(s_charge_spec_label, LV_ALIGN_TOP_MID, 0, 398);
+    // §91③：398→CHG_Y_STATUS(392)。上面條續航行（336..388）要騰俾「⚡＋續航」組合，
+    //   本行墨跡 392..412；y=412 帶內半寬 √(215²−179²)=119 ⇒ 可用寬 238，
+    //   最長字串 "CHARGE COMPLETE"（ms_16＋letter_space 2）≈195 ✓。
+    lv_obj_align(s_charge_spec_label, LV_ALIGN_TOP_MID, 0, CHG_Y_STATUS);
 
     // §75h：s_charge_kw_label 整條刪走。`chargingPowerKw` 喺 TS$ 45-byte 冇純量載體
     //   （TeslaSerial.h 明寫「固定 0，暫不驅動 UI」），留一個永遠隱藏嘅 label 係死碼；
@@ -1900,15 +2035,15 @@ void NaviUI::init() {
     //   ③ 舊 flex row（s_charge_time_row）連同「+391 km 22:23」挤一行嘅設計真刪。
     // §82d：時鐘重新設計——用家拍板「大過下面個 +391km(48px)」＋「仲係太小」兩輪。
     //   LVGL 8.3 內置 Montserrat 上限 48、uni 數碼字冇冒號 ⇒ 方案：HH／MM 兩段
-    //   uni_105（line box 76，數碼風同車速 Hero 同款），冒號以兩粒 10×10 圓點補。
-    //   位置 y=40：圓幕頂帶可用半寬 ≈127px，時鐘組總寬 ≈208px 安全。
+    //   uni_80（§91② 用家「時間顯示縮少」：76→59 line box，仍大過 48px 續航行），
+    //   冒號以兩粒 10×10 圓點補。位置 y=40：圓幕頂帶可用半寬 ≈130px，時鐘組總寬 222px 安全。
     s_charge_clock_lbl = lv_label_create(s_p_charging_box);
-    lv_obj_set_style_text_font(s_charge_clock_lbl, &lv_font_uni_105, 0);
+    lv_obj_set_style_text_font(s_charge_clock_lbl, &lv_font_uni_80, 0);
     lv_obj_set_style_text_color(s_charge_clock_lbl, lv_color_white(), 0);
     lv_label_set_text(s_charge_clock_lbl, "");
 
     s_charge_clock_lbl2 = lv_label_create(s_p_charging_box);
-    lv_obj_set_style_text_font(s_charge_clock_lbl2, &lv_font_uni_105, 0);
+    lv_obj_set_style_text_font(s_charge_clock_lbl2, &lv_font_uni_80, 0);
     lv_obj_set_style_text_color(s_charge_clock_lbl2, lv_color_white(), 0);
     lv_label_set_text(s_charge_clock_lbl2, "");
 
@@ -1927,20 +2062,27 @@ void NaviUI::init() {
     lv_obj_set_style_text_font(s_charge_range_lbl, &lv_font_montserrat_48, 0);
     lv_obj_set_style_text_color(s_charge_range_lbl, lv_color_white(), 0);
     lv_label_set_text(s_charge_range_lbl, "");
-    lv_obj_align(s_charge_range_lbl, LV_ALIGN_TOP_MID, 0, 344);
+    // §91③：344→CHG_Y_RANGE(336)，而且唔再用 TOP_MID 置中——左邊要多一粒閃電，
+    //   成組（閃電＋文字）先中心化，否則文字會偏右（§82c 同一條坑）。座標喺更新段
+    //   按實際文字寬度計，只喺變更時寫。
+    lv_obj_set_pos(s_charge_range_lbl, 140, CHG_Y_RANGE);
 
-    // §85 需求③：「能量流動」三粒點（ charging hero 下方 y=316，12 px／間距 34）。
-    //   相位 250 ms 輪轉，只喺相位改變時寫 ⇒ 每 0.25 s 兩格細物件失效（≤12×12 px），
-    //   同 §37「466 級物件唔准逐幀動畫」無衝突。未充電 ⇒ 三粒全淡（靜態）。
-    for (int i = 0; i < 3; i++) {
+    // §91②：§85 嗰三粒「能量流動」橫排（y=316）廢——用家要嘅係「**框**加入充電流水線」，
+    //   所以動畫 belongs 喺環度，唔喺文字同續航之間插多一行（嗰行正係 §87 重疊嘅源頭）。
+    //   現行：6 粒 10 px 白點沿環 12 格追逐（頭亮尾淡），250 ms 一格 ⇒ 3 s 一圈。
+    //   成本：同 §85 完全一樣（一個相位＝一次失效＝一次全幀推送），只係多啲物件；
+    //   未入電 ⇒ 全淡並均匀分佈（照「有冇入電」呢條第二視覺通道，§85③ 語義保留）。
+    chargeFlowSlotsInit();
+    for (int i = 0; i < CHARGE_FLOW_N; i++) {
         lv_obj_t* d = lv_obj_create(s_p_charging_box);
-        lv_obj_set_size(d, 12, 12);
+        lv_obj_set_size(d, CHARGE_FLOW_DOT, CHARGE_FLOW_DOT);
         make_clean_box(d);
         lv_obj_set_style_radius(d, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_color(d, lv_color_make(0x00, 0xE6, 0x76), 0);
-        lv_obj_set_style_bg_opa(d, 50, 0);
+        lv_obj_set_style_bg_color(d, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(d, 40, 0);
         lv_obj_set_style_border_width(d, 0, 0);
-        lv_obj_align(d, LV_ALIGN_TOP_MID, -34 + i * 34, 316);
+        const int slot = (i * 2) % CHARGE_FLOW_SLOTS;      // 靜態態：60° 均匀
+        lv_obj_set_pos(d, s_charge_flow_slot[slot].x, s_charge_flow_slot[slot].y);
         s_charge_flow[i] = d;
     }
 
@@ -3115,6 +3257,20 @@ void NaviUI::update(const TeslaCarStatus& car) {
         }
     }
 
+    // §91③：背景車身圖——只喺 P 檔出現（充電子視圖本身就住喺 `gear=='P'` 分支入面，
+    //   所以一條條件已經覆蓋用家講嘅「P檔 及 充電介面」）。D／R／N 一律熄咗佢：
+    //   光毯／巨型車速／胎壓膠囊都係前景，背景留黑先有對比。
+    //   ⚠ 295×225 物件 ⇒ 一次展現＝一次全幀推送（HUD_FULL_REFRESH=1），故用 bool
+    //     快取，只喺檔位邊沿寫一次；唔准每幀 clear/add flag（§37／§43 同一條紅線）。
+    {
+        const bool bg_car_on = (car.gear == 'P');
+        if (bg_car_on != s_bg_car_on) {
+            s_bg_car_on = bg_car_on;
+            if (bg_car_on) navi_show(s_bg_car_img);
+            else lv_obj_add_flag(s_bg_car_img, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+
     // ================= 檔位主視圖邏輯 (P: 300px電量§63④, D: 300px時速/108px HOLD, R: 168px測距, N: N字) =================
     if (car.gear == 'P') {
         lv_obj_add_flag(s_speed_box, LV_OBJ_FLAG_HIDDEN);
@@ -3127,34 +3283,55 @@ void NaviUI::update(const TeslaCarStatus& car) {
             lv_obj_add_flag(s_p_normal_box, LV_OBJ_FLAG_HIDDEN);
             navi_show(s_p_charging_box);
 
-            // ---- Hero：SOC（§85 需求②/③：uni_270 同 P 檔、車速同級；版面＝時鐘頂帶
-            //   → 270 Hero → 能量流動三粒 → 48px 續航 → 狀態字，一條中軸線到底）----
+            // ---- Hero：SOC ----
+            // §91③（用家 mockup：「參考這個建議～但不要加入中文文字」）：版面跟
+            //   「時鐘 → SOC → 車身 → ⚡＋續航 → 狀態」一條中軸，車身由 y=200 開始，
+            //   所以 Hero 必须收喺 112..188。uni_105 line box 76／數字 adv 61
+            //   ⇒ 三位數「100」寬 183，y=112 帶內半寬 √(215²−121²)=177.7 ⇒ 可用 355 ✓。
+            //   ⚠ 為咗 105 而唔再引 uni_166：166 嗰支字模要 101,620 B flash（§91② 實測
+            //     linker 先至拉佢入場），而 166 墨底 233 已經插落車身帶 ⇒ 又靚又平嘅
+            //     檔位只有 105（P 檔／車速嘅 270 一 byte 冇改）。
             char val_buf[16];
             snprintf(val_buf, sizeof(val_buf), "%d", car.batterySoc);
-            const lv_font_t* soc_font = &lv_font_uni_270;
+            const lv_font_t* soc_font = &lv_font_uni_105;
             navi_set_text_font(s_charge_val_label, soc_font);
             navi_label_set_text(s_charge_val_label, val_buf);
             // §82c：% 符刪除後，置中只計數字本身（舊式連 gap+w_pct 一齊中心化，
             //   令數字主體偏左 ⇒ 用家所見「走位」）。
             lv_coord_t w_val = lv_txt_get_width(val_buf, strlen(val_buf), soc_font, 0, LV_TEXT_FLAG_NONE);
             lv_coord_t start_x = (466 - w_val) / 2;
-            // §85：uni_270 line box 197 ⇒ 中央帶頂 118（時鐘底緣 ≈116 之下、能量點頂 316 之上）
-            lv_coord_t y_num = 118;
+            lv_coord_t y_num = CHG_Y_SOC;             // §91③：車身頂 200 之上、時鐘底 107 之下
             navi_set_pos(s_charge_val_label, start_x, y_num);
 
-            // §85 需求③：能量流動三粒點 —— 充電中先輪轉；唔充電（COMPLETE／STOPPED／
-            //   未插槍）⇒ 三粒統一模淡，作為「有冇入電」嘅第二條視覺通道。
+            // §91②：環上流水——6 粒沿 12 格追逐（頭亮尾淡），250 ms 走一格。
+            //   只喺相位改變時寫 ⇒ 成本同一個 0.25 s 一次失效（§85③ 完全一樣），
+            //   圓周座標喺建立段已預算。未入電 ⇒ 6 粒均匀分佈＋全淡（靜態）。
+            //   ⚠ 「緊喺入電」用 `actively_charging` 而唔係 `isChargingNow`：後者係
+            //     `chargeStatus>=2`（Raw76Codec.cpp:406），COMPLETE(4)／STOPPED(5) 都照樣
+            //     true ⇒ 舊流水喺「CHARGE COMPLETE」嗰陣仲郁。同一句說話唔好講兩份：
+            //     狀態字話「完成／停止」，環同閃電就要企住。
+            const bool actively_charging = car.isChargingNow && !car.chargeComplete &&
+                                           (car.chargeStatusCode != 5u);
             {
-                int phase = car.isChargingNow ? int((now / 250u) % 3u) : -1;
+                const int phase = actively_charging
+                                      ? int((now / 250u) % CHARGE_FLOW_SLOTS) : -1;
                 if (phase != s_charge_flow_phase) {
                     s_charge_flow_phase = phase;
-                    for (int i = 0; i < 3; i++) {
+                    static const lv_opa_t kTailOpa[CHARGE_FLOW_N] = {255, 190, 140, 95, 60, 40};
+                    for (int i = 0; i < CHARGE_FLOW_N; i++) {
                         if (!s_charge_flow[i]) continue;
+                        int slot;
                         lv_opa_t opa;
-                        if (phase < 0)              opa = 45;
-                        else if (i == phase)        opa = LV_OPA_COVER;
-                        else if (i == (phase + 1) % 3) opa = 110;
-                        else                        opa = 45;
+                        if (phase < 0) {
+                            slot = (i * 2) % CHARGE_FLOW_SLOTS;   // 靜態態：同建立段一致
+                            opa = 40;
+                        } else {
+                            slot = ((phase - i) % CHARGE_FLOW_SLOTS + CHARGE_FLOW_SLOTS)
+                                   % CHARGE_FLOW_SLOTS;           // 逆頭方向＝尾巴拖喺後面
+                            opa = kTailOpa[i];
+                        }
+                        navi_set_pos(s_charge_flow[i], s_charge_flow_slot[slot].x,
+                                     s_charge_flow_slot[slot].y);
                         lv_obj_set_style_bg_opa(s_charge_flow[i], opa, 0);
                     }
                 }
@@ -3166,6 +3343,10 @@ void NaviUI::update(const TeslaCarStatus& car) {
                                  : (car.batterySoc <= 25 ? lv_color_make(255, 149, 0)
                                                          : lv_color_make(0x00, 0xE6, 0x76));
                 navi_set_text_color(s_charge_val_label, soc_col);
+                // §91②：閃電符號——只喺「真係入緊電」先出現（COMPLETE／STOPPED／未插槍
+                //   ⇒ opa 0＋HIDDEN，唔好宣稱緊喺充電）；顏色跟主字同一條分級，跳紅跳琥珀
+                //   嗰陣一齊跳，視覺先連得埋。寫一次＝invalidate 一次，只喺邊沿發生。
+                navi_set_charge_bolt(soc_col, actively_charging ? LV_OPA_COVER : (lv_opa_t)0);
             }
 
             // ---- 進度環：角度 = 真實 SOC，只喺數值變更時寫（§37：466 弧唔准逐幀動畫）----
@@ -3198,6 +3379,19 @@ void NaviUI::update(const TeslaCarStatus& car) {
                 // §84：介面唔顯示英里單位（用家指示）— 續航恆顯 km。
                 snprintf(rng_buf, sizeof(rng_buf), "+%d km", car.remainRangeKm);
                 navi_label_set_text(s_charge_range_lbl, rng_buf);
+                // §91③（mockup）：「⚡  續航」成組中心化——淨係把文字 TOP_MID 置中、
+                //   閃電掛喺左邊，會令成組視覺偏右（§82c 同一條坑）。寬度用實測值，
+                //   只喺 x/y 真的郁先寫（navi_set_pos 讀回比對）。
+                {
+                    lv_coord_t w_rng = lv_txt_get_width(rng_buf, strlen(rng_buf),
+                                                       &lv_font_montserrat_48, 0,
+                                                       LV_TEXT_FLAG_NONE);
+                    lv_coord_t grp = CHARGE_BOLT_W + CHG_BOLT_GAP + w_rng;
+                    lv_coord_t gx = (466 - grp) / 2;
+                    navi_set_pos(s_charge_bolt, gx, CHG_Y_RANGE + 3);
+                    navi_set_pos(s_charge_range_lbl, gx + CHARGE_BOLT_W + CHG_BOLT_GAP,
+                                 CHG_Y_RANGE);
+                }
                 // §82d：時鐘 HH／MM 兩段 uni_105 ＋ 兩粒圓點冒號，整組幾何置中。
                 //   位置每幀重算（同 §63④ 規則：寬度隨內容變，內容受 changed 管制）。
                 char clk_h[4], clk_m[4];
@@ -3206,17 +3400,27 @@ void NaviUI::update(const TeslaCarStatus& car) {
                 navi_label_set_text(s_charge_clock_lbl, clk_h);
                 navi_label_set_text(s_charge_clock_lbl2, clk_m);
                 {
-                    lv_coord_t w_h = lv_txt_get_width(clk_h, 2, &lv_font_uni_105, 0, LV_TEXT_FLAG_NONE);
-                    lv_coord_t w_m = lv_txt_get_width(clk_m, 2, &lv_font_uni_105, 0, LV_TEXT_FLAG_NONE);
-                    const lv_coord_t colon_w = 10, colon_gap = 12;
-                    lv_coord_t clk_y = 40;
+                    // §91②：uni_105→**uni_80**（用家「時間顯示縮少」）。新烘字級
+                    //   （`tools/gen_font_universal.py --size 80`：line box 59、數字 adv 47）。
+                    //   59 仍然大過下面 48px 續航行嘅 line box 52 ⇒ §82d「大過 +391km」
+                    //   一條規則冇被打破；總寬 94+12+10+12+94=222，喺 y=40 圓幕顶帶可用
+                    //   寬 260 之內（實算 half-width=√(233²−193²)=130）。
+                    // §91③：y 40→48、冒號兩側 12→8 ⇒ 總寬 214。原因唔係美觀，係
+                    //   r<215 呢條硬閘：舊寫法 222 寬 @y=40 ⇒ 角 r=hypot(111,193)=222
+                    //   已經咬入充電環筆畫帶（215..233）；收啲 gap 之後 y=48 帶內半寬
+                    //   √(215²−185²)=109.5 > 107 ✓，同時留低 107→112 俾 SOC。
+                    lv_coord_t w_h = lv_txt_get_width(clk_h, 2, &lv_font_uni_80, 0, LV_TEXT_FLAG_NONE);
+                    lv_coord_t w_m = lv_txt_get_width(clk_m, 2, &lv_font_uni_80, 0, LV_TEXT_FLAG_NONE);
+                    const lv_coord_t colon_w = 10, colon_gap = CHG_COLON_GAP;
+                    lv_coord_t clk_y = CHG_Y_CLOCK;
                     lv_coord_t total = w_h + colon_gap + colon_w + colon_gap + w_m;
                     lv_coord_t cx = (466 - total) / 2;
                     navi_set_pos(s_charge_clock_lbl, cx, clk_y);
                     lv_coord_t dot_x = cx + w_h + colon_gap;
                     navi_set_pos(s_charge_clock_lbl2, dot_x + colon_w + colon_gap, clk_y);
-                    navi_set_pos(s_charge_clock_dot1, dot_x, clk_y + 20);
-                    navi_set_pos(s_charge_clock_dot2, dot_x, clk_y + 46);
+                    // 冒號兩粒 10×10：uni_80 行高 59 ⇒ 光學中心 ≈29.5，點距留 8 px
+                    navi_set_pos(s_charge_clock_dot1, dot_x, clk_y + 16);
+                    navi_set_pos(s_charge_clock_dot2, dot_x, clk_y + 34);
                 }
             }
 

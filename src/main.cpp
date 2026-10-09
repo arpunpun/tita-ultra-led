@@ -167,9 +167,13 @@ static QueueHandle_t s_telemetryQueue = nullptr;
 //   喚醒硬性條件（§75d）：封包仲 fresh 而門開住 ⇒ **永不熄屏**（上車／落貨／等人）。
 //   亮度：大燈亮起（來源見 TeslaSerial §66 `~LIGHT=<byte>:<bit>`）或夜間時間窗 → 75；
 //   白天無大燈 → 200；熄屏 → 0 ＋ 面板 Display OFF(0x28)。
+//   ★ §91①（2026-10-10）升級：車機螢幕 fresh 時改用**車燈開關**分早／晚兩個模式——
+//   晚上照 §81（車機亮度 ×2、托底 75），早上＝車機亮度 ×2 **+56**、托底 200（用家實測
+//   「早上屏幕的亮度不夠」根因：舊托底值係**夜間** 75）。取證行加 `ls=`（lightSwitch 原值）。
 // ==============================================================================
 #define HUD_BRIGHT_DAY            200   // 白天（無大燈）亮度 0–255
 #define HUD_BRIGHT_NIGHT           75   // 夜間／大燈亮起 → 降低亮度
+#define HUD_BRIGHT_DAY_BOOST       56   // §91①：早上模式喺「車機亮度×2」之上再加嘅量
 #define HUD_LINK_IDLE_OFF_MS    8000u   // ① 斷流門檻
 #define HUD_NO_PKT_FORCE_OFF_MS 180000u // ② 完全無封包門檻
 #define HUD_DATA_FROZEN_OFF_MS 120000u  // ③ 內容指紋凍結門檻
@@ -851,17 +855,35 @@ void TaskDisplay(void *pvParameters) {
         if (raw76_disp_fresh && park_idle && !door_open_live && !car.displayOn) screen_off = true;
 
         uint8_t targetBrightness = 0;
+        // §91①：mode 判據要喺 `if` 之外——下面嘅 `[DISP]` 取證行（只喺狀態轉換時印）
+        //   都要落 `night=`／`ls=`，放喺 block 內就睇唔到。
+        const bool lights_lit = car.isHeadlightOn ||
+                                car.lightSwitch == LS_ON ||
+                                car.lightSwitch == LS_PARKING;
         if (!screen_off) {
             // ★ §81：車機亮度同步（raw76 bit67，7-bit 0–127）×2 ⇒ 0–254 送 0x51；
             //   下限 HUD_BRIGHT_NIGHT（75）—— HUD 係行車安全件，車機校到最暗都
             //   唔會暗過夜間值；上限 254（127×2，避免 0xFF 特殊值）。後備＝時間窗：
             //   斷流／車機螢幕熄／bit67=0 時行返 §66 夜間 19:00~06:00 政策。
-            bool is_night = car.isHeadlightOn ||
+            // ★ §91①（2026-10-10，用家「早上屏幕的亮度不夠」）：**用車燈開關分早／晚**
+            //   兩個模式，而唔再靠時間窗判「早上」：
+            //     早上（冇任何燈著＋開關唔喺 ON／PARKING）
+            //         ⇒ 車機亮度 ×2 **外加亮**（+HUD_BRIGHT_DAY_BOOST），托底 HUD_BRIGHT_DAY(200)
+            //     晚上（亮燈）⇒ **照 §81 現狀**，一個 bit 冇改（×2、下限 75、上限 254）
+            //   根因（唔係面板推唔到頂）：§81 條映射嘅托底值本来就係**夜間** 75，而早上
+            //   車機通常校到 20–40 ⇒ ×2 得 40–80，俾 75 一托 ⇒ 白天實際跑嘅係夜間亮度。
+            //   面板上限：0x51 係 8-bit（開機寫 0xFF、init 都寫 0xFF），254 只係軟件留底。
+            bool is_night = lights_lit ||
                             (car.timestamp > 0 && (car.hour >= HUD_NIGHT_HOUR_START
                                                    || car.hour < HUD_NIGHT_HOUR_END));
             if (raw76_disp_fresh && car.displayOn) {
                 int sync_bright = (int)car.displayBrightness * 2;
-                if (sync_bright < HUD_BRIGHT_NIGHT) sync_bright = HUD_BRIGHT_NIGHT;
+                if (lights_lit) {
+                    if (sync_bright < HUD_BRIGHT_NIGHT) sync_bright = HUD_BRIGHT_NIGHT;
+                } else {
+                    sync_bright += HUD_BRIGHT_DAY_BOOST;   // §91①：早上外加亮
+                    if (sync_bright < HUD_BRIGHT_DAY) sync_bright = HUD_BRIGHT_DAY;
+                }
                 if (sync_bright > 254) sync_bright = 254;
                 targetBrightness = (uint8_t)sync_bright;
             } else {
@@ -896,12 +918,18 @@ void TaskDisplay(void *pvParameters) {
             //   先至一條），唔屬於 §47 嗰種「渲染路徑正中央每秒彙總」⇒ 唔會拖慢渲染。
             //   格式字串只寫一次，兩路共用（避免 Serial／FlightLog 兩份格式漂移）。
             char disp_line[136];
+            // §91① 欄位預算（可證最壞）：`[DISP] `7 ＋ `OFF`3 ＋ ` bright=254`11 ＋
+            //   ` night=1`8 ＋ ` headlight=1`12 ＋ ` ls=4`5 ＋ `(src=1)`7 ＋
+            //   ` frozen=4294967295`18 ＋ ` door=1`7 ＋ ` egress=4294967295`18 ＋
+            //   ` dp=1`5 ＋ ` br=127`7 ＋ NUL = **119** ≤ 136。新加欄要重算呢條數。
+            //   `night=` 而家＝§91① mode（燈著咗＝1），唔再係「亮度==75」嘅事後推論；
+            //   `ls=` ＝ raw76 lightSwitch 原值，實車早上／夜晚各跑一次先分得到 AUTO 有冇誤判。
             snprintf(disp_line, sizeof(disp_line),
-                     "[DISP] %s bright=%u night=%d headlight=%d(src=%d) frozen=%lus door=%d egress=%lus dp=%d br=%u",
+                     "[DISP] %s bright=%u night=%d headlight=%d ls=%d(src=%d) frozen=%lus door=%d egress=%lus dp=%d br=%u",
                      targetBrightness == 0 ? "OFF" : "ON",
                      (unsigned)targetBrightness,
-                     (targetBrightness == HUD_BRIGHT_NIGHT) ? 1 : 0,
-                     car.isHeadlightOn ? 1 : 0, car.headlightSourceSet ? 1 : 0,
+                     lights_lit ? 1 : 0,
+                     car.isHeadlightOn ? 1 : 0, (int)car.lightSwitch, car.headlightSourceSet ? 1 : 0,
                      // §75n：取證行都要用 helper —— 否則 `frozen=` 會印出 ≈4,294,967 秒
                      // （回捲），而呢行正正係 §66 證據③喺實車 log 對帳嘅唯一數字來源。
                      (unsigned long)(car.dataChangedMs ? hud_elapsed_ms(car.dataChangedMs, now_ms) / 1000 : 0),

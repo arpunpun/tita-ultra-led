@@ -7,9 +7,12 @@
     python3 tools/inject_scenarios.py <scenario> [port] [seconds]
     scenario ∈ 見 SCENARIOS（跑完列全部）
 
-每个場景以 10 Hz 推送 A5A5＋76B raw76 幀（timeStamp  realtime 遞增，過韌體單調閘），
+每个場景以 10 Hz 推送 A5A55A＋76B raw76 幀（timeStamp  realtime 遞增，過韌體單調閘），
 並印回讀到嘅 `[Tesla] ...`  diag 行，供實機目視＋串口對帳兩用。
 底層 pack/mux 一律复用 hud_simulator（位表由 Raw76Codec.cpp 自動解析，唔抄寫）。
+⚠ §91④：信封第三粒同位 byte `0x5A` 由這輪先真正落地（舊韌體只認兩粒 A5 ⇒ 漏一粒
+  byte 就成幀欄位移位一格，即 §5.8「欄位竄入」根因）。工具＋映像要同一批：
+  `--selfcheck` 嘅 ⑥ 信封閘會點名源碼／ENVELOPE 有冇漂移。
 """
 import sys, time, threading, random
 from pathlib import Path
@@ -210,6 +213,108 @@ def _pedal_ramp_seq(sec=22.0):
         yield base(gear=4, uiSpeed=40, accelPedalPos=pedal)
 
 
+def _charge_restyle_seq(sec=24.0):
+    """§91②（2026-10-10 用家：「P檔充電框加粗～改為上方為0% 框加入充電流水線的動畫
+    效果，中間加入閃電符號 時間顯示縮少。充電量百分比縮少」）：一條場景行晒充電版面
+    三個狀態，等目視有得逐項核：
+
+      0–4 s   chargeStatus=1（插咗槍、未入電）⇒ 環軌跡＋進度照 SOC，但**流水全淡、
+              閃電唔見**（`actively_charging` 要 false，否則未入電都話緊「入緊電」）
+      4–18 s  chargeStatus=2 ＋ SOC 3→100（每秒 +8）⇒ 閃電出現、6 粒沿環追逐、
+              進度環由 **12 點鐘順時針**填（§91② 修咗個舊旋轉：+90 其實係 6 點鐘）
+      18–24 s chargeStatus=4 ＋ SOC=100 ⇒ `chargeComplete` ⇒ 狀態字 CHARGE COMPLETE，
+              流水＋閃電**一齊企住**
+
+    取證判詞：
+      · `[UI] gear=P ... mode=` 照落檔；無 Guru/rst/brownout。
+      · flush 增量 ≈ **5/s**（流水 4/s ＋ SOC 1/s）——呢個係設計上嘅成本，唔係回歸：
+        HUD_FULL_REFRESH=1 ⇒ 每次失效就係一筆 434 KB，§85③ 舊三粒點都係 4/s。
+      · 呢段 `lightingState` 恆 0 ⇒ §91① 行「早上」模式，`[DISP]` 應該得返一條
+        `bright=216 night=0 ls=0 dp=1 br=80`（車機預設 br=80 ⇒ 80×2+56=216，
+        托底 200 冇觸發；夜晚先至會見到 `night=1 bright=75`）。
+    """
+    global TPMS_CFG
+    cfg = hs.default_tpms_cfg()
+    cfg["pressure"] = [100, 100, 100, 100]      # 同 §87 p_full 一樣：四輪有效讀數
+    TPMS_CFG = cfg
+    t0 = time.monotonic()
+    i = 0
+    while time.monotonic() - t0 < sec:
+        i += 1
+        el = time.monotonic() - t0
+        if el < 4.0:
+            soc, chg = 3, 1                      # 未入電
+        elif el < 18.0:
+            soc, chg = min(100, 3 + int(el - 4.0) * 8), 2   # 每秒 +8
+        else:
+            soc, chg = 100, 4                    # COMPLETE
+        yield base(gear=1, uiSpeed=0, uSOE=soc, uiRange=380,
+                   chargeStatus=chg, chargeHoursRemaining=95, displayOn=1)
+
+
+def _bright_mode_seq(sec=24.0):
+    """§91①（2026-10-10 用家：「因早上屏幕的亮度不夠～按車燈開關分模式（早/晚）
+    早上屏幕跟車機亮度外加亮，晚上保持現狀」）：三個亮度模式接連出現，而 `[DISP]`
+    只喺**狀態轉換嗰下**印一條 ⇒ log 直接對數，唔使靠目視猜：
+
+      0–8 s   早上（燈熄）＋車機 br=30 ⇒ 30×2+56=116 ⇒ **托底 200**，`night=0`
+      8–16 s  晚上（lightingState=4 近光）＋br=30 ⇒ 60 ⇒ **夜間托底 75**，`night=1`
+     16–24 s  早上（燈熄）＋br=100 ⇒ 256 ⇒ **上限 254**，`night=0`
+
+    預測：`bright=200` → `bright=75` → `bright=254`，三條，每條一次。
+    ⚠ 用 `lightingState`（燈號）而唔係 `lightSwitch=1`（開關位）做「晚上」，係要順便
+      證「只靠燈號一条路就夠」；實車如果佢成日擺 AUTO 而夜間都係 AUTO ⇒ mode 判據
+      照樣靠 `isHeadlightOn` 命中，`ls=` 就係喺度睇真值嘅欄（唔使再估）。
+    ⚠ 用 D 檔＋speed 40：§66 四條熄屏證據全部要「P 檔＋速 0」或斷流，行車中永不熄屏
+      ⇒ 呢條場景唔會因為亮度測試而意外熄屏（缺陷 #2 紅線）。
+    """
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < sec:
+        el = time.monotonic() - t0
+        if el < 8.0:
+            yield base(gear=4, uiSpeed=40, lightingState=0, displayBrightness=30,
+                       displayOn=1)
+        elif el < 16.0:
+            yield base(gear=4, uiSpeed=40, lightingState=4, displayBrightness=30,
+                       displayOn=1)
+        else:
+            yield base(gear=4, uiSpeed=40, lightingState=0, displayBrightness=100,
+                       displayOn=1)
+
+
+def _lights_probe_seq(sec=20.0):
+    """§91① 位對位探針（台架實測到「pedal_ramp 尾段 `[DISP] ls=1`，但腳本由頭到尾
+    都冇送過 `lightSwitch`」⇒ 要分清係**相鄰欄滲位**定係**韌體 stale 路徑自己改值**）：
+
+      0–5 s   lightSwitch=0 lightingState=0  br=30 ⇒ 日：bright=200 `ls=0`
+      5–10 s  lightSwitch=2 lightingState=0  br=30 ⇒ PARKING 當晚上：bright=75 `ls=2`
+     10–15 s  lightSwitch=0 lightingState=7  br=60 ⇒ 燈號 SNA：bright=200 `ls=0`
+     15–20 s  lightSwitch=1 lightingState=0  br=30 ⇒ 開關 ON：bright=75 `ls=1`
+
+    ⚠ 段 3 係關鍵：`lightingState`(bit192,4) 同 `lightSwitch`(bit196,3) 係相鄰欄，
+      如果呢度讀到 `ls!=0`，即 raw76 位映射有問題（唔係亮度邏輯問題），要落
+      `tools/check_raw76_alignment.py` 跟；读到 `ls=0` 就證明「SNA 時 ls=1」係
+      **斷流時韌體自己嘅 fallback**，同封包無關。
+    預測：`ls=0`→`ls=2`→`ls=0`→`ls=1`，`bright` 200→75→200→75，各一次。
+    """
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < sec:
+        el = time.monotonic() - t0
+        seg = int(el // 5.0)
+        if seg == 0:
+            yield base(gear=4, uiSpeed=40, lightSwitch=0, lightingState=0,
+                       displayBrightness=30, displayOn=1)
+        elif seg == 1:
+            yield base(gear=4, uiSpeed=40, lightSwitch=2, lightingState=0,
+                       displayBrightness=30, displayOn=1)
+        elif seg == 2:
+            yield base(gear=4, uiSpeed=40, lightSwitch=0, lightingState=7,
+                       displayBrightness=60, displayOn=1)
+        else:
+            yield base(gear=4, uiSpeed=40, lightSwitch=1, lightingState=0,
+                       displayBrightness=30, displayOn=1)
+
+
 SCENARIOS = {
     # ---- 光毯流暢度（item 4）：±360 平滑掃，120°/s，視覺应無一格一格
     #   ★ §86⑤ BUG FIX（唔好「改返 45」）：舊值 speed=45 —— D 檔 show_fsd 閘門係
@@ -230,6 +335,14 @@ SCENARIOS = {
     "turn_flush":      lambda: _turn_flush_seq(),
     # ---- §90 踏板下半屏漸變＋D 檔四角胎壓新版面（22 s：踩 8／hold 2／放 6／idle 6）
     "pedal_ramp":      lambda: _pedal_ramp_seq(),
+    # ---- §91② 充電版面新版面三態（未入電→入電 SOC 3→100→COMPLETE），24 s
+    "charge_restyle":  lambda: _charge_restyle_seq(),
+    # ---- §91① 早上／晚上／早上高亮度三段，預測 [DISP] 三條：200 → 75 → 254
+    "bright_mode":     lambda: _bright_mode_seq(),
+    # ---- §91① 位對位探針：`lightSwitch`(bit196,3) 同 `lightingState`(bit192,4) 相鄰，
+    #   台架實測到過「燈號 SNA 時 [DISP] 印出 ls=1」⇒ 要分清係**滲位**定係**真值**，
+    #   呢條場景把兩欄拆開逐段送（腳本送咩，[DISP] 就要讀到咩）。
+    "lights_probe":    lambda: _lights_probe_seq(),
     # ---- 檔位/字級（item 2/3）
     "gear_P":          lambda: iter([base(gear=1, uiSpeed=0)] * 200),
     "gear_P_charge":   lambda: iter([base(gear=1, uiSpeed=0, chargeStatus=2,
@@ -416,13 +529,45 @@ def _assert_tpms_seen(cfg, seen, errs):
             errs.append(f"TPMS mux wheel{i} hard={hard}≠{want_hard}")
 
 
+def _envelope_gate():
+    """§91④ 工具 ↔ 韌體嘅**信封同位 byte 契約**檢查（回傳錯誤 list，空＝通過）。
+    點解要有呢條：`TeslaSerial.cpp` 檔頭同 `TeslaSerial.h:484` 一直寫「0xA5 0xA5 0x5A
+    信封」，但狀態機由 §80 起冇 check 第三粒 ⇒ 工具端只好寫「唔好再 prepend 0x5A」
+    （§83），而「冇第三粒同位 byte」正正係 §5.8「欄位竄入」嘅機制：USB 漏一粒 byte
+    ⇒ 下一幀解析 window 移位一格 ⇒ 成欄錯位（`speed=380` 就係注入嘅 uiRange 落入
+    uiSpeed）。源碼對註解漂移，呢種 bug 機械檢查係唯一靠得住嘅出口。"""
+    errs = []
+    if bytes(hs.ENVELOPE) != bytes([0xA5, 0xA5, 0x5A]):
+        errs.append(f"hud_simulator.ENVELOPE = {bytes(hs.ENVELOPE).hex().upper()}"
+                    f"（§91④ 要 A5A55A）")
+    src = Path(__file__).resolve().parent.parent / "src" / "TeslaSerial.cpp"
+    try:
+        text = src.read_text(encoding="utf-8", errors="replace")
+    except OSError as e:
+        errs.append(f"讀唔到 {src.name}：{e}")
+        return errs
+    marker = "void TeslaSerial::processStreamByte"
+    if marker not in text:
+        errs.append("搵唔到 processStreamByte（狀態機改名／刪咗 ⇒ 呢條閘要跟住改）")
+        return errs
+    body = text.split(marker, 1)[1].split("\n}", 1)[0]
+    if "0x5A" not in body:
+        errs.append("processStreamByte 冇 check 第三粒同位 byte 0x5A ⇒ 漏 byte 會令成幀"
+                    "欄位移位一格（§5.8 機制回流，工具送 A5A55A 亦會變汚帧）")
+    if "m_streamState = 3" not in body:
+        errs.append("狀態機冇獨立「收 payload」態（§91④ 要 4 態：IDLE／A5／A5A5／收幀）")
+    return errs
+
+
 def selfcheck():
     """§86 離線全場景體檢（item 13 嘅正路做法）：
       ① 欄名必須喺位表內（模拟器由 `Raw76Codec.cpp` 的 `X(...)` 行自動解析，
          抄錯名／用舊 TS$ 欄名 ⇒ `pack_frame` 直接 KeyError）；
       ② 值必須 pack 得落成 76 byte；
       ③ 每個場景都要有狀態出（generator 空轉＝場景失效）；
-      ④ 場景註冊嘅 TPMS_CFG 真係 mux 入幀（唔好再默默用 default cfg）。
+      ④ 場景註冊嘅 TPMS_CFG 真係 mux 入幀（唔好再默默用 default cfg）；
+      ⑤ §86⑤ 舵角**刻度**閘（0.1°/tic，防「±360 變 ±36」靜靜回流）；
+      ⑥ §91④ 信封**同位 byte 契約**閘（工具 ENVELOPE × 源碼有冇 check 0x5A）。
     用假時鐘跑完全部場景 ⇒ 秒級完成，可以掛喺 CI／每次改渲染前跑。
     """
     import check_raw76_alignment as align
@@ -442,6 +587,14 @@ def selfcheck():
             failures.append(f"steer({deg}) ⇒ raw {raw} ⇒ 解碼 {dec}°（唔一致）")
         if not (0 <= raw < (1 << hs.FIELDS["steeringAngle"][1])):
             failures.append(f"steer({deg}) = {raw} 超出 14-bit 欄範圍")
+    # ⑥ §91④ 信封**同位 byte 契約**閘：工具送 A5 A5 5A，韌體就要 check 第三粒 0x5A。
+    #   呢條唔係多餘：`TeslaSerial.cpp` 檔頭／`TeslaSerial.h` 註解一直寫「0xA5 0xA5 0x5A」，
+    #   但狀態機由 §80 起根本冇 check ⇒ §83 只好喺工具端寫「唔好再 prepend 0x5A」，
+    #   而「冇第三粒同位 byte」正係 §5.8「欄位竄入」嘅機制（漏一粒 byte ⇒ 成幀移位一格）。
+    #   源碼對註解漂移呢類 bug 係唯一機械證據（同 §86④「量測面自己壞咗」同一課）。
+    env_errs = _envelope_gate()
+    if env_errs:
+        failures.append(("信封契約", env_errs))
     total_states = 0
     global TPMS_CFG
     try:

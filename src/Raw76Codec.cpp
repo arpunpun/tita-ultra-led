@@ -467,6 +467,10 @@ void raw76ApplyTo(TeslaCarStatus& car, const Raw76Snapshot& s) {
     car.isFogLight  = s.frontFogStatus;
     car.isHeadlightOn = (car.isLowBeam || car.isHighBeam || car.isFogLight);
     car.headlightSourceSet = true;
+    // §91①：開關**位置**直通（raw76 lightSwitch 0 AUTO/1 ON/2 PARKING/3 OFF/4 SNA）。
+    //   用家要求「按車燈開關分早／晚亮度模式」⇒ main.cpp §91 段要食呢個欄，唔使等
+    //   燈號；SNA／AUTO 時照樣以 `isHeadlightOn` 為準（AUTO 喺暗處會亮燈）。
+    car.lightSwitch = s.lightSwitch;
 
     // —— §81 車機螢幕同步：bit64（displayOn）／bit67（displayBrightness /127）
     //    §2 已證正牌載體 ⇒ 直接入 TeslaCarStatus 俾 TaskDisplay 食

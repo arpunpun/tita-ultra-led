@@ -3,9 +3,15 @@
 """
 HUD 離車調試介面（§83／§83.5）— 唔使落車，喺桌面直接模擬 76-byte raw76 幀注入 TITA HUD。
 
-原理：韌體 TeslaSerial §80 嘅 USB 調試通道狀態機（processStreamByte）只以
-`0xA5 0xA5` 兩 byte 作前綴，跟住嘅 76 byte 全部照收做 payload（冇第三粒
-0x5A 檢查 — §83 實測 RXPROBE 印證：多送 0x5A 會做移位一格、解碼全亂）。
+原理：韌體 TeslaSerial §80 嘅 USB 調試通道狀態機（processStreamByte），信封
+前綴 `0xA5 0xA5 0x5A`（**§91④ 起**），跟住 76 byte 先係 payload。
+⚠ 版本要夾：§80～§91③ 嘅韌體只認兩粒 A5（冇 check 0x5A），嗰時多送一粒 0x5A
+  會變成 payload[0] ⇒ 成幀移位一格、解碼全亂（§83 RXPROBE 實測過）。呢個「移位一格」
+  同「USB 漏一粒 byte」係同一個失效形態，而舊狀態機兩者都冇保護 ⇒ 正正係 §5.8
+  「欄位竄入（speed=256/380）」嘅根因。§91④ 補咗第三粒同位 byte 之後：漏 byte ⇒
+  讀唔到 0x5A ⇒ 丟幀並重新對齊，唔會渲染錯位欄位（偽同機率 1/65,536 → 1/16,777,216）。
+  所以**用本工具之前先確認板入面係咪 §91④ 或之後嘅映像**；`inject_scenarios.py
+  --selfcheck` 會點名呢條契約（源碼有冇 check 0x5A × ENVELOPE 有冇 3 byte）。
 本工具按 Raw76Codec.cpp 嘅 RAW76_FIELDS 位表（LSB-first）即時砌幀，
 10Hz 推送 ⇒ 檔位/車速/舵角/燈/煞車/充電/車門/亮度/胎壓/AP 全部可調，目視驗證 UI 渲染。
 
@@ -51,9 +57,10 @@ except ImportError:
     sys.exit("需要 pyserial：pip3 install --user pyserial")
 
 FRAME_BYTES = 76
-# §83 實證：processStreamByte 前綴只認 A5 A5，第三粒 byte 會做 payload[0]。
-#   ⇒ 信封 = 兩 byte A5，payload 即成 76-byte raw76 幀，唔好再 prepend 0x5A。
-ENVELOPE = bytes([0xA5, 0xA5])
+# §91④（2026-10-10）：信封補返第三粒同位 byte 0x5A（§83 嗰條「唔好再 prepend 0x5A」
+#   係記錄**舊韌體冇 check** 呢件事，唔係協議設計；而家韌體 check 咗，工具就要送）。
+#   ⇒ 信封 = A5 A5 5A，跟住先係 76-byte raw76 payload。
+ENVELOPE = bytes([0xA5, 0xA5, 0x5A])
 VDF_SRC = Path(__file__).resolve().parent.parent / "src" / "Raw76Codec.cpp"
 
 # ---------------------------------------------------------------- 位表解析

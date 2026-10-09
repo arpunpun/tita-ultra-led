@@ -146,6 +146,19 @@ struct BleScanEntry {
 #define BLE_MAX_SCAN_ENTRIES 8
 #define BLE_MAX_TRACE        10
 
+/** raw76 `VCFRONT_lightSwitch`（3-bit）：車燈撥桿／開關嘅**位置**。
+ *  取證出處：src/Raw76Codec.h 嗰行註解＋`[RAW76] ... light=<st>/<sw>/<hi>` 1 Hz log
+ *  嘅**中間嗰個**（TeslaSerial.cpp:476-493；§91① 起同一個值經 `car.lightSwitch`
+ *  俾 TaskDisplay 食）。注意 AUTO(0) 本身唔分日夜——早上暗環境
+ *  開喺 AUTO 都會亮燈，所以「有冇亮燈」要照 `isHeadlightOn` 判，唔准單食呢個欄。 */
+enum LightSwitchPos : uint8_t {
+    LS_AUTO = 0,       // 自動（隨光暗自己決定）
+    LS_ON = 1,         // manual ON ⇒ 一定算「晚上模式」
+    LS_PARKING = 2,    // 示寬／泊車燈 ⇒ 都算「晚上模式」
+    LS_OFF = 3,        // 關 ⇒ 「早上模式」最強證據
+    LS_SNA = 4,        // 該車無回報呢個欄位（預設：退回只用燈號判）
+};
+
 /** 一次狀態轉移的記錄（環形緩衝，供螢幕顯示最近幾筆）。 */
 struct BleTraceEntry {
     uint32_t     atMs;      // millis() 時間戳
@@ -275,6 +288,9 @@ struct TeslaCarStatus {
     bool isFogLight = false;        // 前霧燈 (Byte 24 frontFogStatus == 1)
     bool isHeadlightOn = false;     // 大燈開啟
     bool headlightSourceSet = false; // 大燈來源
+    // §91①：車燈開關位置（raw76 lightSwitch），俾 TaskDisplay 分「早／晚」亮度模式。
+    //   預設 LS_SNA＝未收到 ⇒ 判 mode 時只靠燈號（isHeadlightOn），唔會當「開咗燈」。
+    uint8_t lightSwitch = LS_SNA;
     bool blindSpotLeft = false;     // 左側盲區
     bool blindSpotRight = false;    // 右側盲區
     uint8_t blindSpotLevelLeft = 0;   // §84 原始 2-bit 級別 0無/1 L1/2 L2/3 SNA
@@ -469,10 +485,13 @@ private:
     //     '~' 指令由 teslaHandleCommandChar 前置認前綴（只睇指令緩衝閒置，唔睇信封
     //     狀態 ⇒ DEBUG build 幀內容含 0x7E 會俾指令通道食走；出廠版 §71b 無此問題）。
     //     幀間 100ms 逾時自動回到 IDLE（時間戳喺信封首 byte 武裝，§80a）。
+    //     ★ §91④（2026-10-10）：呢度一直寫「0x5A」，但實作由 §80 起冇check 第三粒
+    //     ⇒ 枱架漏一粒 byte 就會令下一幀 window 移位、成欄錯位（§5.8 「欄位竄入」根因）。
+    //     現已補返，工具端 `hud_simulator.py` 嘅 `ENVELOPE` 要一齊改（3 byte）。
     void processStreamByte(uint8_t c);
     void ingestRaw76(const uint8_t* data, size_t len);
     void emitTeslaDiagLine(const char* basis, uint8_t rawGear, uint8_t doors);
-    uint8_t  m_streamState = 0;        // 0 IDLE／1 已見 A5A5 等 5A／2 收幀中
+    uint8_t  m_streamState = 0;        // 0 IDLE／1 已見 A5／2 已見 A5A5 等 0x5A／3 收幀中
     uint8_t  m_streamBuf[76] = {0};
     size_t   m_streamLen = 0;
     uint32_t m_streamLastByteMs = 0;
