@@ -176,6 +176,40 @@ def _turn_flush_seq(sec=16.0):
                    hazardLightRequest=hz)
 
 
+def _pedal_ramp_seq(sec=22.0):
+    """§90（用家：「胎壓只在 D 檔顯示，前輪向上10px／後輪向下10px」「加速踏板改為下半屏
+    漸變綠色」）：一條場景同時驗三件事——D 檔四角膠囊新版面 ＋ 踏板漸變全行程。
+
+      · gear=D、speed=40 ⇒ 光毯唔喺屏（D 檔 `speed<=15` 閘門），畫面得返「車速＋四角
+        膠囊＋能耗條＋踏板漸變」，先至睇得清膠囊搬咗 10px 之後同能耗條（361..377）
+        嗰 11 行重疊到底嚴唔嚴重（README §5.10／§5.13 嘅拍板材料）。
+      · 四輪胎壓一律 raw=100（0.025 bar ⇒ 2.5… 見下 ⚠）⇒ 四顆全部「有效讀數」態。
+      · accelPedalPos 0→255（8 s 線性）→滿開 hold 2 s→线性放回 0（6 s）→idle
+        ⇒ 下半屏綠漸變應該跟住「由屏中心向下慢慢著綠、放腳即退黑」，而且 5 級量化
+        唔應該睇到逐格跳（AMOLED 上屬剛可分辨）。
+    ⚠ 呢條場景**唔使**注入 `driverBrakeApply`：§83 煞車紅環食嘅係短窗速度差分
+      （src/NaviUI.cpp:2608 註），raw 嗰個 1-bit 旗標由頭冇接渲染 ⇒ 掵佢等於冇掵。
+    ⚠ pressure raw=100 ⇒ 100×0.025 = **2.5 bar**，正好企喺 `tpms_low[i] = tpms[i] < 2.5f`
+      嘅**邊緣之外**（2.5 唔細過 2.5 ⇒ 唔入紅底呼吸態）。想測紅色警示请用 `tpms_low`。
+    """
+    global TPMS_CFG
+    cfg = hs.default_tpms_cfg()
+    cfg["pressure"] = [100, 100, 100, 100]
+    TPMS_CFG = cfg
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < sec:
+        el = time.monotonic() - t0
+        if el < 8.0:                                  # 踩落：0→255
+            pedal = int(255 * el / 8.0)
+        elif el < 10.0:                               # 滿開 hold
+            pedal = 255
+        elif el < 16.0:                               # 放腳：6 s 线性退到 0
+            pedal = int(255 * (1.0 - (el - 10.0) / 6.0))
+        else:                                         # idle（應該完全返黑）
+            pedal = 0
+        yield base(gear=4, uiSpeed=40, accelPedalPos=pedal)
+
+
 SCENARIOS = {
     # ---- 光毯流暢度（item 4）：±360 平滑掃，120°/s，視覺应無一格一格
     #   ★ §86⑤ BUG FIX（唔好「改返 45」）：舊值 speed=45 —— D 檔 show_fsd 閘門係
@@ -194,6 +228,8 @@ SCENARIOS = {
     "r_stress":        lambda: _r_stress_seq(),
     # ---- §89 轉向弧貼邊（左右＋雙閃，16 s 一轮）
     "turn_flush":      lambda: _turn_flush_seq(),
+    # ---- §90 踏板下半屏漸變＋D 檔四角胎壓新版面（22 s：踩 8／hold 2／放 6／idle 6）
+    "pedal_ramp":      lambda: _pedal_ramp_seq(),
     # ---- 檔位/字級（item 2/3）
     "gear_P":          lambda: iter([base(gear=1, uiSpeed=0)] * 200),
     "gear_P_charge":   lambda: iter([base(gear=1, uiSpeed=0, chargeStatus=2,

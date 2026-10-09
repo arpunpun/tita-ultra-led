@@ -789,6 +789,15 @@ static uint8_t s_effort_state = 0;  // 0 隱藏 / 1 加速(琥珀) / 2 回收(�
 //   只喺 AEB 情境存在（罕見、短促），閒時 bg_opa=TRANSP 且 HIDDEN，零寫入。
 static lv_obj_t* s_aeb_layer = nullptr;
 
+// ★ §90（2026-10-09，用家：「加速踏板改為下半屏漸變綠色」）：油門開度由能耗條寬度
+//   **改嫁**下半屏綠色漸變層。466×233 @ BOTTOM_MID(0,0)，垂直漸變「黑（屏中心）→ 綠（屏底）」，
+//   底下就是純黑（D 檔 `s_bg_layer` 恒 TRANSP），所以「把綠色乘上開度」嘅不透明填充視覺上
+//   等同半透明疊加，却行到 LVGL 嘅純填充快路徑（§47 同一招）。
+//   ⚠ 效能紅線：呢個層一改寫就係一次整幀推送（§51 口徑），故踏板 0..255 先量化成
+//     **5 級**、再加 120 ms 節流（只有「熄」即時放行），閒時 HIDDEN ⇒ 零寫入。
+//   ⚠ z-order：一定要喺 s_aeb_layer 之後、其他內容之前建立（見 init()），否則會盖住字。
+static lv_obj_t* s_pedal_layer = nullptr;
+
 // 儀錶外圈指示光弧 (AP 藍環、轉向綠弧、6區車門紅弧、左右盲區琥珀色實心弧)
 static lv_obj_t* s_arc_ap = nullptr;
 static lv_obj_t* s_bsm_arc_l = nullptr;
@@ -846,8 +855,14 @@ static void fsd_carpet_draw_cb(lv_event_t * e) {
     lv_draw_rect_dsc_init(&draw_dsc);
     // §84（2026-10-09）：光毯沿行車方向**由深到淺**漸變 — 近車身最濃、越遠越淡。
     //   段序 i=0 恆為近端（R 檔坐標系已喺 updateFsdGeometry 反轉過），逐段線性降透明度。
+    // ★ §90（2026-10-09，用家：「漸變效果改為 100% - 50%」）：遠端唔再「淡到睇唔見」，
+    //   一律收返成 **近端 × FSD_FAR_PCT%**。舊值係各組自己寫死遠端（底帶 80→8＝10%、
+    //   邊線 235→45＝19%、標尺 240→55＝23%）⇒ 條毯遠半截直接消失。而家近端峰值一個都
+    //   冇改（§84「近→遠遞淡」嘅層次照守），只把尾端抬到 50%：底帶 80→40／R 110→55、
+    //   邊線 235→117、標尺 240→120。要改返成「絕對 255→128」就改呢個百分比同近端峰值。
+    const uint8_t FSD_FAR_PCT = 50;
     const lv_opa_t opa_near = s_fsd_is_r ? 110 : 80;   // 近端（D 舊值 51 / R 76 → 加大）
-    const lv_opa_t opa_far  = s_fsd_is_r ? 12 : 8;     // 遠端
+    const lv_opa_t opa_far  = (lv_opa_t)((uint32_t)opa_near * FSD_FAR_PCT / 100u);
     const lv_color_t carpet_col = s_fsd_is_r ? lv_color_make(255, 30, 56)
                                              : lv_color_make(0x00, 0xD2, 0xFF);
     draw_dsc.bg_color = carpet_col;
@@ -894,8 +909,9 @@ static void fsd_carpet_draw_cb(lv_event_t * e) {
     edge_dsc.round_end = 1;
     edge_dsc.color = s_fsd_is_r ? lv_color_make(255, 59, 48) : lv_color_make(0x00, 0xFF, 0xFF);
 
-    const lv_opa_t edge_near = 235, edge_far = 45;   // 邊線：近端接近全濃
-    const lv_opa_t ctr_near  = 200, ctr_far  = 35;   // 中心引導線：比邊線再淡一線
+    // §90：邊線／標尺嘅遠端一律 = 近端 × FSD_FAR_PCT%（同底帶同一條曲線，先連得埋）
+    const lv_opa_t edge_near = 235;
+    const lv_opa_t edge_far  = (lv_opa_t)((uint32_t)edge_near * FSD_FAR_PCT / 100u);
     auto seg_opa = [](lv_opa_t near_v, lv_opa_t far_v, int i) -> lv_opa_t {
         return (lv_opa_t)(near_v - (uint32_t)(near_v - far_v) * (uint32_t)i / (uint32_t)(FSD_SAMPLES - 1));
     };
@@ -907,23 +923,18 @@ static void fsd_carpet_draw_cb(lv_event_t * e) {
     }
 #if HUD_DEBUG_UI
     t86_b = micros() - t86_t0;                 // edge：40 條邊線（含 80 個 round cap）
+    t86_c = t86_b;                             // §90：中心引導線已刪 ⇒ ctr 恆 0（欄位保留）
 #endif
 
-    // 3. 中心引導線（同样逐段漸變，§85⑤）
-    lv_draw_line_dsc_t center_dsc;
-    lv_draw_line_dsc_init(&center_dsc);
-    center_dsc.width = 2;
-    center_dsc.round_start = 1;
-    center_dsc.round_end = 1;
-    center_dsc.color = s_fsd_is_r ? lv_color_make(245, 158, 11) : lv_color_make(0x00, 0xFF, 0xFF);
-
-    for (int i = 0; i < FSD_SAMPLES; i++) {
-        center_dsc.opa = scale_opa(seg_opa(ctr_near, ctr_far, i));
-        lv_draw_line(draw_ctx, &center_dsc, &s_fsd_pts_c[i], &s_fsd_pts_c[i + 1]);
-    }
-#if HUD_DEBUG_UI
-    t86_c = micros() - t86_t0;                 // ctr：20 條中心引導線（含 40 個 cap）
-#endif
+    // 3. ★ §90（2026-10-09，用家：「光毯刪除中間橫線」）：第 3 組圖元「中心引導線」
+    //   （20 條 `lv_draw_line`、width 2、D 青／R 琥珀、逐段 ctr_near→ctr_far 遞淡）
+    //   **整組刪除**（§71(d) 先例：留碑唔留碼）。删咗仲攞著數：呢組係 §86③ 實測
+    //   `ctr=2 ms`、40 個 round cap 嘅來源，而且佢同底帶／邊線共用同一條曲線 ⇒ 視覺
+    //   冇「少咗一层資訊」只有清爽。
+    //   ⚠ `s_fsd_pts_c[]` 本身**唔准刪**：§88 箭嘴嘅切線錨點同 `updateFsdGeometry` 嘅
+    //     幾何都以中心線為軸 ⇒ 只刪除繪製，唔刪除資料。
+    //   ⚠ `[FSD86]` 嘅 `ctr=` 欄位照留（恆 0）：「有呢欄但係 0」先係刪除生效嘅正面證據，
+    //     走數會同 §86④「後綴根本冇編譯入映像」嗰類假綠混淆。
 
     // 4. 5 道橫向距離標尺
     const lv_color_t r_colors[5] = {
@@ -948,8 +959,9 @@ static void fsd_carpet_draw_cb(lv_event_t * e) {
     for (int k = 0; k < 5; k++) {
         cross_dsc.width = (k < 3) ? 2 : 1;
         cross_dsc.color = s_fsd_is_r ? r_colors[k] : d_colors[k];
-        // §85⑤：標尺都跟行車方向遞淡（遠端標尺唔好同近端一樣搶眼）
-        cross_dsc.opa = scale_opa(seg_opa(240, 55, k * (FSD_SAMPLES - 1) / 4));
+        // §85⑤：標尺都跟行車方向遞淡；§90：遠端一律 = 近端 × FSD_FAR_PCT%（240→120）
+        cross_dsc.opa = scale_opa(seg_opa(240, (lv_opa_t)((uint32_t)240 * FSD_FAR_PCT / 100u),
+                                          k * (FSD_SAMPLES - 1) / 4));
         lv_draw_line(draw_ctx, &cross_dsc, &s_fsd_cross_pts[k][0], &s_fsd_cross_pts[k][1]);
     }
 #if HUD_DEBUG_UI
@@ -1303,6 +1315,19 @@ void NaviUI::init() {
     lv_obj_center(s_aeb_layer);
     lv_obj_add_flag(s_aeb_layer, LV_OBJ_FLAG_HIDDEN);
 
+    // 0.05 §90 加速踏板下半屏綠色漸變層（z-order 口徑同 s_aeb_layer：永遠喺內容之下）
+    s_pedal_layer = lv_obj_create(lv_scr_act());
+    lv_obj_set_size(s_pedal_layer, 466, 233);
+    make_clean_box(s_pedal_layer);
+    lv_obj_set_style_border_width(s_pedal_layer, 0, 0);
+    lv_obj_set_style_radius(s_pedal_layer, 0, 0);
+    lv_obj_set_style_bg_color(s_pedal_layer, lv_color_black(), 0);            // 頂（屏中心）
+    lv_obj_set_style_bg_grad_color(s_pedal_layer, lv_color_black(), 0);       // 底（首次套用先改綠）
+    lv_obj_set_style_bg_grad_dir(s_pedal_layer, LV_GRAD_DIR_VER, 0);
+    lv_obj_set_style_bg_opa(s_pedal_layer, LV_OPA_COVER, 0);
+    lv_obj_align(s_pedal_layer, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_add_flag(s_pedal_layer, LV_OBJ_FLAG_HIDDEN);
+
     // 0.1 遠光燈天幕＋「HIGH BEAM」字樣：§59 已移除（根因見 s_r_border_flash 處註解：
     //   b26 bit4 非遠光語義、第一程恆 1 ⇒ 實車「只開自動遠光都長開」；使用者指令
     //   取消提示文字）。重建前提：第二程 A2/A3 閃燈實驗定案遠光位後再恢復渲染。
@@ -1519,27 +1544,30 @@ void NaviUI::init() {
     //   過低／無氣：膠囊底色轉紅 + 白字 + 500ms 呼吸閃（唯一動起來嘅元素）
     //   過高  ：琥珀邊框＋琥珀數值，常亮唔閃（避免同「無氣」搶同一種警示）
     //   無資料（sentinel／從未收過）：整顆隱藏，絕唔顯示 0 或佔位值。
-    // 擺位：四角 CENTER 對角 ±115 ⇒ 膠囊中心 r≈163，最遠像素 r≈206 < 215 安全半徑。
-    // §87（2026-10-09，用家實拍「UI 好多重疊」）：**上排改 dy=−128**，下排維持 +115。
+    // 擺位：四角 CENTER 對角 dx=±115；dy 由 §90 用家指令定為前輪 −138／後輪 +125
+    //   （舊 §87：上 −128／下 +115）。極值見下面嘅 r 計算，唔再係「估 ±128」。
+    // §87（2026-10-09，用家實拍「UI 好多重疊」）：上排由 −115 改 −128（P 檔嗰張相）。
     //   點解上排要搬：主字由 166 升去 uni_270 之後，Hero 墨跡唔再係舊註估嘅「line box
     //   頂＋若干」。實測（解析 lv_font_uni_270.c）：line_height 197／base_line 3 ⇒
     //   基線 = y_num+193；'9' box_h 196、ofs_y −3 ⇒ 墨頂 = y_num+1、墨底 = y_num+197。
     //   y_num=120 ⇒ 墨 121..317。舊 dy=−115 時上排膠囊底緣 = 233−115+14 = **132**
     //   ⇒ 同墨頂重疊 11px（相入「9」頂同「FL」框黐埋一齊，就係張相上面嗰條）。
-    //   dy=−128 ⇒ 膠囊 y 91..119，同墨頂留 2px、同 PARKED 膠囊（x 178..288）無橫向重疊。
-    //   圓形安全半徑照守：圓角外緣極值 r ≈ |(142,128)|+14 ≈ **205 < 215** ✓。
-    //   **下排維持 +115（唔跟搬）**：呢度唔係「估個更靚嘅數」，而係條帶幾何上已經
-    //   飽和到得返 ±1px，搬反而會撞第二嘢：
-    //     D 檔車速（§84b 用家指定 CENTER dy=3 唔准郁）label h=197 ⇒ y=137、墨底 **334**
-    //     能耗條 222×16 @ BOTTOM_MID(0,-89) ⇒ **361..377**
+    //   ⚠ §90 之後呢個分析只對「如果 P 檔重新顯示膠囊」先有作用（而家 P 恒隱藏）：
+    //     −138 ⇒ 膠囊 y 81..109，同 D 檔車速墨頂 137 有 28px 縫，同 P 檔 Hero 墨頂 121
+    //     有 12px 縫 ⇒ 兩檔位都安全；圓角極值 r=hypot(156,152)=**218**（>215 慣例、<233 面板）。
+    //   **下排 §90 照用家指令落 +125（向下 10px）**——⚠ 呢一改把 §87 登記嘅「27px 真空」
+    //   從「貼 1 行」升級成「撞能耗條 11 行」。底部帶實測數（§87 逐項量過，唔准再用「≈」）：
+    //     D 檔車速（§84b 用家指定 CENTER dy=3 唔准郁）uni_270 label h=197 ⇒ y=137、墨底 **334**
+    //     能耗條 222×16 @ BOTTOM_MID(0,-89) ⇒ **361..377**（x 122..344）
     //     檔位徽章 48×44 @ -44 ⇒ 378..422（x 209..256）
-    //   ⇒ 334 同 361 之間淨得 **27px 真空**，而膠囊高 28px ⇒ +115 時 334..361，
-    //     上下各撞 1 行（頂：車速墨底；底：能耗條頂，且兩邊都只撞膠囊平直邊 24px）。
-    //     +116 先至甩到車速，但會撞能耗條 2 行；要真係零重疊就得縮膠囊（28→26）
-    //     或叫能耗條讓位 ⇒ 已登記 README §5.10 等用家拍板，未定案前唔准「順手」改數。
+    //   ⇒ 膠囊 +125 ⇒ y 344..372：甩咗車速（頂留 10px），但同能耗條重疊 37×11（RL／RR 各一）。
+    //   後果已登記 README §5.10／§5.13（揀：能耗條讓位／膠囊縮 2／接受重疊），代碼照明示執行。
+    //   上排 −138（向上 10px）無新衝突：膠囊 y 81..109，溫度帶 73..96 喺 x 203..263
+    //   （同 FL/FR 嘅 x 77..159／307..389 冇橫向重疊）；圓幕極值 r=hypot(156,152)=**218**
+    //   ⇒ 超過 215 慣例 3px，但仍然喺面板 233 之內（最外一列係圓弧切點，唔係被削）。
     {
         static const int16_t corner_dx[4] = {-115, 115, -115, 115};
-        static const int16_t corner_dy[4] = {-128, -128, 115, 115};
+        static const int16_t corner_dy[4] = {-138, -138, 125, 125};   // §90：前輪↑10／後輪↓10
         static const char* const corner_name[4] = {"FL", "FR", "RL", "RR"};  // 0=FL 1=FR 2=RL 3=RR
         for (int i = 0; i < 4; i++) {
             lv_obj_t* cap = lv_obj_create(lv_scr_act());
@@ -2300,8 +2328,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
         if (car.gear == 'N') {
             current_bg_type = 1;
             cur_opa = LV_OPA_70;
-        } else if (car.gear == 'D' && (car.powerBarPx > 0 || accel_state != 0 ||
-                                       car.accelPedalRaw > 0)) {
+        } else if (car.gear == 'D' && (car.powerBarPx > 0 || accel_state != 0)) {
             // §82（2026-10-08 小程序對帳）：能耗條改食 **真功率**（battV×current；
             //   dead zone ≤3kW 行駛／≤2kW 回充已喺 Raw76Codec 歸 0 ⇒ powerBarPx>0
             //   即「條該出現」。舊觸發 `powerKw>25 || accel_state` 係功率欄位
@@ -2311,14 +2338,13 @@ void NaviUI::update(const TeslaCarStatus& car) {
             //   補返速度差分推估做後備視覺——真功率優先，推估只喺功率條唔出時頂上。
             effort_state = car.powerIsRegen ? 2 : 1;   // 1 行駛(琥珀)／2 回充(綠)
             if (car.powerBarPx == 0) {
-                // §84：油門踏板 raw（0-255，simulator 可拖）參與推估 —
-                //   踩踏板 ⇒ 行駛方向；寬度取 max(速度差分, 踏板開度)。
-                const bool pedal_drives = (car.accelPedalRaw > 0 && accel_state <= 0);
-                effort_state = (accel_state > 0 || pedal_drives) ? 1 : 2;
+                // ★ §90（用家：「加速踏板改為下半屏漸變綠色」）：踏板開度由呢度**退出**
+                //   ——舊 §84 係用 `max(速度差分, 踏板開度)` 撑闊能耗條，而家踏板嘅視覺語義
+                //   交俗下半屏綠色漸變層（見下面 s_pedal_layer 段）。能耗條還原成**純功率／
+                //   純速度差分**，同 §82「條食真功率」嘅地面真相一致。
+                effort_state = (accel_state > 0) ? 1 : 2;
                 // |a| 0→2.5 m/s² 映射 40→222px：最少 40px 先至喺圓屏睇得清
                 float ke = accel_mag / 2.5f;
-                float kp = car.accelPedalRaw / 255.0f;
-                if (kp > ke) ke = kp;
                 if (ke > 1.0f) ke = 1.0f;
                 effort_est_w = uint16_t(40.0f + 182.0f * ke);
             }
@@ -2437,6 +2463,43 @@ void NaviUI::update(const TeslaCarStatus& car) {
         s_effort_w_last = 0xFFFF;   // 下次顯示時強制重設寬度／顏色
     }
 #endif  // HUD_AUX_BADGES（§71b：能耗條渲染）
+
+    // ================= §90 加速踏板 ⇒ 下半屏綠色漸變 =================
+    // 用家：「加速踏板改為下半屏漸變綠色」⇒ 踏板開度嘅視覺載體由「撐闊底部能耗條」
+    //   （舊 §84 嘅 max(速度差分, 踏板) ）改成**成个下半屏嘅綠→黑垂直漸變**，踩得越深
+    //   綠得越濃。呢度同 §54「刪咗整屏琥珀／綠兩條路」唔矛盾：§54 刪嘅係**逐幀連續**
+    //   寫入嘅全屏漸層（每幀一次 466×466 失效），本層靠**量化 5 級＋120 ms 節流**把
+    //   更新頻率封死喺 ≤8 次/秒，而且只在踏板真係郁時存在，閒時 HIDDEN 零寫入。
+    //   判詞（交用家實機）：拖 simulator 嘅 accelPedal slider 由 0 推上 255 ⇒ 下半屏由
+    //   屏中心向下慢慢「著綠」，放腳即刻退返黑；行車時唔准睇到一格一格嘅跳色（5 級
+    //   之間嘅亮度差係照 pedal_gain 表等距分，喺 AMOLED 上屬剛可分辨）。
+    {
+        static const uint8_t pedal_gain[6] = {0, 60, 110, 165, 215, 255};
+        uint8_t lvl = 0;
+        if (!in_self_test && car.gear == 'D' && car.accelPedalRaw > 0) {
+            // 0..255 → 1..5 級（+51 做四捨五入，唔使整數除法截走晒頭段行程）
+            uint16_t q = (uint16_t)((car.accelPedalRaw * 5u + 51u) / 255u);
+            lvl = (uint8_t)(q < 1u ? 1u : (q > 5u ? 5u : q));
+        }
+        static uint8_t s_pedal_lvl_last = 0xFF;
+        static uint32_t s_pedal_apply_ms = 0;
+        // 節流：加壓最多 120 ms 一次；退踏（lvl 歸 0）永遠即時放行（安全語義唔准拖）。
+        const bool throttled = (lvl != 0) && s_pedal_lvl_last != 0xFF &&
+                               (uint32_t)(now - s_pedal_apply_ms) < 120u;
+        if (lvl != s_pedal_lvl_last && !throttled) {
+            s_pedal_lvl_last = lvl;
+            s_pedal_apply_ms = now;
+            const uint8_t g = pedal_gain[lvl];
+            // 頂黑＋底「綠×開度」再配 OPA_COVER ⇒ 純填充，唔逐像素混合（§47 同款）
+            lv_obj_set_style_bg_grad_color(s_pedal_layer,
+                                           lv_color_make((uint8_t)(6u * g / 255u),
+                                                         (uint8_t)(210u * g / 255u),
+                                                         (uint8_t)(120u * g / 255u)), 0);
+            if (lvl == 0) lv_obj_add_flag(s_pedal_layer, LV_OBJ_FLAG_HIDDEN);
+            else navi_show(s_pedal_layer);
+            g_navi_fullinv[NAVI_FULLINV_BG]++;   // §51 歸因：同底色同類（一次寫＝一次整幀）
+        }
+    }
 
     // ================= §82 限速牌＋超速閃爍＋車內外溫度 =================
     // 小程序同款行為：有限速牌先顯示數字；超速（speed>=limit && speed>=60）紅白 250ms 交替閃。
@@ -2797,17 +2860,15 @@ void NaviUI::update(const TeslaCarStatus& car) {
         static int s_tpms_band[4]  = {-1, -1, -1, -1};   // 0 正常 / 1 過低(無氣) / 2 過高
         static int s_tpms_blink[4] = {-1, -1, -1, -1};   // 1 過低呼吸相位（-1＝唔閃）
         const int blink_phase = (int)((now / 500) % 2);
-        // §87（2026-10-09）：**充電版面暫止四角胎壓膠囊**——唔係偷懶，係圓幕幾何上擺唔落。
-        //   充電版面由上到下已經五層：uni_105 大時鐘（實測寬 278 ⇒ x 94..372，§82d 用家
-        //   指定「大過下面 +391km」）→ uni_270 Hero（x 76..390）→ 能量三粒點（316..328）
-        //   → 48px 續航（寬 ≈193 ⇒ x 136..329）→ 16px 狀態字（398..415，§87 由 394 落 4）。
-        //   四角膠囊要嘅兩條橫帶（上排 y 91..119／下排 334..361）喺 x<159／x>307 位置
-        //   **全部俾時鐘同續航壓住**（時鐘 278 闊 > 兩膠囊之間 148px 空隙；續航 193 闊
-        //   同埋一樣跨入膠囊 x 帶）⇒ 要嘛把時鐘縮到 ≤148（即 uni_105 變 uni_48，違反
-        //   §82d 用家明示），要嘛刪續航行。兩樣都係改設計，唔係改座標 ⇒ 先退場、
-        //   登記喺 README §5.9 等用家揀。P 檔正常版面（無時鐘）照舊四角常態。
-        const bool tpms_hidden_by_charging =
-            (car.gear == 'P') && charge_view_active(car);
+        // ★ §90（2026-10-09，用家：「胎壓顯示只在 D 檔顯示」）：四角 PSI 膠囊由「全部
+        //   檔位常態」改成 **只喺 D 檔出現**（R／N／P 一律隱藏）。
+        //   呢個閘門顺帶把 §87⑧ 嘅充電版面難題化解咗：舊代碼要特別為「P＋充電」寫一條
+        //   `tpms_hidden_by_charging`，係因為 P 檔本身要显示、只有充電版面擺唔落（時鐘
+        //   278px 闊 > 兩膠囊之間 148px 真空）。而家 P 恒hidden ⇒ 充電版面自然亦唔會出膠囊，
+        //   特例分支連同 `charge_view_active()` 依賴一齊刪除（README §5.9 已標「自動收口」）。
+        //   副作用登記：倒車（R）時四角唔再有胎壓——同 R 檔主視覺「車速＋光毯＋雷達紅框」
+        //   嘅注意力分配一致，如果實車想 R 檔都睇胎壓，就要喺 §5.10 嗰條底部帶再讓位。
+        const bool tpms_gear_ok = (car.gear == 'D');
         for (int i = 0; i < 4; i++) {
             lv_obj_t* cap = s_tpms_cap[i];
             const float v = car.tpms[i];
@@ -2840,7 +2901,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
                 lv_obj_set_style_bg_opa(cap, blink == 0 ? 215
                                        : blink == 1 ? 70 : 180, 0);
             }
-            if (valid && !tpms_hidden_by_charging) navi_show(cap);
+            if (valid && tpms_gear_ok) navi_show(cap);
             else lv_obj_add_flag(cap, LV_OBJ_FLAG_HIDDEN);
         }
     }
