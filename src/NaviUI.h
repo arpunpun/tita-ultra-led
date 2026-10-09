@@ -90,8 +90,11 @@ void naviui_speed_lag_read_75i(uint32_t now_ms, uint32_t* max_ms, uint32_t* avg_
                                uint32_t* pix_ms, uint16_t* pix_n);
 // §86③ 光毯繪製成本直測：`fsd_carpet_draw_cb` 逐組累加，main.cpp 2 s 窗口讀出＋清零。
 //   add 只喺 NaviUI.cpp 內部用，read 俾 main.cpp 印 `[FSD86]`。
+//   §88 加多一組 `arr_ms`＝尾部方向箭嘴（4 條 line）——箭嘴係產品功能，成本要同
+//   「削邊線／削段數」條數分開計，先至答得到「加咗箭嘴會唔會更卡」。
 void naviui_fsd_draw_read_86(uint32_t* cb_n, uint32_t* quad_ms, uint32_t* edge_ms,
-                             uint32_t* ctr_ms, uint32_t* rul_ms, uint32_t* clip_kpx);
+                             uint32_t* ctr_ms, uint32_t* rul_ms, uint32_t* arr_ms,
+                             uint32_t* clip_kpx);
 #endif
 class NaviUI {
 public:

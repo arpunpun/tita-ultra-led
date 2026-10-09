@@ -476,6 +476,12 @@ static lv_point_t s_fsd_pts_c[FSD_SAMPLES + 1];
 static lv_point_t s_fsd_pts_l[FSD_SAMPLES + 1];
 static lv_point_t s_fsd_pts_r[FSD_SAMPLES + 1];
 static lv_point_t s_fsd_cross_pts[5][2];
+// §88（2026-10-09，用家：「光毯尾部加入方向箭頭」）：尾部箭嘴錨點。
+//   [0]=頂、[1]/[2]=前排兩翼、[3]/[4]=後排兩翼（後排再長一格 ⇒ 「»」方向感）。
+//   喺 `updateFsdGeometry` 一併算好（每次幾何變更先算），繪製端只讀 5 個點 ⇒
+//   每幀零三角函數；圓幕裁剪嘅回溯都放喺度，唔喺 draw cb 度逐幀搜索。
+static lv_point_t s_fsd_arrow[5];
+static bool       s_fsd_arrow_valid = false;
 
 static lv_obj_t* s_fsd_carpet = nullptr;
 static bool s_fsd_is_r = false;
@@ -645,8 +651,10 @@ void naviui_speed_lag_read_75i(uint32_t now_ms, uint32_t* max_ms, uint32_t* avg_
 // 每幀食 90–170 ms，但**食喺邊一組圖元**從來只係推測（20 個梯形？65 條線？定 130 個
 // 圓帽？）。下一刀要削邊（削段數／削 round cap／削標尺）冇數就係亂猜，而用家嘅要求
 // 係「有證據先改」。
-// 做法：喺 `fsd_carpet_draw_cb` 四組圖元各自 `micros()` 包一圈，只累加唔印；
-//   `main.cpp` 嘅 2 s 診斷窗讀一次並清零 ⇒ `[FSD86] cb=… quad=… edge=… ctr=… rul=… clip=…`。
+// 做法：喺 `fsd_carpet_draw_cb` 五組圖元各自 `micros()` 包一圈，只累加唔印；
+//   `main.cpp` 嘅 2 s 診斷窗讀一次並清零 ⇒ `[FSD86] cb=… quad=… edge=… ctr=… rul=… arr=… clip=…`。
+//   §88 加 `arr=`：尾部方向箭嘴獨立一組——新圖元嘅成本要同舊條數分開計，先至答得到
+//   「加咗箭嘴會唔會更卡」，唔係靠「應該好平」嘅直覺。
 // ⚠ 代價：每幀 ~9 次 `micros()`（每幀本身 100 ms 以上）⇒ 量測手可忽略。
 // ⚠ 出廠版（HUD_DEBUG_UI=0）成段唔進映像，行為逐位元不變。
 // ============================================================================
@@ -656,31 +664,35 @@ static uint32_t s_fsd86_us_quad = 0;
 static uint32_t s_fsd86_us_edge = 0;
 static uint32_t s_fsd86_us_ctr  = 0;
 static uint32_t s_fsd86_us_rul  = 0;
+static uint32_t s_fsd86_us_arr  = 0;   // §88：尾部方向箭嘴（4 條 line）
 static uint64_t s_fsd86_px_sum  = 0;   // 本窗口累積「clip 面積」＝光毯真係畫到嘅畫素
 
 void naviui_fsd_draw_add_86(uint32_t quad_us, uint32_t edge_us, uint32_t ctr_us,
-                            uint32_t rul_us, uint32_t clip_px)
+                            uint32_t rul_us, uint32_t arr_us, uint32_t clip_px)
 {
     s_fsd86_us_quad += quad_us;
     s_fsd86_us_edge += edge_us;
     s_fsd86_us_ctr  += ctr_us;
     s_fsd86_us_rul  += rul_us;
+    s_fsd86_us_arr  += arr_us;
     s_fsd86_px_sum  += clip_px;
     if (s_fsd86_cb_n < 0xFFFFFFFFu) s_fsd86_cb_n++;
 }
 
 // 讀出並清零（一個窗口 = 一段取證）；µs→ms、px→kpx 方便同 `[UI]` 嘅 fps 對帳。
 void naviui_fsd_draw_read_86(uint32_t* cb_n, uint32_t* quad_ms, uint32_t* edge_ms,
-                             uint32_t* ctr_ms, uint32_t* rul_ms, uint32_t* clip_kpx)
+                             uint32_t* ctr_ms, uint32_t* rul_ms, uint32_t* arr_ms,
+                             uint32_t* clip_kpx)
 {
     *cb_n     = s_fsd86_cb_n;
     *quad_ms  = s_fsd86_us_quad  / 1000u;
     *edge_ms  = s_fsd86_us_edge  / 1000u;
     *ctr_ms   = s_fsd86_us_ctr   / 1000u;
     *rul_ms   = s_fsd86_us_rul   / 1000u;
+    *arr_ms   = s_fsd86_us_arr   / 1000u;
     *clip_kpx = (uint32_t)(s_fsd86_px_sum / 1000u);
     s_fsd86_cb_n    = 0;
-    s_fsd86_us_quad = s_fsd86_us_edge = s_fsd86_us_ctr = s_fsd86_us_rul = 0;
+    s_fsd86_us_quad = s_fsd86_us_edge = s_fsd86_us_ctr = s_fsd86_us_rul = s_fsd86_us_arr = 0;
     s_fsd86_px_sum  = 0;
 }
 #endif  // HUD_DEBUG_UI
@@ -818,7 +830,7 @@ static void fsd_carpet_draw_cb(lv_event_t * e) {
     // §86③：四組圖元逐組計時（只累加，印由 main.cpp 2 s 窗口做）
 #if HUD_DEBUG_UI
     const uint32_t t86_t0 = micros();
-    uint32_t t86_a = 0, t86_b = 0, t86_c = 0, t86_d = 0;
+    uint32_t t86_a = 0, t86_b = 0, t86_c = 0;   // §88：rul/arr 用局部 cumulative（t86_rul/t86_all）
 #endif
 
     // 以 255 為基準把既有常數透明度等比縮放，維持原本的視覺層次
@@ -941,11 +953,39 @@ static void fsd_carpet_draw_cb(lv_event_t * e) {
         lv_draw_line(draw_ctx, &cross_dsc, &s_fsd_cross_pts[k][0], &s_fsd_cross_pts[k][1]);
     }
 #if HUD_DEBUG_UI
-    // §86③：四組圖元計時匯總（cumulative ⇒ 逐組相減先係各自成本）。
+    const uint32_t t86_rul = micros() - t86_t0;  // rul 組累計到此
+#endif
+
+    // 5. ★ §88（2026-10-09，用家：「光毯尾部加入方向箭頭」）：尾端兩層 **V 形箭嘴**
+    //   指向行車方向。要點全部照紅線嚟：
+    //   · 用 `lv_draw_line`（同邊線／中心線同一條 API）⇒ 天生凸、唔碰 `lv_draw_polygon`
+    //     嗰個非凸崩潰路徑（§75s），亦唔把光毯改成唔畫（佢仍係 R／低速引導本體）。
+    //   · 5 個錨點全部喺 `updateFsdGeometry` 預算（含圓幕回溯、切線方向、直行時頂點
+    //     內縮 14px 免俾 y=0 嗰個切點削走）⇒ 呢度每幀只做 4 次 draw_line，零三角函數。
+    //   · 前排 opa 150／後排 78（都經 `scale_opa` 跟淡入淡出）：比邊線近端 235 淡 ⇒
+    //     §84「近→遠遞淡」嘅層次照守，只係喺最尾一格比條尾濃返嚟，先至讀到方向。
+    //   · 成本獨立落 `[FSD86] arr=` 欄 ⇒「加咗箭嘴會唔會更卡」有數答，唔靠直覺。
+    if (s_fsd_arrow_valid) {
+        lv_draw_line_dsc_t arrow_dsc;
+        lv_draw_line_dsc_init(&arrow_dsc);
+        arrow_dsc.width = 4;
+        arrow_dsc.round_start = 1;
+        arrow_dsc.round_end = 1;
+        arrow_dsc.color = s_fsd_is_r ? lv_color_make(255, 92, 84)
+                                     : lv_color_make(0x7F, 0xE8, 0xFF);
+        for (int layer = 0; layer < 2; layer++) {
+            arrow_dsc.opa = scale_opa(layer == 0 ? (lv_opa_t)150 : (lv_opa_t)78);
+            const lv_point_t& t = s_fsd_arrow[0];
+            lv_draw_line(draw_ctx, &arrow_dsc, &s_fsd_arrow[1 + layer * 2], &t);
+            lv_draw_line(draw_ctx, &arrow_dsc, &s_fsd_arrow[2 + layer * 2], &t);
+        }
+    }
+#if HUD_DEBUG_UI
+    // §86③：五組圖元計時匯總（cumulative ⇒ 逐組相減先係各自成本）。
     //   clip 面積 = LVGL 俾呢個物件嘅實際繪製窗口（§86② 之後喺 partial 場景先至有意義，
     //   full_refresh=1 之下恆等整屏，所以呢欄主要用嚟核對「光毯有幾多次真係畫到嘢」。）
-    t86_d = micros() - t86_t0;
     {
+        const uint32_t t86_all = micros() - t86_t0;
         const lv_area_t* c86 = draw_ctx->clip_area;
         uint32_t px86 = 0;
         if (c86 && c86->x2 >= c86->x1 && c86->y2 >= c86->y1) {
@@ -954,7 +994,8 @@ static void fsd_carpet_draw_cb(lv_event_t * e) {
         naviui_fsd_draw_add_86(t86_a,
                                t86_b - t86_a,
                                t86_c - t86_b,
-                               t86_d - t86_c,
+                               t86_rul - t86_c,
+                               t86_all - t86_rul,   // §88 arr：尾部箭嘴（4 條 line）
                                px86);
     }
 #endif
@@ -1066,6 +1107,54 @@ static void updateFsdGeometry(float steeringAngleDeg, bool isR) {
         int idx = c_idx[k];
         s_fsd_cross_pts[k][0] = s_fsd_pts_l[idx];
         s_fsd_cross_pts[k][1] = s_fsd_pts_r[idx];
+    }
+
+    // §88：尾部方向箭嘴錨點（由遠端逐步回溯，直到成組箭嘴完全返入圓幕可繪區）。
+    //   點解要回溯：圓幕唔係方幕——D 檔直行時遠端中心點本身就喺 y=0（`yBottom−height`），
+    //   圓幕喺 y=0 得返 x=233 一個切點 ⇒ 直接擺頂點會俾人削走個尖；更大舵時（實測
+    //   ±360° 遠端中心 r≈265 >233）成條尾已經出圈，箭嘴要嘛回溯到仲可見嘅段。
+    //   取 r ≤ **226** 作門檻：面板半徑 233 減咗線寬 4／圓帽／抗鋸齒嘅 7px 餘裕，
+    //   即「畫到嘅每一粒像素都真係喺屏上」，唔係「中心點啱好喺圈內」。
+    //   枱架實算（同呢段代碼逐位元同式）：0°/90°/120° 都揀到 idx=20（maxArrow r 219–223），
+    //   180°/240°/300° 退到 idx=19，360° 退到 idx=18（maxArrow r ≤ 204）⇒ 最細只係
+    //   比光毯尾短一格，視覺上仍然係「條尾收喺一個箭嘴」。
+    s_fsd_arrow_valid = false;
+    for (int idx = FSD_SAMPLES; idx >= 3; idx--) {
+        float ux = (float)s_fsd_pts_c[idx].x - (float)s_fsd_pts_c[idx - 1].x;
+        float uy = (float)s_fsd_pts_c[idx].y - (float)s_fsd_pts_c[idx - 1].y;
+        float ulen = sqrtf(ux * ux + uy * uy);
+        if (ulen < 0.5f) {                       // 兩點重合 ⇒ 退回行車軸向
+            ux = 0.0f;
+            uy = isR ? 1.0f : -1.0f;
+            ulen = 1.0f;
+        }
+        ux /= ulen; uy /= ulen;                  // u = 行車方向（由近端指向外）
+        const float vx = -uy, vy = ux;           // v = 橫向
+        // 頂點沿切線內縮 14px（直行時就係「唔好黐住 y=0 嗰個切點」）
+        const float tipx = (float)s_fsd_pts_c[idx].x - ux * 14.0f;
+        const float tipy = (float)s_fsd_pts_c[idx].y - uy * 14.0f;
+        lv_point_t cand[5];
+        cand[0] = { (lv_coord_t)lroundf(tipx), (lv_coord_t)lroundf(tipy) };
+        for (int layer = 0; layer < 2; layer++) {
+            const float back = 26.0f + (float)layer * 16.0f;    // 翼長
+            const float spread = 20.0f - (float)layer * 3.0f;   // 張角
+            cand[1 + layer * 2] = {
+                (lv_coord_t)lroundf(tipx - ux * back + vx * spread),
+                (lv_coord_t)lroundf(tipy - uy * back + vy * spread) };
+            cand[2 + layer * 2] = {
+                (lv_coord_t)lroundf(tipx - ux * back - vx * spread),
+                (lv_coord_t)lroundf(tipy - uy * back - vy * spread) };
+        }
+        bool fits = true;
+        for (int p = 0; p < 5; p++) {
+            const float ddx = (float)cand[p].x - 233.0f;
+            const float ddy = (float)cand[p].y - 233.0f;
+            if (sqrtf(ddx * ddx + ddy * ddy) > 226.0f) { fits = false; break; }
+        }
+        if (!fits) continue;
+        for (int p = 0; p < 5; p++) s_fsd_arrow[p] = cand[p];
+        s_fsd_arrow_valid = true;
+        break;
     }
 }
 

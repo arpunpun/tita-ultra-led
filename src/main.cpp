@@ -1070,8 +1070,8 @@ void TaskDisplay(void *pvParameters) {
             //   只在 HUD_DEBUG_UI 編譯；出廠映像零變化。
 #if HUD_DEBUG_UI
             {
-                uint32_t cb_n = 0, q_ms = 0, e_ms = 0, c_ms = 0, r_ms = 0, clip_k = 0;
-                naviui_fsd_draw_read_86(&cb_n, &q_ms, &e_ms, &c_ms, &r_ms, &clip_k);
+                uint32_t cb_n = 0, q_ms = 0, e_ms = 0, c_ms = 0, r_ms = 0, a_ms = 0, clip_k = 0;
+                naviui_fsd_draw_read_86(&cb_n, &q_ms, &e_ms, &c_ms, &r_ms, &a_ms, &clip_k);
                 // ⚠ 一律印行（包括 cb=0）：「冇呢行」同「有呢行但 cb=0」係兩個唔同判詞——
                 //   前者可能係光毯根本唔喺螢幕上（要配 `[UI]` 嘅 `f=` 透明度先判得到），
                 //   後者先係 §86① 噪音閘生效嘅正面證據。
@@ -1079,11 +1079,12 @@ void TaskDisplay(void *pvParameters) {
                     const uint32_t d86 = cb_n ? cb_n : 1u;   // cb=0 唔准除零
                     char fsd_line[160];
                     snprintf(fsd_line, sizeof(fsd_line),
-                             "[FSD86] cb=%u ms/cb=%u quad=%u edge=%u ctr=%u rul=%u clip=%u\n",
+                             "[FSD86] cb=%u ms/cb=%u quad=%u edge=%u ctr=%u rul=%u arr=%u clip=%u\n",
                              (unsigned)cb_n,
-                             (unsigned)((q_ms + e_ms + c_ms + r_ms) / d86),
+                             (unsigned)((q_ms + e_ms + c_ms + r_ms + a_ms) / d86),
                              (unsigned)(q_ms / d86), (unsigned)(e_ms / d86),
                              (unsigned)(c_ms / d86), (unsigned)(r_ms / d86),
+                             (unsigned)(a_ms / d86),
                              (unsigned)(clip_k / d86));
                     Serial.println(fsd_line);
                 }

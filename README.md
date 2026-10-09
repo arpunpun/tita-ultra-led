@@ -80,6 +80,14 @@ ESP32-S3 + 466×466 圓形 AMOLED，經藍牙接收「TITA CAN 藍牙發射器�
 −64 反而同徽章撞 49×16 ⇒ 已**復原 −89**。底部帶嘅真正瓶頸係「車速墨底 334 → 能耗條
 頂 361 只有 27px 而膠囊高 28px」⇒ 上下各貼 1 行，要零重疊必須叫其中一員讓位（§5.10）。
 
+## 1e. §88 批次（2026-10-09：光毯尾部方向箭嘴）
+
+| 項 | 用家要求 | 落地（代碼證據） | 枱架實測 |
+|---|---|---|---|
+| ① | 「光毯尾部加入方向箭頭」 | `fsd_carpet_draw_cb` 第 5 組圖元：尾端兩層 V 形箭嘴（`lv_draw_line`×4，width 4、圓帽；D 青 `#7FE8FF`／R 紅 `#FF5C54`；opa 前 150／後 78，經 `scale_opa` 跟淡入淡出）。**只用 line 唔用 polygon** ⇒ 天生凸，唔碰 §75s 個非凸崩潰路徑；opa 低於邊線近端 235 ⇒ §84「近→遠遞淡」層次照守 | `carpet_sweep_d` ⇒ `[FSD86] … rul=1 arr=1`；`carpet_sweep_r` ⇒ `arr=0–1`。箭嘴成本 **0–1 ms／次光毯 raster**（同組對照：quad 18–25／edge 5–6／ctr 2／rul 1–3），`ms/cb=28–38` 同 §86 底價 24–37 無回歸 |
+| ② | 圓幕唔係方幕：箭嘴擺唔落 | 錨點全部喺 `updateFsdGeometry` 預算（每幀零三角函數）：切線取 `P_c[idx]−P_c[idx−1]` ⇒ D／R／左／右／直行自動啱；頂點沿切線**內縮 14px**（直行時遠端中心喺 y=0，圓幕喺嗰行得返 x=233 一個切點 ⇒ 唔內縮就削咗個尖）；再由遠端**逐步回溯**直到 5 個錨點全部 r≤226（233 減線宽／圓帽／抗鋸齒 7px 餘裕） | 枱架同式實算：0°／90°／120° 揀 idx=20（maxArrow r 219–223）、180°／240°／300° 退到 19、**±360° 退到 18**（r≤204）⇒ 最大舵角都睇到箭嘴，最尾只比條尾短一格 |
+| ③ | 加嘢唔准令光毯變卡 | §86③ 探針由四組加做**五組**（`naviui_fsd_draw_add_86`／`read_86` 加 `arr_us`，main.cpp `[FSD86]` 加 `arr=` 欄）；`carpet_noise_r`（±1° 抖動）照舊 `cb=0` ⇒ 箭嘴唔引入任何新重繪源 | `carpet_noise_r` ⇒ `[FSD86] cb=0 … arr=0 clip=0`（噪音閘照生效）；`p_full`／`gear_R_speed`／`alert_checks` 重跑無 Guru／rst／brownout |
+
 ## 2. 畫面元素（行車時）
 
 - **中央**：巨型時速（D 檔）／ R 檔車速＋km/h（P／充電／R／N／D 主字全部 uni_270 等大；§87⑥ R 檔「REV」膠囊已刪）
@@ -89,6 +97,7 @@ ESP32-S3 + 466×466 圓形 AMOLED，經藍牙接收「TITA CAN 藍牙發射器�
 - **外圈光弧**：轉向燈（綠，**同車身硬件同步閃**；雙閃左右同相位）、盲區（**紅漸變帶**＋弧，§85⑧）、車門（紅，開邊門邊位著）、AP 環（灰＝ACC／藍＝AP／藍閃＝扶手請求／琥珀閃＝即退出／紅閃＝立即接管）
 - **整片背景**：前撞／AEB 預警時轉紅色漸變層（§85⑫，永遠喺所有內容之下）
 - **P 檔**（§87 後嘅四行）：大電量 uni_270 墨 121..317 → PARKED 膠囊 84..118 → 12 格 SOC 能量條 320..328 → 時間·續航副行 366..395；充電中加「能量流動」三粒點輪轉＋48px 續航＋16px 狀態字（398..415）
+- **光毯（FSD）**：近→遠遞淡嘅彎帶＋左右霓虹邊＋中心引導線＋5 道標尺；**尾部有兩層 V 形方向箭嘴**（§88，指向行車／倒車方向，大舵時自動回溯到圓幕可见段）
 
 安全紅線：行車中永不熄屏；只有 P 檔＋時速 0＋埋門先會熄（四重計時守衛，
 見 `src/main.cpp:171-178`）。
@@ -105,12 +114,12 @@ ESP32-S3 + 466×466 圓形 AMOLED，經藍牙接收「TITA CAN 藍牙發射器�
   `platformio.ini` 嗰行 `memory_type = qio_opi` → `qio_qspi`。
 - 屏幕接線同 `src/main.cpp:85-96`（CS=14 SCK=7 D0=8 D1=13 D2=6 D3=12）。
 
-> ✅ **編證狀態（2026-10-09，§87 批次）**：`pio run -e esp32-s3-devkitc-1` 通過
-> （RAM 65.8%／Flash 44.2%，1.390 MB），已燒錄實機（`/dev/cu.usbmodem1101`）並用
-> `tools/inject_scenarios.py` 逐場景注入回放（`p_full`／`p_charge_full`／
-> `gear_R_speed`／`speed_3digit` 全跑：`[UI] gear=P … Range: 612 km | SOC: 95%`、
-> `[UI] gear=R speed=9`、`[UI] gear=D speed=125`，全程冇 Guru Meditation／rst／
-> brownout，`[FSD86] cb=0`）。撞過嘅版本坑全部記喺 `platformio.ini` 註釋：
+> ✅ **編證狀態（2026-10-09，§88 批次）**：`pio run -e esp32-s3-devkitc-1` 通過
+> （RAM 65.8%／Flash 44.2%，1.391 MB），已燒錄實機（`/dev/cu.usbmodem1101`）並用
+> `tools/inject_scenarios.py` 逐場景注入回放（`carpet_sweep_d`／`carpet_sweep_r`／
+> `carpet_noise_r`／`p_full`／`gear_R_speed`：`[FSD86] … arr=0–1`、`cb=0`（噪音閘）、
+> `[UI] gear=D speed=8`／`gear=R speed=4`／`gear=P … Range: 612 km | SOC: 95%`，
+> 全程冇 Guru Meditation／rst／brownout）。撞過嘅版本坑全部記喺 `platformio.ini` 註釋：
 > GFX Library 1.6.1 vendored + RGB panel 補丁（core 2.x 用唔到 IDF5 私有結構）、
 > lvgl 鎖 8.3.11、NimBLE 鎖 1.4.x、flash 按實物係 8MB。
 
@@ -151,6 +160,7 @@ ms/cb=<光毯單次成本> quad/edge/ctr/rul=<四組圖元 ms>`。
 16. **§87 版面（用 `p_full` 回放對相）**：P 檔四行由上到下 PARKED 膠囊 →「95」→ 12 格能量條 →「16:43 - 612 km」，**四行之間要見到縫**，特別係：数字頂唔准再俾 FL/FR 膠囊黐住、副行頭尾唔准再俾 RL/RR 食咗
 17. **§87⑧ 充電版面**：插槍後四角胎壓膠囊應該**完全唔見**（唔係閃下就算）；如果你要充電時都睇胎壓，就要喺 §5.9 揀一個元素讓位
 18. **§87⑥ 倒車**：得「車速數字＋km/h＋檔位徽章＋四角膠囊」，唔再有「REV」膠囊；`gear_R_speed` 回放時 `[UI] gear=R`
+19. **§88 光毯尾部箭嘴**：扭方向盤時條尾應該收喺一個「»」形箭嘴，**箭嘴指向車會去嘅方向**（倒車變紅色、直行時箭嘴指正前／正後）；大舵時箭嘴會自動退返入圓幕可見段（唔好期望佢永遠貼住最尾一格）。成本核數：`[FSD86] … arr=` 應該係 0–1 ms
 
 ## 5. 未完成／要實車先答到嘅問題
 
