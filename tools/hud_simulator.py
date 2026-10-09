@@ -68,6 +68,18 @@ def load_fields(path: Path):
 
 FIELDS = load_fields(VDF_SRC)
 
+# ============================================================================
+# ★ §86⑤（2026-10-09 取證）：欄位「顯示單位 → raw76 tic」嘅增益表
+# ----------------------------------------------------------------------------
+# raw76 嘅 `steeringAngle` 係 14-bit、0.1°/tic、中心 8192（src/Raw76Codec.cpp:43
+# ＋ :195 `raw−8192` ＋ :367 `/10`）。本 GUI 嘅 slider 一直寫「舵角 °」、範圍 ±360，
+# 但 collect() 將個數**直接**加 8192 入欄 ⇒ 拖到 360 实际只係 36.0°，差 10 倍。
+# 老實講：用家投訴「光毯喺 python 試唔到車上效果」有兩半原因，呢度係其中一半
+# （另一半係 D 檔場景車速設 45 km/h ⇒ 光毯根本唔顯示，見 inject_scenarios.py）。
+# 修法：slider 以「度」為準，pack 時乘返增益；label 唔使改，因為佢講嘅先至啱。
+# ============================================================================
+FIELD_GAIN = {"steeringAngle": 10}
+
 def pack_frame(values: dict) -> bytes:
     """values: name -> int（有號欄自動二補數截位）。"""
     buf = bytearray(FRAME_BYTES)
@@ -370,9 +382,16 @@ class App:
     def var(self, key, tkvar, offset=0):
         self.vars[key] = (tkvar, "int", offset, 1)
 
+    @staticmethod
+    def to_units(key, raw, offset=0):
+        """raw76 欄值 → GUI 顯示單位（§86⑤：steeringAngle 之类 0.1°/tic 欄）。"""
+        return int(round((raw - offset) / FIELD_GAIN.get(key, 1)))
+
     def slider(self, parent, label, key, lo, hi, offset=0):
         f = ttk.Frame(parent); f.pack(fill="x", pady=1)
-        v = tk.IntVar(value=DEFAULTS.get(key, 0))
+        # §86⑤：初始值要經「顯示單位」換算，唔可以擺 raw 入 IntVar（否則 8192
+        #   俾 scale 鉗到 360，再俾 collect() 當 360° 加返 8192 ⇒ 一開機就偏舵）。
+        v = tk.IntVar(value=self.to_units(key, DEFAULTS.get(key, 0), offset))
         lbl = ttk.Label(f, text=f"{label}: {v.get()}")
         lbl.pack(side="left")
         s = ttk.Scale(f, from_=lo, to=hi, variable=v, orient="horizontal", length=200,
@@ -445,7 +464,8 @@ class App:
             if kind == "bool":
                 vals[key] = on_value if raw else 0
             else:
-                vals[key] = int(raw) + offset
+                # §86⑤：顯示單位 × 增益先落欄（steeringAngle：度 → 0.1°/tic）。
+                vals[key] = int(raw) * FIELD_GAIN.get(key, 1) + offset
         vals["gear"] = GEAR_RAW.get(self.gear_var.get(), 1)
         # TPMS mux 欄由 Sender 每幀覆寫；呢度擺 base 值保持 dict 完整
         vals.update(TPMSLocation=0, tpmsPressure=0,
@@ -516,7 +536,9 @@ class App:
         elif name == "drive":
             base.update(gear=4, uiSpeed=52, fusedSpeedLimit=10, uSOE=88, uiRange=350)
         elif name == "reverse":
-            base.update(gear=2, uiSpeed=6, steeringAngle=8192 - 240)
+            # §86⑤：舊寫法 −240 tic 喺 0.1°/tic 之下係 −24°（唔係 −240°）；
+            #   倒車示範要見到彎，改做 −120°（= −1200 tic）。
+            base.update(gear=2, uiSpeed=6, steeringAngle=8192 - 1200)
         elif name == "night_brake":
             base.update(gear=4, uiSpeed=30, lightingState=4, highBeamStatus=0,
                         driverBrakeApply=1, brakeLightStatus=1)
@@ -563,7 +585,7 @@ class App:
             if kind == "bool":
                 v.set(bool(val))
             else:
-                v.set(int(val) - offset)
+                v.set(self.to_units(key, int(val), offset))   # §86⑤
 
         if tpms_override is not None:
             if "pressure" in tpms_override:

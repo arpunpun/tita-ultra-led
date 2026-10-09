@@ -1,6 +1,17 @@
 #pragma once
 #include <lvgl.h>
 #include "TeslaSerial.h"
+// ★ §86④（2026-10-09 取證修復，重要）：本頭檔**用** `#if HUD_DEBUG_UI`／`#if HUD_DRAW_STATS`
+//   去閂調試欄位嘅宣告，但一直冇 include 定義呢啲旗標嘅 HudFeatures.h。
+//   C/C++ 對「未定義巨集」喺 `#if` 之下靜靜當 0 ⇒ 任何只 include 本檔嘅 TU（= **main.cpp**）
+//   睇到嘅 HUD_DEBUG_UI 永远係 0：
+//     · `[UI]` 行嘅 `lag=/c=/f=/p=/q=/w=` 後綴自 §75k 起從未編譯入映像（實測抓行證實：
+//       行尾只有 `fev=`，而 `fev=` 係故意放喺 `#if` 之外嗰段 ⇒ 兩者一齊出先搵到根因）；
+//     · flush 尾區嗰兩行 `naviui_speed_lag_pixel_75i()` 同樣唔喺度 ⇒ `q` 就算印出嚟都係死數。
+//   即係話：過去幾輪「debug 欄位冇出現」全部係**量測面自己壞咗**，唔係「量到冇延遲」。
+//   HudFeatures.h 檔頭本来就用一段字寫明呢個陷阱（「一條忘記帶 -D 嘅新 env 就會令成輪
+//   測試假綠／全紅」），而呢次唔係漏 `-D`，係漏 `#include` ⇒ 補返，並且由頭檔自己負責。
+#include "HudFeatures.h"
 
 // ==============================================================================
 // 轉向指示燈局部髒矩形常數規格 (72x280 局部繪圖盒，消除 442x442 全屏重繪撕裂)
@@ -77,6 +88,10 @@ void naviui_speed_lag_read_75i(uint32_t now_ms, uint32_t* max_ms, uint32_t* avg_
                                uint16_t* n, uint16_t* trail, uint32_t* open_ms,
                                uint32_t* cad_ms, uint32_t* fsd_opa, uint32_t* tick_ms,
                                uint32_t* pix_ms, uint16_t* pix_n);
+// §86③ 光毯繪製成本直測：`fsd_carpet_draw_cb` 逐組累加，main.cpp 2 s 窗口讀出＋清零。
+//   add 只喺 NaviUI.cpp 內部用，read 俾 main.cpp 印 `[FSD86]`。
+void naviui_fsd_draw_read_86(uint32_t* cb_n, uint32_t* quad_ms, uint32_t* edge_ms,
+                             uint32_t* ctr_ms, uint32_t* rul_ms, uint32_t* clip_kpx);
 #endif
 class NaviUI {
 public:

@@ -224,6 +224,17 @@ static std::string s_targetAddrStr;      // NVS 記住的 MAC（直連優先）
 // MAC 改咗）⇒ 清 NVS 返掃描；本輪掃描命中嘅 MAC 唔入計（人可能只係 temporarily 唔喺場）。
 static bool     s_addrFromScan = false;
 static uint8_t  s_connectFails = 0;
+// ★ §86（2026-10-09 用家：「倒車時會 hang 機」）：行車／倒車期間嘅**連線門**。
+//   根因唔係光毯：本模組嘅 `ledClientTick()` 掛喺 `taskReadSerial`（main.cpp:313），
+//   而佢入面有兩樣嘢會食住條遙測主鏈：
+//     · `s_client->connect(8000)` —— 最長**釘住 8 秒**，期內 `g_TeslaSerial.update()`
+//       同 `xQueueOverwrite()` 一次都跑唔到 ⇒ 顯示佇列冇新數據 ⇒ 畫面凍喺最後一幀
+//       （用家所見「hang 機」，而倒車正好係「睇落最要即時」嘅情境）。
+//     · 掃描窗口 `LED_SCAN_ON_MS=10 s`（active scan）——同發射器搶 BLE 空中時間。
+//   灯帶係裝飾性外設，代價唔該由行車安全付：`gate=true`（R／D／車速>0）期間
+//   **唔准发起掃描亦唔准发起連線**，只保留「已連線 ⇒ 推送效果／亮度」。
+//   泊定（P＋0 km/h）或未接車況時照舊自動重連。
+static bool     s_drive_gate = false;
 
 static void ledSetState(LedState st) { s_state = st; s_stateMs = millis(); }
 
@@ -347,7 +358,10 @@ static void ledClientTick() {
     switch (s_state) {
     case LED_IDLE:
         // 有記住的 MAC ⇒ 直連；沒有 ⇒ 等掃描窗口
-        if (!s_targetAddrStr.empty()) {
+        if (s_drive_gate) {
+            // §86：行車／倒車期間唔发起連線、唔起掃（見上面 s_drive_gate 長註）。
+            //   已經連線嘅燈帶照推送（LED_READY 分支唔受本門影響）。
+        } else if (!s_targetAddrStr.empty()) {
             ledSetState(LED_CONNECTING);
         } else if (!ledScanYieldRequired()) {
             NimBLEScan* scan = NimBLEDevice::getScan();
@@ -362,7 +376,11 @@ static void ledClientTick() {
         break;
 
     case LED_SCANNING:
-        if (s_found) {
+        if (s_drive_gate) {
+            // §86：行車中突然入檔（P→R）⇒ 即刻收掃，唔好繼續搶發射器嘅空中時間。
+            if (NimBLEDevice::getScan()->isScanning()) NimBLEDevice::getScan()->stop();
+            ledSetState(LED_REST);
+        } else if (s_found) {
             NimBLEDevice::getScan()->stop();
             ledSetState(LED_CONNECTING);
         } else if (now - s_stateMs >= LED_SCAN_ON_MS + 1000) {
@@ -376,6 +394,10 @@ static void ledClientTick() {
         break;
 
     case LED_CONNECTING: {
+        if (s_drive_gate) {                 // §86：進入本態之後先入檔 ⇒ 呢度都要擋
+            ledSetState(LED_BACKOFF);
+            break;
+        }
         if (s_lastConnectAttemptMs && now - s_lastConnectAttemptMs < LED_CONNECT_THROTTLE) break;
         s_lastConnectAttemptMs = now;
         // §84b：重建前先清殘留 client——舊實作每輪直接覆寫 s_client，弱訊號下
@@ -390,9 +412,12 @@ static void ledClientTick() {
         s_client = NimBLEDevice::createClient(s_targetAddr);
         if (!s_client) { ledSetState(LED_BACKOFF); break; }
         Serial.printf("[LED] 連線燈帶 %s...\n", s_targetAddrStr.c_str());
-        // ⚠ 阻塞（低頻動作，可接受）；§84b 縮到 8 s——預設 30 s 會令 taskReadSerial
-        //   （遙測主鏈）被釘住太耐。
-        if (!s_client->connect(8000)) {
+        // ⚠ 阻塞（低頻動作）；§86：8 s → **2.5 s**。呢一下喺 taskReadSerial 內，
+        //   再點都係「遙測主鏈被釘住」嘅最長窗口——掃描／連線嘅*发起*已歸零（上面
+        //   s_drive_gate），呢度只剩「P 檔泊定先會行」，但窗口仍要有界：
+        //   舊 §84b 由 30 s 縮到 8 s 係同一方向，繼續收到 2.5 s 先符合「倒車唔可以
+        //   見唔到車速」嘅要求（P 檔先連 ⇒ 凍結窗口唔會同行車重叠）。
+        if (!s_client->connect(2500)) {
             if (s_client->isConnected()) s_client->disconnect();   // 防禦：失敗出口唔留半開連結
             NimBLEDevice::deleteClient(s_client);
             s_client = nullptr;
@@ -478,6 +503,16 @@ void ledLinkBegin() {
 }
 
 void ledLinkTick() { ledClientTick(); }
+
+// §86：行車／倒車連線門（呼叫端：taskReadSerial，每 10 ms 依真實車況覆寫）。
+// 只在「行車 → 泊定」嘅下降緣印一行，方便串口確認門有冇喺倒車時真係閂住。
+void ledLinkSetDriveGate(bool busy) {
+    const bool was = s_drive_gate;
+    s_drive_gate = busy;
+    if (was && !busy && s_state != LED_READY) {
+        Serial.println("[LED] 行車門解除 → 允許掃描/重連（P 檔泊定）");
+    }
+}
 
 // ------------------------------------------------------------------------------
 // 信號 → 燈效映射（對齊 IMG_6018/IMG_6019 的 12 項燈效語義）

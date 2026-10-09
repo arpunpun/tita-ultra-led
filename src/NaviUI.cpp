@@ -492,8 +492,20 @@ static lv_area_t s_fsd_dirty_prev = {0, 0, -1, -1};
 //   升到檔層；行為完全不變（只有 §75c 嗰段喺度讀寫）。
 //   ⚠ BASE/MAX 一齊升檔層：如果留返 function-local const，檔層初值就得抄一次 300，
 //     是「改一處忘一處」嘅漂移源頭。
-static const uint32_t FSD_MIN_UPDATE_MS_BASE = 300;
+// ★ §86②（2026-10-09，用家：「倒車時會 hang 機／光毯還是卡，有冇其他方案」）：
+//   「節拍目標」同「退避門檻」原本係同一個數（300），呢個耦合係光毯喺 R 檔卡嘅
+//   第二個元兇——用家真正轉舵嗰段，300 ms 先補一格的彎度（一格一格），而 150 ms
+//   先至係渲染鏈實際負擔得起嘅節奏（光毯靜態幀 60–85 ms、變更幀 143–227 ms，
+//   §75j 取證）。而家拆開：
+//     · FSD_MIN_UPDATE_MS_BASE = 150 ⇒ 有得畫就尽量畫（跟手、同 §85④ 插值一齊用
+//       先會「流暢」；舊 300 係用「唔郁」換流暢度，得不償失）。
+//     · FSD_BACKOFF_GAP_MS = 300     ⇒ 退避訊號門檻維持 §75l 嘅結論：**唔准低於光毯
+//       幾何幀本身嘅地板成本**（~245 ms），否則「畫緊光毯」會被誤判成渲染鏈塞死，
+//       cad 釘死 600/1200（§75l 教訓）。即係話退避照舊要真·塞死先觸發。
+//   ⚠ 呢個拆分只解決「跟手度」；R 檔嘅**卡**主要靠 §86① 嘅舵角噪音閘（停等零重繪）。
+static const uint32_t FSD_MIN_UPDATE_MS_BASE = 150;
 static const uint32_t FSD_MIN_UPDATE_MS_MAX  = 1200;
+static const uint32_t FSD_BACKOFF_GAP_MS     = 300;
 static uint32_t s_fsd_min_update_ms = FSD_MIN_UPDATE_MS_BASE;
 
 #if HUD_DEBUG_UI
@@ -623,6 +635,53 @@ void naviui_speed_lag_read_75i(uint32_t now_ms, uint32_t* max_ms, uint32_t* avg_
     s_lag_i_pix_max  = 0;
     s_lag_i_pix_sum  = 0;
     s_lag_i_pix_n    = 0;
+}
+#endif  // HUD_DEBUG_UI
+
+// ============================================================================
+// §86③（2026-10-09）：光毯繪製成本**直測**面
+// ----------------------------------------------------------------------------
+// 點解要加：`[UI]` 行得悉「有光毯嘅幀 143–227 ms、冇光毯嘅幀 53 ms」，即光毯本體
+// 每幀食 90–170 ms，但**食喺邊一組圖元**從來只係推測（20 個梯形？65 條線？定 130 個
+// 圓帽？）。下一刀要削邊（削段數／削 round cap／削標尺）冇數就係亂猜，而用家嘅要求
+// 係「有證據先改」。
+// 做法：喺 `fsd_carpet_draw_cb` 四組圖元各自 `micros()` 包一圈，只累加唔印；
+//   `main.cpp` 嘅 2 s 診斷窗讀一次並清零 ⇒ `[FSD86] cb=… quad=… edge=… ctr=… rul=… clip=…`。
+// ⚠ 代價：每幀 ~9 次 `micros()`（每幀本身 100 ms 以上）⇒ 量測手可忽略。
+// ⚠ 出廠版（HUD_DEBUG_UI=0）成段唔進映像，行為逐位元不變。
+// ============================================================================
+#if HUD_DEBUG_UI
+static uint32_t s_fsd86_cb_n    = 0;
+static uint32_t s_fsd86_us_quad = 0;
+static uint32_t s_fsd86_us_edge = 0;
+static uint32_t s_fsd86_us_ctr  = 0;
+static uint32_t s_fsd86_us_rul  = 0;
+static uint64_t s_fsd86_px_sum  = 0;   // 本窗口累積「clip 面積」＝光毯真係畫到嘅畫素
+
+void naviui_fsd_draw_add_86(uint32_t quad_us, uint32_t edge_us, uint32_t ctr_us,
+                            uint32_t rul_us, uint32_t clip_px)
+{
+    s_fsd86_us_quad += quad_us;
+    s_fsd86_us_edge += edge_us;
+    s_fsd86_us_ctr  += ctr_us;
+    s_fsd86_us_rul  += rul_us;
+    s_fsd86_px_sum  += clip_px;
+    if (s_fsd86_cb_n < 0xFFFFFFFFu) s_fsd86_cb_n++;
+}
+
+// 讀出並清零（一個窗口 = 一段取證）；µs→ms、px→kpx 方便同 `[UI]` 嘅 fps 對帳。
+void naviui_fsd_draw_read_86(uint32_t* cb_n, uint32_t* quad_ms, uint32_t* edge_ms,
+                             uint32_t* ctr_ms, uint32_t* rul_ms, uint32_t* clip_kpx)
+{
+    *cb_n     = s_fsd86_cb_n;
+    *quad_ms  = s_fsd86_us_quad  / 1000u;
+    *edge_ms  = s_fsd86_us_edge  / 1000u;
+    *ctr_ms   = s_fsd86_us_ctr   / 1000u;
+    *rul_ms   = s_fsd86_us_rul   / 1000u;
+    *clip_kpx = (uint32_t)(s_fsd86_px_sum / 1000u);
+    s_fsd86_cb_n    = 0;
+    s_fsd86_us_quad = s_fsd86_us_edge = s_fsd86_us_ctr = s_fsd86_us_rul = 0;
+    s_fsd86_px_sum  = 0;
 }
 #endif  // HUD_DEBUG_UI
 
@@ -756,6 +815,11 @@ static void fsd_carpet_draw_cb(lv_event_t * e) {
     lv_draw_ctx_t * draw_ctx = lv_event_get_draw_ctx(e);
     // P2: 全域淡入淡出閘門 — 光毯整體透明度 0 時直接不繪製（不依賴 hidden 旗標，才能漸隱）
     if (s_fsd_opa == 0) return;
+    // §86③：四組圖元逐組計時（只累加，印由 main.cpp 2 s 窗口做）
+#if HUD_DEBUG_UI
+    const uint32_t t86_t0 = micros();
+    uint32_t t86_a = 0, t86_b = 0, t86_c = 0, t86_d = 0;
+#endif
 
     // 以 255 為基準把既有常數透明度等比縮放，維持原本的視覺層次
     //   D 檔航向：bg LV_OPA_20 (51/255)、R 檔倒車：bg LV_OPA_30 (76/255)
@@ -804,6 +868,9 @@ static void fsd_carpet_draw_cb(lv_event_t * e) {
             (uint32_t)(opa_near - opa_far) * (uint32_t)i / (uint32_t)(FSD_SAMPLES - 1)));
         lv_draw_polygon(draw_ctx, &draw_dsc, quad, 4);
     }
+#if HUD_DEBUG_UI
+    t86_a = micros() - t86_t0;                 // quad：20 個逐段凸梯形
+#endif
 
     // 2. 兩側霓虹外邊緣線（與光毯完全同一坐標系，100% 貼合絕對不走位）
     // ★ §85 需求⑤（用家：「光毯中間有漸變，但左右邊線同中間線冇漸變」）：
@@ -826,6 +893,9 @@ static void fsd_carpet_draw_cb(lv_event_t * e) {
         lv_draw_line(draw_ctx, &edge_dsc, &s_fsd_pts_l[i], &s_fsd_pts_l[i + 1]);
         lv_draw_line(draw_ctx, &edge_dsc, &s_fsd_pts_r[i], &s_fsd_pts_r[i + 1]);
     }
+#if HUD_DEBUG_UI
+    t86_b = micros() - t86_t0;                 // edge：40 條邊線（含 80 個 round cap）
+#endif
 
     // 3. 中心引導線（同样逐段漸變，§85⑤）
     lv_draw_line_dsc_t center_dsc;
@@ -839,6 +909,9 @@ static void fsd_carpet_draw_cb(lv_event_t * e) {
         center_dsc.opa = scale_opa(seg_opa(ctr_near, ctr_far, i));
         lv_draw_line(draw_ctx, &center_dsc, &s_fsd_pts_c[i], &s_fsd_pts_c[i + 1]);
     }
+#if HUD_DEBUG_UI
+    t86_c = micros() - t86_t0;                 // ctr：20 條中心引導線（含 40 個 cap）
+#endif
 
     // 4. 5 道橫向距離標尺
     const lv_color_t r_colors[5] = {
@@ -867,6 +940,24 @@ static void fsd_carpet_draw_cb(lv_event_t * e) {
         cross_dsc.opa = scale_opa(seg_opa(240, 55, k * (FSD_SAMPLES - 1) / 4));
         lv_draw_line(draw_ctx, &cross_dsc, &s_fsd_cross_pts[k][0], &s_fsd_cross_pts[k][1]);
     }
+#if HUD_DEBUG_UI
+    // §86③：四組圖元計時匯總（cumulative ⇒ 逐組相減先係各自成本）。
+    //   clip 面積 = LVGL 俾呢個物件嘅實際繪製窗口（§86② 之後喺 partial 場景先至有意義，
+    //   full_refresh=1 之下恆等整屏，所以呢欄主要用嚟核對「光毯有幾多次真係畫到嘢」。）
+    t86_d = micros() - t86_t0;
+    {
+        const lv_area_t* c86 = draw_ctx->clip_area;
+        uint32_t px86 = 0;
+        if (c86 && c86->x2 >= c86->x1 && c86->y2 >= c86->y1) {
+            px86 = (uint32_t)(c86->x2 - c86->x1 + 1) * (uint32_t)(c86->y2 - c86->y1 + 1);
+        }
+        naviui_fsd_draw_add_86(t86_a,
+                               t86_b - t86_a,
+                               t86_c - t86_b,
+                               t86_d - t86_c,
+                               px86);
+    }
+#endif
 }
 
 // §85 需求⑧：BSM 紅色漸變帶繪製（左/右共用，靠 user_data 分辨方向）。
@@ -2705,7 +2796,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
         //   ⇒ 每秒一次 126 ms 重繪 ⇒ fps 中位 1.0 ⇒ 使用者見到嘅「欄」狀撕裂。
         //   量化另有第二重收益：單步位移細（聯集條帶狲 ⇒ flush 面積約半）。
         //   ⚠ 與 §43 教訓相容：s_last_fsd_angle 而家儲存**量化後**角度（sentinel 9999 保留）。
-        const int FSD_ANGLE_DEADBAND_DEG = 1;  // §85④：10° 量化廢除 ⇒ 只剩 1° 死區
+        const int FSD_ANGLE_DEADBAND_DEG = 3;  // §86①：1°→3° 噪音閘（見下面 §86 插值段）
         // §47 perf：100ms→300ms——光毯條帶一次重繪實測 50–130ms（面板頻寬上限），
         //   10Hz 舵角重繪會把整個顯示任務塞滿（等速 D 檔 fps 掉到 0.5）。
         //   3Hz 對引導線視覺仍連續。
@@ -2732,42 +2823,52 @@ void NaviUI::update(const TeslaCarStatus& car) {
             s_fsd_min_update_ms = FSD_MIN_UPDATE_MS_BASE;
             s_fsd_calm_frames = 0;
             s_fsd_defer_runs = 0;
-        } else if (fsd_frame_gap_ms >= FSD_MIN_UPDATE_MS_BASE) {
+        } else if (fsd_frame_gap_ms >= FSD_BACKOFF_GAP_MS) {
             // §75j(b)：舊寫法 `if (gap > 500) gap = 0` 把「最塞死嘅幀」當雜訊抹走
             //   ⇒ 越慢越唔退避（b244：p 最大 221 ms 而 cad 恆 300，壓力訊號形同虛設）。
             //   而家 >500 照計，而且一次退兩級：嗰啲幀唔係「稍為慢」，係渲染鏈塞死。
-            // ★ §75l（需求②）：退避門檻 120→FSD_MIN_UPDATE_MS_BASE(300)。舊門檻 120 低於
+            // ★ §75l（需求②）：退避門檻 120→300（§86② 起改名 FSD_BACKOFF_GAP_MS，值不變）。
+            //   舊門檻 120 低於
             //   光毯幾何幀**本身嘅地板成本**（§67 面板頻寬：本幀 lv_timer_handler 143/227 ms
             //   ⇒ update() 間隔實測 ~245 ms），所以「畫緊光毯」被誤判成「渲染鏈塞死」：每次
             //   光毯重繪都 ×2，還原又要連續 32 幀 <門檻（光毯幀自己就 >= 門檻）⇒ 返唔到嚟，
             //   cad 釘死喺 600/1200 ⇒ 低車速畫面每 0.6–1.2 s 先更新一次 = 用家嘅「有時半秒」。
-            //   門檻改 300（=3 Hz 節拍預算本身）：正常光毯幀（~245 ms）唔再退避、cad 留 300；
-            //   只有真·塞死（超過 3 Hz 預算，例如掃描／CDC 風暴 >500）先退避，安全閥保留。
+            //   門檻改 300：正常光毯幀（~245 ms）唔再退避、cad 留喺節拍基數（§86②：150）；
+            //   只有真·塞死（超過 300 ms 預算，例如掃描／CDC 風暴 >500）先退避，安全閥保留。
+            //   ⚠ §86②：呢個 300 同「節拍基數」已經分家（基數 150）。改基數唔可以順手
+            //   改呢個門檻——門檻一低於光毯幾何幀自身地板成本，§75l 嘅釘死循環就會重現。
             if (s_fsd_min_update_ms < FSD_MIN_UPDATE_MS_MAX) {
                 s_fsd_min_update_ms *= (fsd_frame_gap_ms > 500) ? 4 : 2;
                 if (s_fsd_min_update_ms > FSD_MIN_UPDATE_MS_MAX) s_fsd_min_update_ms = FSD_MIN_UPDATE_MS_MAX;
             }
             s_fsd_calm_frames = 0;
         } else if (++s_fsd_calm_frames >= 32) {
-            // §75j(b')／§75l：「calm」= 冇喺上面嗰條 `>= FSD_MIN_UPDATE_MS_BASE(300)` 退避分支
+            // §75j(b')／§75l：「calm」= 冇喺上面嗰條 `>= FSD_BACKOFF_GAP_MS(300)` 退避分支
             //   入面，即間隔 < 300 ms（正常光毯幀 ~245 ms 都算 calm）。連續 32 幀先 ÷2 還原。
             //   （舊注：<40 ms 永遠成立唔到 ⇒ cad 永久釘死 600/1200；§75l 把退避門檻抬到 300
-            //   之後，光毯幀自己唔再觸發退避，cad 自然留喺基數 300。）
+            //   之後，光毯幀自己唔再觸發退避，cad 自然落返去 §86② 嘅基數 150。）
             s_fsd_calm_frames = 0;
             if (s_fsd_min_update_ms > FSD_MIN_UPDATE_MS_BASE) s_fsd_min_update_ms /= 2;
         }
         const uint32_t FSD_MIN_UPDATE_MS = s_fsd_min_update_ms;
         int raw_angle = (int)car.steeringAngle;
         // ==========================================================================
-        // ★ §85 需求④（2026-10-09 用家：「真係好卡，一格一格咁，唔流暢」）：
-        //   §60 嘅 10° 量化係「一格一格」嘅直接元兇——實測 lock-to-lock ±360（§82e-2）
-        //   下每跨一級彎度跳 1.5°，喺 300 ms 節拍上就係肉眼可见嘅枱階。
-        //   新做法：**對真實舵角做指數式插值**，每次準許重繪時向目標走
-        //   `max(3°, 殘餘/3)` ⇒ 大轉角 2–3 拍內收斂、細抖動 3°/拍平滑跟隨；
-        //   死區由 10° 收到 1°（FSD_ANGLE_DEADBAND_DEG），收敛後 delta<1° ⇒ 零重繪，
-        //   §60「靜態停等零重繪」嘅效能契約仍然成立。
-        //   ⚠ 唔准改返「每幀都重算幾何」：光毯幾何幀實測 143/227 ms（§75j 取證），
-        //     逐幀會把渲染鏈塞死 ⇒ cadence 退避到 1200，反而更卡。
+        // ★ §85 需求④ → §86① 收口（2026-10-09 用家：「倒車時會 hang 機／光毯還是卡」）：
+        //   §85④ 嘅方向啱（廢 10° 量化、改插值跟手），但死區收到 1° 係**代價被低估**：
+        //   §43 早已取證「實車舵角感測器抖動 + (int) 截斷 ⇒ `abs(差) >= 1` 幾乎每幀成立」。
+        //   1° 死區等於**用 3° 級距換咗返嚟**：R 檔就算用家揸住唔郁，光毯都每拍重繪一次，
+        //   而每拍都得 143–227 ms（§75j 取證）⇒ 成個畫面被光毯霸住 ⇒ 「倒車好卡」。
+        //   修法係**將死區当噪音閘用**，唔係当級距用：
+        //     · 死區 3° > 實車抖動帶 ⇒ 直線倒車／停等 ⇒ `angle_moved` 恆假 ⇒ 零重繪，
+        //       §60「靜態停等零重繪」契約恢復（幀距回到光毯靜態 60–85 ms）。
+        //     · 真轉向唔會唔跟：`fsd_delta` 係同**插值角**比較，唔係同上一筆原始值比較，
+        //       所以 1°/幀嘅慢轉會累積，跨 3° 就畫 ⇒ 最多延遲一拍。
+        //     · `|Δ|<=4°` 一次到位（snap）⇒ 唔會留低永久幾何偏差（舊寫法 step 下限 3°
+        //       配上 1° 死區，會永久差住 1–2°）。
+        //   ⚠ §86② 已將節拍基數 300→150，真轉向段每幀都畫得起；呢度唔使再靠死區削頻。
+        //   ⚠ 唔准改返「每幀都無條件重算幾何」：§46 嘅 `vTaskDelay(1)` 已保證 IDLE 餵狗
+        //     窗口（task_wdt 唔係呢度嘅風險），但 143–227 ms/幀係實打實嘅渲染預算，
+        //     得唔到免費嘅流暢——流暢度只喺「唔郁嗰段真正唔畫」攞返嚟。
         static float s_fsd_anim_angle = 0.0f;
         static bool  s_fsd_anim_valid = false;
         if (!s_fsd_anim_valid || fsd_fresh_entry) {
@@ -2796,10 +2897,10 @@ void NaviUI::update(const TeslaCarStatus& car) {
         if (!s_last_show_fsd || cur_fsd_r != s_last_fsd_r || (angle_moved && rate_ok && !defer_fsd)) {
             s_last_fsd_r = cur_fsd_r;
             // §85④：本拍行幾何 ⇒ 插值推进一步（未行重繪時 anim 唔郁，避免無效累積）
+            // §86①：|Δ|<=4° 直接 snap（消除 3° 死區留低嘅永久偏差）
             float abs_d = fabsf(fsd_delta);
-            float step = abs_d / 3.0f;
-            if (step < 3.0f) step = 3.0f;
-            if (step > abs_d) step = abs_d;
+            float step = (abs_d <= 4.0f) ? abs_d
+                                         : (abs_d / 3.0f < 3.0f ? 3.0f : abs_d / 3.0f);
             s_fsd_anim_angle += (fsd_delta >= 0.0f ? step : -step);
             s_last_fsd_angle = (int16_t)(s_fsd_anim_angle >= 0.0f
                                              ? s_fsd_anim_angle + 0.5f

@@ -335,6 +335,18 @@ def selfcheck():
     real_time = time
     globals()["time"] = _AccelClock()
     failures = []
+    # ⑤ §86⑤ 舵角**刻度**閘：raw76 `steeringAngle` 係 0.1°/tic ⇒ 韌體 `(raw−8192)/10`。
+    #   呢條係防「10 倍縮尺」靜靜回流嘅唯一機械證據：過去成班「±360 lock-to-lock
+    #   掃描」其實只得 ±36°（`updateFsdGeometry` 分母係 ±360° ⇒ 彎度 5.5°，螢幕上
+    #   睇唔到），而用家嘅投訴正正就係「python 試唔到車上效果」。
+    for deg in (0, 36, 120, 240, 360, -36, -360):
+        raw = steer(deg)
+        got = int(raw) - 8192
+        dec = (got + 5) // 10 if got >= 0 else -((-got + 5) // 10)   # 同 Raw76Codec.cpp:367
+        if dec != deg:
+            failures.append(f"steer({deg}) ⇒ raw {raw} ⇒ 解碼 {dec}°（唔一致）")
+        if not (0 <= raw < (1 << hs.FIELDS["steeringAngle"][1])):
+            failures.append(f"steer({deg}) = {raw} 超出 14-bit 欄範圍")
     total_states = 0
     global TPMS_CFG
     try:

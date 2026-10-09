@@ -311,6 +311,14 @@ void taskReadSerial(void *pvParameters) {
         // LED 燈帶（TL$）：BLE client 狀態機＋信號→燈效映射。
         // 掛本任務而非開新任務：內部 SRAM 只剩 ~36 KB，再養一支 6 KB 棧的任務
         // 要過 §49 的 xTaskCreate 實測閘門；tick 本身非阻塞（connect 除外，低頻）。
+        // ★ §86（用家「倒車時會 hang 機」）：connect／掃描雖然喺本任務內係**阻塞**
+        //   呼叫 ⇒ 一发起，上面嗰兩行（update／xQueueOverwrite）就停擺，畫面凍喺
+        //   最後一幀。行車／倒車期間先把「发起權」閂咗（燈帶照推送，唔中斷）：
+        //   只有 P 檔泊定（或未接到車況）先准扫描/重連。
+        const bool led_drive_busy = currentStatus.isLinked &&
+            (currentStatus.gear == 'R' || currentStatus.gear == 'D' ||
+             currentStatus.speed > 0);
+        ledLinkSetDriveGate(led_drive_busy);
         ledLinkTick();
         ledLinkMapSignals(currentStatus);
 #endif
@@ -1052,6 +1060,35 @@ void TaskDisplay(void *pvParameters) {
                 Serial.println(mem_line);
                 bleDebugNotify(mem_line);
             }
+
+            // §86③（2026-10-09）：光毯繪製成本**逐組分解**（quad／edge／center／ruler）。
+            //   點解要獨立一行：`[UI]` 得悉「光毯幀 143–227 ms」，但成個 §85④／§86①②嘅
+            //   修正都建喺「錢花喺邊一組圖元」呢個**未有數**嘅前提上。下一刀（削段數、
+            //   削 round cap、定削標尺）由呢行決定，唔准再靠推測。
+            //   `cb=` 係本窗口光毯真係被 raster 嘅次數（§86① 噪音閘生效后，直線倒車
+            //   應該見到 cb 跌到接近 0；如果仲係每幀一次，即死區俾實車抖動穿越 ⇒ 要再收）。
+            //   只在 HUD_DEBUG_UI 編譯；出廠映像零變化。
+#if HUD_DEBUG_UI
+            {
+                uint32_t cb_n = 0, q_ms = 0, e_ms = 0, c_ms = 0, r_ms = 0, clip_k = 0;
+                naviui_fsd_draw_read_86(&cb_n, &q_ms, &e_ms, &c_ms, &r_ms, &clip_k);
+                // ⚠ 一律印行（包括 cb=0）：「冇呢行」同「有呢行但 cb=0」係兩個唔同判詞——
+                //   前者可能係光毯根本唔喺螢幕上（要配 `[UI]` 嘅 `f=` 透明度先判得到），
+                //   後者先係 §86① 噪音閘生效嘅正面證據。
+                {
+                    const uint32_t d86 = cb_n ? cb_n : 1u;   // cb=0 唔准除零
+                    char fsd_line[160];
+                    snprintf(fsd_line, sizeof(fsd_line),
+                             "[FSD86] cb=%u ms/cb=%u quad=%u edge=%u ctr=%u rul=%u clip=%u\n",
+                             (unsigned)cb_n,
+                             (unsigned)((q_ms + e_ms + c_ms + r_ms) / d86),
+                             (unsigned)(q_ms / d86), (unsigned)(e_ms / d86),
+                             (unsigned)(c_ms / d86), (unsigned)(r_ms / d86),
+                             (unsigned)(clip_k / d86));
+                    Serial.println(fsd_line);
+                }
+            }
+#endif
 
             s_dbg_t0 = now_ms;
             s_dbg_frame0 = frames;

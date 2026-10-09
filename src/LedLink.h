@@ -151,6 +151,9 @@ enum Event : uint8_t {
 // ------------------------------------------------------------------------------
 void ledLinkBegin();                 // 需在 NimBLEDevice::init() 之後（hudBleServerBegin 內）
 void ledLinkTick();                  // 狀態機推進一步，不阻塞
+/** §86：行車／倒車連線門。true ⇒ 唔准发起掃描／連線（阻塞呼叫會釘住遙測主鏈），
+ *  只准「已連線 ⇒ 推送效果」。由 taskReadSerial 依車況每 10 ms 覆寫。 */
+void ledLinkSetDriveGate(bool busy);
 /** 車況 → 燈效仲裁＋去抖發送（同 tick 一起在 taskReadSerial 呼叫）。 */
 void ledLinkMapSignals(const TeslaCarStatus& car);
 bool ledLinkIsReady();               // 已連線且找到可寫特徵

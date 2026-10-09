@@ -45,7 +45,17 @@ ESP32-S3 + 466×466 圓形 AMOLED，經藍牙接收「TITA CAN 藍牙發射器�
 | ⑩ | AP 扶手提醒（藍色閃動圓框） | 官方 `DAS_autopilotHandsOnState` **3/4**（REQD_VISUAL／CHIME_1）⇒ 藍 0x00A8FF **500ms 閃**、環寬 12 |
 | ⑪ | AP 即退出提醒 | hands-on **≥5**（CHIME_2／REQD_SLOWING）或 `DAS_autopilotState` **8=ABORTING** ⇒ 琥珀 **400ms 閃**＋琥珀頂帶常亮；**14=FAULT** ⇒ 紅 250ms 閃＋紅頂帶脈衝（p[34] 舊 6/7 留做相容別名，raw76 鏈路本身冇 p[34] 寫入點） |
 | ⑫ | AEB 預警背景變紅 | 新增 `s_aeb_layer`：466 圓形紅→暗紅**垂直漸變**背景層，緊貼 `s_bg_layer` 之後建立 ⇒ 永遠喺所有內容**之下**（真係「背景變紅」而唔係加濾鏡）。數據源 `forwardCollisionWarning`（2u@224）：≥2 靜態紅 opa40、≥3 加 300ms opa90↔40 脈衝。只在「分級／相位」變化時寫 ⇒ 唔會逐幀 invalidate |
-| ⑬ | 重檢模擬器測試覆蓋 | `tools/hud_simulator.py` 10Hz 推送全欄位可調；新增 `tools/inject_scenarios.py` **24 個腳本化場景**（檔位／車速位數／光毯左右掃／BSM 級別／胎壓四態／AP 五態／AEB／夜燈／煞車／壓力和① 回歸）。修到一個真 bug：自訂 TPMS cfg 之前被逐幀丟棄 ⇒ 現以 `TPMS_CFG` 傅入 `mux_tpms`。⚠ 實測發現：舵角 slider 上限 ±360 **唔係 bug**，係協議物理限位（lock-to-lock 實測 ±356） |
+| ⑬ | 重檢模擬器測試覆蓋 | `tools/hud_simulator.py` 10Hz 推送全欄位可調；新增 `tools/inject_scenarios.py` **24 個腳本化場景**（檔位／車速位數／光毯左右掃／BSM 級別／胎壓四態／AP 五態／AEB／夜燈／煞車／壓力和① 回歸）。修到一個真 bug：自訂 TPMS cfg 之前被逐幀丟棄 ⇒ 現以 `TPMS_CFG` 傅入 `mux_tpms`。⚠ 本行原本寫「舵角 slider ±360 唔係 bug」——**講錯咗**，±360 係 10 倍刻度誤差，見下面 §1c⑤ |
+
+## 1c. §86 批次（2026-10-09：倒車 hang 機＋光毯仍然卡嘅根因收口）
+
+| # | 問題 | 根因同落地（代碼證據） | 枱架實測 |
+|---|---|---|---|
+| ① | **倒車會 hang 機** | 唔係光毯：`LedLink`（LED 燈帶 client）嘅 `s_client->connect()` 同 10 s active scan 掛喺 `taskReadSerial`（main.cpp:313），而 **connect 係阻塞呼叫** ⇒ 期內 `g_TeslaSerial.update()`／`xQueueOverwrite()` 一次都跑唔到 ⇒ 顯示佇列冇新數據 ⇒ 畫面凍喺最後一幀（倒車正好係最要求即時嘅情境）。修法：新增**行車連線門** `ledLinkSetDriveGate()`（`isLinked && (R／D／車速>0)` ⇒ 唔准**发起**掃描／連線，已連線嘅燈帶照推送效果／亮度）；入門即時 `scan->stop()`；`connect()` 8 s → **2.5 s** 封住最壞凍結窗口 | 燈帶推送路徑不變；P 檔泊定先重連（`[LED] 行車門解除` 一行落串口） |
+| ② | 光毯「跟手」同「唔霸住成個畫面」有衝突 | §85④ 把死區由 10° 收到 **1°** ⇒ 等於用 3° 級距換返嚟：§43 早已取證實車舵角抖動令 `abs(差)>=1` 幾乎每幀成立 ⇒ R 檔就算揸住唔郁都**每拍重繪光毯**。而家將死區当**噪音閘**用（`FSD_ANGLE_DEADBAND_DEG = 3`，NaviUI.cpp），配 `\|Δ\|<=4°` 一次到位（snap，消除舊 step 下限留低嘅永久偏差）；另外把**節拍目標**同**退避門檻**分家：`FSD_MIN_UPDATE_MS_BASE 300→150`（跟手）、`FSD_BACKOFF_GAP_MS = 300`（§75l 紅線：門檻唔准低於光毯幾何幀自身地板成本，否則 cad 釘死 600/1200） | `carpet_noise_r`（±1° 抖動 12 s）⇒ `[FSD86] cb=0`、`[UI] f=255 p=16` ⇒ **光毯喺螢幕上但零重繪**，幀距由 ~245 ms 變 16 ms（= loop tick）。`carpet_slowturn_d`（每幀 +1°）⇒ `cb=7/2s` ⇒ 慢扭照跟（3 幀跨一次 3°，同設計吻合） |
+| ③ | 「光毯重繪 143–227 ms」呢個數一直係**歸因錯** | 新增繪製成本直測面 `[FSD86]`：`fsd_carpet_draw_cb` 將 20 梯形／40 邊線／20 中心線／5 標尺四組圖元逐組 `micros()` 累加，main.cpp 2 s 窗口讀出清零（NaviUI.cpp §86③、main.cpp:1064） | 實測 `ms/cb=24–37`（quad 16–24／edge 4–6／ctr 2／rul 1–3）⇒ 光毯本體**唔係**大頭；一幀 85–120 ms 係 `full_refresh=1` 成屏光柵＋434 KB 推送嘅地板成本。教訓：削段數／削圓帽最多賺返 ~20 ms，方向要改先至有意义 |
+| ④ | `[UI]` 行長期冇得 `lag=/c=/f=/p=/q=/w=` | 根因唔係「冇延遲」係**量測面自己壞咗**：`NaviUI.h` 用 `#if HUD_DEBUG_UI` 閂宣告，但一直冇 include `HudFeatures.h` ⇒ 凡只 include `NaviUI.h` 嘅 TU（= **main.cpp**）睇到嘅 `HUD_DEBUG_UI` 係**未定義 ⇒ 靜靜當 0**（HudFeatures.h 檔頭寫明咗呢個陷阱）。即 §75k 以後 main.cpp 嗰段延遲儀表從未被編譯入映像。修法：`NaviUI.h` 補 `#include "HudFeatures.h"`，由頭檔自己負責 | 改後 `[UI]` 行即出 `c=150 f=255 p=16`（Flash +848 B，RAM 不變） |
+| ⑤ | 「光毯喺 python 只可以做到 ±360，試唔到車上效果」 | **10 倍刻度錯誤**：raw76 `steeringAngle` 係 0.1°/tic（`Raw76Codec.cpp:43/195/367` 解碼先 `/10` 才係度），而工具一直當佢係「度」直接 `8192±360` ⇒ 韌體實際收到 **±36°**；`updateFsdGeometry` 分母係 ±360° ⇒ 彎度 `K=(36/360)×55°=5.5°`，喺圓屏上睇唔出弧度。修法：`inject_scenarios.py` 新 `steer(deg)`（一律經佢，唔准手寫 `8192+度數`）、GUI `FIELD_GAIN` 換算（slider 繼續標「°」，pack 時 ×10）、selfcheck 加**刻度閘**（`steer(0/36/120/360/−360)` pack→unpack 必須還原返同一角度） | `--selfcheck`：`scenarios=27 states=3398 fields_known=128 ✓`；`carpet_sweep_d` 依家真係掃到 lock-to-lock（速度同时由 45 改成 8，先過到 D 檔 `speed<=15` 閘門——舊參數下「D 檔光毯測試」由頭到尾喺度測空氣） |
 
 ## 2. 畫面元素（行車時）
 
@@ -72,21 +82,28 @@ ESP32-S3 + 466×466 圓形 AMOLED，經藍牙接收「TITA CAN 藍牙發射器�
   `platformio.ini` 嗰行 `memory_type = qio_opi` → `qio_qspi`。
 - 屏幕接線同 `src/main.cpp:85-96`（CS=14 SCK=7 D0=8 D1=13 D2=6 D3=12）。
 
-> ✅ **編證狀態（2026-10-09，§85 批次）**：`pio run -e esp32-s3-devkitc-1` 通過
-> （RAM 65.8%／Flash 44.2%，1.389 MB），已燒錄實機並用 `tools/inject_scenarios.py`
-> 逐場景注入回放（12 場景連續推送，`[Tesla]` diag 穩定 ~10Hz，全程冇 Guru
+> ✅ **編證狀態（2026-10-09，§86 批次）**：`pio run -e esp32-s3-devkitc-1` 通過
+> （RAM 65.8%／Flash 44.2%，1.390 MB），已燒錄實機（`/dev/cu.usbmodem1101`）並用
+> `tools/inject_scenarios.py` 逐場景注入回放（`carpet_noise_r`／`carpet_slowturn_d`／
+> `r_stress`／`carpet_sweep_d` 全跑，`[Tesla]` diag 穩定 ~10Hz，全程冇 Guru
 > Meditation／rst／brownout）。撞過嘅版本坑全部記喺 `platformio.ini` 註釋：
 > GFX Library 1.6.1 vendored + RGB panel 補丁（core 2.x 用唔到 IDF5 私有結構）、
 > lvgl 鎖 8.3.11、NimBLE 鎖 1.4.x、flash 按實物係 8MB。
 
-### 離車注入驗證（§85⑬）
+### 離車注入驗證（§85⑬／§86⑤）
 
 ```bash
 pkill -f hud_simulator.py                      # 串口只認一個使用者
-python3 tools/hud_simulator.py                 # GUI：拖 slider 即時注入
-python3 tools/inject_scenarios.py --list       # 24 個腳本化場景
+python3 tools/hud_simulator.py                 # GUI：拖 slider 即時注入（舵角依家用「度」，§86⑤ 已修 10 倍刻度）
+python3 tools/inject_scenarios.py --list       # 27 個腳本化場景
+python3 tools/inject_scenarios.py --selfcheck  # 離線體檢：欄名／pack／TPMS mux／舵角刻度閘
+python3 tools/inject_scenarios.py carpet_noise_r /dev/cu.usbmodem1101   # 死區噪音閘：期望 [FSD86] cb=0
 python3 tools/inject_scenarios.py tpms_flat    # 或 ap_quit / aeb_warn / alert_checks …
 ```
+
+睇延遲／重繪就讀兩行（§86③④ 之後先至真係有數）：
+`[UI] … c=<節拍ms> f=<光毯opa> p=<本窗最大幀距ms>` ＋ `[FSD86] cb=<重繪次數/2s>
+ms/cb=<光毯單次成本> quad/edge/ctr/rul=<四組圖元 ms>`。
 
 ## 4. 上車驗證清單
 
@@ -103,6 +120,8 @@ python3 tools/inject_scenarios.py tpms_flat    # 或 ap_quit / aeb_warn / alert_
 11. LED 燈帶（IOTBTCD0）→ 打燈跟閃、大燈著熄跟車機、車機熄屏 ⇒ 燈帶 STOP＋亮度歸零、車機調光 ⇒ 燈帶同步明暗（§85⑨）
 12. 光毯 → 轉方向盤應連續掃過，**唔再一格一格**；左右邊線、中間引導線、標尺遠端遞淡（§85④⑤）
 13. 开车門／BSM／AP 警示 → 確認**冇任何文字膠囊彈出**，資訊全部由弧／帶／膠囊承載（§85①）
+14. **倒車唔好再 hang**：R／D／行車期間燈帶**唔會发起**掃描／連線（§86① 行車門）；泊返 P 之後串口見 `[LED] 行車門解除 → 允許掃描/重連`，燈帶先至重連
+15. **直線倒車應該好順**：§86① 噪音閘生效時 `[UI]` 嘅 `p=` 應該返落到 ~16–30 ms、`[FSD86] cb=0`（枱架 `carpet_noise_r` 已係咁）；若實車 `cb` 唔趨零，即實測舵角抖動峰對峰 >3°，要照 §86① 嘅取捨再校死區
 
 ## 5. 未完成／要實車先答到嘅問題
 
@@ -122,6 +141,16 @@ python3 tools/inject_scenarios.py tpms_flat    # 或 ap_quit / aeb_warn / alert_
 6. **§85⑨ LED 燈帶**：`IOTBTCD0` 已定做掃描前綴 `IOTBTCD`，但燈帶實際支援嘅效果
    編號／亮度曲線未逐條實測；「光暗跟車機」用咗 `displayBrightness×2`（0..254）線性
    映射，如需更符合肉眼感受嘅 gamma 要實測調。
+7. **§86「其他方案」＝部分刷新（等你批准先至敢動手）**：§86③ 直接量咗光毯自身繪製
+   成本得 `ms/cb=24–37`，即係話 85–120 ms 嘅幀距基本上全部係 `full_refresh=1` 一筆
+   434 KB 全屏推送嘅**底價**，削段數／削 round cap 最多慳得到 ~20 ms。剩下唯一嘅大
+   槓桿係「光毯動畫期間把 `driver->full_refresh` 暫時轉 0，行 prev∪new 合併帶重繪」
+   （單一條橫帶被掃描 cross 嘅風險比多塊雜訊低），但 §67／§75s 紅線白纸黑字寫明
+   full_refresh 必須留 1 ⇒ 呢刀**唔係技術問題係授權問題**，你點頭我就用 `~SEAM`
+   光學探針做 A/B，用「有冇斷成兩條亮線」判撕裂，再決定係咪留低。
+8. **`[UI] speed=` 偶見 256**：枱架 `r_stress` 只注入 uiSpeed 0..8，但 2 s 窗口偶尔會
+   印出 `speed=256`（未定位，疑係欄位疊印／半包）。呢個數一旦落錯檔會直接影響
+   `speed<=15` 光毯門同 §75j 節拍 ⇒ 要喺實車同場擷包先判得到係注入器定固件。
 
 （已收口：遠光/大燈 §82b 已渲染；舊 Q1 續航、Q2 充電閾值、Q4 分鐘命名見 decision-map。）
 
