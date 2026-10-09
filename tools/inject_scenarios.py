@@ -11,7 +11,7 @@
 並印回讀到嘅 `[Tesla] ...`  diag 行，供實機目視＋串口對帳兩用。
 底層 pack/mux 一律复用 hud_simulator（位表由 Raw76Codec.cpp 自動解析，唔抄寫）。
 """
-import sys, time, threading
+import sys, time, threading, random
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -28,13 +28,31 @@ def base(**over):
     return st
 
 
-def sweep_state(sec=12, gear=4, speed=45):
-    """回傳 generator：舵角 -360→+360 平滑往返（每幀 +12°，10Hz ⇒ 120°/s）。"""
+# ============================================================================
+# ★ §86⑤（2026-10-09 取證）：raw76 嘅 `steeringAngle` 欄係 **0.1°/tic**，中心 8192
+#   （src/Raw76Codec.cpp:43 `X(steeringAngle,137,14,false)` ＋ :195 `raw−8192`
+#     ＋ :367 再 `/10` 才变成度）。所以：
+#       raw 8192±360  ⇒  韌體睇到嘅係 **±36°**，唔係 ±360°！
+#   本檔（同 GUI）過去所有「±360 lock-to-lock 掃描」其實只得 10% 行程，而
+#   `updateFsdGeometry` 嘅 clamp／K 分母係 ±360°（§82e-2 實車取證）⇒ 光毯彎度
+#   `K = (36/360)×55° = 5.5°`，喺圓屏上幾乎睇唔出弧度 —— 呢個先係用家講
+#   「光毯在 python 都只係可以做到 ±360，試吾到車上的效果」嘅**真正原因**，
+#   唔係渲染能力問題。故一律改經 `steer(deg)`，唔准再手寫 `8192 + 度數`。
+# ============================================================================
+def steer(deg):
+    """角度（度，正=右）→ raw76 `steeringAngle` 欄值（0.1°/tic、中心 8192）。"""
+    return 8192 + int(round(float(deg) * 10.0))
+
+
+def sweep_state(sec=12, gear=4, speed=8):
+    """回傳 generator：舵角 -360→+360 平滑往返（每幀 +12°，10Hz ⇒ 120°/s）。
+    speed 預設 8（唔係 45）：D 檔 show_fsd 閘門 `speed <= 15`，預設若係 45，
+    漏傳 speed 嘅 D 檔呼叫又會靜測緊空氣（見 SCENARIOS §86⑤ BUG FIX 註）。"""
     t0 = time.monotonic()
     while time.monotonic() - t0 < sec:
         ph = ((time.monotonic() - t0) / sec) * 2
         ang = (-360 + 720 * ph) if ph < 1 else (360 - 720 * (ph - 1))
-        yield base(gear=gear, uiSpeed=speed, steeringAngle=8192 + int(ang))
+        yield base(gear=gear, uiSpeed=speed, steeringAngle=steer(ang))
 
 
 def seq_state(items, hold=2.0):
@@ -45,10 +63,81 @@ def seq_state(items, hold=2.0):
             yield st
 
 
+def _r_stress_seq(sec=20.0):
+    """§86（用家回報「倒車時會 hang 機」）：重現倒車嘅**真實載荷組合**——
+      · R 檔 ⇒ 光毯常駐（show_fsd 閘門对 R 唔設車速上限）
+      · 車速喺 0..8 km/h 逐幀跳 ⇒ 主速數（§85② 升咗 uni_270）近乎每幀都變
+      · 舵角慢掃 ±120°＋±3° 抖動 ⇒ 相鄰幀峰對峰 6°，跨過 §86① 嘅 3° 噪音閘
+      ⇒ 光毯每拍都重算幾何（呢條就係「最惡載荷」：實車慢扭＋抖動）
+      · 大燈著＋同側 BSM ⇒ 再加紅漸變帶 invalidate
+    舊 carpet_sweep_r 掃 120°/s 太快、對節拍嚟講等於「每 3 拍先跨一度」，反而測唔出
+    實車「慢扭＋抖動」先係最惡嘅載荷 ⇒ 呢條先係 hang 嘅重現場景。
+    """
+    t0 = time.monotonic()
+    i = 0
+    while time.monotonic() - t0 < sec:
+        i += 1
+        ph = (time.monotonic() - t0) / sec
+        base_ang = 120.0 * (2.0 * ph - 1.0)
+        jitter = 3.0 if (i % 2) else -3.0
+        spd = (i % 9)                      # 0..8 km/h 逐幀變（倒車實測就係咁跳）
+        yield base(gear=2, uiSpeed=spd, steeringAngle=steer(base_ang + jitter),
+                   lightingState=4,
+                   blindSpotRearLeft=1 if (i % 4 == 0) else 0,
+                   indicatorLeft=1 if (i % 4 == 0) else 0)
+
+
+def _carpet_noise_r_seq(sec=12.0):
+    """§86⑤ 噪音閘對測之一：R 檔＋恆速 4 km/h，舵角喺中心（0°）附近只擺 ±1°。
+    抖動係**有界隨機行**（每幀位移 ≤1°、幅度 ≤1° ⇒ 相鄰幀峰對峰 ≤2°），近似
+    實車方向盤嘅高頻微抖。固件舵角死區 §86① 由 1° 收到 3° 之後，呢 12 秒
+    （10Hz ≈ 120 幀）光毯重繪次數必須係 **0** —— 校對方法係串口 `[FSD86] cb=…`
+    行，唔係目視。
+    ⚠ 幅度揀 ±1° 而唔係 ±2° 嘅理由：死區比嘅係**相鄰兩幀嘅峰對峰**，±2° 有界行
+      最壞可以一幀跳 4°（−2→+2），已經跨過 3° 閘 ⇒ 條測試會自我打face。
+    ⚠ 實車如果<[FSD86] cb> 唔趨零，即實測抖動峰對峰 >3° ⇒ 收語義唔係「調大死區」
+      就算，要睇住「死區大過實際轉彎速率／拍數」嘅取捨（見 §86① 註）。
+    """
+    rnd = random.Random(0x8192)
+    t0 = time.monotonic()
+    off = 0
+    while time.monotonic() - t0 < sec:
+        off = max(-1, min(1, off + rnd.choice((-1, 0, 1))))
+        yield base(gear=2, uiSpeed=4, steeringAngle=steer(off))
+
+
+def _carpet_slowturn_d_seq(sec=24.0):
+    """§86⑤ 噪音閘對測之二（counter-test）：D 檔 speed=8（過 `<= 15` 閘門，
+    光毯真係喺螢幕上），舵角由中心每幀 **+1°** 單調扭到 +120° 再扭返入（三角波，
+    10Hz ⇒ 上行 12 秒＋下行 12 秒）。每幀 delta 只有 1°（< 3° 死區），但韌體係
+    同**插值/上次重繪角**比較 ⇒ 偏差逐幀累積，跨過 3° 就必須重繪 —— 慢扭實際
+    轉向要照跟。若呢條都零重繪，即死區實裝有 bug（把累積誤差吞咗）。
+    """
+    t0 = time.monotonic()
+    i = 0
+    while time.monotonic() - t0 < sec:
+        ph = i % 240                       # 0..120 上，120..240 落
+        ang = ph if ph <= 120 else 240 - ph
+        i += 1
+        yield base(gear=4, uiSpeed=8, steeringAngle=steer(ang))
+
+
 SCENARIOS = {
     # ---- 光毯流暢度（item 4）：±360 平滑掃，120°/s，視覺应無一格一格
-    "carpet_sweep_d":  lambda: sweep_state(12, gear=4, speed=45),
+    #   ★ §86⑤ BUG FIX（唔好「改返 45」）：舊值 speed=45 —— D 檔 show_fsd 閘門係
+    #     `speed <= 15`（src/NaviUI.cpp），45 km/h 下光毯由頭到尾都冇喺螢幕上，
+    #     呢條「D 檔測試」一直默默驗證咗個空（正正係用家投訴「光毯在 python 都只係
+    #     可以做到 ±360，試吾到車上的效果」嘅根因之一）。speed=8 先至真係睇到
+    #     lock-to-lock 掃；R 檔無速度閘，carpet_sweep_r 維持原樣。
+    "carpet_sweep_d":  lambda: sweep_state(12, gear=4, speed=8),
     "carpet_sweep_r":  lambda: sweep_state(12, gear=2, speed=6),
+    # ---- §86⑤ 死區噪音閘對測（fw 舵角死區 1°→3°）：
+    #   carpet_noise_r ⇒ ±2° 抖動必須零重繪（睇串口 `[FSD86] cb=…` 行核對）
+    #   carpet_slowturn_d ⇒ 每幀 1° 慢扭仍要跟住舵（delta 對插值角累積跨過 3°）
+    "carpet_noise_r":    lambda: _carpet_noise_r_seq(),
+    "carpet_slowturn_d": lambda: _carpet_slowturn_d_seq(),
+    # ---- 倒車載荷重現（§86：用家「倒車會 hang 機」）
+    "r_stress":        lambda: _r_stress_seq(),
     # ---- 檔位/字級（item 2/3）
     "gear_P":          lambda: iter([base(gear=1, uiSpeed=0)] * 200),
     "gear_P_charge":   lambda: iter([base(gear=1, uiSpeed=0, chargeStatus=2,
@@ -170,15 +259,22 @@ def _alert_seq():
 
 
 def _stress_seq():
+    # ★ §86 selfcheck 抓到呢度有兩條**根本不喺位表**嘅欄名（`pack_frame` 先至 KeyError，
+    #   成條 stress 場景一幀都冇注入過 ⇒ 之前「stress 跑過」嘅結論係錯）：
+    #     · isHeadlightOnUnused → 改 lightingState／highBeamStatus（§82 正牌載體）
+    #     · radarDistanceM      → 改 driverBrakeApply；raw76 全 608 bit 冇泊車測距欄
+    #                                （§84 已取證），場景唔准假裝有 ⇒ 要測 R 檔視覺請用 r_stress。
+    #   `python3 tools/inject_scenarios.py --selfcheck` 而家會逐場景校欄名＋pack，
+    #   呢類「寫咗但从未生效」嘅測試以后過唔到關。
     hold = 1.5
     cases = [
         dict(gear=4, uiSpeed=88, autopilotState=3, accState=1, lightingState=4,
-             blindSpotRearLeft=1, indicatorLeft=1, steeringAngle=8192 + 120,
+             blindSpotRearLeft=1, indicatorLeft=1, steeringAngle=steer(120),
              chargeStatus=0),
-        dict(gear=2, uiSpeed=6, steeringAngle=8192 - 240, radarDistanceM=120),
+        dict(gear=2, uiSpeed=6, steeringAngle=steer(-240), driverBrakeApply=1),
         dict(gear=1, uiSpeed=0, chargeStatus=3, uSOE=41, chargeHoursRemaining=180,
              displayBrightness=127),
-        dict(gear=3, uiSpeed=0, isHeadlightOnUnused=0, highBeamStatus=1),
+        dict(gear=3, uiSpeed=0, lightingState=0, highBeamStatus=1),
     ]
     for c in cases:
         end = time.monotonic() + hold
@@ -186,10 +282,133 @@ def _stress_seq():
             yield base(**c)
 
 
+class _AccelClock:
+    """`--selfcheck` 專用假時鐘：`monotonic()` 每次跳 0.5 秒 ⇒ 以牆鐘做窗口嘅
+    generator（`while time.monotonic() < end`）每個案例只吐 4–5 個狀態就收，
+    成 25 秒嘅場景幾毫秒跑完。**唔可以跳太急**：跳過 hold（2.0s）會令案例一個狀態
+    都吐唔到 ⇒ 欄名校驗根本冇執行（§86 selfcheck 第一版就踩咗呢個坑）。
+    只替換**本模組**嘅全域 `time`，唔動真時鐘。"""
+    def __init__(self):
+        self._t = 0.0
+    def monotonic(self):
+        self._t += 0.5
+        return self._t
+    def time(self):
+        return 0
+    def sleep(self, *_a, **_k):
+        pass
+
+
+def _assert_tpms_seen(cfg, seen, errs):
+    """seen = loc -> (pressure, soft, hard)，必須來自**實際 pack 過**嘅幀。
+    舊版永遠 mux `default_tpms_cfg()` ⇒ tpms_low／flat／high 假綠
+    （場景寫咗警報輪，體檢仍 pack 四輪 2.5 bar）。"""
+    if not cfg:
+        return
+    for i, want in enumerate(cfg["pressure"]):
+        got = seen.get(i)
+        if got is None:
+            errs.append(f"TPMS mux 從未報 wheel{i}")
+            continue
+        pressure, soft, hard = got
+        if int(pressure) != int(want):
+            errs.append(f"TPMS mux wheel{i} pressure={pressure}≠{want}")
+        want_soft = 1 if cfg["soft"][i] else 0
+        want_hard = 1 if cfg["hard"][i] else 0
+        if int(soft) != want_soft:
+            errs.append(f"TPMS mux wheel{i} soft={soft}≠{want_soft}")
+        if int(hard) != want_hard:
+            errs.append(f"TPMS mux wheel{i} hard={hard}≠{want_hard}")
+
+
+def selfcheck():
+    """§86 離線全場景體檢（item 13 嘅正路做法）：
+      ① 欄名必須喺位表內（模拟器由 `Raw76Codec.cpp` 的 `X(...)` 行自動解析，
+         抄錯名／用舊 TS$ 欄名 ⇒ `pack_frame` 直接 KeyError）；
+      ② 值必須 pack 得落成 76 byte；
+      ③ 每個場景都要有狀態出（generator 空轉＝場景失效）；
+      ④ 場景註冊嘅 TPMS_CFG 真係 mux 入幀（唔好再默默用 default cfg）。
+    用假時鐘跑完全部場景 ⇒ 秒級完成，可以掛喺 CI／每次改渲染前跑。
+    """
+    import check_raw76_alignment as align
+    align_rc = align.main()
+    real_time = time
+    globals()["time"] = _AccelClock()
+    failures = []
+    total_states = 0
+    global TPMS_CFG
+    try:
+        for name in sorted(SCENARIOS):
+            TPMS_CFG = None
+            n, errs = 0, []
+            tpms_seen = {}
+            try:
+                for st in SCENARIOS[name]():
+                    for k in st:
+                        if k != "timeStamp" and k not in hs.FIELDS:
+                            errs.append(f"未知欄位 {k!r}")
+                    try:
+                        tpms_cfg = TPMS_CFG or hs.default_tpms_cfg()
+                        packed = hs.mux_tpms(st, tpms_cfg, n)
+                        n += 1
+                        tpms_seen[int(packed.get("TPMSLocation", -1))] = (
+                            packed.get("tpmsPressure"),
+                            packed.get("tpmsSoftWarning"),
+                            packed.get("tpmsHardWarning"),
+                        )
+                        frame = hs.pack_frame(packed)
+                        if len(frame) != 76:
+                            errs.append(f"封包長度 {len(frame)}≠76")
+                        # ② round-trip：注入嘅值要真係落到位表嗰段 bit。
+                        #   校嘅係 **mux 之後**嘅 dict（TPMS 每幀被改寫，攞 mux 前
+                        #   嗰份會假報錯）——呢度先係同真車「食到乀」嘅對帳點。
+                        #   淨係校欄名唔夠：寫超量程（例：uiSpeed 300 喺 8-bit 欄）
+                        #   會「默默截短」，場景以為注入咗、車機食到嘅係另一個數。
+                        for k, v in packed.items():
+                            if k == "timeStamp":
+                                continue
+                            bit, width, signed = hs.FIELDS[k]
+                            mask = (1 << width) - 1
+                            raw = hs.unpack_frame(frame, k)
+                            got, want = raw & mask, int(v) & mask
+                            if signed:
+                                half = 1 << (width - 1)
+                                if want & half: want -= (1 << width)
+                                if got & half: got -= (1 << width)
+                            if want != got:
+                                errs.append(f"{k} round-trip 注入 {v}⇒食到 {raw}"
+                                            f"（{width}-bit @ {bit}）")
+                    except Exception as e:
+                        errs.append(f"pack 失敗 {type(e).__name__}: {e}")
+            except Exception as e:
+                errs.append(f"generator 異常 {type(e).__name__}: {e}")
+            _assert_tpms_seen(TPMS_CFG, tpms_seen, errs)
+            total_states += n
+            if n == 0:
+                errs.append("場景冇吐出任何狀態")
+            if errs:
+                failures.append((name, sorted(set(errs))))
+    finally:
+        globals()["time"] = real_time
+        TPMS_CFG = None
+
+    print(f"[selfcheck] scenarios={len(SCENARIOS)} states={total_states} "
+          f"fields_known={len(hs.FIELDS)}")
+    for name, errs in failures:
+        print(f"  ✗ {name}: " + "; ".join(errs))
+    if not failures:
+        print("  ✓ 全部場景欄位／pack／TPMS mux 通過")
+    return 1 if (failures or align_rc) else 0
+
+
 def main():
     args = [a for a in sys.argv[1:]]
+    if args and args[0] == "--selfcheck":
+        sys.exit(selfcheck())
     if not args or args[0] in ("-h", "--list"):
         print("scenarios:", ", ".join(sorted(SCENARIOS)))
+        print("usage: inject_scenarios.py <scenario> [port] | --selfcheck")
+        print("       --selfcheck  連 tools/check_raw76_alignment.py 一齊跑")
         return
     name = args[0]
     port = args[1] if len(args) > 1 else PORT_DEFAULT
