@@ -122,6 +122,37 @@ def _carpet_slowturn_d_seq(sec=24.0):
         yield base(gear=4, uiSpeed=8, steeringAngle=steer(ang))
 
 
+def _p_layout_seq(sec=20.0, charge=False):
+    """§87（2026-10-09，用家實拍 P 檔「UI 好多重疊」）：把**嗰一屏**做成一個指令可
+    重放嘅回歸場景，唔使開 GUI 逐個拖 slider。
+
+    對齊實拍：gear=P、SOC 95（uSOE 7-bit 原值）、uiRange=380 ⇒ 解碼 612 km
+    （`uiRangeRaw × 1.609344`，見 Raw76Codec.cpp:323）、四輪 36 PSI。
+    ⚠ 胎壓 raw 一定要用 **100**（2.500 bar ⇒ 36 PSI），唔准改 99：`tpms_low` 門檻係
+      `car.tpms[i] < 2.5f`（NaviUI.cpp:2690），99 ⇒ 2.475 bar 會踩中「無氣」分級 ⇒
+      膠囊轉紅 500ms 呼吸，同張相嗰個「暗膠囊常態讀數」唔係同一版面，目視會誤判。
+
+    點解要再加一條（而唔係直接用舊 `gear_P`）：`gear_P` 其實**已經**係張相嗰一屏
+    ——`hs.DEFAULTS` 本身 uSOE=95、uiRange=380（⇒ 612 km）、`default_tpms_cfg()`
+    pressure=100（=2.5 bar ⇒ 36 PSI），同實拍逐項對得上。但佢係
+    `iter([...]*200)` 嘅固定 200 幀 burst（推完就收，實車目視要幾輪先睇得完一個版面），
+    而且冇「正常 P」同「充電 P」**連續對照**嘅用法；§87 一併改咗兩個版面，所以要兩條
+    可連續回放 20 s 嘅場景。`charge=True` 就係充電版面（§82d 大時鐘＋48px 續航），
+    用嚟核對 §87⑧ 登记嘅「充電時四角膠囊暫退」係咪真係生效（應該睇唔到任何膠囊）。
+    """
+    global TPMS_CFG
+    cfg = hs.default_tpms_cfg()
+    cfg["pressure"] = [100, 100, 100, 100]
+    TPMS_CFG = cfg
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < sec:
+        if charge:
+            yield base(gear=1, uiSpeed=0, uSOE=95, uiRange=380,
+                       chargeStatus=2, displayOn=1)
+        else:
+            yield base(gear=1, uiSpeed=0, uSOE=95, uiRange=380, displayOn=1)
+
+
 SCENARIOS = {
     # ---- 光毯流暢度（item 4）：±360 平滑掃，120°/s，視覺应無一格一格
     #   ★ §86⑤ BUG FIX（唔好「改返 45」）：舊值 speed=45 —— D 檔 show_fsd 閘門係
@@ -143,6 +174,9 @@ SCENARIOS = {
     "gear_P_charge":   lambda: iter([base(gear=1, uiSpeed=0, chargeStatus=2,
                                           uSOE=62, smoothBattCurrent=-300,
                                           chargeHoursRemaining=95)] * 200),
+    # ---- §87 圓幕版面重疊回歸（用家實拍嗰一屏：P＋四輪胎壓＋時間／續航＋能量條）
+    "p_full":          lambda: _p_layout_seq(),
+    "p_charge_full":   lambda: _p_layout_seq(charge=True),
     "gear_N":          lambda: iter([base(gear=3, uiSpeed=0)] * 200),
     "gear_R_speed":    lambda: iter([base(gear=2, uiSpeed=9)] * 200),
     "speed_1digit":    lambda: iter([base(gear=4, uiSpeed=8)] * 200),

@@ -260,13 +260,13 @@ static inline bool charge_view_active(const TeslaCarStatus& car) {
     return car.isChargingNow || (car.chargeStatusCode >= 1u && car.chargeStatusCode <= 5u);
 }
 
-// R 檔：§84 起主視覺為車速 (168px 白字 + km/h 標籤 + REV 膠囊)；raw76 無測距欄位
+// R 檔：§84 起主視覺為車速（uni_270 白字 + km/h 標籤）；raw76 無測距欄位
+//        §87⑥：「REV | n km/h」膠囊已整條真刪（見建立段 tombstone）
 static lv_obj_t* s_r_reverse_box = nullptr;
 static lv_obj_t* s_r_dist_label = nullptr;
 static lv_obj_t* s_r_unit_label = nullptr;
-static lv_obj_t* s_r_speed_pill = nullptr;
-static lv_obj_t* s_r_pill_rev = nullptr;
-static lv_obj_t* s_r_pill_spd = nullptr;
+// §87：s_r_speed_pill / s_r_pill_rev / s_r_pill_spd 三個靜態指針連同物件一併真刪
+//       （§71(d) 先例：結構上重複＋幾何上無位嘅物件要刪，唔留恆隱藏死碼）。
 static lv_obj_t* s_r_corner_l = nullptr;
 static lv_obj_t* s_r_corner_r = nullptr;
 
@@ -1431,9 +1431,26 @@ void NaviUI::init() {
     //   過高  ：琥珀邊框＋琥珀數值，常亮唔閃（避免同「無氣」搶同一種警示）
     //   無資料（sentinel／從未收過）：整顆隱藏，絕唔顯示 0 或佔位值。
     // 擺位：四角 CENTER 對角 ±115 ⇒ 膠囊中心 r≈163，最遠像素 r≈206 < 215 安全半徑。
+    // §87（2026-10-09，用家實拍「UI 好多重疊」）：**上排改 dy=−128**，下排維持 +115。
+    //   點解上排要搬：主字由 166 升去 uni_270 之後，Hero 墨跡唔再係舊註估嘅「line box
+    //   頂＋若干」。實測（解析 lv_font_uni_270.c）：line_height 197／base_line 3 ⇒
+    //   基線 = y_num+193；'9' box_h 196、ofs_y −3 ⇒ 墨頂 = y_num+1、墨底 = y_num+197。
+    //   y_num=120 ⇒ 墨 121..317。舊 dy=−115 時上排膠囊底緣 = 233−115+14 = **132**
+    //   ⇒ 同墨頂重疊 11px（相入「9」頂同「FL」框黐埋一齊，就係張相上面嗰條）。
+    //   dy=−128 ⇒ 膠囊 y 91..119，同墨頂留 2px、同 PARKED 膠囊（x 178..288）無橫向重疊。
+    //   圓形安全半徑照守：圓角外緣極值 r ≈ |(142,128)|+14 ≈ **205 < 215** ✓。
+    //   **下排維持 +115（唔跟搬）**：呢度唔係「估個更靚嘅數」，而係條帶幾何上已經
+    //   飽和到得返 ±1px，搬反而會撞第二嘢：
+    //     D 檔車速（§84b 用家指定 CENTER dy=3 唔准郁）label h=197 ⇒ y=137、墨底 **334**
+    //     能耗條 222×16 @ BOTTOM_MID(0,-89) ⇒ **361..377**
+    //     檔位徽章 48×44 @ -44 ⇒ 378..422（x 209..256）
+    //   ⇒ 334 同 361 之間淨得 **27px 真空**，而膠囊高 28px ⇒ +115 時 334..361，
+    //     上下各撞 1 行（頂：車速墨底；底：能耗條頂，且兩邊都只撞膠囊平直邊 24px）。
+    //     +116 先至甩到車速，但會撞能耗條 2 行；要真係零重疊就得縮膠囊（28→26）
+    //     或叫能耗條讓位 ⇒ 已登記 README §5.10 等用家拍板，未定案前唔准「順手」改數。
     {
         static const int16_t corner_dx[4] = {-115, 115, -115, 115};
-        static const int16_t corner_dy[4] = {-115, -115, 115, 115};
+        static const int16_t corner_dy[4] = {-128, -128, 115, 115};
         static const char* const corner_name[4] = {"FL", "FR", "RL", "RR"};  // 0=FL 1=FR 2=RL 3=RR
         for (int i = 0; i < 4; i++) {
             lv_obj_t* cap = lv_obj_create(lv_scr_act());
@@ -1487,7 +1504,7 @@ void NaviUI::init() {
     lv_obj_set_style_text_font(s_temp_label, &lv_font_montserrat_16, 0);
     lv_obj_set_style_text_color(s_temp_label, lv_color_make(0x8A, 0x93, 0x9E), 0);
     lv_label_set_text(s_temp_label, "");
-    lv_obj_align(s_temp_label, LV_ALIGN_CENTER, 0, -182);
+    lv_obj_align(s_temp_label, LV_ALIGN_CENTER, 0, -160);   // §87：−182→−160（舊 y 39..61 同 AP 方向盤圖標 20..55 撞 37×15；新 y 61..83。限速牌已喺 §84⑦ 恆隐藏，呢格先至空出嚟——他日重開限速顯示要連同本行一併搬）
     lv_obj_add_flag(s_temp_label, LV_OBJ_FLAG_HIDDEN);
 
     // §82 計劃補完：車燈狀態指示圖標（小程序地面真相 b24：C==4 近光、y==1 遠光、
@@ -1500,13 +1517,19 @@ void NaviUI::init() {
     lv_obj_add_flag(s_light_label, LV_OBJ_FLAG_HIDDEN);
 
     // §82（2026-10-08 小程序對帳＋§82b 量位）：222×16 @ BOTTOM_MID(0,-89)。
-    //   底部中軸帶（screen y）：
-    //     330..360  警告膠囊（車門／AP，LV_SIZE_CONTENT 18px 字 + pad 5 ≈ 30 高）
-    //     361..377  ★ 本條（1px 間隙兩邊）
-    //     378..422  檔位徽章（48×44 @ -44）
+    //   底部中軸帶（screen y）——§87（2026-10-09）逐項**量過**嘅值：
+    //     334..361  下排胎壓膠囊 RL/RR（82×28 @ CENTER ±115/+115）
+    //     361..377  ★ 本條
+    //     378..422  檔位徽章 s_gear_box（48×44 @ BOTTOM_MID(0,-44)，x 209..256）
+    //   ⚠ §87 自我修正：呢度一度寫咗「徽章喺 418..462」⇒ 係**錯**（將 -44 當咗做
+    //     頂緣 y=422，其實佢係底緣；h=44 ⇒ 378 起）。據呢個錯數字試過落去 -64
+    //     （386..402），結果同徽章喺 x 209..256 重疊 49×16 —— 比原本想修嘅 1px 更差，
+    //     故本條**復原 -89**。真正嘅瓶頸唔喺本條，而喺「車速墨底 334 → 本條頂 361
+    //     只有 27px 而膠囊要 28px」：詳見上面 §87 擺位段＋README §5.10。
     //   舊位 -36 係為 148px 闊條量嘅；§82 把滿格加闊到 222（半寬 111），
     //   底部角 (±111, r_y≈200) r≈226 貼出邊框 ⇒ 底部帶對 222 闊條幾何上已死，
-    //   改嵌入膠囊同徽章之間 18px 真空槽。角 r＝√(111²+145²)≈183 ≤215 安全。
+    //   改嵌入胎壓膠囊（334..361）同檔位徽章（378..422）之間嘅槽。
+    //   角 r＝√(111²+145²)≈183 ≤215 安全。
 #if HUD_AUX_BADGES
     s_effort_bar = lv_obj_create(lv_scr_act());
     lv_obj_set_size(s_effort_bar, 222, 16);   // §82：滿格 222px（功率條上限同解碼層對齊）
@@ -1515,7 +1538,7 @@ void NaviUI::init() {
     lv_obj_set_style_bg_opa(s_effort_bar, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(s_effort_bar, 0, 0);
     lv_obj_set_style_radius(s_effort_bar, 8, 0);
-    lv_obj_align(s_effort_bar, LV_ALIGN_BOTTOM_MID, 0, -89);
+    lv_obj_align(s_effort_bar, LV_ALIGN_BOTTOM_MID, 0, -89);   // §87：維持 −89（一度落去 −64 會同檔位徽章重疊 49×16，已復原；見上面帶表）
     lv_obj_add_flag(s_effort_bar, LV_OBJ_FLAG_HIDDEN);
 #endif  // HUD_AUX_BADGES（§71b：能耗條預設唔渲染）
 
@@ -1608,7 +1631,15 @@ void NaviUI::init() {
     lv_obj_set_style_text_letter_space(s_p_battery_sub, 2, 0);
     lv_label_set_text(s_p_battery_sub, "16:25  -  327 km");
     // §85 需求③：副行下移讓位給新能量條（334→356；uni_270 數字墨底 ≈308，條 320..328）
-    lv_obj_align(s_p_battery_sub, LV_ALIGN_TOP_MID, 0, 356);
+    // §87（2026-10-09）：356→**366**。原因有兩層：
+    //   ① 舊註嘅「墨底 ≈308」係錯：uni_270 line_height 197／base_line 3 ⇒ 基線 317、
+    //      墨底 **321**，所以 356 嗰陣條（320..328）已經壓咗落數字尾巴。
+    //   ② 真正嘅「重疊」係 RL/RR 膠囊（y 334..361，x 77..159／307..389）同副行
+    //      （寬 ≈247 ⇒ x 110..357）撞成一片——即用家相入「43 - 612」被兩顆胎壓膠囊
+    //      食咗頭尾。副行要嘛收窄、要嘛落去膠囊下面；呢度揀「落下面」：
+    //      y=366 ⇒ 墨跡 370..391，同膠囊底 361 留 4 行空位；極值角 (357,391) ⇒
+    //      r = |(124,158)| ≈ **201 < 215** ✓（唔出圓幕）。
+    lv_obj_align(s_p_battery_sub, LV_ALIGN_TOP_MID, 0, 366);
 
     // §85 需求③：SOC 分段能量條 —— 12 格 26×8、間距 4（總寬 356，y=320 處圓內半寬 ≈221，安全）。
     //   細物件 ⇒ 單格重繪 ≈26×8 px；只喺「填滿格數」改變時寫顏色（見更新段 s_p_seg_filled）。
@@ -1729,15 +1760,19 @@ void NaviUI::init() {
     // §82c：s_charge_pct_label（48px「%」）已整條刪除——用家實車拍板「刪除%符號」，
     //   混排基線補償式（y_pct=y_num+lh/2−26）喺 uni_297 下始终走位，真刪較修補誠實（§71(d) 先例）。
 
-    // §75h：狀態字。§82d：由頂帶 y=95 遷到**底部 y=370**（頂帶讓給 48px 大時鐘）。
+    // §75h：狀態字。§82d：由頂帶 y=95 遷到**底部**（頂帶讓給 48px 大時鐘）。
     //   文字只准來自 `charge_label_75h` 已證取值＋剩餘時間；"CHARGING" 三字經
     //   用家拍板刪除（§82d），只剩 COMPLETE／STOPPED／「0H31M LEFT」。
+    // §87（2026-10-09）：394→**398**。上面嗰條 48px 續航（montserrat_48 line_height 52
+    //   @ TOP_MID y=344）墨跡到 **395**，而本行 16px 盒子 394 起 ⇒ 兩者重疊 394..395
+    //   兩行（「+391 km」底俾綠色小字咬咗一啲，就係用家相入嗰種「黐埋」）。落 4 行後
+    //   本行 398..415，同續航留 3 行空位；極值角 (55,182) ⇒ r≈190 <215 ✓。
     s_charge_spec_label = lv_label_create(s_p_charging_box);
     lv_obj_set_style_text_font(s_charge_spec_label, &lv_font_montserrat_16, 0);
     lv_obj_set_style_text_letter_space(s_charge_spec_label, 2, 0);
     lv_obj_set_style_text_color(s_charge_spec_label, lv_color_make(0x00, 0xE6, 0x76), 0);
     lv_label_set_text(s_charge_spec_label, "");
-    lv_obj_align(s_charge_spec_label, LV_ALIGN_TOP_MID, 0, 394);
+    lv_obj_align(s_charge_spec_label, LV_ALIGN_TOP_MID, 0, 398);
 
     // §75h：s_charge_kw_label 整條刪走。`chargingPowerKw` 喺 TS$ 45-byte 冇純量載體
     //   （TeslaSerial.h 明寫「固定 0，暫不驅動 UI」），留一個永遠隱藏嘅 label 係死碼；
@@ -1813,33 +1848,21 @@ void NaviUI::init() {
     lv_obj_set_style_text_letter_space(s_r_unit_label, 2, 0);
     lv_obj_set_style_text_color(s_r_unit_label, lv_color_make(200, 210, 220), 0);
     lv_label_set_text(s_r_unit_label, "METERS");
-    // §85 需求②連動：主字升做 270（line box 197 ⇒ 墨底緣 ≈y 100），單位由 91 退到 122 先唔會疊字
+    // §85 需求②連動：主字升做 270 ⇒ 单位由 91 退到 122 先唔會疊字。
+    //   §87 量實（舊註「墨底緣 ≈y 100」係錯）：主字 @CENTER(0,3) label h=197 ⇒ y=137、
+    //   墨跡 138..334；本單位 @CENTER(0,122) montserrat_18 lh≈24 ⇒ y=343..366 ⇒ 留 9 行空。
     lv_obj_align(s_r_unit_label, LV_ALIGN_CENTER, 0, 122);
 
-    s_r_speed_pill = lv_obj_create(s_r_reverse_box);
-    lv_obj_set_size(s_r_speed_pill, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-    lv_obj_set_style_bg_color(s_r_speed_pill, lv_color_make(10, 10, 20), 0);
-    lv_obj_set_style_bg_opa(s_r_speed_pill, 160, 0);
-    lv_obj_set_style_border_color(s_r_speed_pill, lv_color_make(255, 255, 255), 0);
-    lv_obj_set_style_border_opa(s_r_speed_pill, 40, 0);
-    lv_obj_set_style_border_width(s_r_speed_pill, 1, 0);
-    lv_obj_set_style_radius(s_r_speed_pill, 20, 0);
-    lv_obj_set_style_pad_hor(s_r_speed_pill, 14, 0);
-    lv_obj_set_style_pad_ver(s_r_speed_pill, 5, 0);
-    lv_obj_set_flex_flow(s_r_speed_pill, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(s_r_speed_pill, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    // 任務#5c：R 檔速度膠囊 -92→-106，與底部檔位徽章（頂 y=378）間隙 4px→18px
-    lv_obj_align(s_r_speed_pill, LV_ALIGN_BOTTOM_MID, 0, -106);
-
-    s_r_pill_rev = lv_label_create(s_r_speed_pill);
-    lv_obj_set_style_text_font(s_r_pill_rev, &lv_font_montserrat_16, 0);
-    lv_obj_set_style_text_color(s_r_pill_rev, lv_color_make(255, 60, 80), 0);
-    lv_label_set_text(s_r_pill_rev, "REV");
-
-    s_r_pill_spd = lv_label_create(s_r_speed_pill);
-    lv_obj_set_style_text_font(s_r_pill_spd, &lv_font_montserrat_16, 0);
-    lv_obj_set_style_text_color(s_r_pill_spd, lv_color_white(), 0);
-    lv_label_set_text(s_r_pill_spd, "2 km/h");
+    // §87（2026-10-09）：**R 檔「REV | n km/h」速度膠囊整條刪除**（原 1845–1868）。
+    //   唔係嫌佢醜，係佢同自己嘅邻居喺幾何上無解：
+    //     · 主字升 uni_270（§85②）⇒ 墨底緣到 y 334，單位「km/h」要退落 122（y 343..366）
+    //     · 膠囊喺 BOTTOM_MID −106 ⇒ y 330..359、x 160..305
+    //     ⇒ 膠囊**同時**壓住單位（56×16）同主字腳（145×4），同 RR 膠囊再撞 18×23。
+    //     底部帶已經俾「主字 334／單位 343..366／胎壓膠囊 334..361／檔位徽章 378..422」
+    //     排滿，30px 高嘅膠囊喺圓幕上搵唔到第二格。
+    //   資訊層面佢亦係純重複：速度已經係 R 檔主字（§84 收口：raw76 冇測距欄位 ⇒ R 主
+    //   視覺＝車速），「R」本身由檔位徽章承載 ⇒ 照 §71(d)「結構上多餘嘅嘢要真刪」先例
+    //   刪除，唔留恆隱藏死物件。
 
     s_r_corner_l = lv_label_create(s_drive_layer);
     lv_obj_set_style_text_font(s_r_corner_l, &lv_font_montserrat_22, 0);
@@ -2685,6 +2708,17 @@ void NaviUI::update(const TeslaCarStatus& car) {
         static int s_tpms_band[4]  = {-1, -1, -1, -1};   // 0 正常 / 1 過低(無氣) / 2 過高
         static int s_tpms_blink[4] = {-1, -1, -1, -1};   // 1 過低呼吸相位（-1＝唔閃）
         const int blink_phase = (int)((now / 500) % 2);
+        // §87（2026-10-09）：**充電版面暫止四角胎壓膠囊**——唔係偷懶，係圓幕幾何上擺唔落。
+        //   充電版面由上到下已經五層：uni_105 大時鐘（實測寬 278 ⇒ x 94..372，§82d 用家
+        //   指定「大過下面 +391km」）→ uni_270 Hero（x 76..390）→ 能量三粒點（316..328）
+        //   → 48px 續航（寬 ≈193 ⇒ x 136..329）→ 16px 狀態字（398..415，§87 由 394 落 4）。
+        //   四角膠囊要嘅兩條橫帶（上排 y 91..119／下排 334..361）喺 x<159／x>307 位置
+        //   **全部俾時鐘同續航壓住**（時鐘 278 闊 > 兩膠囊之間 148px 空隙；續航 193 闊
+        //   同埋一樣跨入膠囊 x 帶）⇒ 要嘛把時鐘縮到 ≤148（即 uni_105 變 uni_48，違反
+        //   §82d 用家明示），要嘛刪續航行。兩樣都係改設計，唔係改座標 ⇒ 先退場、
+        //   登記喺 README §5.9 等用家揀。P 檔正常版面（無時鐘）照舊四角常態。
+        const bool tpms_hidden_by_charging =
+            (car.gear == 'P') && charge_view_active(car);
         for (int i = 0; i < 4; i++) {
             lv_obj_t* cap = s_tpms_cap[i];
             const float v = car.tpms[i];
@@ -2717,7 +2751,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
                 lv_obj_set_style_bg_opa(cap, blink == 0 ? 215
                                        : blink == 1 ? 70 : 180, 0);
             }
-            if (valid) navi_show(cap);
+            if (valid && !tpms_hidden_by_charging) navi_show(cap);
             else lv_obj_add_flag(cap, LV_OBJ_FLAG_HIDDEN);
         }
     }
@@ -3153,7 +3187,13 @@ void NaviUI::update(const TeslaCarStatus& car) {
                 lv_coord_t start_x = (466 - w_val) / 2;
                 // §85 需求③版面：uni_270 line box 197 ⇒ y_num=124（墨底緣 ≈304），
                 //   下方依序係 12 格能量條（320）、時間·續航副行（356）。
-                lv_coord_t y_num = 124;
+                // §87（2026-10-09 實測翻案）：上面嗰兩個「≈」全部係估嘅，估錯 ⇒ 三處
+                //   重疊（上排膠囊壓字頂、能量條壓字底、副行同 RL/RR 膠囊重疊）。真實
+                //   幾何（解析 lv_font_uni_270.c：line_height 197／base_line 3；'9'
+                //   box_h 196／ofs_y −3）：墨頂 = y_num+1、墨底 = y_num+197。
+                //   ⇒ y_num=120 ⇒ 墨 121..317；能量條 320..328（字底留 2 行）；下排膠囊
+                //   334..361（條留 5 行）；副行 366..395（膠囊留 4 行）。四行全部有縫。
+                lv_coord_t y_num = 120;
 
                 // 值改變才動 label 內容；但位置一律重算（見上方說明）
                 if (s_soc_roll.changed()) {
@@ -3223,7 +3263,11 @@ void NaviUI::update(const TeslaCarStatus& car) {
                     snprintf(sub_buf, sizeof(sub_buf), "%02d:%02d  -  %d km", car.hour, car.minute, car.remainRangeKm);
                     navi_label_set_text(s_p_battery_sub, sub_buf);
                 }
-                navi_align(s_p_battery_sub, LV_ALIGN_TOP_MID, 0, 334);
+                // §87：呢行就係張相入面「43 - 612 俾 RL/RR 膠囊食咗頭尾」嘅**真兇**。
+                //   建立段（line ~1620）明明 align 去 356，但每次 update 都用 334 覆返
+                //   —— 即「建立時嘅版面」喺運行期根本唔存在（同 §86④ 嗰種「以為有數」
+                //   一樣嘅錯，只係一次過喺兩個地方改版面）。而家兩邊統一 366。
+                navi_align(s_p_battery_sub, LV_ALIGN_TOP_MID, 0, 366);
             }
         }
     } else if (car.gear == 'R') {
@@ -3245,16 +3289,10 @@ void NaviUI::update(const TeslaCarStatus& car) {
         navi_align(s_r_dist_label, LV_ALIGN_CENTER, 0, 3);
         navi_align(s_r_unit_label, LV_ALIGN_CENTER, 0, 122);   // §85②：主字 270 ⇒ 單位由 91 退到 122
 
-        // 底部 REV 速度膠囊 —— §84：介面不再顯示 MPH（用家指示），恆顯 km/h
-        // §47#3：移除魔術數字 —— 舊碼速度 >=20 時顯示「2」是謊言。現在直接顯真實速度；
-        //   若 R 檔真讀到高速屬協定層問題，不該由 UI 掩蓋。
-        int rev_spd = car.speed;
-        {
-            char rev_buf[16];
-            snprintf(rev_buf, sizeof(rev_buf), "%d km/h", rev_spd);
-            navi_label_set_text(s_r_pill_spd, rev_buf);
-        }
-        navi_align(s_r_speed_pill, LV_ALIGN_BOTTOM_MID, 0, -106);  // 任務#5c
+        // §87：底部「REV | n km/h」速度膠囊已整條刪除（物件＋呢段更新一併移除）。
+        //   理由見建立段（NaviUI.cpp §87 tombstone）：速度由主字承載、檔位由徽章承載，
+        //   而佢 30px 高嘅盒子喺「主字 334／單位 343..366／胎壓膠囊 334..361／徽章
+        //   378..422」排滿嘅底部帶入面已經冇位——留低就係張相嗰種重疊。
 
         // 左右角障礙
         if (car.cornerRadarLeft) navi_show(s_r_corner_l);
