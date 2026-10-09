@@ -153,6 +153,29 @@ def _p_layout_seq(sec=20.0, charge=False):
             yield base(gear=1, uiSpeed=0, uSOE=95, uiRange=380, displayOn=1)
 
 
+def _turn_flush_seq(sec=16.0):
+    """§89（用家「左右轉向燈都係未貼邊」）：把左右綠弧／黑框嘅**亮滅相位**照實車
+    raw76 語義打出具備驗嘅場景。`indicator*==2` 先係亮階段（src/Raw76Codec.cpp:332），
+    1↔2 交替即原廠 ~1.43 Hz 閃爍 ⇒ 10Hz 注入以「每 7 幀一循環、其中 4 幀為 2」重現。
+    排程：左 4 s → 右 4 s → 雙閃(hazardLightRequest=1) 4 s → 熄 4 s，成 16 s。
+    判詞（目視，交用家）：綠芯／黑框外緣要**直接吃到圓幕邊**，左右兩側唔該企喺
+    正前方望落去都要齊平；若外緣出現「_flat_切角＋一條暗縫」即屏幕可视半徑實細於
+    233 ⇒ 要收 `TURN_ARC_RADIUS`（見 src/NaviUI.h:16–41 §89 語義推导）。
+    """
+    t0 = time.monotonic()
+    i = 0
+    while time.monotonic() - t0 < sec:
+        el = time.monotonic() - t0
+        seg = int(el / 4.0) % 4                 # 0=L 1=R 2=hazard 3=off
+        lit = 2 if (i % 7) < 4 else 1           # 1↔2 交替 = 硬件閃爍相位
+        L = lit if seg in (0, 2) else 0
+        R = lit if seg in (1, 2) else 0
+        hz = 1 if seg == 2 else 0
+        i += 1
+        yield base(gear=4, uiSpeed=30, indicatorLeft=L, indicatorRight=R,
+                   hazardLightRequest=hz)
+
+
 SCENARIOS = {
     # ---- 光毯流暢度（item 4）：±360 平滑掃，120°/s，視覺应無一格一格
     #   ★ §86⑤ BUG FIX（唔好「改返 45」）：舊值 speed=45 —— D 檔 show_fsd 閘門係
@@ -169,6 +192,8 @@ SCENARIOS = {
     "carpet_slowturn_d": lambda: _carpet_slowturn_d_seq(),
     # ---- 倒車載荷重現（§86：用家「倒車會 hang 機」）
     "r_stress":        lambda: _r_stress_seq(),
+    # ---- §89 轉向弧貼邊（左右＋雙閃，16 s 一轮）
+    "turn_flush":      lambda: _turn_flush_seq(),
     # ---- 檔位/字級（item 2/3）
     "gear_P":          lambda: iter([base(gear=1, uiSpeed=0)] * 200),
     "gear_P_charge":   lambda: iter([base(gear=1, uiSpeed=0, chargeStatus=2,

@@ -88,13 +88,21 @@ ESP32-S3 + 466×466 圓形 AMOLED，經藍牙接收「TITA CAN 藍牙發射器�
 | ② | 圓幕唔係方幕：箭嘴擺唔落 | 錨點全部喺 `updateFsdGeometry` 預算（每幀零三角函數）：切線取 `P_c[idx]−P_c[idx−1]` ⇒ D／R／左／右／直行自動啱；頂點沿切線**內縮 14px**（直行時遠端中心喺 y=0，圓幕喺嗰行得返 x=233 一個切點 ⇒ 唔內縮就削咗個尖）；再由遠端**逐步回溯**直到 5 個錨點全部 r≤226（233 減線宽／圓帽／抗鋸齒 7px 餘裕） | 枱架同式實算：0°／90°／120° 揀 idx=20（maxArrow r 219–223）、180°／240°／300° 退到 19、**±360° 退到 18**（r≤204）⇒ 最大舵角都睇到箭嘴，最尾只比條尾短一格 |
 | ③ | 加嘢唔准令光毯變卡 | §86③ 探針由四組加做**五組**（`naviui_fsd_draw_add_86`／`read_86` 加 `arr_us`，main.cpp `[FSD86]` 加 `arr=` 欄）；`carpet_noise_r`（±1° 抖動）照舊 `cb=0` ⇒ 箭嘴唔引入任何新重繪源 | `carpet_noise_r` ⇒ `[FSD86] cb=0 … arr=0 clip=0`（噪音閘照生效）；`p_full`／`gear_R_speed`／`alert_checks` 重跑無 Guru／rst／brownout |
 
+## 1f. §89 批次（2026-10-09：轉向燈弧「未貼邊」嘅**語義**根因）
+
+| 項 | 用家要求 | 落地（代碼證據） | 枱架實測 |
+|---|---|---|---|
+| ① | 「左右轉向燈都係未貼邊～是否有 padding margin?」 | **唔係 padding**（`make_clean_box` 已 `pad_all 0`，且 LVGL clip 用**物件座標**而唔係 content 區 ⇒ padding 對呢條弧零影響）。源碼取證 `.pio/libdeps/.../lvgl/src/draw/sw/lv_draw_sw_arc.c:85–95`：`area_out = center ± radius`、`area_in` 再四邊向內縮 `dsc->width` ⇒ LVGL 8 嘅 `radius` 參數係**墨跡外緣**，筆畫帶 = `[radius−width, radius]`。舊 `TURN_ARC_RADIUS 226` 因此只畫到 r=226 ⇒ 左側 x=233−226=**7px 空白**、右鏡像同樣空 7px，呢個先係肉眼見到嘅「未貼邊」 | 新增 `turn_flush`（左 4s→右 4s→雙閃 4s→熄 4s，1↔2 重現原廠 ~1.43Hz 相位）實機注入：`Turn: L1R0`×19／`L0R1`×19／`L1R1`×20／`L0R0`×68 ⇒ 四個相位全部命中；0 個 Guru／rst／brownout 標記 |
+| ② | 修邊界唔准改效能 | `TURN_ARC_RADIUS`／`TURN_ARC_FG_RADIUS` 226→**233**（=面板圓半徑）⇒ 外緣 `x1=233−233=0`、`x2=233+233−1=465`（嗰個 −1 係 LVGL：中心列已屬左／下），左右各佔最外一列。盒 `72×280`／`TURN_BOX_L_X 0`／`R_X 394` **一個 byte 都冇改** ⇒ 每次閃爍失效面積同價；弧端點 y=233±233·sin35°=99..367 仍喺盒 93..372 內 ⇒ 冇新增 clip 損失 | RAM 65.8%（215,592 B）／Flash 44.2%（1,391,153 B）同 §88 baseline **逐 byte 一致**（純常數改動）；`[UI] flush=67` 同量級，`[FSD86] cb=0`（D 檔 speed=30 過咗 `<=15` 門 ⇒ 光毯不在屏，符合預期） |
+| ③ | 點解 §63②／§84b 兩次「貼邊」都貼唔實 | 兩輪都照「radius=筆畫中心 ⇒ 外緣=radius+width/2」計數（§63 註「224+19/2=233.5」、§84b「226+19/2=235.5 削至 233」），而源碼證明**呢個模型唔存在**：舊值 224 ⇒ 外緣 224（差 9px），§84b 收到 226 ⇒ 差 7px ⇒ 「改咗但睇唔到變化」係語義錯誤，唔係調參唔夠狠。`src/NaviUI.h:16–41` 註解已改寫做源碼行級證據，防止第三輪再照錯模型調數 | — |
+
 ## 2. 畫面元素（行車時）
 
 - **中央**：巨型時速（D 檔）／ R 檔車速＋km/h（P／充電／R／N／D 主字全部 uni_270 等大；§87⑥ R 檔「REV」膠囊已刪）
 - **頂部中軸**：限速牌（§84⑦ 暫停渲染）＋ 車內|車外溫度（§87⑦ 落咗 22px，唔再同 AP 圖標重疊）＋ 車燈圖標（LO 綠／HI 藍）
 - **四角落**：四輪胎壓 **PSI 膠囊**（82×28 @ CENTER ±115；上排 §87① 改 −128）。低壓／無氣＝紅底 500ms 呼吸，高壓＝琥珀邊；**充電版面暫退**（§87⑧，圓幕無位）
 - **底部中軸**（上→下，§87 量實）：下排胎壓膠囊 334..361 → 功率條 361..377（琥珀＝行駛／綠＝回充）→ 檔位徽章 378..422
-- **外圈光弧**：轉向燈（綠，**同車身硬件同步閃**；雙閃左右同相位）、盲區（**紅漸變帶**＋弧，§85⑧）、車門（紅，開邊門邊位著）、AP 環（灰＝ACC／藍＝AP／藍閃＝扶手請求／琥珀閃＝即退出／紅閃＝立即接管）
+- **外圈光弧**：轉向燈（綠，**同車身硬件同步閃**；雙閃左右同相位；§89：外緣 r=233 直接貼圓幕邊，黑框 band 214..233／綠芯 220..233）、盲區（**紅漸變帶**＋弧，§85⑧）、車門（紅，開邊門邊位著）、AP 環（灰＝ACC／藍＝AP／藍閃＝扶手請求／琥珀閃＝即退出／紅閃＝立即接管）
 - **整片背景**：前撞／AEB 預警時轉紅色漸變層（§85⑫，永遠喺所有內容之下）
 - **P 檔**（§87 後嘅四行）：大電量 uni_270 墨 121..317 → PARKED 膠囊 84..118 → 12 格 SOC 能量條 320..328 → 時間·續航副行 366..395；充電中加「能量流動」三粒點輪轉＋48px 續航＋16px 狀態字（398..415）
 - **光毯（FSD）**：近→遠遞淡嘅彎帶＋左右霓虹邊＋中心引導線＋5 道標尺；**尾部有兩層 V 形方向箭嘴**（§88，指向行車／倒車方向，大舵時自動回溯到圓幕可见段）
@@ -114,12 +122,13 @@ ESP32-S3 + 466×466 圓形 AMOLED，經藍牙接收「TITA CAN 藍牙發射器�
   `platformio.ini` 嗰行 `memory_type = qio_opi` → `qio_qspi`。
 - 屏幕接線同 `src/main.cpp:85-96`（CS=14 SCK=7 D0=8 D1=13 D2=6 D3=12）。
 
-> ✅ **編證狀態（2026-10-09，§88 批次）**：`pio run -e esp32-s3-devkitc-1` 通過
-> （RAM 65.8%／Flash 44.2%，1.391 MB），已燒錄實機（`/dev/cu.usbmodem1101`）並用
-> `tools/inject_scenarios.py` 逐場景注入回放（`carpet_sweep_d`／`carpet_sweep_r`／
-> `carpet_noise_r`／`p_full`／`gear_R_speed`：`[FSD86] … arr=0–1`、`cb=0`（噪音閘）、
-> `[UI] gear=D speed=8`／`gear=R speed=4`／`gear=P … Range: 612 km | SOC: 95%`，
-> 全程冇 Guru Meditation／rst／brownout）。撞過嘅版本坑全部記喺 `platformio.ini` 註釋：
+> ✅ **編證狀態（2026-10-09，§89 批次）**：`pio run -e esp32-s3-devkitc-1` 通過
+> （RAM 65.8%／Flash 44.2%，1,391,153 B —— 同 §88 baseline **逐 byte 一致**，因為 §89
+> 係純常數改動），已燒錄實機（`/dev/cu.usbmodem1101`）並用 `tools/inject_scenarios.py`
+> 逐場景注入回放（新增 `turn_flush`：`[Tesla] … Turn: L1R0`×19／`L0R1`×19／`L1R1`×20／
+> `L0R0`×68 ⇒ 左、右、雙閃、熄四個相位全部命中；舊場景 `carpet_sweep_d/r`、
+> `carpet_noise_r`、`p_full`、`gear_R_speed` 照跑；全程冇 Guru Meditation／rst／brownout）。
+> 撞過嘅版本坑全部記喺 `platformio.ini` 註釋：
 > GFX Library 1.6.1 vendored + RGB panel 補丁（core 2.x 用唔到 IDF5 私有結構）、
 > lvgl 鎖 8.3.11、NimBLE 鎖 1.4.x、flash 按實物係 8MB。
 
@@ -128,8 +137,9 @@ ESP32-S3 + 466×466 圓形 AMOLED，經藍牙接收「TITA CAN 藍牙發射器�
 ```bash
 pkill -f hud_simulator.py                      # 串口只認一個使用者
 python3 tools/hud_simulator.py                 # GUI：拖 slider 即時注入（舵角依家用「度」，§86⑤ 已修 10 倍刻度）
-python3 tools/inject_scenarios.py --list       # 29 個腳本化場景
+python3 tools/inject_scenarios.py --list       # 30 個腳本化場景
 python3 tools/inject_scenarios.py --selfcheck  # 離線體檢：欄名／pack／TPMS mux／舵角刻度閘
+python3 tools/inject_scenarios.py turn_flush /dev/cu.usbmodem1101  # §89：左 4s→右 4s→雙閃 4s→熄 4s（核對綠弧有冇真係貼住圓幕邊）
 python3 tools/inject_scenarios.py p_full /dev/cu.usbmodem1101    # §87：用家實拍嗰一屏（P／SOC 95／612 km／四輪 36 PSI），20 s 連續回放
 python3 tools/inject_scenarios.py p_charge_full /dev/cu.usbmodem1101  # 充電變體（核對 §87⑧ 四角膠囊有冇真係退場）
 python3 tools/inject_scenarios.py carpet_noise_r /dev/cu.usbmodem1101  # 死區噪音閘：期望 [FSD86] cb=0
@@ -138,7 +148,7 @@ python3 tools/inject_scenarios.py tpms_flat    # 或 ap_quit / aeb_warn / alert_
 
 睇延遲／重繪就讀兩行（§86③④ 之後先至真係有數）：
 `[UI] … c=<節拍ms> f=<光毯opa> p=<本窗最大幀距ms>` ＋ `[FSD86] cb=<重繪次數/2s>
-ms/cb=<光毯單次成本> quad/edge/ctr/rul=<四組圖元 ms>`。
+ms/cb=<光毯單次成本> quad/edge/ctr/rul/arr=<五組圖元 ms>`。
 
 ## 4. 上車驗證清單
 
@@ -161,6 +171,7 @@ ms/cb=<光毯單次成本> quad/edge/ctr/rul=<四組圖元 ms>`。
 17. **§87⑧ 充電版面**：插槍後四角胎壓膠囊應該**完全唔見**（唔係閃下就算）；如果你要充電時都睇胎壓，就要喺 §5.9 揀一個元素讓位
 18. **§87⑥ 倒車**：得「車速數字＋km/h＋檔位徽章＋四角膠囊」，唔再有「REV」膠囊；`gear_R_speed` 回放時 `[UI] gear=R`
 19. **§88 光毯尾部箭嘴**：扭方向盤時條尾應該收喺一個「»」形箭嘴，**箭嘴指向車會去嘅方向**（倒車變紅色、直行時箭嘴指正前／正後）；大舵時箭嘴會自動退返入圓幕可見段（唔好期望佢永遠貼住最尾一格）。成本核數：`[FSD86] … arr=` 應該係 0–1 ms
+20. **§89 轉向弧貼邊**（用 `turn_flush` 回放，左右各 4 s＋雙閃 4 s）：黑框連綠芯要**直接吃到圓幕邊**——左右兩側用同一個望位睇落必須齊平，唔准再見到外側嗰條 7px 空縫。⚠ 相反，如果你見到嘅係最外一列被削成「平直邊」或者綠芯貼住金屬內圈反光，即面板**可視**半徑其實細於 233 ⇒ 呢度先係要收數嘅地方：`TURN_ARC_RADIUS`／`TURN_ARC_FG_RADIUS` 233→231（`src/NaviUI.h:36,41`），盒同髒矩形面積照樣唔使改
 
 ## 5. 未完成／要實車先答到嘅問題
 
@@ -205,6 +216,11 @@ ms/cb=<光毯單次成本> quad/edge/ctr/rul=<四組圖元 ms>`。
     SOC=100 時最外側會削掉一圈（§85② 要求「全部統一 270」同圓幕幾何本身有衝突）；
     (b) 充電大時鐘四角 r≈237 ⇒ 最外兩三個像素列被削。兩者都唔係「重疊」，但同一輪睇相
     見到，所以要一併登記。
+12. **§89 面板「可視半徑」其實係咪 233（要實車近拍先定到）**：`radius=233` 係按
+    466×466 圓幕**內切**推嘅外緣（x=0／465 各佔一列）。但玻璃＋邊框可能會食咗最外
+    1–2 列，而呢個數喺枱架測唔到（注入器唔渲染像素）。所以 §4⑳ 嘅判詞係雙向：
+    仲有縫 ⇒ 加大；外緣變「平直邊」⇒ 收到 231。⚠ 呢輪都唔准再照「radius=筆畫中心」
+    計數——`lv_draw_sw_arc.c` 已白紙黑字：筆畫帶係 `[radius−width, radius]`。
 
 （已收口：遠光/大燈 §82b 已渲染；舊 Q1 續航、Q2 充電閾值、Q4 分鐘命名見 decision-map。）
 

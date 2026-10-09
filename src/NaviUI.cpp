@@ -1224,7 +1224,7 @@ static void turn_l_draw_cb(lv_event_t * e) {
     lv_opa_t opa = lv_obj_get_style_arc_opa(lv_event_get_target(e), LV_PART_MAIN);
     if (opa <= LV_OPA_MIN) return;
 
-    // 1. 外框黑底 (19px, 外半徑 233, 貼屏邊緣，平角端點)
+    // 1. 外框黑底 (19px，§89：LVGL radius=外緣 ⇒ band r 214..233，最外列 x=0 貼屏邊)
     lv_draw_arc_dsc_t bg_dsc;
     lv_draw_arc_dsc_init(&bg_dsc);
     bg_dsc.color = lv_color_black();
@@ -1233,7 +1233,7 @@ static void turn_l_draw_cb(lv_event_t * e) {
     bg_dsc.opa = opa;
     lv_draw_arc(draw_ctx, &bg_dsc, &center, TURN_ARC_RADIUS, 145, 215);
 
-    // 2. 亮綠內芯 (13px, 貼屏邊緣，平角端點)
+    // 2. 亮綠內芯 (13px，§89：band r 220..233 ⇒ 外緣同黑框齊平、直接吃住圓幕邊)
     lv_draw_arc_dsc_t fg_dsc;
     lv_draw_arc_dsc_init(&fg_dsc);
     fg_dsc.color = lv_color_make(0x00, 0xFF, 0x66);
@@ -1249,7 +1249,7 @@ static void turn_r_draw_cb(lv_event_t * e) {
     lv_opa_t opa = lv_obj_get_style_arc_opa(lv_event_get_target(e), LV_PART_MAIN);
     if (opa <= LV_OPA_MIN) return;
 
-    // 1. 外框黑底 (19px, 外半徑 233, 貼屏邊緣，平角端點)
+    // 1. 外框黑底 (19px，§89：band r 214..233 ⇒ 最外列 x=465 貼屏邊)
     lv_draw_arc_dsc_t bg_dsc;
     lv_draw_arc_dsc_init(&bg_dsc);
     bg_dsc.color = lv_color_black();
@@ -1258,7 +1258,7 @@ static void turn_r_draw_cb(lv_event_t * e) {
     bg_dsc.opa = opa;
     lv_draw_arc(draw_ctx, &bg_dsc, &center, TURN_ARC_RADIUS, 325, 395);
 
-    // 2. 亮綠內芯 (13px, 貼屏邊緣，平角端點)
+    // 2. 亮綠內芯 (13px，§89：band r 220..233，外緣吃住圓幕邊)
     lv_draw_arc_dsc_t fg_dsc;
     lv_draw_arc_dsc_init(&fg_dsc);
     fg_dsc.color = lv_color_make(0x00, 0xFF, 0x66);
