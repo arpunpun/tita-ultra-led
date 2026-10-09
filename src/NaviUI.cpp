@@ -3426,48 +3426,55 @@ void NaviUI::update(const TeslaCarStatus& car) {
     // ================= 檔位主視圖邏輯 (P:統一版面,D:車速,R:倒車車速,N:N字)=================
     if (car.gear == 'P') {
         lv_obj_add_flag(s_speed_box, LV_OBJ_FLAG_HIDDEN);
-        // 測試模式：P 檔亦顯示 heading 指示器，方便調試
-        navi_show(s_heading_box);
-        // ★ 確保在最上層
-        lv_obj_move_foreground(s_heading_box);
-        
-        // ★ 調試：確認物件可見
+        // ★ 隱藏羅盤方位指示器（調試完成，暫時停用）
+        // navi_show(s_heading_box);
+        // lv_obj_move_foreground(s_heading_box);
+        lv_obj_add_flag(s_heading_box, LV_OBJ_FLAG_HIDDEN);
+
+        // ★ 調試代碼已停用（調試完成）
+        /*
         static uint32_t s_last_visibility_check = 0;
         if (now - s_last_visibility_check > 5000) {
             bool is_hidden = lv_obj_has_flag(s_heading_box, LV_OBJ_FLAG_HIDDEN);
             lv_coord_t x = lv_obj_get_x(s_heading_box);
             lv_coord_t y = lv_obj_get_y(s_heading_box);
-            Serial.printf("[HEADING-VIS] hidden=%d pos=(%d,%d) size=(%dx%d)\n", 
-                         is_hidden, x, y, 
+            Serial.printf("[HEADING-VIS] hidden=%d pos=(%d,%d) size=(%dx%d)\n",
+                         is_hidden, x, y,
                          lv_obj_get_width(s_heading_box), lv_obj_get_height(s_heading_box));
             s_last_visibility_check = now;
         }
-        
-        // ★ 自動測試模式：每 3 秒自動改變 heading 值（0° → 90° → 180° → 270° → 循環）
-        //   用嚟驗證三角形移動是否正常，唔使等 BLE 數據
+        */
+
+        // ★ 自動測試模式已停用（調試完成）
+        /*
         static uint16_t s_test_headings[] = {0, 90, 180, 270};
         static uint8_t s_test_idx = 0;
         static uint32_t s_last_test_change = 0;
-        
-        if (now - s_last_test_change > 3000) {  // 每 3 秒轉一次
+
+        if (now - s_last_test_change > 3000) {
             s_test_idx = (s_test_idx + 1) % 4;
             uint16_t test_heading = s_test_headings[s_test_idx];
             Serial.printf("[HEADING-TEST] auto cycling: %u°\n", test_heading);
             heading_update_position(s_heading_box, test_heading);
             s_last_test_change = now;
         }
-        
-        // 持續輸出 heading 值以便調試
+        */
+
+        // ★ 調試日誌已停用（調試完成）
+        /*
         static uint32_t s_last_heading_log = 0;
-        if (now - s_last_heading_log > 2000) {  // 每 2 秒輸出一次
+        if (now - s_last_heading_log > 2000) {
             Serial.printf("[HEADING-DEBUG] current vehicleHeading=%u, last=%u\n", car.vehicleHeading, s_heading_last);
             s_last_heading_log = now;
         }
+        */
+        /*
         if (car.vehicleHeading != s_heading_last) {
             Serial.printf("[HEADING-TEST] value changed: %u -> %u\n", s_heading_last, car.vehicleHeading);
             s_heading_last = car.vehicleHeading;
             heading_update_position(s_heading_box, car.vehicleHeading);
         }
+        */
         lv_obj_add_flag(s_r_reverse_box, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_r_corner_l, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_r_corner_r, LV_OBJ_FLAG_HIDDEN);
@@ -3639,13 +3646,16 @@ void NaviUI::update(const TeslaCarStatus& car) {
         lv_obj_add_flag(s_r_corner_l, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_r_corner_r, LV_OBJ_FLAG_HIDDEN);
 
-        // D 檔：羅盤方位紅色小指示器（根據 heading 移動到螢幕邊緣）
-        navi_show(s_heading_box);
+        // ★ 隱藏羅盤方位指示器（調試完成，暫時停用）
+        // navi_show(s_heading_box);
+        lv_obj_add_flag(s_heading_box, LV_OBJ_FLAG_HIDDEN);
+        /*
         if (car.vehicleHeading != s_heading_last) {
             Serial.printf("[HEADING] value changed: %u -> %u\n", s_heading_last, car.vehicleHeading);
             s_heading_last = car.vehicleHeading;
             heading_update_position(s_heading_box, car.vehicleHeading);
         }
+        */
 
         // 巨型時速純白置中；HOLD 模式改用 uni_105 細一級
         // 滾動插值：時速是連續量，直接 set_text_fmt 會「整格閃一下」。
