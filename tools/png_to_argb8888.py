@@ -41,10 +41,47 @@ def rgb565_le(r, g, b):
     return v & 0xFF, v >> 8
 
 
+def _resize_premultiplied(im, size):
+    """RGBA straight → premultiplied → LANCZOS resize → un-premultiply。
+
+    ⚠ 舊路徑直接喺 straight-alpha RGBA 度 LANCZOS 縮細 ⇒ 透明區 RGB 係 (0,0,0)，
+      同近邊半透明像素平均之後會拖一層「有色但接近隱形」嘅 halo。喺 AMOLED
+      黑底之上就係用家見到嘅「閃電圖標花」（§101 取證：1536→64 LANCZOS
+      427 個 partial-alpha 像素中 177 個屬此帶）。
+    預乘後縮細再反預乘，先至係正確嘅 alpha 縮細語義。"""
+    if im.mode != "RGBA":
+        im = im.convert("RGBA")
+    w0, h0 = im.size
+    px = im.load()
+    for y in range(h0):
+        for x in range(w0):
+            r, g, b, a = px[x, y]
+            if a == 0:
+                px[x, y] = (0, 0, 0, 0)
+            elif a != 255:
+                px[x, y] = (r * a // 255, g * a // 255, b * a // 255, a)
+    im = im.resize((size, size), Image.LANCZOS)
+    w1, h1 = im.size
+    px = im.load()
+    for y in range(h1):
+        for x in range(w1):
+            r, g, b, a = px[x, y]
+            if a == 0:
+                px[x, y] = (0, 0, 0, 0)
+            elif a != 255:
+                px[x, y] = (
+                    min(255, r * 255 // a),
+                    min(255, g * 255 // a),
+                    min(255, b * 255 // a),
+                    a,
+                )
+    return im
+
+
 def png_to_alpha(png_path, out_c, out_h, name, size, guard=None):
     im = Image.open(png_path).convert("RGBA")
-    if size:
-        im = im.resize((size, size), Image.LANCZOS)
+    if size and im.size != (size, size):
+        im = _resize_premultiplied(im, size)
     w, h = im.size
     if w > 2047 or h > 2047:
         sys.exit("LVGL8 header 嘅 w/h 各 11 bit（上限 2047）：%dx%d 超限。" % (w, h))

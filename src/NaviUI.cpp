@@ -3849,13 +3849,14 @@ void NaviUI::update(const TeslaCarStatus& car) {
             // ⚠ 兩處都會令「睇落嘅縫」比個數大，要逐個扣返：
             //   ① `lv_txt_get_width` 返嘅係 **advance**（含右側 side bearing）⇒ 用最後一個
             //      字嘅**墨跡右緣**（`offset_x + box_w`）錨定；
-            //   ② `lv_icon_lightning_64`（64×64）嘅閃電墨跡量過係 **x 15..48**（左右各 15 px
-            //      全透明邊，`tools/` 生成嘅 RGB565+A8 陣逐像素掃 alpha 得出）⇒ 擺位要預咗
-            //      呢 15 px，否則 gap=2 睇落係 17。
+            //   ② `lv_icon_lightning_64`（64×64）嘅閃電墨跡 **§102 重生成後實量 x=13..50**
+            //      （左右各 13 px 全透明邊；舊版 15..48 係 premultiplied 缺席時嘅 LANCZOS
+            //      halo 令外緣 alpha 過早衰減所致。tools/png_to_argb8888.py 現已走
+            //      premultiply→LANCZOS→unpremultiply，花屏根因見 §102 commit note。）
             // 中心化用「墨跡對墨跡」嘅總寬，先至真係食到 icon_gap。
             lv_coord_t w_val = lv_txt_get_width(val_buf, strlen(val_buf), soc_font, 0, LV_TEXT_FLAG_NONE);
             const lv_coord_t icon_w = 64;
-            const lv_coord_t icon_pad_x = 15;   // 閃電墨跡左右透明邊（實量，唔係估）
+            const lv_coord_t icon_pad_x = 13;   // §102 premultiplied 素材墨跡左右透明邊
             const lv_coord_t icon_gap = 2;      // 8 → 2（且改食墨跡，唔食 advance）
             lv_coord_t ink_right = w_val;       // 攞唔到字形 ⇒ 退回 advance（唔准算出負 gap）
             lv_font_glyph_dsc_t gd;
