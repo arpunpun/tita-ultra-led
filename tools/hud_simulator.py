@@ -476,6 +476,16 @@ class App:
                          ("匯出 log", "~L"), ("清 log", "~C")]:
             ttk.Button(row3, text=f"{txt} {cmd}", width=16,
                        command=lambda c=cmd: self.send_text_cmd(c)).pack(side="left", padx=3, pady=1)
+        # ~SEAM：韌體要明確秒數（1..60）先有意義——無參會 start(0ms)、~SEAM=OFF 先停，
+        #   所以呢度永遠帶值送，唔跟文字命令逐個開掣。
+        row4 = ttk.Frame(pf); row4.pack(anchor="w")
+        ttk.Label(row4, text="撕裂縫探針 ~SEAM 秒數(1-60):").pack(side="left")
+        self.seam_var = tk.IntVar(value=10)
+        ttk.Spinbox(row4, from_=1, to=60, textvariable=self.seam_var, width=4).pack(side="left", padx=4)
+        ttk.Button(row4, text="啟動探針", width=12,
+                   command=lambda: self.send_seam(True)).pack(side="left", padx=3)
+        ttk.Button(row4, text="停止 ~SEAM=OFF", width=16,
+                   command=lambda: self.send_seam(False)).pack(side="left", padx=3)
 
         nb = ttk.Notebook(root); nb.pack(fill="both", expand=True, padx=8, pady=4)
         drive = ttk.Frame(nb); nb.add(drive, text="行車 / 顯示光暗")
@@ -813,6 +823,18 @@ class App:
                 self.stat_lbl.configure(text=f"送 {cmd} 失敗: {e}")
         else:
             self.stat_lbl.configure(text="先 Connect 串口")
+
+    def send_seam(self, on: bool):
+        """~SEAM=<秒>（P 檔靜止限定，1..60）／~SEAM=OFF。韌體無參會 start(0ms)，
+        故啟動一定帶秒數。"""
+        if not on:
+            self.send_text_cmd("~SEAM=OFF")
+            return
+        try:
+            secs = int(self.seam_var.get())
+        except (tk.TclError, ValueError):
+            secs = 10
+        self.send_text_cmd(f"~SEAM={max(1, min(60, secs))}")
 
     def collect(self) -> dict:
         vals = dict(DEFAULTS)
