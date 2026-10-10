@@ -254,8 +254,12 @@ LED_EFFECT_PRESETS = {
     "turn_right":   ("→ 右轉向", {"gear": 4, "uiSpeed": 30, "indicatorRight": 2}),
     "hazard":       ("⚠ 雙閃",   {"gear": 4, "uiSpeed": 30, "hazardLightRequest": 1,
                                    "indicatorLeft": 2, "indicatorRight": 2}),
-    "bsm_left":     ("BSM 左",   {"gear": 4, "uiSpeed": 50, "blindSpotRearLeft": 2}),
-    "bsm_right":    ("BSM 右",   {"gear": 4, "uiSpeed": 50, "blindSpotRearRight": 2}),
+    "bsm_left":     ("BSM 左 L2",   {"gear": 4, "uiSpeed": 50, "blindSpotRearLeft": 2}),
+    "bsm_right":    ("BSM 右 L2",   {"gear": 4, "uiSpeed": 50, "blindSpotRearRight": 2}),
+    # 新制：L1（遠／弱）屏幕側改 **鮮黃 255,230,0**（弧 12px＋黃漸變帶），
+    #   LED 側仍係 FX_BSM_WARN 橙——呢兩粒掣係畀目視分層用。
+    "bsm_left_l1":  ("BSM 左 L1黃", {"gear": 4, "uiSpeed": 50, "blindSpotRearLeft": 1}),
+    "bsm_right_l1": ("BSM 右 L1黃", {"gear": 4, "uiSpeed": 50, "blindSpotRearRight": 1}),
     "bsm_strong_l": ("BSM 左＋打燈", {"gear": 4, "uiSpeed": 50, "blindSpotRearLeft": 2,
                                       "indicatorLeft": 2}),
     "welcome":      ("迎賓",     {"gear": 1, "uiSpeed": 0, "displayOn": 1}),
@@ -641,7 +645,8 @@ class App:
         ttk.Label(ledtab, text="—— 燈效測試（設車況 → 韌體自動映射）——").pack(anchor="w", pady=(6, 0))
         led_groups = [
             ["turn_left", "turn_right", "hazard"],
-            ["bsm_left", "bsm_right", "bsm_strong_l", "aeb", "hard_brake", "door_open"],
+            ["bsm_left_l1", "bsm_left", "bsm_right_l1", "bsm_right", "bsm_strong_l"],
+            ["aeb", "hard_brake", "door_open"],
             ["ap_cruise", "ap_weak", "ap_exit", "welcome", "charge_flow", "off"],
         ]
         for group in led_groups:

@@ -156,13 +156,14 @@ def _p_layout_seq(sec=20.0, charge=False):
 
 
 def _turn_flush_seq(sec=16.0):
-    """把左右綠弧／黑框嘅**亮滅相位**照實車 raw76 語義打出具備驗嘅場景。
+    """把左右綠弧嘅**亮滅相位**照實車 raw76 語義打出具備驗嘅場景。
     `indicator*==2` 先係亮階段（見 Raw76Codec.cpp 轉向段），
     1↔2 交替即原廠 ~1.43 Hz 閃爍 ⇒ 10Hz 注入以「每 7 幀一循環、其中 4 幀為 2」重現。
     排程：左 4 s → 右 4 s → 雙閃(hazardLightRequest=1) 4 s → 熄 4 s，成 16 s。
-    判詞（目視）：綠芯／黑框外緣要**直接吃到圓幕邊**，左右兩側企喺正前方望落去都要
-    齊平；若外緣出現「flat 切角＋一條暗縫」即屏幕可視半徑實細於 233 ⇒ 要收
-    `TURN_ARC_RADIUS`（見 src/NaviUI.h）。
+    判詞（目視）：綠芯外緣要**直接吃到圓幕邊**，左右兩側企喺正前方望落去都要
+    齊平。黑框底（舊 r 214..233 黑弧）已刪 ⇒ 綠芯內側（r 214..219）應該見到背景，
+    **唔再見到任何黑框**；若外緣出現「flat 切角＋一條暗縫」即屏幕可視半徑實細於 233
+    ⇒ 要收 `TURN_ARC_FG_RADIUS`（見 src/NaviUI.h）。
     """
     t0 = time.monotonic()
     i = 0
@@ -363,7 +364,7 @@ SCENARIOS = {
     "tpms_flat":       lambda: _tpms_seq([8, 108, 108, 108], soft=[1, 0, 0, 0]),
     "tpms_high":       lambda: _tpms_seq([108, 140, 108, 108]),
     "tpms_all":        lambda: _tpms_seq([108, 112, 106, 115]),
-    # ---- BSM 紅漸變：L1→L2→L3 逐級＋同側打燈
+    # ---- BSM 分級顏色：L1 鮮黃／L2·L3·打燈 紅（逐級 Hold 2.5 s＋同側打燈）
     "bsm_levels":      lambda: _bsm_seq(),
     # ---- AP：官方 DAS 兩條列舉分級
     #   扶手提醒（藍 500ms 閃圈）＝ handsOn 3 REQD_VISUAL／4 CHIME_1
@@ -416,6 +417,12 @@ def _tpms_seq(press, soft=None, hard=None):
 
 
 def _bsm_seq():
+    """BSM 分級逐段 Hold 2.5 s。 分級顏色：L1（blindSpot*=1）＝**鮮黃 255,230,0**
+    （弧 12px＋黃漸變帶），L2／「打燈＋盲區」／L3(≥2 歸 L2)＝亮紅 255,30,56。
+    判詞（目視）：case 1 同 case 6 嘅弧＋漸變帶要係黃（呢批之前係橙 255,165,0），
+    case 2/3/4/5 紅；case 4 嘅 `indicatorLeft=1` 唔算「亮階段」（codec 只當 2 係亮）⇒
+    「打燈＋盲區」用 case 5 先至睇到同硬件同相位嘅閃紅。
+    """
     hold = 2.5
     cases = [
         dict(gear=4, uiSpeed=50, blindSpotRearLeft=1),
@@ -423,6 +430,7 @@ def _bsm_seq():
         dict(gear=4, uiSpeed=50, blindSpotRearLeft=3),
         dict(gear=4, uiSpeed=50, blindSpotRearLeft=2, indicatorLeft=1),
         dict(gear=4, uiSpeed=50, blindSpotRearRight=2, indicatorRight=2),
+        dict(gear=4, uiSpeed=50, blindSpotRearRight=1),
     ]
     for c in cases:
         end = time.monotonic() + hold

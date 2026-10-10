@@ -163,6 +163,13 @@ static lv_obj_t* s_r_border_flash = nullptr;
 // 3. 圖層 A:正常駕駛狀態
 static lv_obj_t* s_drive_layer = nullptr;
 
+// 3.05 圖層 R:外框警示層（§101④「外框的圖層（如 BSM 等）在光毯前面」）
+//  466×466、置中於屏、pad 0、透明 ⇒ 佢自己嘅座標系＝螢幕座標系，掛入去嘅物件
+//  一個像素都唔會移位。建立时机喺 s_drive_layer **之後**、胎壓膠囊／車門弧／
+//  充電版面**之前**：光毯 canvas 喺 drive 層之內 ⇒ 外框元素全部蓋過光毯，
+//  而行車數字／車門／充電版面照舊喺外框之上（順序唔郁）。
+static lv_obj_t* s_rim_layer = nullptr;
+
 // D 檔：時速上下左右絕對置中（uni_270 巨型數字；HOLD 时用同一 label）
 static lv_obj_t* s_speed_box = nullptr;
 static lv_obj_t* s_speed_label = nullptr;
@@ -192,7 +199,7 @@ static lv_obj_t* s_p_loading_sub = nullptr;
 static lv_obj_t* s_p_charging_box = nullptr;
 static lv_obj_t* s_arc_charging = nullptr;
 static lv_obj_t* s_charge_val_label = nullptr;
-static lv_obj_t* s_charge_lightning = nullptr;  // 閃電圖標（32x32 ARGB8888）
+static lv_obj_t* s_charge_lightning = nullptr;  // 閃電圖標（64x64 RGB565+A8，墨跡喺 x 15..48）
 static lv_obj_t* s_charge_spec_label = nullptr;
 static lv_obj_t* s_charge_range_lbl = nullptr;
 static lv_obj_t* s_charge_km_lbl = nullptr;    // 「KM」細字（montserrat_28）
@@ -456,37 +463,53 @@ static void heading_triangle_draw_cb(lv_event_t* e)
 {
     lv_obj_t* obj = lv_event_get_target(e);
     lv_draw_ctx_t* draw_ctx = lv_event_get_draw_ctx(e);
+    if (!draw_ctx || !obj) return;
 
     lv_draw_rect_dsc_t tri_dsc;
     lv_draw_rect_dsc_init(&tri_dsc);
     tri_dsc.bg_color = lv_color_make(0xFF, 0x30, 0x30);  // 紅色
     tri_dsc.bg_opa = LV_OPA_COVER;
-    tri_dsc.border_width = 2;
-    tri_dsc.border_color = lv_color_white();
-    tri_dsc.border_opa = LV_OPA_COVER;
-    
+    tri_dsc.border_width = 0;
+
     // 獲取當前 heading 值（從 user_data）
     uint16_t heading = (uint16_t)(uintptr_t)lv_obj_get_user_data(obj);
-    
+
+    // 取得物件在螢幕上的絕對位置
+    lv_area_t obj_area;
+    lv_obj_get_coords(obj, &obj_area);
+    lv_coord_t obj_cx = obj_area.x1 + lv_obj_get_width(obj) / 2;
+    lv_coord_t obj_cy = obj_area.y1 + lv_obj_get_height(obj) / 2;
+
     // 計算三角形頂點（指向 heading 方向）
-    lv_coord_t w = lv_obj_get_width(obj);
-    lv_coord_t h = lv_obj_get_height(obj);
-    lv_coord_t cx = w / 2;
-    lv_coord_t cy = h / 2;
+    // heading: 0=北（上）、90=東（右）、180=南（下）、270=西（左）
+    // 螢幕座標系：y 向下，順時針為正
     float angle_rad = (float)heading * 3.14159265f / 180.0f;
-    
-    // 三角形三個頂點（相對於物件中心）
-    lv_point_t tri_points[3];
+
+    // 三角形尺寸：高度 20px，底邊 16px
+    const float tri_h = 20.0f;
+    const float tri_base = 16.0f;
+
+    // 三個頂點（相對於物件中心，然後旋轉）
     // 頂點（指向 heading 方向）
-    tri_points[0].x = cx + (lv_coord_t)(15 * sinf(angle_rad));
-    tri_points[0].y = cy - (lv_coord_t)(15 * cosf(angle_rad));
-    // 左下角
-    tri_points[1].x = cx + (lv_coord_t)(12 * sinf(angle_rad + 2.5f));
-    tri_points[1].y = cy - (lv_coord_t)(12 * cosf(angle_rad + 2.5f));
-    // 右下角
-    tri_points[2].x = cx + (lv_coord_t)(12 * sinf(angle_rad - 2.5f));
-    tri_points[2].y = cy - (lv_coord_t)(12 * cosf(angle_rad - 2.5f));
-    
+    float tip_x = obj_cx + tri_h * 0.5f * sinf(angle_rad);
+    float tip_y = obj_cy - tri_h * 0.5f * cosf(angle_rad);
+    // 左下角（頂點角度 - 120°）
+    float angle_left = angle_rad - 2.0944f;  // 2π/3 ≈ 120°
+    float left_x = obj_cx + tri_base * 0.5f * sinf(angle_left);
+    float left_y = obj_cy - tri_base * 0.5f * cosf(angle_left);
+    // 右下角（頂點角度 + 120°）
+    float angle_right = angle_rad + 2.0944f;
+    float right_x = obj_cx + tri_base * 0.5f * sinf(angle_right);
+    float right_y = obj_cy - tri_base * 0.5f * cosf(angle_right);
+
+    lv_point_t tri_points[3];
+    tri_points[0].x = (lv_coord_t)tip_x;
+    tri_points[0].y = (lv_coord_t)tip_y;
+    tri_points[1].x = (lv_coord_t)left_x;
+    tri_points[1].y = (lv_coord_t)left_y;
+    tri_points[2].x = (lv_coord_t)right_x;
+    tri_points[2].y = (lv_coord_t)right_y;
+
     lv_draw_polygon(draw_ctx, &tri_dsc, tri_points, 3);
 }
 
@@ -509,10 +532,12 @@ static void heading_update_position(lv_obj_t* obj, uint16_t heading)
     // 儲存 heading 值到 user_data，俾 draw callback 讀取
     lv_obj_set_user_data(obj, (void*)(uintptr_t)heading);
     
-    // 計算位置（半徑 190px 從螢幕中心，確保 40x40 物件完全在螢幕內）
+    // 計算位置（三角形中心貼螢幕邊緣）
+    // 螢幕直徑 466px，中心 (233,233)，邊緣 233px
+    // 物件 40x40，中心需距螢幕中心 233-20=213px 先至貼邊
     const lv_coord_t screen_cx = 233;
     const lv_coord_t screen_cy = 233;
-    const lv_coord_t radius = 195;  // 半徑（40x40 物件）
+    const lv_coord_t radius = 213;  // 三角形中心貼螢幕邊緣
     const lv_coord_t obj_size = 40;
     
     float angle_rad = (float)heading * 3.14159265f / 180.0f;
@@ -804,6 +829,19 @@ static lv_obj_t* s_drive_mode_label = nullptr;
 
 // AP 自動輔助接管警告
 static lv_obj_t* s_ap_warning_box = nullptr;
+// §101⑥「燈色漸變到透明」：LVGL 8.3 嘅漸變 stop 冇 alpha
+//  （lv_style.h：`lv_gradient_stop_t { lv_color_t color; uint8_t frac; }`），
+//  所以「色→透明」用不了 bg_grad_color；舊寫法 grad=黑 ⇒ 帶底變「半透明黑」，
+//  把身後的交通燈圓／車身圖一齊拖暗（用家判「好奇怪」）。改以 N 條等高子帶
+//  疊同一燈色、逐條遞減 bg_opa 表達。父盒只負責顯示／隱藏＋几何。
+#define AP_BAND_CNT 10
+static lv_obj_t* s_ap_band[AP_BAND_CNT] = {nullptr};
+// 由頂（0）到底（CNT-1）嘅相對開度（255＝全開）：頂段實、尾段接近透明
+static const uint8_t AP_BAND_FADE[AP_BAND_CNT] = {
+    255, 246, 228, 205, 179, 151, 122, 92, 58, 16
+};
+static lv_opa_t s_ap_band_opa[AP_BAND_CNT] = {0};   // 寫過嘅值，變更先寫
+static uint32_t s_ap_band_col = 0;                  // 上次燈色（rgb32）
 
 // 檔位與狀態 (底部單一檔位徽章)
 static lv_obj_t* s_gear_box = nullptr;
@@ -1096,9 +1134,9 @@ static void bsm_band_draw_cb(lv_event_t * e) {
     lv_draw_rect_dsc_init(&dsc);
     dsc.border_width = 0;
     dsc.shadow_width = 0;
-    // 級別 1 = 橙色，級別 2 = 紅色
+    // 級別 1 = 鮮黃，級別 2 = 紅色
     dsc.bg_color = (lvl >= 2) ? lv_color_make(255, 30, 56)
-                              : lv_color_make(255, 165, 0);
+                              : lv_color_make(255, 230, 0);
 
     for (int i = 0; i < BANDS; i++) {
         // i=0 永遠係「最貼屏緣」嗰條：opa 最濃；向內逐條衰減 ⇒ 漸變由外到內
@@ -1528,42 +1566,19 @@ static void navi_invalidate_fsd_carpet(void)
 }
 
 
-static lv_obj_t* create_arc_helper(int16_t start_angle, int16_t end_angle, uint8_t width, lv_color_t color) {
-    lv_obj_t* arc = lv_arc_create(lv_scr_act());
-    lv_obj_set_size(arc, 466, 466);
-    lv_arc_set_angles(arc, start_angle, end_angle);
-    lv_arc_set_bg_angles(arc, start_angle, end_angle);
-    lv_obj_set_style_arc_width(arc, width, LV_PART_MAIN);
-    lv_obj_set_style_arc_color(arc, color, LV_PART_MAIN);
-    lv_obj_set_style_arc_rounded(arc, false, LV_PART_MAIN);
-    lv_obj_remove_style(arc, NULL, LV_PART_KNOB);
-    lv_obj_remove_style(arc, NULL, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_width(arc, 0, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_opa(arc, LV_OPA_TRANSP, LV_PART_INDICATOR);
-    lv_obj_add_flag(arc, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_center(arc);
-    return arc;
-}
-
 static void turn_l_draw_cb(lv_event_t * e) {
     lv_draw_ctx_t * draw_ctx = lv_event_get_draw_ctx(e);
     lv_point_t center = { TURN_ARC_CENTER_X, TURN_ARC_CENTER_Y };
-    lv_opa_t opa = lv_obj_get_style_arc_opa(lv_event_get_target(e), LV_PART_MAIN);
+    lv_obj_t* obj = lv_event_get_target(e);
+    lv_opa_t opa = lv_obj_get_style_arc_opa(obj, LV_PART_MAIN);
     if (opa <= LV_OPA_MIN) return;
 
-    // 1. 外框黑底 (19px，：LVGL radius=外緣 ⇒ band r 214..233，最外列 x=0 貼屏邊)
-    lv_draw_arc_dsc_t bg_dsc;
-    lv_draw_arc_dsc_init(&bg_dsc);
-    bg_dsc.color = lv_color_black();
-    bg_dsc.width = TURN_ARC_BG_WIDTH;
-    bg_dsc.rounded = 0;
-    bg_dsc.opa = opa;
-    lv_draw_arc(draw_ctx, &bg_dsc, &center, TURN_ARC_RADIUS, 145, 215);
-
-    // 2. 亮綠內芯 (13px，：band r 220..233 ⇒ 外緣同黑框齊平、直接吃住圓幕邊)
+    // 13 px 芯（band r 220..233 ⇒ 外緣直接吃住圓幕邊）；「外框黑底」已刪（§100①）。
+    // §101⑤：顏色改讀 MAIN arc_color ⇒ 由 navi_set_arc_color 決定「先琥珀、後綠」，
+    //  呢度唔再寫死綠色（舊版寫死，琥珀相位根本無路可行）。
     lv_draw_arc_dsc_t fg_dsc;
     lv_draw_arc_dsc_init(&fg_dsc);
-    fg_dsc.color = lv_color_make(0x00, 0xFF, 0x66);
+    fg_dsc.color = lv_obj_get_style_arc_color(obj, LV_PART_MAIN);
     fg_dsc.width = TURN_ARC_FG_WIDTH;
     fg_dsc.rounded = 0;
     fg_dsc.opa = opa;
@@ -1573,22 +1588,15 @@ static void turn_l_draw_cb(lv_event_t * e) {
 static void turn_r_draw_cb(lv_event_t * e) {
     lv_draw_ctx_t * draw_ctx = lv_event_get_draw_ctx(e);
     lv_point_t center = { TURN_ARC_CENTER_X, TURN_ARC_CENTER_Y };
-    lv_opa_t opa = lv_obj_get_style_arc_opa(lv_event_get_target(e), LV_PART_MAIN);
+    lv_obj_t* obj = lv_event_get_target(e);
+    lv_opa_t opa = lv_obj_get_style_arc_opa(obj, LV_PART_MAIN);
     if (opa <= LV_OPA_MIN) return;
 
-    // 1. 外框黑底 (19px，：band r 214..233 ⇒ 最外列 x=465 貼屏邊)
-    lv_draw_arc_dsc_t bg_dsc;
-    lv_draw_arc_dsc_init(&bg_dsc);
-    bg_dsc.color = lv_color_black();
-    bg_dsc.width = TURN_ARC_BG_WIDTH;
-    bg_dsc.rounded = 0;
-    bg_dsc.opa = opa;
-    lv_draw_arc(draw_ctx, &bg_dsc, &center, TURN_ARC_RADIUS, 325, 395);
-
-    // 2. 亮綠內芯 (13px，：band r 220..233，外緣吃住圓幕邊)
+    // 13 px 芯（band r 220..233，外緣吃住圓幕邊）；「外框黑底」已刪（同左側同款）。
+    // §101⑤：顏色讀 MAIN arc_color（同 turn_l_draw_cb）。
     lv_draw_arc_dsc_t fg_dsc;
     lv_draw_arc_dsc_init(&fg_dsc);
-    fg_dsc.color = lv_color_make(0x00, 0xFF, 0x66);
+    fg_dsc.color = lv_obj_get_style_arc_color(obj, LV_PART_MAIN);
     fg_dsc.width = TURN_ARC_FG_WIDTH;
     fg_dsc.rounded = 0;
     fg_dsc.opa = opa;
@@ -1600,6 +1608,163 @@ static void make_clean_box(lv_obj_t* obj) {
     lv_obj_clear_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scrollbar_mode(obj, LV_SCROLLBAR_MODE_OFF);
     lv_obj_set_style_pad_all(obj, 0, 0);
+}
+
+// ============================================================================
+// 修復 7（效能類）：指示弧改用「局部外接矩形 box ＋ 自繪 lv_draw_arc」
+// ----------------------------------------------------------------------------
+// 根因：466×466 嘅 `lv_arc` 只要 visible，每一幀都要行一次 217,156 px 嘅掩碼混合
+//   （`HUD_FULL_REFRESH=1` 之下「改冇改都一幀整屏」⇒ 呢個係穩態成本，唔係事件成本；
+//   `_lv_inv_area()` 將任何失效升格成成屏，見 lv_refr.c:236）。
+// 依據（LVGL 8.3/8.4 源碼）：
+//   · clip 用**物件座標 ∩ 歷代祖先座標**，唔係 content 區 ⇒ 細框唔需要 clip_corner
+//     （lv_refr.c:141 `lv_obj_redraw`、lv_obj_pos.c:899 `lv_obj_area_is_visible`）。
+//   · `lv_draw_arc` 收嘅係**螢幕绝对圆心＋外緣半徑＋角度（度）** ⇒ 圆心可以喺 box 之外，
+//     照樣画得出同一條弧（本檔 `turn_l_draw_cb`／`bsm_band_draw_cb` 已係呢個做法）。
+//   · 角度映射同 `lv_arc` 內部一致：x = cos(θ)·r、y = sin(θ)·r（y 向下、0°=3 點、順時針），
+//     且 end>360 会被 LVGL 自己 wrap（`lv_draw_sw_arc.c:127`），所以 BSM 右嗰條
+//     「rotation 310 ＋ 0..100」直接寫成绝对 310..410 就得。
+//   ⇒ 外接矩形由幾何**算**出（1° 一步取 min/max，init 一次），唔靠手調 offset。
+// 收益（實算，R=233）：車門弧 4.7k–20k px（−91%～−98%）、車燈／煞車環 23.6k（−89%）、
+//   BSM 左右 37.5k／37.2k（−83%）。AP 弧（135..405，U 形，只能省 14%）同充電環／P  loading
+//   弧（角度逐幀變、父层本身就係 466×466）保留原 `lv_arc`，見下方註解。
+// ⚠ 呢招只削「渲染端逐物件 raster」，**唔削 434 KB 推送**（full_refresh 照舊一幀一筆）。
+// ============================================================================
+
+#define ARC_BAND_MAX        24    // 自繪弧框節點上限（車門 12＋車燈 1＋煞車 1＋BSM 2＝16）
+#define ARC_BAND_SCREEN     466   // 圓幕邊長
+#define ARC_BAND_CX         233   // 圆心（=ARC_BAND_SCREEN/2，同 TURN_ARC_CENTER_X/Y）
+#define ARC_BAND_CY         233
+#define ARC_BAND_R          233   // 墨跡外緣 = 圓幕半徑（筆畫帶 [R-w, R]，見 NaviUI.h 註解）
+#define ARC_BAND_MARGIN     2     // 掩碼邊界餘量，避免剪走環緣
+
+typedef struct {
+    int16_t  start, end;              // 绝对角度（度，可 >360）
+    lv_coord_t x1, y1, x2, y2;        // 外接矩形（已 clamp 到 0..465）
+} arc_band_t;
+
+// 靜態池：init 期一次性分配，跑動期零堆配置（同本檔其他 init-only 資源一致）。
+static arc_band_t s_arc_bands[ARC_BAND_MAX];
+static int s_arc_band_n = 0;
+
+// 算出「角度 s..e × 半徑 [r-w, r]」點集嘅外接矩形
+static void arc_band_calc_box(arc_band_t* g, lv_coord_t width)
+{
+    float a0 = (float)g->start, a1 = (float)g->end;
+    int steps = (int)(a1 > a0 ? a1 - a0 : a0 - a1) + 1;
+    if (steps < 2) steps = 2;
+
+    float fmin = 1e9f, fmax = -1e9f;
+    float gmin = 1e9f, gmax = -1e9f;
+    const float k = acosf(-1.0f) / 180.0f;
+    for (int i = 0; i <= steps; i++) {
+        float t = (a0 + (a1 - a0) * (float)i / (float)steps) * k;
+        float sx = cosf(t), sy = sinf(t);
+        float xs[2] = { sx * (float)ARC_BAND_R, sx * (float)(ARC_BAND_R - width) };
+        float ys[2] = { sy * (float)ARC_BAND_R, sy * (float)(ARC_BAND_R - width) };
+        for (int j = 0; j < 2; j++) {
+            float x = (float)ARC_BAND_CX + xs[j], y = (float)ARC_BAND_CY + ys[j];
+            if (x < fmin) fmin = x;
+            if (x > fmax) fmax = x;
+            if (y < gmin) gmin = y;
+            if (y > gmax) gmax = y;
+        }
+    }
+
+    int32_t x1 = (int32_t)floorf(fmin) - ARC_BAND_MARGIN;
+    int32_t x2 = (int32_t)ceilf(fmax) + ARC_BAND_MARGIN;
+    int32_t y1 = (int32_t)floorf(gmin) - ARC_BAND_MARGIN;
+    int32_t y2 = (int32_t)ceilf(gmax) + ARC_BAND_MARGIN;
+    if (x1 < 0) x1 = 0;
+    if (y1 < 0) y1 = 0;
+    if (x2 > ARC_BAND_SCREEN - 1) x2 = ARC_BAND_SCREEN - 1;
+    if (y2 > ARC_BAND_SCREEN - 1) y2 = ARC_BAND_SCREEN - 1;
+    g->x1 = (lv_coord_t)x1;
+    g->y1 = (lv_coord_t)y1;
+    g->x2 = (lv_coord_t)x2;
+    g->y2 = (lv_coord_t)y2;
+}
+
+// MAIN 層樣式（arc_opa／arc_color／arc_width）係唯一來源 ⇒ apply_indicator／
+// navi_set_arc_color 對呢類 box 同對 lv_arc 完全一樣（轉向弧已驗證）。
+static void arc_band_draw_cb(lv_event_t* e)
+{
+    lv_obj_t* o = lv_event_get_target(e);
+    const arc_band_t* g = (const arc_band_t*)lv_event_get_user_data(e);
+    if (!g) return;
+
+    lv_opa_t opa = lv_obj_get_style_arc_opa(o, LV_PART_MAIN);
+    if (opa <= LV_OPA_MIN) return;
+    lv_coord_t w = lv_obj_get_style_arc_width(o, LV_PART_MAIN);
+    if (w <= 0) return;
+
+    lv_draw_arc_dsc_t dsc;
+    lv_draw_arc_dsc_init(&dsc);
+    dsc.color = lv_obj_get_style_arc_color(o, LV_PART_MAIN);
+    dsc.width = w;
+    dsc.rounded = 0;
+    dsc.opa = opa;
+
+    lv_point_t center = { ARC_BAND_CX, ARC_BAND_CY };
+    lv_draw_arc(lv_event_get_draw_ctx(e), &dsc, &center, ARC_BAND_R, g->start, g->end);
+}
+
+// 取代舊 create_arc_helper：同角度／同寬同色，但物件只佔條弧嘅外接矩形。
+// ⚠ width 之後若會變粗（BSM 12↔32），box 要按**最寬**嗰檔建立，否則會剪走環。
+static lv_obj_t* create_arc_helper(int16_t start_angle, int16_t end_angle, uint8_t width, lv_color_t color) {
+    if (s_arc_band_n >= ARC_BAND_MAX) {
+        Serial.println("[UI] FATAL: arc band pool exhausted (修復7)");
+        return nullptr;
+    }
+    arc_band_t* g = &s_arc_bands[s_arc_band_n++];
+    g->start = start_angle;
+    g->end = end_angle;
+    arc_band_calc_box(g, width);
+
+    lv_obj_t* box = lv_obj_create(lv_scr_act());
+    make_clean_box(box);
+    lv_obj_set_style_bg_opa(box, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(box, 0, 0);
+    lv_obj_clear_flag(box, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_pos(box, g->x1, g->y1);
+    lv_obj_set_size(box, g->x2 - g->x1 + 1, g->y2 - g->y1 + 1);
+    lv_obj_set_style_arc_width(box, width, LV_PART_MAIN);
+    lv_obj_set_style_arc_color(box, color, LV_PART_MAIN);
+    // MAIN arc_opa 唔喺度寫：預設 LV_OPA_COVER（lv_style.c:343），同舊 lv_arc 一致；
+    // 需要「預設隱形」嘅弧（煞車環）自己寫 TRANSP。
+    lv_obj_add_event_cb(box, arc_band_draw_cb, LV_EVENT_DRAW_MAIN, g);
+    lv_obj_add_flag(box, LV_OBJ_FLAG_HIDDEN);
+    return box;
+}
+
+// ============================================================================
+// §101⑥ AP 頂帶上色：燈色 → 透明（10 條等高子帶）
+// ----------------------------------------------------------------------------
+// 只准喺「燈色跨越」或「脈動相位反相」時寫：10 次 set_style_bg_opa 落喺同一幀
+//   ⇒ LVGL 自動合併髒區，推送面積仍然係 466×140，同舊單盒漸變一樣一次 flush。
+// base_opa 係頂帶最濃嗰條嘅開度（0 ⇒ 全透明，用嚟收帶）。
+// ============================================================================
+static void navi_set_ap_band(lv_opa_t base_opa, lv_color_t col) {
+    if (!s_ap_warning_box) return;
+    const uint32_t rgb = lv_color_to32(col);
+    const bool col_changed = (rgb != s_ap_band_col);
+    bool col_written = false;
+    for (int i = 0; i < AP_BAND_CNT; i++) {
+        if (!s_ap_band[i]) continue;
+        // 頂帶由上而下跌：band0 = base × 255/255，band9 = base × 16/255
+        const lv_opa_t want = (lv_opa_t)((uint32_t)base_opa * AP_BAND_FADE[i] / 255u);
+        // 燈色只喺「睇得見」嘅帶上先寫：全透明（收帶中／已隱藏）時唔使改色，
+        //  都唔准更新 cache ⇒ 下次開帶一定補到啱嘅色。
+        if (col_changed && want > LV_OPA_MIN) {
+            lv_obj_set_style_bg_color(s_ap_band[i], col, 0);
+            col_written = true;
+        }
+        if (want != s_ap_band_opa[i]) {
+            s_ap_band_opa[i] = want;
+            lv_obj_set_style_bg_opa(s_ap_band[i], want, 0);
+        }
+    }
+    if (col_written) s_ap_band_col = rgb;
 }
 
 // ============================================================================
@@ -1700,13 +1865,27 @@ void NaviUI::init() {
     s_ap_warning_box = lv_obj_create(lv_scr_act());
     lv_obj_set_size(s_ap_warning_box, 466, 140);
     lv_obj_set_style_border_width(s_ap_warning_box, 0, 0);
-    lv_obj_set_style_radius(s_ap_warning_box, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(s_ap_warning_box, lv_color_make(255, 30, 56), 0);
-    lv_obj_set_style_bg_grad_color(s_ap_warning_box, lv_color_black(), 0);
-    lv_obj_set_style_bg_grad_dir(s_ap_warning_box, LV_GRAD_DIR_VER, 0);
-    lv_obj_set_style_bg_opa(s_ap_warning_box, LV_OPA_80, 0);
+    lv_obj_set_style_radius(s_ap_warning_box, 0, 0);
+    // §101⑥：父盒唔再自畫漸變（舊 grad=黑 ⇒ 「燈色漸變到半透明黑」，會拖暗身後嘅
+    //  交通燈圓／車身圖）。燈色由下面 10 條子帶承載，逐條遞淡到透明。
+    lv_obj_set_style_bg_opa(s_ap_warning_box, LV_OPA_TRANSP, 0);
     lv_obj_align(s_ap_warning_box, LV_ALIGN_TOP_MID, 0, 0);
     lv_obj_add_flag(s_ap_warning_box, LV_OBJ_FLAG_HIDDEN);
+    {
+        const lv_coord_t bh = 140 / AP_BAND_CNT;         // 14 px／條
+        for (int i = 0; i < AP_BAND_CNT; i++) {
+            lv_obj_t* b = lv_obj_create(s_ap_warning_box);
+            lv_obj_set_size(b, 466, i == AP_BAND_CNT - 1 ? 140 - bh * (AP_BAND_CNT - 1) : bh);
+            lv_obj_set_pos(b, 0, i * bh);
+            make_clean_box(b);
+            lv_obj_set_style_radius(b, 0, 0);
+            lv_obj_set_style_border_width(b, 0, 0);
+            lv_obj_clear_flag(b, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_set_style_bg_color(b, lv_color_make(255, 30, 56), 0);
+            lv_obj_set_style_bg_opa(b, LV_OPA_TRANSP, 0);   // 未接管 ⇒ 全透明
+            s_ap_band[i] = b;
+        }
+    }
 
     lv_obj_t* wheel_box = lv_obj_create(s_ap_warning_box);
     // 方向盤圖標盒：36x36 @ TOP_MID(0,20) ⇒ 實際繪製內容（30px 圓環）四角 r≈210.5，
@@ -1761,19 +1940,10 @@ void NaviUI::init() {
 
     // 車燈環改「上方 90° 單弧」：225°→315°（LVGL 0°=3點方向、順時針）。
     //  3px 同色，只喺 pack 變更時寫樣式（紅線：466 物件 write-only-on-change）。
+    //  修復 7：改用局部外接矩形自繪框（331×71 @ (66,0)）⇒ 每幀 raster 217k→23.6k px。
+    //  可見性靠 HIDDEN 旗標＋arc_color 變更（行車期唔寫 opa），同舊 lv_arc 語義一致。
     {
-        s_light_arc = lv_arc_create(lv_scr_act());
-        lv_obj_set_size(s_light_arc, 466, 466);
-        lv_arc_set_bg_angles(s_light_arc, 225, 315);
-        lv_arc_set_angles(s_light_arc, 0, 0);
-        lv_obj_remove_style(s_light_arc, NULL, LV_PART_KNOB);
-        lv_obj_remove_style(s_light_arc, NULL, LV_PART_INDICATOR);
-        lv_obj_set_style_arc_width(s_light_arc, 0, LV_PART_INDICATOR);
-        lv_obj_set_style_arc_width(s_light_arc, 3, LV_PART_MAIN);
-        lv_obj_set_style_arc_color(s_light_arc, lv_color_make(0xC7, 0xC7, 0xCC), LV_PART_MAIN);
-        lv_obj_set_style_arc_rounded(s_light_arc, false, LV_PART_MAIN);
-        lv_obj_center(s_light_arc);
-        lv_obj_add_flag(s_light_arc, LV_OBJ_FLAG_HIDDEN);
+        s_light_arc = create_arc_helper(225, 315, 3, lv_color_make(0xC7, 0xC7, 0xCC));
     }
 
     // 煞車效果環：踩腳煞 ⇒ 紅邊框即時亮起，鬆煞即收（狀態變更先寫）
@@ -1787,19 +1957,12 @@ void NaviUI::init() {
     lv_obj_add_flag(s_brake_ring, LV_OBJ_FLAG_HIDDEN);
 
     // brakeLightStatus 底部半圓指示（3px 紅弧，45°→135° = 下方 90°）
+    //  修復 7：局部自繪框（331×71 @ (66,395)）；切換靠 MAIN opa 而唔係 HIDDEN
+    //  （同舊 lv_arc 一樣常駐），所以初始要寫 TRANSP；cb 見 opa≤MIN 即返回。
     {
-        s_brake_light_arc = lv_arc_create(lv_scr_act());
-        lv_obj_set_size(s_brake_light_arc, 466, 466);
-        lv_arc_set_bg_angles(s_brake_light_arc, 45, 135);
-        lv_arc_set_angles(s_brake_light_arc, 45, 135);
-        lv_obj_remove_style(s_brake_light_arc, NULL, LV_PART_KNOB);
-        lv_obj_remove_style(s_brake_light_arc, NULL, LV_PART_INDICATOR);
-        lv_obj_set_style_arc_width(s_brake_light_arc, 0, LV_PART_INDICATOR);
-        lv_obj_set_style_arc_width(s_brake_light_arc, 3, LV_PART_MAIN);
-        lv_obj_set_style_arc_color(s_brake_light_arc, lv_color_make(255, 59, 48), LV_PART_MAIN);
+        s_brake_light_arc = create_arc_helper(45, 135, 3, lv_color_make(255, 59, 48));
         lv_obj_set_style_arc_opa(s_brake_light_arc, LV_OPA_TRANSP, LV_PART_MAIN);
-        lv_obj_set_style_arc_rounded(s_brake_light_arc, false, LV_PART_MAIN);
-        lv_obj_center(s_brake_light_arc);
+        lv_obj_clear_flag(s_brake_light_arc, LV_OBJ_FLAG_HIDDEN);
     }
 
     // 1. AP 藍環 (270度，頂部封閉，底部開放，貼屏最外緣，無圓角)
@@ -1818,34 +1981,12 @@ void NaviUI::init() {
     lv_obj_center(s_arc_ap);
 
     // 2. 盲區警報 BSM 左右加大實心區域（級別 1 = 黃色、級別 2 = 紅色，貼屏最外緣，平角無圓角）
-    s_bsm_arc_l = lv_arc_create(lv_scr_act());
-    lv_obj_set_size(s_bsm_arc_l, 466, 466);
-    lv_arc_set_angles(s_bsm_arc_l, 130, 230);
-    lv_arc_set_bg_angles(s_bsm_arc_l, 130, 230);
-    lv_obj_remove_style(s_bsm_arc_l, NULL, LV_PART_KNOB);
-    lv_obj_remove_style(s_bsm_arc_l, NULL, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_width(s_bsm_arc_l, 0, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_opa(s_bsm_arc_l, LV_OPA_TRANSP, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_width(s_bsm_arc_l, 32, LV_PART_MAIN);
-    lv_obj_set_style_arc_color(s_bsm_arc_l, lv_color_make(255, 210, 0), LV_PART_MAIN);
-    lv_obj_set_style_arc_rounded(s_bsm_arc_l, false, LV_PART_MAIN);
-    lv_obj_add_flag(s_bsm_arc_l, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_center(s_bsm_arc_l);
+    //  修復 7：局部自繪框。左 = 绝对 130..230；右舊碼係 rotation 310 ＋ 0..100
+    //   ⇒ 绝对 310..410（LVGL 自己 wrap end）。框按**最寬 32px** 建立（105×357 /
+    //   104×357）；級別 1 會把 arc_width 寫成 12，墨跡帶 [221,233] 完全喺框內。
+    s_bsm_arc_l = create_arc_helper(130, 230, 32, lv_color_make(255, 230, 0));
 
-    s_bsm_arc_r = lv_arc_create(lv_scr_act());
-    lv_obj_set_size(s_bsm_arc_r, 466, 466);
-    lv_arc_set_rotation(s_bsm_arc_r, 310);
-    lv_arc_set_angles(s_bsm_arc_r, 0, 100);
-    lv_arc_set_bg_angles(s_bsm_arc_r, 0, 100);
-    lv_obj_remove_style(s_bsm_arc_r, NULL, LV_PART_KNOB);
-    lv_obj_remove_style(s_bsm_arc_r, NULL, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_width(s_bsm_arc_r, 0, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_opa(s_bsm_arc_r, LV_OPA_TRANSP, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_width(s_bsm_arc_r, 32, LV_PART_MAIN);
-    lv_obj_set_style_arc_color(s_bsm_arc_r, lv_color_make(255, 210, 0), LV_PART_MAIN);
-    lv_obj_set_style_arc_rounded(s_bsm_arc_r, false, LV_PART_MAIN);
-    lv_obj_add_flag(s_bsm_arc_r, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_center(s_bsm_arc_r);
+    s_bsm_arc_r = create_arc_helper(310, 410, 32, lv_color_make(255, 230, 0));
 
     // ：紅色漸變帶（疊喺 BSM 弧內側，72×280 細面積自繪物件）。
     //  位置同轉向盒同款幾何（TURN_BOX_*），確保喺圓幕可見區內。
@@ -1872,6 +2013,9 @@ void NaviUI::init() {
     lv_obj_set_style_border_width(s_turn_l_box, 0, 0);
     lv_obj_clear_flag(s_turn_l_box, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_turn_l_box, turn_l_draw_cb, LV_EVENT_DRAW_MAIN, NULL);
+    // §101⑤：預設綠（打燈超過琥珀窗口後嘅常態色）；MAIN arc_color 係
+    //  turn_l_draw_cb 唯一色源，寫入只影響呢個 72×280 局部視窗。
+    lv_obj_set_style_arc_color(s_turn_l_box, lv_color_make(0x00, 0xFF, 0x66), LV_PART_MAIN);
     lv_obj_add_flag(s_turn_l_box, LV_OBJ_FLAG_HIDDEN);
 
     s_turn_r_box = lv_obj_create(lv_scr_act());
@@ -1891,6 +2035,34 @@ void NaviUI::init() {
     lv_obj_set_style_bg_opa(s_drive_layer, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(s_drive_layer, 0, 0);
     lv_obj_center(s_drive_layer);
+
+    // ================= 圖層 R:外框警示層（喺光毯之上）=================
+    // §101④：光毯（s_fsd_carpet）係 s_drive_layer 嘅子物件，而外框元素全部喺
+    //  drive 層**之前**建立 ⇒ 舊 z 序係「光毯蓋住 BSM／轉向／煞車／車燈環」，
+    //  D 檔入光毯狀態時外框警報睇唔清楚（用家：「外框的圖層（如BSM等）在光毯前面」）。
+    // 解法：起一個同屏同尺寸同原點嘅容器掛喺 drive 層之後，再將外框物件 set_parent
+    //  入去。新舊 parent 都係「466×466 ＋ pad 0 ＋ 置中」⇒ 重排後座標逐個等價，
+    //  自繪回調（arc_band_draw_cb／turn_*_draw_cb／bsm_band_draw_cb）用嘅係
+    //  螢幕絕對座標或 obj->coords，一樣唔郁。
+    // ⚠ 只搬「貼屏緣」呢批；交通燈圓／踏板層／AP 頂帶屬中央／頂部版面，唔係外框，
+    //   冇一齊搬（避免改到行車數字同佢哋嘅遮蓋關係）。
+    s_rim_layer = lv_obj_create(lv_scr_act());
+    lv_obj_set_size(s_rim_layer, 466, 466);
+    make_clean_box(s_rim_layer);
+    lv_obj_set_style_bg_opa(s_rim_layer, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_rim_layer, 0, 0);
+    lv_obj_center(s_rim_layer);
+
+    {
+        lv_obj_t* const rim[] = {
+            s_r_border_flash, s_light_arc, s_brake_ring, s_brake_light_arc,
+            s_arc_ap, s_bsm_arc_l, s_bsm_arc_r, s_bsm_band_l, s_bsm_band_r,
+            s_turn_l_box, s_turn_r_box,
+        };
+        for (unsigned i = 0; i < sizeof(rim) / sizeof(rim[0]); i++) {
+            if (rim[i]) lv_obj_set_parent(rim[i], s_rim_layer);
+        }
+    }
 
     // ================= 胎壓四角膠囊（PSI 口徑 + 無氣視覺）=================
     // 每輪一顆 82×28 圓角膠囊 = [輪位 12px 暗字][PSI 整數 18px][「PSI」12px 暗字]
@@ -3171,7 +3343,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
             }
             navi_show(obj);   // 先讀回旗標，避免對已可見物件無條件失效
             if (cur != lv_obj_get_style_arc_opa(obj, LV_PART_MAIN)) {
-                g_navi_fullinv[NAVI_FULLINV_ARCOPA]++;  // 弧是 466x466 物件
+                g_navi_fullinv[NAVI_FULLINV_ARCOPA]++;  // 修復7 後：只有 AP／充電環仍係 466×466，其餘弧＝局部框
                 lv_obj_set_style_arc_opa(obj, cur, LV_PART_MAIN);
             }
             return;
@@ -3267,10 +3439,10 @@ void NaviUI::update(const TeslaCarStatus& car) {
     //  ⇒ 警示節奏以 500ms 半週期為下限。
     // 之後本行不再需要独立假時鐘（hazard 直接食 car.isTurn* 硬件相位）。
 
-    //  ① 顏色由琥珀改**紅**——L1（遠／弱）深紅 190,20,40、L2 或「打燈＋盲區」亮紅
-    // 255,30,56；② 弧本體照 規則只喺級別變更時寫 arc_width、只喺色變更時寫色
-    // （466×466 弧逐幀寫＝ 當機根因）；③「漸變」由 bsm_band_draw_cb 嘅
-    //  6 條帶外濃內淡負責（72×280 細面積，navi_set_bsm_band 有 ≥25 死區）。
+    //  ① 分級上色——L1（遠／弱）**鮮黃 255,230,0**、L2 或「打燈＋盲區」亮紅 255,30,56
+    // （上一版 L1 係橙色 255,165,0，用家要求改返鮮黃）；② 弧本體照規則只喺級別變更時寫
+    // arc_width、只喺色變更時寫色（466×466 弧逐幀寫＝ 當機根因）；③「漸變」由
+    // bsm_band_draw_cb 嘅 6 條帶外濃內淡負責（72×280 細面積，navi_set_bsm_band 有 ≥25 死區）。
     const uint8_t bsm_lvl_l = car.blindSpotLeft  ? (car.blindSpotLevelLeft  <= 2 ? car.blindSpotLevelLeft  : 2) : 0;
     const uint8_t bsm_lvl_r = car.blindSpotRight ? (car.blindSpotLevelRight <= 2 ? car.blindSpotLevelRight : 2) : 0;
     {
@@ -3287,9 +3459,9 @@ void NaviUI::update(const TeslaCarStatus& car) {
 
     // 左側盲區：打燈＋盲區 ⇒ 與該側硬件轉向同相位閃；純盲區 ⇒ 恆亮跟級別
     {
-        // 級別 1 = 橙色，級別 2 / hazard = 紅色
+        // 級別 1 = 鮮黃，級別 2 / hazard = 紅色
         const lv_color_t col_l = (bsm_hazard_l || bsm_lvl_l >= 2) ? lv_color_make(255, 30, 56)
-                                                                   : lv_color_make(255, 165, 0);
+                                                                   : lv_color_make(255, 230, 0);
         navi_set_arc_color(s_bsm_arc_l, col_l);
         apply_indicator(s_bsm_arc_l, bsm_hazard_l ? car.isTurnLeft : car.blindSpotLeft);
         uint8_t band_l = 0;
@@ -3299,10 +3471,10 @@ void NaviUI::update(const TeslaCarStatus& car) {
         navi_set_bsm_band(true, band_l, band_l_lvl);
     }
 
-    // 右側盲區：同左側
+    // 右側盲區：同左側（L1 鮮黃／L2·hazard 紅）
     {
         const lv_color_t col_r = (bsm_hazard_r || bsm_lvl_r >= 2) ? lv_color_make(255, 30, 56)
-                                                                   : lv_color_make(255, 165, 0);
+                                                                   : lv_color_make(255, 230, 0);
         navi_set_arc_color(s_bsm_arc_r, col_r);
         apply_indicator(s_bsm_arc_r, bsm_hazard_r ? car.isTurnRight : car.blindSpotRight);
         uint8_t band_r = 0;
@@ -3312,14 +3484,38 @@ void NaviUI::update(const TeslaCarStatus& car) {
         navi_set_bsm_band(false, band_r, band_r_lvl);
     }
 
-    // 左右轉向綠弧 (含黑框底)——  計劃重大修復：Raw76Codec 已收口「indicator==2
-    //  先係亮階段」，isTurn* 本身即硬件閃爍相位 ⇒ 舊 `now/500`
-    //  軟體假時鐘整條刪除，HUD 綠弧同車身原廠方向燈 100% 物理同步；
-    //  雙閃由 codec 以 hazardLightRequest 把兩側同步到同一個亮滅相位。
-    bool turn_l_active = in_self_test || car.isTurnLeft;
-    bool turn_r_active = in_self_test || car.isTurnRight;
-    apply_indicator(s_turn_l_box, turn_l_active);
-    apply_indicator(s_turn_r_box, turn_r_active);
+    // 左右轉向弧（黑框底已刪，見 turn_*_draw_cb）——
+    // §101⑤「取消轉燈閃動～但保留先轉黃色再轉綠色」：
+    //  · 單邊打燈 ⇒ 常亮唔再跟閃爍相位：判據由 `car.isTurn*`（亮階段）改成
+    //    `car.turnLevel*  != 0`（raw76 indicator 0 OFF／1 暗階段／2 亮階段 ⇒ 非 0 即「打緊燈」，
+    //    同 BSM 連動用嘅係同一個口徑，見 TeslaSerial.h:209 嗰條 ⚠）。
+    //  · 新会话（推桿嗰一刻）先琥珀 TURN_AMBER_MS，再轉綠常亮到收燈；琥珀窗口用
+    //    「會話邊沿」計時，唔係閃爍邊沿 ⇒ 閃爍唔會將琥珀重設。
+    //  · 雙閃（hazard）語意本身就係「要人睇到」，照舊跟硬件亮滅相位閃，唔一齊改。
+    {
+        bool turn_l_active = in_self_test || (car.isHazardActive ? car.isTurnLeft : (car.turnLevelLeft != 0));
+        bool turn_r_active = in_self_test || (car.isHazardActive ? car.isTurnRight : (car.turnLevelRight != 0));
+        apply_indicator(s_turn_l_box, turn_l_active);
+        apply_indicator(s_turn_r_box, turn_r_active);
+
+        // 琥珀→綠：只喺跨越（以及新会话開始）時寫色 ⇒ 每次寫入嘅都係 72×280 局部盒。
+        static uint32_t s_turn_l_session_ms = 0, s_turn_r_session_ms = 0;
+        static bool s_turn_l_prev = false, s_turn_r_prev = false;
+        const bool l_session = (car.turnLevelLeft != 0) || car.isHazardActive;
+        const bool r_session = (car.turnLevelRight != 0) || car.isHazardActive;
+        if (l_session && !s_turn_l_prev) s_turn_l_session_ms = now;
+        if (r_session && !s_turn_r_prev) s_turn_r_session_ms = now;
+        s_turn_l_prev = l_session;
+        s_turn_r_prev = r_session;
+        const lv_color_t turn_green = lv_color_make(0x00, 0xFF, 0x66);
+        const lv_color_t turn_amber = lv_color_make(255, 149, 0);
+        navi_set_arc_color(s_turn_l_box,
+            (l_session && !in_self_test && (uint32_t)(now - s_turn_l_session_ms) < TURN_AMBER_MS)
+                ? turn_amber : turn_green);
+        navi_set_arc_color(s_turn_r_box,
+            (r_session && !in_self_test && (uint32_t)(now - s_turn_r_session_ms) < TURN_AMBER_MS)
+                ? turn_amber : turn_green);
+    }
 
     // 呢度原本係「車門與 BSM 盲區警報跳框文字」嘅 gate 彙總，膠囊已刪 ⇒ 只留註解。
     // 舊「車門/BSM 文字膠囊」嘅兩個 gate（door_opened / bsm_alert_active）
@@ -3624,55 +3820,10 @@ void NaviUI::update(const TeslaCarStatus& car) {
     // ================= 檔位主視圖邏輯 (P:統一版面,D:車速,R:倒車車速,N:N字)=================
     if (car.gear == 'P') {
         lv_obj_add_flag(s_speed_box, LV_OBJ_FLAG_HIDDEN);
-        // ★ 隱藏羅盤方位指示器（調試完成，暫時停用）
-        // navi_show(s_heading_box);
-        // lv_obj_move_foreground(s_heading_box);
         lv_obj_add_flag(s_heading_box, LV_OBJ_FLAG_HIDDEN);
 
-        // ★ 調試代碼已停用（調試完成）
-        /*
-        static uint32_t s_last_visibility_check = 0;
-        if (now - s_last_visibility_check > 5000) {
-            bool is_hidden = lv_obj_has_flag(s_heading_box, LV_OBJ_FLAG_HIDDEN);
-            lv_coord_t x = lv_obj_get_x(s_heading_box);
-            lv_coord_t y = lv_obj_get_y(s_heading_box);
-            Serial.printf("[HEADING-VIS] hidden=%d pos=(%d,%d) size=(%dx%d)\n",
-                         is_hidden, x, y,
-                         lv_obj_get_width(s_heading_box), lv_obj_get_height(s_heading_box));
-            s_last_visibility_check = now;
-        }
-        */
-
-        // ★ 自動測試模式已停用（調試完成）
-        /*
-        static uint16_t s_test_headings[] = {0, 90, 180, 270};
-        static uint8_t s_test_idx = 0;
-        static uint32_t s_last_test_change = 0;
-
-        if (now - s_last_test_change > 3000) {
-            s_test_idx = (s_test_idx + 1) % 4;
-            uint16_t test_heading = s_test_headings[s_test_idx];
-            Serial.printf("[HEADING-TEST] auto cycling: %u°\n", test_heading);
-            heading_update_position(s_heading_box, test_heading);
-            s_last_test_change = now;
-        }
-        */
-
-        // ★ 調試日誌已停用（調試完成）
-        /*
-        static uint32_t s_last_heading_log = 0;
-        if (now - s_last_heading_log > 2000) {
-            Serial.printf("[HEADING-DEBUG] current vehicleHeading=%u, last=%u\n", car.vehicleHeading, s_heading_last);
-            s_last_heading_log = now;
-        }
-        */
-        /*
-        if (car.vehicleHeading != s_heading_last) {
-            Serial.printf("[HEADING-TEST] value changed: %u -> %u\n", s_heading_last, car.vehicleHeading);
-            s_heading_last = car.vehicleHeading;
-            heading_update_position(s_heading_box, car.vehicleHeading);
-        }
-        */
+        // P（未充電）同 P 充電共用充電版面——未充電只是少了流水動畫、
+        //  唔顯示充電狀態字／「+」前綴。開機從未收到資料先會見到 Loading 層。
         lv_obj_add_flag(s_r_reverse_box, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_r_corner_l, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_r_corner_r, LV_OBJ_FLAG_HIDDEN);
@@ -3694,14 +3845,30 @@ void NaviUI::update(const TeslaCarStatus& car) {
             const lv_font_t* soc_font = &lv_font_uni_80;
             navi_set_text_font(s_charge_val_label, soc_font);
             navi_label_set_text(s_charge_val_label, val_buf);
-            // 「數字＋閃電」成組中心化。
+            // 「數字＋閃電」成組中心化（用家「減少 margin」）。
+            // ⚠ 兩處都會令「睇落嘅縫」比個數大，要逐個扣返：
+            //   ① `lv_txt_get_width` 返嘅係 **advance**（含右側 side bearing）⇒ 用最後一個
+            //      字嘅**墨跡右緣**（`offset_x + box_w`）錨定；
+            //   ② `lv_icon_lightning_64`（64×64）嘅閃電墨跡量過係 **x 15..48**（左右各 15 px
+            //      全透明邊，`tools/` 生成嘅 RGB565+A8 陣逐像素掃 alpha 得出）⇒ 擺位要預咗
+            //      呢 15 px，否則 gap=2 睇落係 17。
+            // 中心化用「墨跡對墨跡」嘅總寬，先至真係食到 icon_gap。
             lv_coord_t w_val = lv_txt_get_width(val_buf, strlen(val_buf), soc_font, 0, LV_TEXT_FLAG_NONE);
             const lv_coord_t icon_w = 64;
-            const lv_coord_t icon_gap = 8;
-            lv_coord_t start_x = (466 - (w_val + icon_gap + icon_w)) / 2;
+            const lv_coord_t icon_pad_x = 15;   // 閃電墨跡左右透明邊（實量，唔係估）
+            const lv_coord_t icon_gap = 2;      // 8 → 2（且改食墨跡，唔食 advance）
+            lv_coord_t ink_right = w_val;       // 攞唔到字形 ⇒ 退回 advance（唔准算出負 gap）
+            lv_font_glyph_dsc_t gd;
+            if (lv_font_get_glyph_dsc(soc_font, &gd, (uint32_t)val_buf[strlen(val_buf) - 1], 0)) {
+                const lv_coord_t last_adv = (lv_coord_t)(gd.adv_w >> 4);
+                ink_right = w_val - last_adv + gd.ofs_x + (lv_coord_t)gd.box_w;
+                if (ink_right <= 0 || ink_right > w_val + 8) ink_right = w_val;
+            }
+            const lv_coord_t group_w = ink_right + icon_gap + (icon_w - 2 * icon_pad_x);
+            lv_coord_t start_x = (466 - group_w) / 2;
             lv_coord_t y_num = CHG_Y_SOC;
             navi_set_pos(s_charge_val_label, start_x, y_num);
-            navi_set_pos(s_charge_lightning, start_x + w_val + icon_gap, y_num);
+            navi_set_pos(s_charge_lightning, start_x + ink_right + icon_gap - icon_pad_x, y_num);
 
             // 「緊喺入電」用 `actively_charging` 而唔係 `isChargingNow`：後者
             //  COMPLETE(4)／STOPPED(5)都照樣 true，狀態字話「完成／停止」時動畫就要企住。
@@ -3710,10 +3877,19 @@ void NaviUI::update(const TeslaCarStatus& car) {
                                            (car.chargeStatusCode != 5u);
 
             // 低電量上色（白只承載「電量正常」語意）：數字＋% 同步跳色
+            // §101②「充電百分比 灰色和白色咁閃動」：只有**真係入電**（actively_charging）
+            //  且喺白色檔（SOC>25）先脈動 ⇒ 紅／琥珀低電量嗰兩檔嘅語意唔會被「閃到睇唔清」。
+            //  灰用本檔既有嘅暗灰 0x8A93A0（胎壓膠囊標籤同款），白係原本態。
+            //  500 ms 一拍 ⇒ 每秒 2 次寫入，且 navi_set_text_color 變更先寫，
+            //  影響面只係 s_charge_val_label 自己嗰塊數字墨跡。
             {
                 lv_color_t soc_col = car.batterySoc <= 10 ? lv_color_make(255, 30, 56)
                                  : (car.batterySoc <= 25 ? lv_color_make(255, 149, 0)
                                                          : lv_color_white());
+                if (actively_charging && car.batterySoc > 25 &&
+                    ((now / 500) % 2 == 0)) {
+                    soc_col = lv_color_make(0x8A, 0x93, 0xA0);   // 白→灰 半拍
+                }
                 navi_set_text_color(s_charge_val_label, soc_col);
             }
 
@@ -3850,16 +4026,13 @@ void NaviUI::update(const TeslaCarStatus& car) {
         lv_obj_add_flag(s_r_corner_l, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_r_corner_r, LV_OBJ_FLAG_HIDDEN);
 
-        // ★ 隱藏羅盤方位指示器（調試完成，暫時停用）
-        // navi_show(s_heading_box);
-        lv_obj_add_flag(s_heading_box, LV_OBJ_FLAG_HIDDEN);
-        /*
+        // D 檔：羅盤方位紅色小三角（跟隨 heading 移動到螢幕邊緣）
+        navi_show(s_heading_box);
+        lv_obj_move_foreground(s_heading_box);  // 確保在最上層
         if (car.vehicleHeading != s_heading_last) {
-            Serial.printf("[HEADING] value changed: %u -> %u\n", s_heading_last, car.vehicleHeading);
             s_heading_last = car.vehicleHeading;
             heading_update_position(s_heading_box, car.vehicleHeading);
         }
-        */
 
         // 巨型時速純白置中；HOLD 模式改用 uni_105 細一級
         // 滾動插值：時速是連續量，直接 set_text_fmt 會「整格閃一下」。
@@ -4068,29 +4241,22 @@ void NaviUI::update(const TeslaCarStatus& car) {
         const bool band_on = ((band_take_over || band_quit) && car.gear == 'D' && !in_self_test);
         if (band_on) {
             navi_show(s_ap_warning_box);
-            static int s_band_col = -1;                    // 0 紅 / 1 琥珀
-            const int col = band_quit ? 1 : 0;
-            if (col != s_band_col) {
-                s_band_col = col;
-                lv_obj_set_style_bg_color(s_ap_warning_box,
-                    col == 1 ? lv_color_make(255, 149, 0) : lv_color_make(255, 30, 56), 0);
-            }
+            const int col = band_quit ? 1 : 0;                    // 0 紅 / 1 琥珀
+            const lv_color_t band_col = col == 1 ? lv_color_make(255, 149, 0)
+                                                 : lv_color_make(255, 30, 56);
+            lv_opa_t base;
             if (band_take_over) {
-                // P0:高優先級警示脈動閃爍 — 250ms 交替 OPA_90/OPA_40
-                bool ap_flash_on = ((now / 250) % 2 == 0);
-                static bool s_last_ap_flash = false;
-                if (ap_flash_on != s_last_ap_flash) {
-                    s_last_ap_flash = ap_flash_on;
-                    lv_obj_set_style_bg_opa(s_ap_warning_box, ap_flash_on ? LV_OPA_90 : LV_OPA_40, 0);
-                }
+                // P0:高優先級警示脈動 — 250ms 交替 OPA_90/OPA_40（頂帶最濃嗰條嘅開度）
+                base = ((now / 250) % 2 == 0) ? LV_OPA_90 : LV_OPA_40;
             } else {
-                static bool s_last_quit_opa = false;       // 琥珀檔：只寫一次常亮值
-                if (!s_last_quit_opa) {
-                    s_last_quit_opa = true;
-                    lv_obj_set_style_bg_opa(s_ap_warning_box, LV_OPA_50, 0);
-                }
+                base = LV_OPA_50;                                 // 琥珀檔：常亮
             }
+            navi_set_ap_band(base, band_col);
         } else {
+            // 收起：先把開度歸零（cache 化 ⇒ 只寫一次），先至隱藏，避免下次開帶
+            //  時「上一檔嘅濃度」喺隱藏前一刻仲掛喺屏上。
+            navi_set_ap_band(LV_OPA_TRANSP,
+                             lv_color_make(255, 30, 56));
             lv_obj_add_flag(s_ap_warning_box, LV_OBJ_FLAG_HIDDEN);
         }
     }

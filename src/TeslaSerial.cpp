@@ -524,14 +524,22 @@ void TeslaSerial::emitTeslaDiagLine(const char* basis, uint8_t rawGear, uint8_t 
     static char s_last_gear = 0;
     static bool s_last_hold = false;
     static uint8_t s_last_doors = 0xFF;
+    // ：BSM 級別原值（raw76 2-bit：0 無／1 L1／2 L2／3 SNA）落取證欄。
+    //  渲染層「L1＝鮮黃／L2·打燈＝紅」係純函數，`blindSpotLevel*` 唔喺 log 出現就
+    //  永遠分唔到「訊號冇到」定「到咗但上色錯」（§93④ 嗰課：觸發條件係證據一部分）。
+    static uint8_t s_last_bsm = 0xFF;
+    const uint8_t bsm_key = (uint8_t)(((s_car.blindSpotLevelLeft & 3u) << 4) |
+                                      (s_car.blindSpotLevelRight & 3u));
     const uint32_t now_ms = millis();
     const bool state_changed = (s_car.speed != s_last_speed || s_car.gear != s_last_gear ||
-                                s_car.isHold != s_last_hold || doors != s_last_doors);
+                                s_car.isHold != s_last_hold || doors != s_last_doors ||
+                                bsm_key != s_last_bsm);
     if (state_changed || (now_ms - s_last_diag_ms >= 100)) {
         s_last_diag_ms = now_ms; s_last_speed = s_car.speed; s_last_gear = s_car.gear;
-        s_last_hold = s_car.isHold; s_last_doors = doors;
+        s_last_hold = s_car.isHold; s_last_doors = doors; s_last_bsm = bsm_key;
         char line[256];
-        snprintf(line, sizeof(line), "[Tesla] Speed: %d km/h | Gear: %c | HOLD: %d | Unit: %s | Doors: %02X | Range: %d km | SOC: %d%% | Time: %02d:%02d | RawGear: %d | Basis: %s | Turn: L%dR%d", s_car.speed, s_car.gear, s_car.isHold ? 1 : 0, s_car.unitIsMph ? "MPH" : "KM/H", (unsigned)doors, s_car.remainRangeKm, s_car.batterySoc, s_car.hour, s_car.minute, (int)rawGear, basis, s_car.isTurnLeft ? 1 : 0, s_car.isTurnRight ? 1 : 0);
+        // 欄位預算（最壞：Speed 3 位／Range 3 位／SOC 3 位／Basis "CAN-D"）≈ 168 字 ≤ 256。
+        snprintf(line, sizeof(line), "[Tesla] Speed: %d km/h | Gear: %c | HOLD: %d | Unit: %s | Doors: %02X | Range: %d km | SOC: %d%% | Time: %02d:%02d | RawGear: %d | Basis: %s | Turn: L%dR%d | BSM: L%dR%d", s_car.speed, s_car.gear, s_car.isHold ? 1 : 0, s_car.unitIsMph ? "MPH" : "KM/H", (unsigned)doors, s_car.remainRangeKm, s_car.batterySoc, s_car.hour, s_car.minute, (int)rawGear, basis, s_car.isTurnLeft ? 1 : 0, s_car.isTurnRight ? 1 : 0, s_car.blindSpotLevelLeft, s_car.blindSpotLevelRight);
 #if FLIGHTLOG_ENABLE
         {   // 事件（檔位/HOLD/車門）立即入檔；純速度變化每 500ms 取樣
             static uint32_t s_last_log_ms = 0;

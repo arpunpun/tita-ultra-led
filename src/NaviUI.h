@@ -24,12 +24,16 @@
 #define TURN_BOX_Y           93
 #define TURN_BOX_L_X         0
 #define TURN_BOX_R_X         394
-#define TURN_ARC_RADIUS      233  // 黑框外緣 = 屏半徑 233（筆畫帶 214..233）
 #define TURN_ARC_CENTER_X    233
 #define TURN_ARC_CENTER_Y    233
-#define TURN_ARC_BG_WIDTH    19
 #define TURN_ARC_FG_WIDTH    13
-#define TURN_ARC_FG_RADIUS   233  // 綠芯外緣同 233（筆畫帶 220..233）
+#define TURN_ARC_FG_RADIUS   233  // 綠芯外緣 = 屏半徑 233（筆畫帶 220..233）
+// §101⑤：打燈後先琥珀、呢段窗口過完先轉綠常亮（取消閃動）。
+//  窗口以「會話邊沿」計時（turnLevel 由 0 變非 0 嗰一刻），唔係閃爍邊沿 ⇒
+//  雙閃之下亦唔會每拍重新計時。400 ms ≈ 原厂方向燈一拍嘅一半，夠睇清又唔拖慢。
+#define TURN_AMBER_MS        400
+// ⚠ 「外框黑底」弧（舊 TURN_ARC_RADIUS 233／TURN_ARC_BG_WIDTH 19 ⇒ 帶 214..233）已按
+//   用家要求刪除：佢喺綠芯內側留咗 6 px 黑框。車門紅弧嘅黑底（create_arc_helper）冇動。
 
 // ============================================================================
 // P 檔充電環常量 —— 角度／半徑語義要讀實現，唔准照直覺擰數
