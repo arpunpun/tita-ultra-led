@@ -369,6 +369,7 @@ class Sender(threading.Thread):
         self.tx_frames = 0
         self.led_lines = []          # [LED] log lines (capped)
         self.led_max_lines = 200
+        self.led_total = 0           # 累計行數（單調）⇒ GUI 增量刷新靠佢對數
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
 
@@ -397,6 +398,7 @@ class Sender(threading.Thread):
                     ts = time.strftime("%H:%M:%S")
                     entry = f"[{ts}] {text}"
                     self.led_lines.append(entry)
+                    self.led_total += 1
                     if len(self.led_lines) > self.led_max_lines:
                         self.led_lines = self.led_lines[-self.led_max_lines:]
 
@@ -431,6 +433,7 @@ class App:
         self.tpms = default_tpms_cfg()
         self.tpms_vars = []     # [(IntVar/BooleanVar, wheel_idx, kind)]
         self._refreshers = []   # preset 之後重畫 label
+        self._led_seen = 0      # 已入 Text widget 嘅 led_total 水位
 
         top = ttk.Frame(root); top.pack(fill="x", padx=8, pady=6)
         ttk.Label(top, text="串口:").pack(side="left")
@@ -464,11 +467,13 @@ class App:
             ttk.Button(row2, text=txt, width=14,
                        command=lambda n=name: self.preset(n)).pack(side="left", padx=3, pady=1)
         # —— '~' 文字命令（§95/§96 視覺測試；哨兵觸發閘未接，~SENT 係唯一途徑。
-        #    只喺 HUD_DEBUG_UI=1 映像生效，出廠版會食咗）——
+        #    只喺 HUD_DEBUG_UI=1 映像生效，出廠版會食咗。清單同 TeslaSerial.cpp
+        #    teslaHandleCommandChar 對帳；~F=GO 會抹日誌分區（不可逆），刻意唔做按鈕）——
         row3 = ttk.Frame(pf); row3.pack(anchor="w")
         ttk.Label(row3, text="文字命令:").pack(side="left")
         for txt, cmd in [("哨兵閃動", "~SENT"), ("告別圖預覽", "~BYE"),
-                         ("BLE 診斷", "~D")]:
+                         ("BLE 診斷", "~D"), ("BLE 重連", "~R"),
+                         ("匯出 log", "~L"), ("清 log", "~C")]:
             ttk.Button(row3, text=f"{txt} {cmd}", width=16,
                        command=lambda c=cmd: self.send_text_cmd(c)).pack(side="left", padx=3, pady=1)
 
@@ -851,11 +856,9 @@ class App:
                 "hard": list(self.tpms["hard"])}
 
     # ---------------- LED 燈帶 ----------------
-    def led_preset(self, name):
-        """設車況信號 → 韌體 ledLinkMapSignals() 自動映射成 LED 燈效。"""
-        _label, st = LED_EFFECT_PRESETS.get(name, ("", {}))
-        base = dict(DEFAULTS)
-        base.update(st)
+    def _apply_state(self, base: dict):
+        """把 state dict 套到全部 GUI 控件（顯示單位換算）再 push。
+        preset() 與 led_preset() 共用，唔准再各自抄一份。"""
         self.gear_var.set(GEAR_NAME.get(base["gear"], "P"))
         for key, (v, kind, offset, _on_value) in self.vars.items():
             if key not in base:
@@ -864,10 +867,17 @@ class App:
             if kind == "bool":
                 v.set(bool(val))
             else:
-                v.set(self.to_units(key, int(val), offset))
+                v.set(self.to_units(key, int(val), offset))   # preset 都要換算返顯示單位
         for fn in self._refreshers:
             fn()
         self.push()
+
+    def led_preset(self, name):
+        """設車況信號 → 韌體 ledLinkMapSignals() 自動映射成 LED 燈效。"""
+        _label, st = LED_EFFECT_PRESETS.get(name, ("", {}))
+        base = dict(DEFAULTS)
+        base.update(st)
+        self._apply_state(base)
 
     def _tl_update(self):
         """更新 Zengge frame hex 預覽。"""
@@ -896,17 +906,30 @@ class App:
         self.led_log.configure(state="disabled")
         if self.sender:
             self.sender.led_lines.clear()
+            self._led_seen = self.sender.led_total
 
     def _led_log_poll(self):
-        """定期刷新 [LED] log 同狀態標籤。"""
+        """定期刷新 [LED] log 同狀態標籤。增量式：只喺有新增行時碰 Text widget
+        （舊版每 500 ms 無條件 delete+重插 50 行，空轉都食 Tk 開銷）。"""
         if self.sender:
             lines = self.sender.led_lines
-            if lines:
+            total = self.sender.led_total
+            if total != self._led_seen:
+                new = total - self._led_seen
                 self.led_log.configure(state="normal")
-                self.led_log.delete("1.0", "end")
-                self.led_log.insert("end", "\n".join(lines[-50:]))
+                if 0 < new <= len(lines):
+                    self.led_log.insert("end", "\n".join(lines[-new:]) + "\n")
+                else:
+                    # 亂數／截尾對唔上（GUI 卡咗期間溢出）⇒ 全量重畫兜底
+                    self.led_log.delete("1.0", "end")
+                    self.led_log.insert("end", "\n".join(lines) + "\n")
+                shown = int(self.led_log.index("end-1c").split(".")[0]) - 1
+                if shown > 120:            # 過百行先一次性截頭，攤薄 delete 開銷
+                    self.led_log.delete("1.0", f"{shown - 80 + 1}.0")
                 self.led_log.see("end")
                 self.led_log.configure(state="disabled")
+                self._led_seen = total
+            if lines:
                 last = lines[-1]
                 if "Ready" in last:
                     self.led_status_lbl.configure(text="已連線", foreground="#0f0")
@@ -926,10 +949,19 @@ class App:
 
     def toggle_conn(self):
         if self.sender:
-            self.sender.stop_evt.set()
-            self.sender = None
+            s = self.sender
+            s.stop_evt.set()
+            self.sender = None       # 先斷引用：poll_stat/_led_log_poll 即刻停手
+            # ⚠ ser.close() 行喺寫線程循環收尾；唔 join 就返回會留低一個
+            #   「GUI 已 Disconnect、串口卻未釋放」嘅窗口（最長 1/rate 秒＋讀線程
+            #   timeout 1 s），即刻接燒錄工具會食 Resource busy。
+            s.join(timeout=2.0)
+            s._reader.join(timeout=1.5)
+            stuck = s.is_alive() or s._reader.is_alive()
             self.conn_btn.configure(text="Connect")
-            self.stat_lbl.configure(text="已停止")
+            self.stat_lbl.configure(
+                text="已停止（串口已釋放）" if not stuck
+                else "停止中：線程未退，串口可能未釋放")
             return
         port = self.port_cb.get().strip()
         if not port:
@@ -1013,16 +1045,6 @@ class App:
         elif name == "traffic_green":  # 交通燈綠燈（D 檔，距離 30m，會觸發閃爍）
             base.update(gear=4, uiSpeed=35, tcControlLightState=2, tcControlDistance=30)
 
-        self.gear_var.set(GEAR_NAME.get(base["gear"], "P"))
-        for key, (v, kind, offset, _on_value) in self.vars.items():
-            if key not in base:
-                continue
-            val = base[key]
-            if kind == "bool":
-                v.set(bool(val))
-            else:
-                v.set(self.to_units(key, int(val), offset))   # preset 都要換算返顯示單位
-
         if tpms_override is not None:
             if "pressure" in tpms_override:
                 for i, v, soft, hard in self.tpms_vars:
@@ -1032,9 +1054,7 @@ class App:
             self.tpms_enable_var.set(tpms_override["enabled"])
             self.push_tpms()
 
-        for fn in self._refreshers:
-            fn()
-        self.push()
+        self._apply_state(base)
 
 
 def main():
