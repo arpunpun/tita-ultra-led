@@ -42,7 +42,7 @@
 #include <Preferences.h>
 #include <esp_heap_caps.h>
 #include "FlightLog.h"
-#include "lv_bg_farewell.h"   // §96② 落車告別圖素材（281×344 RGB565，crop 起點見 lv_bg_farewell.h）
+#include "lv_bg_farewell.h"   // §96② 落車告別圖素材（§101③ 365×446 RGB565，crop 起點見此 .h）
 // 版本／建置編號：讀取映像內 app_desc.version（格式 `<version>+b<build>`，
 // 由建置程序寫入固定偏移 0x30）。見下方 setup() 的開機橫幅。
 #include <esp_ota_ops.h>
@@ -1085,8 +1085,9 @@ static void hudFarewellTick(uint32_t now_ms) {
 
         s_farewell_img = lv_img_create(lv_layer_top());
         lv_img_set_src(s_farewell_img, &lv_bg_farewell);
-        // crop 起點（唔係「居中」）：見 lv_bg_farewell.h——281×344 覆蓋咗原 466 構圖
-        //   嘅 x=93..373, y=104..447 ⇒ 擺返 (93,104) 先係原圖嘅視覺位置。
+        // crop 起點（唔係「居中」）：見 lv_bg_farewell.h——數組覆蓋「縮後畫布」（466×1.28
+        //   ＝596）嘅 x=116..480, y=130..575 ⇒ 擺位 (50,9) ＝ 畫布左上角 (−66,−121)
+        //   ＋ crop 起點，先至還原構圖（§101③ 放大；舊版 scale=1 時係 (93,104)）。
         lv_obj_set_pos(s_farewell_img, FAREWELL_IMG_X, FAREWELL_IMG_Y);
         lv_obj_clear_flag(s_farewell_img, LV_OBJ_FLAG_SCROLLABLE);
     }

@@ -320,6 +320,7 @@ DEFAULTS = {
 }
 
 GEAR_RAW = {"P": 1, "R": 2, "N": 3, "D": 4}
+GEAR_NAME = {v: k for k, v in GEAR_RAW.items()}
 
 # ---------------------------------------------------------------- TPMS mux
 # 對應韌體 src/Raw76Codec.cpp：
@@ -359,6 +360,7 @@ class Sender(threading.Thread):
     def __init__(self, port, baud=115200, tpms_cfg=None):
         super().__init__(daemon=True)
         self.ser = serial.Serial(port, baud, timeout=1)
+        self._wlock = threading.Lock()   # raw76 幀與 '~' 命令共用同一串口，逐次寫入要排隊
         self.stop_evt = threading.Event()
         self.state = dict(DEFAULTS)
         self.tpms = tpms_cfg or default_tpms_cfg()
@@ -370,6 +372,12 @@ class Sender(threading.Thread):
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
 
+    def send_cmd(self, text):
+        """'~' 文字命令（TeslaSerial.cpp teslaHandleCommandChar）：~SENT 哨兵閃動、
+        ~BYE 告別圖預覽、~D BLE 診斷。⚠ 只喺 HUD_DEBUG_UI=1 映像生效。"""
+        with self._wlock:
+            self.ser.write((text.strip() + "\n").encode("ascii"))
+
     def _read_loop(self):
         buf = b""
         while not self.stop_evt.is_set():
@@ -380,6 +388,8 @@ class Sender(threading.Thread):
             if not chunk:
                 continue
             buf += chunk
+            if len(buf) > 65536:          # 韌體若無換行狂吐 byte，護住記憶體
+                buf = buf[-1024:]
             while b"\n" in buf:
                 line, buf = buf.split(b"\n", 1)
                 text = line.decode("utf-8", "replace").rstrip("\r").strip()
@@ -397,7 +407,8 @@ class Sender(threading.Thread):
             if self.auto_ts:
                 self.state["timeStamp"] = int(time.time())
             frame = pack_frame(mux_tpms(self.state, self.tpms, self.tx_frames))
-            self.ser.write(ENVELOPE + frame)
+            with self._wlock:
+                self.ser.write(ENVELOPE + frame)
             self.tx_frames += 1
             next_t += period()
             dt = next_t - time.monotonic()
@@ -452,6 +463,14 @@ class App:
                           ("交通燈綠燈", "traffic_green")]:
             ttk.Button(row2, text=txt, width=14,
                        command=lambda n=name: self.preset(n)).pack(side="left", padx=3, pady=1)
+        # —— '~' 文字命令（§95/§96 視覺測試；哨兵觸發閘未接，~SENT 係唯一途徑。
+        #    只喺 HUD_DEBUG_UI=1 映像生效，出廠版會食咗）——
+        row3 = ttk.Frame(pf); row3.pack(anchor="w")
+        ttk.Label(row3, text="文字命令:").pack(side="left")
+        for txt, cmd in [("哨兵閃動", "~SENT"), ("告別圖預覽", "~BYE"),
+                         ("BLE 診斷", "~D")]:
+            ttk.Button(row3, text=f"{txt} {cmd}", width=16,
+                       command=lambda c=cmd: self.send_text_cmd(c)).pack(side="left", padx=3, pady=1)
 
         nb = ttk.Notebook(root); nb.pack(fill="both", expand=True, padx=8, pady=4)
         drive = ttk.Frame(nb); nb.add(drive, text="行車 / 顯示光暗")
@@ -779,6 +798,17 @@ class App:
         self.push_tpms()
 
     # ---------------- 收集 & 發送 ----------------
+    def send_text_cmd(self, cmd):
+        """主線程送 '~' 文字命令到板上（未連接就提示，唔會抛）。"""
+        if self.sender:
+            try:
+                self.sender.send_cmd(cmd)
+                self.stat_lbl.configure(text=f"已送 {cmd}（睇串口 log）")
+            except Exception as e:
+                self.stat_lbl.configure(text=f"送 {cmd} 失敗: {e}")
+        else:
+            self.stat_lbl.configure(text="先 Connect 串口")
+
     def collect(self) -> dict:
         vals = dict(DEFAULTS)
         for key, (v, kind, offset, on_value) in self.vars.items():
@@ -826,7 +856,7 @@ class App:
         _label, st = LED_EFFECT_PRESETS.get(name, ("", {}))
         base = dict(DEFAULTS)
         base.update(st)
-        self.gear_var.set({1: "P", 2: "R", 3: "N", 4: "D"}.get(base["gear"], "P"))
+        self.gear_var.set(GEAR_NAME.get(base["gear"], "P"))
         for key, (v, kind, offset, _on_value) in self.vars.items():
             if key not in base:
                 continue
@@ -914,16 +944,19 @@ class App:
             return
         self.conn_btn.configure(text="Disconnect")
         self.stat_lbl.configure(text=f"注入中 @ {port}")
-        threading.Thread(target=self.poll_stat, daemon=True).start()
+        self.poll_stat()   # root.after 自排程；唔好另開線程碰 Tk（非線程安全）
 
     def poll_stat(self):
-        while self.sender:
-            n = self.sender.tx_frames
-            self.sender.rate = self.rate_var.get()
-            self.sender.auto_ts = self.ts_var.get()
-            self.stat_lbl.configure(
-                text=f"注入中，frames={n}（TPMS 當前輪={TPMS_WHEELS[n % 4]}）")
-            time.sleep(0.5)
+        """統計行更新。⚠ 必須行喺 Tk 主線程：之前用背景線程直接 configure/讀
+        TkVar，macOS Tk 會隨機 crash／卡死。"""
+        if not self.sender:
+            return
+        n = self.sender.tx_frames
+        self.sender.rate = self.rate_var.get()
+        self.sender.auto_ts = self.ts_var.get()
+        self.stat_lbl.configure(
+            text=f"注入中，frames={n}（TPMS 當前輪={TPMS_WHEELS[n % 4]}）")
+        self.root.after(500, self.poll_stat)
 
     # ---------------- preset ----------------
     def preset(self, name):
@@ -980,7 +1013,7 @@ class App:
         elif name == "traffic_green":  # 交通燈綠燈（D 檔，距離 30m，會觸發閃爍）
             base.update(gear=4, uiSpeed=35, tcControlLightState=2, tcControlDistance=30)
 
-        self.gear_var.set({1: "P", 2: "R", 3: "N", 4: "D"}.get(base["gear"], "P"))
+        self.gear_var.set(GEAR_NAME.get(base["gear"], "P"))
         for key, (v, kind, offset, _on_value) in self.vars.items():
             if key not in base:
                 continue

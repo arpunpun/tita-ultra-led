@@ -530,16 +530,25 @@ void TeslaSerial::emitTeslaDiagLine(const char* basis, uint8_t rawGear, uint8_t 
     static uint8_t s_last_bsm = 0xFF;
     const uint8_t bsm_key = (uint8_t)(((s_car.blindSpotLevelLeft & 3u) << 4) |
                                       (s_car.blindSpotLevelRight & 3u));
+    // §101⑤：轉向「等級」原值（raw76 indicator 0 OFF／1 暗階段／2 亮階段）都要落欄。
+    //  `Turn:` 係**閃爍相位**（indicator==2 先 1），而 HUD 方向燈改「常亮唔閃」之後
+    //  食嘅係 **level != 0** ⇒ 冇呢欄就分唔到「暗階段訊號冇到」定「到咗但渲染錯」。
+    static uint8_t s_last_turn = 0xFF;
+    const uint8_t turn_key = (uint8_t)(((s_car.turnLevelLeft & 3u) << 4) |
+                                       (s_car.turnLevelRight & 3u));
     const uint32_t now_ms = millis();
     const bool state_changed = (s_car.speed != s_last_speed || s_car.gear != s_last_gear ||
                                 s_car.isHold != s_last_hold || doors != s_last_doors ||
-                                bsm_key != s_last_bsm);
+                                bsm_key != s_last_bsm || turn_key != s_last_turn);
     if (state_changed || (now_ms - s_last_diag_ms >= 100)) {
         s_last_diag_ms = now_ms; s_last_speed = s_car.speed; s_last_gear = s_car.gear;
         s_last_hold = s_car.isHold; s_last_doors = doors; s_last_bsm = bsm_key;
+        s_last_turn = turn_key;
         char line[256];
-        // 欄位預算（最壞：Speed 3 位／Range 3 位／SOC 3 位／Basis "CAN-D"）≈ 168 字 ≤ 256。
-        snprintf(line, sizeof(line), "[Tesla] Speed: %d km/h | Gear: %c | HOLD: %d | Unit: %s | Doors: %02X | Range: %d km | SOC: %d%% | Time: %02d:%02d | RawGear: %d | Basis: %s | Turn: L%dR%d | BSM: L%dR%d", s_car.speed, s_car.gear, s_car.isHold ? 1 : 0, s_car.unitIsMph ? "MPH" : "KM/H", (unsigned)doors, s_car.remainRangeKm, s_car.batterySoc, s_car.hour, s_car.minute, (int)rawGear, basis, s_car.isTurnLeft ? 1 : 0, s_car.isTurnRight ? 1 : 0, s_car.blindSpotLevelLeft, s_car.blindSpotLevelRight);
+        // 欄位預算（最壞：Speed 3 位／Range 3 位／SOC 3 位／Basis "CAN-D"）≈ 168 字；
+        //  §101⑤ 再加 `| Tlvl: L2R2`（14 字）⇒ ≈ 182 字 ≤ 256（冇縮 buffer、冇加實參漏位）。
+        snprintf(line, sizeof(line), "[Tesla] Speed: %d km/h | Gear: %c | HOLD: %d | Unit: %s | Doors: %02X | Range: %d km | SOC: %d%% | Time: %02d:%02d | RawGear: %d | Basis: %s | Turn: L%dR%d | BSM: L%dR%d | Tlvl: L%dR%d", s_car.speed, s_car.gear, s_car.isHold ? 1 : 0, s_car.unitIsMph ? "MPH" : "KM/H", (unsigned)doors, s_car.remainRangeKm, s_car.batterySoc, s_car.hour, s_car.minute, (int)rawGear, basis, s_car.isTurnLeft ? 1 : 0, s_car.isTurnRight ? 1 : 0, s_car.blindSpotLevelLeft, s_car.blindSpotLevelRight, s_car.turnLevelLeft, s_car.turnLevelRight);
+
 #if FLIGHTLOG_ENABLE
         {   // 事件（檔位/HOLD/車門）立即入檔；純速度變化每 500ms 取樣
             static uint32_t s_last_log_ms = 0;

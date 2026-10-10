@@ -156,14 +156,23 @@ def _p_layout_seq(sec=20.0, charge=False):
 
 
 def _turn_flush_seq(sec=16.0):
-    """把左右綠弧嘅**亮滅相位**照實車 raw76 語義打出具備驗嘅場景。
+    """把左右轉向嘅**亮滅相位**照實車 raw76 語義打出具備驗嘅場景。
     `indicator*==2` 先係亮階段（見 Raw76Codec.cpp 轉向段），
     1↔2 交替即原廠 ~1.43 Hz 閃爍 ⇒ 10Hz 注入以「每 7 幀一循環、其中 4 幀為 2」重現。
     排程：左 4 s → 右 4 s → 雙閃(hazardLightRequest=1) 4 s → 熄 4 s，成 16 s。
-    判詞（目視）：綠芯外緣要**直接吃到圓幕邊**，左右兩側企喺正前方望落去都要
-    齊平。黑框底（舊 r 214..233 黑弧）已刪 ⇒ 綠芯內側（r 214..219）應該見到背景，
+
+    判詞（目視・§100① 黑框）：綠芯外緣要**直接吃到圓幕邊**，左右兩側企喺正前方望落去
+    都要齊平。黑框底（舊 r 214..233 黑弧）已刪 ⇒ 綠芯內側（r 214..219）應該見到背景，
     **唔再見到任何黑框**；若外緣出現「flat 切角＋一條暗縫」即屏幕可視半徑實細於 233
     ⇒ 要收 `TURN_ARC_FG_RADIUS`（見 src/NaviUI.h）。
+
+    判詞（§101⑤ 取消閃動＋先黃後綠）：
+      · 左／右兩段（seg 0、1）⇒ 弧要**常亮唔好閃**（1↔2 只係相位，渲染食 level!=0）；
+        每段開頭 ~400 ms 琥珀，之後轉綠直到收燈。
+      · 雙閃段（seg 2）⇒ **照舊閃**（hazard 語意就係要閃），顏色同樣先琥珀後綠。
+      · 熄燈段（seg 3）⇒ 兩側全熄。
+    串口對帳：`Tlvl:` 要見到 `L1↔L2`（level 非 0 全程），而 `Turn:`（相位）喺
+      seg 0/1 都係 1↔0 跳 ⇒ 兩者唔同先至證明「渲染改食 level」生效。
     """
     t0 = time.monotonic()
     i = 0
@@ -226,8 +235,12 @@ def _charge_restyle_seq(sec=24.0):
 
     取證判詞：
       · `[UI] gear=P ... mode=` 照落檔；無 Guru/rst/brownout。
+      · §101②「灰↔白閃動」：4–18 s 入電段、SOC>25 之後，數字要 500 ms 一拍喺
+        白／暗灰（0x8A93A0）之間跳；SOC ≤25（紅／琥珀兩檔）**唔准閃**（低電量語意
+        要睇得清），18–24 s COMPLETE 段都要企住唔閃（`actively_charging` 已經 false）。
       · flush 增量 ≈ **5/s**（流水 4/s，250 ms 節拍 ＋ SOC 1/s）——呢個係設計上嘅成本，
         唔係回歸：HUD_FULL_REFRESH=1 ⇒ 每次失效就係一筆 434 KB 全幀推送。
+        ⚠ §101② 會再多 2/s（灰白兩拍），屬預期內。
       · 呢段 `lightingState` 恆 0 ⇒ 行「早上」模式，`[DISP]` 應該得返一條
         `bright=216 night=0 ls=0 dp=1 br=80`（車機預設 br=80 ⇒ 80×2+56=216，
         托底 200 冇觸發；夜晚先至會見到 `night=1 bright=75`）。
@@ -321,6 +334,17 @@ def _lights_probe_seq(sec=20.0):
                        displayBrightness=30, displayOn=1)
 
 
+def _heading_sweep_seq(sec=36.0):
+    """羅盤方位指示器（§92／§100⑥：D 檔先重新顯示）：vehicleHeading 0→360° 勻速掃
+    （10°/s，10Hz ⇒ 每幀 +1°），一圈 36 s。判詞（目視）：三角形指標跟住轉、
+    0=正北喺頂；R/N/P 檔唔應該見到指示器。GUI 得 slider 逐格拖，呢條先至見到連續動向。
+    """
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < sec:
+        el = time.monotonic() - t0
+        yield base(gear=4, uiSpeed=40, vehicleHeading=int(el * 10.0) % 360)
+
+
 SCENARIOS = {
     # ---- 光毯流暢度：±360 平滑掃，120°/s，視覺应無一格一格
     #   ⚠ speed 必須 ≤15：D 檔 show_fsd 閘門係 `speed <= 15`（src/NaviUI.cpp），
@@ -366,6 +390,8 @@ SCENARIOS = {
     "tpms_all":        lambda: _tpms_seq([108, 112, 106, 115]),
     # ---- BSM 分級顏色：L1 鮮黃／L2·L3·打燈 紅（逐級 Hold 2.5 s＋同側打燈）
     "bsm_levels":      lambda: _bsm_seq(),
+    # ---- 羅盤方位指示器（§92/§100⑥ D 檔顯示）：0→360° 勻速掃 36 s
+    "heading_sweep":   lambda: _heading_sweep_seq(),
     # ---- AP：官方 DAS 兩條列舉分級
     #   扶手提醒（藍 500ms 閃圈）＝ handsOn 3 REQD_VISUAL／4 CHIME_1
     "ap_attention":    lambda: iter([base(gear=4, uiSpeed=60, autopilotState=3,
@@ -675,7 +701,12 @@ def main():
         print(f"unknown scenario {name!r}; see --list")
         sys.exit(2)
 
-    ser = serial.Serial(port, 115200, timeout=0.05)
+    try:
+        ser = serial.Serial(port, 115200, timeout=0.05)
+    except serial.SerialException as e:
+        print(f"[inject] 開唔到 {port}：{e}\n"
+              f"         板未插／被 GUI 或燒錄佔住？先釋放個端口再跑。")
+        sys.exit(3)
     rx_lines = []
 
     def reader():
