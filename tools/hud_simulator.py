@@ -367,6 +367,7 @@ class Sender(threading.Thread):
         self.rate = 10.0
         self.auto_ts = True
         self.tx_frames = 0
+        self.error = None            # 寫串口失敗等致命錯；GUI poll 見到就報
         self.led_lines = []          # [LED] log lines (capped)
         self.led_max_lines = 200
         self.led_total = 0           # 累計行數（單調）⇒ GUI 增量刷新靠佢對數
@@ -405,21 +406,31 @@ class Sender(threading.Thread):
     def run(self):
         period = lambda: 1.0 / max(1.0, self.rate)
         next_t = time.monotonic()
-        while not self.stop_evt.is_set():
-            if self.auto_ts:
-                self.state["timeStamp"] = int(time.time())
-            frame = pack_frame(mux_tpms(self.state, self.tpms, self.tx_frames))
-            with self._wlock:
-                self.ser.write(ENVELOPE + frame)
-            self.tx_frames += 1
-            next_t += period()
-            dt = next_t - time.monotonic()
-            if dt > 0:
-                time.sleep(dt)
-            else:
-                next_t = time.monotonic()
-        try: self.ser.close()
-        except Exception: pass
+        # ⚠ 寫入失敗（拔線/驅動炸）唔可以穿線程：舊版 exception 直接杀死 run()，
+        #   ser.close() 行唔到 ⇒ 串口被活 fd 佔住，燒錄工具食 Resource busy。
+        #   finally 保證無論點死都放串口；error 交俾 poll_stat 顯示。
+        try:
+            while not self.stop_evt.is_set():
+                if self.auto_ts:
+                    self.state["timeStamp"] = int(time.time())
+                frame = pack_frame(mux_tpms(self.state, self.tpms, self.tx_frames))
+                try:
+                    with self._wlock:
+                        self.ser.write(ENVELOPE + frame)
+                except Exception as e:
+                    self.error = f"寫串口失敗: {e}"
+                    break
+                self.tx_frames += 1
+                next_t += period()
+                dt = next_t - time.monotonic()
+                if dt > 0:
+                    time.sleep(dt)
+                else:
+                    next_t = time.monotonic()
+        finally:
+            self.stop_evt.set()   # 叫讀線程一齊收工
+            try: self.ser.close()
+            except Exception: pass
 
 # ---------------------------------------------------------------- GUI
 class App:
@@ -476,8 +487,8 @@ class App:
                          ("匯出 log", "~L"), ("清 log", "~C")]:
             ttk.Button(row3, text=f"{txt} {cmd}", width=16,
                        command=lambda c=cmd: self.send_text_cmd(c)).pack(side="left", padx=3, pady=1)
-        # ~SEAM：韌體要明確秒數（1..60）先有意義——無參會 start(0ms)、~SEAM=OFF 先停，
-        #   所以呢度永遠帶值送，唔跟文字命令逐個開掣。
+        # ~SEAM：韌體無參會回退預設 20 s（main.cpp HUD_SEAM_DEF_S）、>60 鉗到 60；
+        #   呢度永遠顯式帶秒數（1..60），唔靠默認值，停止先送 ~SEAM=OFF。
         row4 = ttk.Frame(pf); row4.pack(anchor="w")
         ttk.Label(row4, text="撕裂縫探針 ~SEAM 秒數(1-60):").pack(side="left")
         self.seam_var = tk.IntVar(value=10)
@@ -825,8 +836,8 @@ class App:
             self.stat_lbl.configure(text="先 Connect 串口")
 
     def send_seam(self, on: bool):
-        """~SEAM=<秒>（P 檔靜止限定，1..60）／~SEAM=OFF。韌體無參會 start(0ms)，
-        故啟動一定帶秒數。"""
+        """~SEAM=<秒>（P 檔靜止限定，1..60）／~SEAM=OFF。
+        啟動一定帶秒數：唔靠韌體無參默設（20 s），先見到明確時長。"""
         if not on:
             self.send_text_cmd("~SEAM=OFF")
             return
@@ -1009,8 +1020,17 @@ class App:
         if not s or (bound is not None and s is not bound):
             return
         n = s.tx_frames
-        s.rate = self.rate_var.get()
-        s.auto_ts = self.ts_var.get()
+        # Spinbox 俾人打字入咗唔係數嘅嘢 ⇒ TclError 會殺死成條 after 鏈（GUI 永久
+        # 停喺「注入中」）；食咗佢，沿用上一個有效 Hz。
+        try:
+            s.rate = self.rate_var.get()
+            s.auto_ts = self.ts_var.get()
+        except (tk.TclError, ValueError):
+            pass
+        if s.error:
+            self.stat_lbl.configure(text=f"注入中止：{s.error}（串口已釋放）")
+            self.root.after(500, lambda: self.poll_stat(s))
+            return
         self.stat_lbl.configure(
             text=f"注入中，frames={n}（TPMS 當前輪={TPMS_WHEELS[n % 4]}）")
         self.root.after(500, lambda: self.poll_stat(s))
