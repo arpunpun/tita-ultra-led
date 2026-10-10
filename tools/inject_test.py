@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""§83 一次性驗證：A5A5 + 76B 幀注入 → 讀 [RXPROBE]/[RXDEC]/[Tesla] 對帳。
-用完可刪。跑法：/usr/bin/python3 tools/inject_test.py"""
+"""一次性驗證腳本：A5A5 + 76B 幀 10 Hz 注入 → 讀 [RXPROBE]/[RXDEC]/[Tesla]/[RAW76] 對帳。
+跑法：/usr/bin/python3 tools/inject_test.py [串口]"""
 import sys, time, threading
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
 import hud_simulator as hs

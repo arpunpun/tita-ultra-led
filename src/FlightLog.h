@@ -26,17 +26,16 @@
 //    批次處理。這點是硬需求 —— TeslaSerial::update() 在 Core 1 上跑，
 //    而 connectTransmitter() 已是阻塞式（最壞 10s），不能再加負擔。
 //
-// 3. **斷電安全（§47 取捨）**：背景任務先把批次資料放進 **16 KB RAM staging**，
+// 3. **斷電安全（取捨）**：背景任務先把批次資料放進 **16 KB RAM staging**，
 //    湊滿 12 KB 或 staging 最舊位元組已等超過 20 s 才對 littlefs 呼叫一次
 //    write()，之後再依「累積 ≥16 KB 或最舊未落盤 ≥30 s」才 flush 真正觸 flash
 //    （門檻的**唯一權威來源是 FlightLog.cpp 的 constexpr**，改那里要同步這裡）。
-//    —— 任何 flash 操作期間 cache 暫停會凍結雙核，實證：每 20 ms
-//    write() 一次 = fps 2.3，繞過 flash = fps 11.1。
+//    —— 任何 flash 操作期間 cache 暫停會凍結雙核，所以寫入頻率要壓到最低。
 //    突然斷電最多損失最後 ~30 秒；關鍵事件可顯式 flightLogSync() 立即落盤。
-//    ★ §75v：每次 write()/flush() 會朝 **USB** 印一行 `[FLLOG] …t=… ms`
-//    （事件計數＋耗時），供 `tests/hw_fps_load.py --analyse` 嘅軸③同幀距尖峰對帳。
+//    ★ 每次 write()/flush() 會朝 **USB** 印一行 `[FLLOG] …t=… ms`
+//    （事件計數＋耗時），供 `tests/hw_fps_load.py` 同幀距尖峰對帳。
 //    呢行唔經鏡射 ⇒ 唔會入 flash、唔使自己製造停擺；匯出期間（s_dumping）唔印。
-//    ★ §75w：因為上面嗰行只出 USB，**實車（冇線）就傾唔到軸③** ⇒ 同一組數字另外
+//    ★ 因為上面嗰行只出 USB，**實車（冇線）就睇唔到** ⇒ 同一組數字另外
 //    攞個窗口計數，由 `flightLogFlashEventsWindow()` 交俾 `[UI]` 行的 `fev=` 欄帶出
 //    （`[UI]` 行有鏡射入 flash，事後匯出睇得到）。
 //
@@ -74,22 +73,21 @@ bool     flightLogReady();
 uint32_t flightLogBytes();
 uint32_t flightLogDropped();   /**< 因環滿而丟棄的位元組數 */
 
-/** §75w：取走並清零「自上次呼叫以來」的 littlefs write()/flush() 事件計數。
- *  存在理由：`[FLLOG]` 那幾行只出 USB（本檔不鏡射 Serial），實車冇接線 ⇒ 軸③
+/** 取走並清零「自上次呼叫以來」的 littlefs write()/flush() 事件計數。
+ *  存在理由：`[FLLOG]` 那幾行只出 USB（本檔不鏡射 Serial），實車冇接線 ⇒
  *  「flash 寫入 ↔ 幀距尖峰」喺唯一有問題嘅場景下完全失明。呢個計數由
  *  main.cpp 的 `[UI]` 行以 `fev=<wr>/<fs>/<busy_ms>/<max_ms>` 帶出，而 `[UI]`
  *  行有鏡射入 flash ⇒ 事後 `tools/fetch_flightlog.py` 匯出就攞得到。
  *  ⚠ 取走即清零 ⇒ 只准有一個週期性呼叫點（目前 = `[UI]` 的 2 秒節拍）。
- *  ⚠ 日誌關掉時（`FLIGHTLOG_ENABLE=0`，例如 `-renderdiag-nolog` 對照組）
- *    永遠回 0/0/0/0 —— 呢個正好係「呢支映像真係冇寫 flash」嘅獨立佐證。 */
+ *  ⚠ 日誌關掉時（`FLIGHTLOG_ENABLE=0`）永遠回 0/0/0/0
+ *    —— 呢個正好係「呢支映像真係冇寫 flash」嘅獨立佐證。 */
 void flightLogFlashEventsWindow(uint32_t* wr, uint32_t* fs,
                                 uint32_t* busy_ms, uint32_t* max_ms);
 
 /** 是否正在匯出日誌（`flightLogDump` 執行期間為 true）。
  *  Serial 替身用嚟喺匯出期間靜默 —— 否則其他任務嘅 `Serial.println` 會同
  *  匯出內容**在 byte 層面交錯**，把 `#FLIGHTLOG BEGIN`／`#=== FILE …` 標記
- *  拆碎，主機端就永遠分唔鐘邊段係歷史日誌（2026-09-25 枱架實測：匯出 987 行、
- *  零個 `[T+…]` 時戳行 ⇒ 全部係即時輸出，真正的 boot.log 冇被辨識）。 */
+ *  拆碎，主機端就永遠分唔鐘邊段係歷史日誌。 */
 bool flightLogDumping();
 
 /** 把整份日誌（含輪替檔）輸出到指定 Stream，供 fetch 腳本抓取。
@@ -145,11 +143,11 @@ public:
     size_t println()                { flightLogWrite("");  if (quiet()) return 2; return m_u.println(); }
     size_t println(const char* s)   { if (s) flightLogWrite(s); if (quiet()) return s ? strlen(s) + 2 : 2; return m_u.println(s); }
 
-    // ★ §47：只寫 USB、**不進 flash 鏡像**的高頻診斷出口。
+    // ★ 只寫 USB、**不進 flash 鏡像**的高頻診斷出口。
     //   背景：實車行車時 [Tesla] 行以 20-25Hz 刷新，130 B/行 ⇒ ~3 KB/s，
-    //   SPIFFS 寫入與 PSRAM cache 互搶（同一顆 SPI0），量測把 fps 由 17 拖到 2.4。
-    //   故高頻行改用本出口走 USB，呼叫端自行決定「有變化或 ≥500ms」才另外
-    //   flightLogWrite() 進日誌 —— 證據密度几乎不減，flash 流量降 10 倍以上。
+    //   SPIFFS 寫入與 PSRAM cache 互搶（同一顆 SPI0）⇒ 高頻行改用本出口走 USB，
+    //   呼叫端自行決定「有變化或 ≥500ms」才另外 flightLogWrite() 進日誌
+    //   —— 證據密度几乎不減，flash 流量大幅降低。
     size_t printlnUSB(const char* s) { if (quiet()) return s ? strlen(s) + 2 : 2; return m_u.println(s); }
     size_t println(const String& s) { return println(s.c_str()); }
     size_t println(char c)          { char b[2] = {c, 0}; flightLogWrite(b); if (quiet()) return 3; return m_u.println(c); }

@@ -1,12 +1,12 @@
 #include "TeslaSerial.h"
 #include "BleDebug.h"      // 無線注入通道（BLE 可寫特徵）與結果行回傳
-#include "HudFeatures.h"   // §71(b)：HUD_DEBUG_UI 決定 `~` 指令通道有冇編譯入產品
-#include "NaviUI.h"        // §67c：~SEAM 撕裂光學探針（實作喺 main.cpp，喺渲染迴圈度行）
+#include "HudFeatures.h"   // HUD_DEBUG_UI 決定 `~` 指令通道有冇編譯入產品
+#include "NaviUI.h"        // ~SEAM 撕裂光學探針（實作喺 main.cpp，喺渲染迴圈度行）
 #include <time.h>
 #include <ctype.h>         // toupper()：除錯指令大小寫不拘
 #include <NimBLEDevice.h>
 #include "FlightLog.h"
-#include "Raw76Codec.h"   // §79：V1.70 原生 notify（76-byte raw76）VDF 解碼器
+#include "Raw76Codec.h"   // V1.70 原生 notify（76-byte raw76）VDF 解碼器
 
 // FlightLog：Serial 輸出同時鏡射到 flash。必須在所有 #include 之後（見 FlightLog.h）
 #if FLIGHTLOG_ENABLE
@@ -18,12 +18,10 @@ TeslaSerial g_TeslaSerial;
 static TeslaCarStatus s_car;
 
 // ==============================================================================
-// 原生 NimBLE BLE 主機連線（TeslaBleHost）—— §80 起唯一車況鏈路
+// 原生 NimBLE BLE 主機連線（TeslaBleHost）—— 唯一車況鏈路
 // ------------------------------------------------------------------------------
 // ESP32 內建 NimBLE Central 掃描車上 "TITA" 發射器，GATT 連線後訂閱 V1.70 自建
-// 服務（4fafc201-…／beb5483e-…，§82 計劃：FFE0/FFE1、FFF0/FFF1 屬已刪除嘅
-// CH9141 透明鏈路，後備查詢整組移除）收 76-byte raw76 幀，交 Raw76Codec 解碼。
-// 舊 CH9141 UART 橋＋TS$ 文字狀態機已整組刪除。
+// 服務（4fafc201-…／beb5483e-…）收 76-byte raw76 幀，交 Raw76Codec 解碼。
 // ==============================================================================
 
 static bool s_nimbleClientConnected = false;
@@ -40,9 +38,8 @@ const char* const STOCK_TX_NAMES[] = {
 };
 const size_t STOCK_TX_NAMES_COUNT = sizeof(STOCK_TX_NAMES) / sizeof(STOCK_TX_NAMES[0]);
 
-// ★ 2026-09-22 修正：原廠只有 3 個寫死 MAC（05:DF:39:4C:99:B4 / …B5 / E4:DE:9F:A7:14:54），
-//   故前綴只保留這兩個。舊版陣列含自創的 "7C:C8:84" 與 "93:05:ED"
-//   —— 全映像掃描證實那兩個字串不存在於原廠韌體任何位置。
+// 原廠寫死嘅發射器 MAC 得 3 個（05:DF:39:4C:99:B4 / …B5 / E4:DE:9F:A7:14:54），
+//   ⇒ 前綴表只有呢兩個。
 const char* const STOCK_TX_MAC_PREFIXES[] = {
     TITA_TX_MAC_PREFIX,     // "05:DF:39" ← 05:DF:39:4C:99:B4 / 05:DF:39:4C:99:B5
     STOCK_TX_MAC_E4DE9F     // "E4:DE:9F" ← E4:DE:9F:A7:14:54
@@ -50,10 +47,10 @@ const char* const STOCK_TX_MAC_PREFIXES[] = {
 const size_t STOCK_TX_MAC_PREFIXES_COUNT = sizeof(STOCK_TX_MAC_PREFIXES) / sizeof(STOCK_TX_MAC_PREFIXES[0]);
 
 bool isStockTransmitterHit(const char* name, const char* mac, const char* rawStr, const char* targetMac) {
-    // 1. 防禦性自身廣播過濾：排除 HUD 自己嘅廣播 ("TITA-HUD-NAVI")
-    //    §71(d) 註：呢個名稱 historically 因為 iPhone ANCS 導航而叫 "NAVI"，導航已刪；
-    //    名稱本身未改（改要連 HudBleServer.cpp:15-18 同下面三條比對一次過改），
-    //    所以過濾照舊要留 —— 冇咗佢 HUD 會把自己當原廠發射器。
+    // 1. 防禦性自身廣播過濾：排除 HUD 自己嘅廣播 ("TITA-HUD-NAVI")。
+    //    呢個名稱係跟 iPhone ANCS 導航年代叫 "NAVI"，但名稱未改
+    //    （改要連 HudBleServer.cpp 同下面三條比對一次過改），故過濾照留 ——
+    //    冇咗佢 HUD 會把自己當原廠發射器。
     if (name && (strcasestr(name, "-HUD-NAVI") != nullptr || strcasestr(name, "HUD-NAVI") != nullptr)) return false;
     if (rawStr && (strcasestr(rawStr, "-HUD-NAVI") != nullptr || strcasestr(rawStr, "HUD-NAVI") != nullptr)) return false;
 
@@ -64,8 +61,6 @@ bool isStockTransmitterHit(const char* name, const char* mac, const char* rawStr
     }
 
     // 3. 原廠發射器已知 MAC 前綴比對（目前只有 "05:DF:39" 與 "E4:DE:9F"）
-    //    ★ 2026-09-22：舊註解列了 4 個前綴（含 "7C:C8:84" / "93:05:ED"），
-    //      那兩個是全映像 0 命中的自創值，已於 §32 移除，註解同步更正。
     for (size_t i = 0; i < STOCK_TX_MAC_PREFIXES_COUNT; i++) {
         const char* prefix = STOCK_TX_MAC_PREFIXES[i];
         if (mac && strcasestr(mac, prefix) != nullptr) return true;
@@ -90,17 +85,15 @@ class TITAAdvertisedDeviceCallbacks : public NimBLEAdvertisedDeviceCallbacks {
 
         const char* tgtMac = g_TeslaSerial.getTargetMac();
 
-        // 1. 微信小程式 (wx_毛豆_TITA) 地面真相：優先精確比對廣播服務 UUID 4fafc201-1fb5-459e-8fcc-c5c9c331914b
+        // 1. 優先精確比對廣播服務 UUID 4fafc201-1fb5-459e-8fcc-c5c9c331914b
         bool isHit = false;
         if (dev->isAdvertisingService(NimBLEUUID(TITA_V170_SERVICE_UUID))) {
             isHit = true;
         } else if (isStockTransmitterHit(name.c_str(), addr.c_str(), nullptr, tgtMac)) {
             isHit = true;
         }
-        // §82b 實車 log 否證＋計劃收口：舊 FFE0/FFF0 後備分支屬於已刪除嘅 CH9141
-        //   透明鏈路，而附近**手機**都愛廣播 FFE0 ⇒ 佢會抢先 MATCH FOUND 鎖死錯目標
-        //   （實測 noname cc:ba:97… 搶走真 TITA c8:17… 嘅連線窗口）。呢條流只認
-        //   4fafc201／已知名稱／已知 MAC，FFEx 分支整組刪除。
+        // 命中只認 4fafc201 服務／已知名稱／已知 MAC：附近**手機**都愛廣播 FFE0，
+        //   若以 FFE0 作判據會抢先 MATCH FOUND 鎖死錯目標（搶走真 TITA 嘅連線窗口）。
 
         g_TeslaSerial.addScanDiag(name.c_str(), addr.c_str(), (int16_t)rssi, isHit);
 
@@ -128,7 +121,7 @@ class TITANimBLEClientCallbacks : public NimBLEClientCallbacks {
 
 
 // ==============================================================================
-// BLE 連線診斷實作（2026-09-20）
+// BLE 連線診斷實作
 // ==============================================================================
 // 設計原則：**診斷不可改變被診斷的行為**。
 //   所有 diag* 函式只寫 m_bleDiag，不碰射頻、不延遲、不影響控制流。
@@ -199,7 +192,7 @@ void TeslaSerial::diagResetScan() {
 }
 
 void TeslaSerial::diagAddScan(const char* name, const char* mac, int16_t rssi, bool matched) {
-    // 同 MAC 去重（AT+SCAN 會持續回報同一裝置，去重才看得出「有幾個不同裝置」）
+    // 同 MAC 去重（掃描會持續回報同一裝置，去重先睇得到「有幾個不同裝置」）
     for (int i = 0; i < m_bleDiag.scanCount; i++) {
         if (strcmp(m_bleDiag.scan[i].mac, mac) == 0) {
             // 已有：更新 RSSI（取較新值）與 matched（一旦命中就維持）
@@ -226,15 +219,11 @@ void TeslaSerial::diagAddScan(const char* name, const char* mac, int16_t rssi, b
     }
 
 #if FLIGHTLOG_ENABLE
-    // ★ §49 流暢度：掃描明細行**只走 USB、不入 flash**。
-    //   取證（本輪 A/B，同條件 40 s 動態注入）：同一版韌體把 FlightLog 的
-    //   SPIFFS 寫入關掉，466x466 全屏 flush 由 91 ms（0.42 µs/px，最差 210 ms）
-    //   降到 **25.5 ms（0.117 µs/px，離散度消失）**，lv_timer_handler 由 193.7 ms
-    //   降到 41.9 ms，動態 fps 由 4.30 升到 14.95。
+    // 流暢度：掃描明細行**只走 USB、不入 flash**。
     //   原因：littlefs 的 commit（含偶發 4 KB sector erase）會**關閉 cache**，
     //   而 PSRAM 绘制緩衝與 flash 上的 LVGL 字型**共用同一個 cache** ⇒
-    //   每一次日誌寫入都把渲染與推屏同時拖慢 3–8 倍。
-    //   因此體積最大的掃描明細（每次掃描 8–9 行、約 600–700 B/s）不再入檔；
+    //   每一次日誌寫入都把渲染與推屏同時拖慢數倍。
+    //   因此體積最大的掃描明細（每次掃描 8–9 行、約 600–700 B/s）不入檔。
     //   證據不遺失：每秒的 `[BLEDBG] T+...` 狀態行仍保留 `scan=N hit=N retry=..`
     //   計數，而 `scan#N` 明細在台架 USB 上照常可見。
     Stream& scanOut = g_FlightLogSerial.raw();
@@ -251,7 +240,7 @@ void TeslaSerial::diagAddScan(const char* name, const char* mac, int16_t rssi, b
 void TeslaSerial::begin() {
     m_lastSuccessPacketMs = millis();
     m_lastReconnectAttemptMs = millis();
-    // 2026-09-21（§27）：setup() 不再同步連線，改由 update() 做「開機首次嘗試」。
+    // 開機唔做同步連線：由 update() 負責「開機首次嘗試」。
     // 必須在 begin() 就設起來，否則 update() 首次執行時無從得知。
     m_bootConnectPending = true;
 
@@ -267,9 +256,8 @@ void TeslaSerial::begin() {
 
 
 // ==========================================================================
-// §80：'~' 文字命令（調試用）。出廠版一律吃掉不解析（§71b）。
-//   調試通道（USB Serial／BLE 寫特徵）只認 '~' 命令 ＋ A5A55A 二進位信封，
-//   舊 TS$ 45-byte 文字流已整條刪除 —— 呢度唔會再同任何幀解析搶位元組。
+// '~' 文字命令（調試用）。出廠版（HUD_DEBUG_UI=0）一律吃掉不解析。
+//   調試通道（USB Serial／BLE 寫特徵）只認 '~' 命令 ＋ A5A55A 二進位信封。
 // ==========================================================================
 static bool teslaHandleCommandChar(uint8_t c) {
 #if !HUD_DEBUG_UI
@@ -313,13 +301,13 @@ static bool teslaHandleCommandChar(uint8_t c) {
             } else if (strcmp(name, "F") == 0 || strcmp(name, "F=GO") == 0 ||
                        strcmp(name, "FORMAT") == 0 ||
                        strcmp(name, "FORMAT=GO") == 0) {
-                // §67：`~F` 只報告 used vs 實體日誌位元組；`~F=GO` 先真落刀
-                //   （抹分區不可逆，一定要用家明確批准）。
+                // `~F` 只報告 used vs 實體日誌位元組；`~F=GO` 先真落刀
+                //   （抹分區不可逆，一定要明確批准）。
                 const bool go = (strstr(name, "=GO") != nullptr);
                 flightLogFormatPartition(go);
             } else if (strcmp(name, "SEAM") == 0 ||
                        strncmp(name, "SEAM=", 5) == 0) {
-                // §67c：撕裂「移動縫」光學探針（P 檔静止限定；行車中即時自動退出）
+                // 撕裂「移動縫」光學探針（P 檔静止限定；行車中即時自動退出）
                 char* arg = strchr(name, '=');
                 if (arg && strcmp(arg + 1, "OFF") == 0) {
                     hudSeamProbeStop("用家手動停止");
@@ -343,10 +331,19 @@ static bool teslaHandleCommandChar(uint8_t c) {
                         hudSeamProbeStart(secs * 1000u);
                     }
                 }
+            } else if (strcmp(name, "SENT") == 0) {
+                // §95 哨兵閃動**視覺**測試（觸發閘未接：sentryModeState 語義待實車 log 定案）
+                naviui_sentry_flash_request();
+                Serial.println("[TeslaSerial] cmd: ~SENT → 哨兵閃動 3 下已請求（僅測試視覺）");
+            } else if (strcmp(name, "BYE") == 0) {
+                // §96 告別圖預覽：即刻擺 5 秒，唔使凑「關門＋45 s 冇郁」呢類熄屏證據。
+                //   熄屏判定一行冇改；5 秒之後政策照原樣接管（該熄就熄、該亮就亮）。
+                hudFarewellPreview();
+                Serial.println("[TeslaSerial] cmd: ~BYE → 告別圖 5 秒預覽（唔改熄屏判定）");
             } else {
                 Serial.printf("[TeslaSerial] cmd: unknown '~%.16s' "
                               "(known: ~R, ~D, ~L, ~C, ~F[=GO], "
-                              "~SEAM[=<秒>|=OFF])\n", name);
+                              "~SEAM[=<秒>|=OFF], ~SENT, ~BYE)\n", name);
             }
             s_cmdLen = 0;
             return true;
@@ -364,33 +361,27 @@ static bool teslaHandleCommandChar(uint8_t c) {
 }
 
 // ==========================================================================
-// §80：調試通道路由器（USB Serial ＋ BLE 寫特徵共用）。
+// 調試通道路由器（USB Serial ＋ BLE 寫特徵共用）。
 //   '~' 文字命令只喺 IDLE 認前綴；其餘位元組行 0xA5 0xA5 0x5A ＋
 //   76-byte 信封狀態機。信封點解要有：二進位 raw76 幀入面可以有
 //   '~'/'T'/'S'/'$' 任何 byte，無信封就無法同文字命令可靠分流。
 //   100ms 位元組間逾時：半截封包唔好卡死路由器。
-// ==========================================================================
-// §91④（2026-10-10）：**同位元組補返第三粒 0x5A**（本檔 407 行一直寫「A5A55A 信封」、
-//   TeslaSerial.h:491 註解都寫「已見 A5A5 等 5A」，但實作由 §80 起就冇check過 0x5A
-//   ⇒ 註解同代碼漂移）。枱架取證（`pedal_ramp` log 行 193-216）：2 s 診斷行爆发期間
-//   USB CDC 漏咗一粒 byte ⇒ 下一幀解析 window 移位 1 byte ⇒ `raw76Extract` 照過
-//   （timeStamp 單調閘只講時序，唔講欄位對唔對得切）⇒ 成幀欄位全部錯位：
-//   `[Tesla] Speed: 380 … RawGear: 0 … Basis: OVR-SPEED` ＋ `[DISP] … ls=1 dp=0 br=0`
-//   （380 正係注入嘅 uiRange ⇒ 呢個就係 §5.8 追咗兩輪嘅「欄位竄入」根因）。
-//   補 0x5A 之後：漏 byte ⇒ window 移位 ⇒ 嗰度讀到嘅「第三粒」唔再係 0x5A ⇒ 丟幀並
-//   重新對齊，唔會渲染錯位欄位；偽同機率由 2 粒特定 byte（1/65,536）降到 3 粒
-//   （1/16,777,216）。⚠ 只影響 **USB 調試通道**：實車 BLE notify 直入 `ingestRaw76`，
-//   唔經呢部狀態機 ⇒ 車上路徑零改動。工具端同步改 `hud_simulator.py` 嘅 `ENVELOPE`。
+//
+//   信封係**三粒同位元組**（A5 A5 5A）逐粒核對：第三粒唔啱 ⇒ 呢粒可以再當
+//   新頭嘅第一粒（A5 A5 A5 5A 都要食到）。因為有第三粒，漏咗一粒 byte 就
+//   讀唔中 0x5A ⇒ 丟幀並重新對齊，唔會將錯就錯渲染移位嘅欄位；偽同機率
+//   亦由 2 粒特定 byte（1/65,536）降到 3 粒（1/16,777,216）。
+//   ⚠ 只影響 **USB／BLE 調試通道**：實車 BLE notify 直入 `ingestRaw76`，
+//   唔經呢部狀態機。工具端 `hud_simulator.py` 嘅 `ENVELOPE` 同步（3 byte）。
 // ==========================================================================
 void TeslaSerial::processStreamByte(uint8_t c) {
     if (teslaHandleCommandChar(c)) return;
 
-    // §80a（2026-10-08）逾時時間戳武裝：舊寫法 m_streamLastByteMs 只喺 state2 成功
-    //   收 byte 後先寫，而寫入又要先過下面條逾時檢查 ⇒ 初值 0 一過開機 100ms 就永遠
-    //   過唔到檢查，第一粒 payload byte 必被判逾時丟走、時間戳永遠冇機會刷新，
-    //   A5A5 信封通道成條死（chicken-and-egg）。修法：信封首 byte（入 state1）同
-    //   state1 出口都刷新時間戳 ⇒ 逾時語義變成「信封內相鄰 byte 間隔 >100ms 就丟」。
-    // 狀態：0 IDLE ／ 1 已見 A5 ／ 2 已見 A5A5（等 0x5A，§91④）／ 3 收 76-byte payload
+    // 逾時時間戳武裝：信封首 byte（入 state1）同 state1 出口都刷新時間戳
+    //   ⇒ 逾時語義係「信封內相鄰 byte 間隔 >100ms 就丟」。
+    //   時間戳一定要喺第一粒就武裝，否則初值 0 會令第一粒 payload byte 必被判逾時
+    //   丟走、再都冇機會刷新 ⇒ A5A55A 通道成條死（chicken-and-egg）。
+    // 狀態：0 IDLE ／ 1 已見 A5 ／ 2 已見 A5A5（等 0x5A）／ 3 收 76-byte payload
     if (m_streamState == 0) {
         if (c == 0xA5) { m_streamState = 1; m_streamLastByteMs = millis(); }
         return;
@@ -401,7 +392,7 @@ void TeslaSerial::processStreamByte(uint8_t c) {
         m_streamLen = 0;
         return;
     }
-    // §91④ state 2：等第三粒同位 byte。逾時照樣返 IDLE（半截信封唔准卡死路由器）。
+    // state 2：等第三粒信封 byte（0x5A）。逾時照樣返 IDLE（半截信封唔准卡死路由器）。
     if (m_streamState == 2) {
         if (hud_elapsed_ms(m_streamLastByteMs, millis()) > 100) {
             m_streamState = (c == 0xA5) ? 1 : 0;
@@ -431,7 +422,7 @@ void TeslaSerial::processStreamByte(uint8_t c) {
     }
 }
 
-// §80：76-byte raw76 幀唯一入口（BLE notify 同調試通道 A5A55A 信封共用）。
+// 76-byte raw76 幀唯一入口（BLE notify 同調試通道 A5A55A 信封共用）。
 //      解碼 → 時序守門 → raw76ApplyTo → 檔位仲裁鏡像 → [Tesla] 診斷行。
 void TeslaSerial::ingestRaw76(const uint8_t* data, size_t len) {
     static Raw76Snapshot s_snap;
@@ -497,12 +488,14 @@ void TeslaSerial::ingestRaw76(const uint8_t* data, size_t len) {
     // 1 Hz 取證行：已證欄摘要 ＋ 未定案欄（power/current/voltage 只准 log 唔准入渲染）
     if ((uint32_t)(millis() - s_lastLogMs) >= 1000) {
         s_lastLogMs = millis();
-        // §81（2026-10-08）：dp=／br= 之後原本直接跟 br=%u/%u（第二個 br= 其實
-        //   食咗 tempIdx，temperatureRaw 懸空）⇒ 改名 tmp=，並加 steer=（§64
-        //   舵角 0.1°/tic raw，實車對帳用）＝ 28 格式符對 28 參數。
+        // 1 Hz 取證行：已證欄摘要 ＋ 未定案欄（power/current/voltage 只准 log 唔准入渲染）
+        //   欄名契約：亮度用 dp=／br=，溫度用 tmp=（tempIdx/temperatureRaw），
+        //   steer= 係 raw76 舵角原值（0.1°/tic）畀實車對帳 ⇒ 29 個格式符對 29 個參數。
+        //   §95：sentry= 係哨兵狀態原值（3u@bit104）——用家要收實車 log 先分得到
+        //   「武裝待命」同「被觸發」兩格語義，故只准取證、唔准入渲染。
         flightLogPrintf("[RAW76] ts=%u gear=%u spd=%u u=%d hold=%d P=%u/%u kWraw "
                         "V=%u I=%d soc=%u rng=%u ap=%u ho=%u chg=%u hz=%u "
-                        "L=%u R=%u bL=%u bR=%u dr=%02X light=%u/%u/%u dp=%d br=%u steer=%d tmp=%u/%u\n",
+                        "L=%u R=%u bL=%u bR=%u dr=%02X light=%u/%u/%u dp=%d br=%u steer=%d tmp=%u/%u sentry=%u\n",
                         (unsigned)s_snap.timeStamp,
                         (unsigned)s_snap.gear, (unsigned)s_snap.uiSpeed,
                         (int)s_snap.distanceUnits, (int)s_snap.vehicleHoldTelltaleOn,
@@ -517,11 +510,12 @@ void TeslaSerial::ingestRaw76(const uint8_t* data, size_t len) {
                         (unsigned)s_snap.lightSwitch, (unsigned)s_snap.highBeamStatus,
                         (unsigned)s_snap.displayOn, (unsigned)s_snap.displayBrightness,
                         (int)s_snap.steeringAngle01,
-                        (unsigned)s_snap.tempIdx, (unsigned)s_snap.temperatureRaw);
+                        (unsigned)s_snap.tempIdx, (unsigned)s_snap.temperatureRaw,
+                        (unsigned)s_snap.sentryModeState);
     }
 }
 
-// §80：[Tesla] 診斷行 —— tools/hw_ts_injection.py RESULT_RE 嘅工具契約，
+// [Tesla] 診斷行 —— tools/inject_scenarios.py 等枱架工具以行首 `[Tesla]` 對帳，
 //   格式字串一字唔准改（唔准拆字面量拼接）。狀態有變即刻印；
 //   純速度變化 100ms 節流。
 void TeslaSerial::emitTeslaDiagLine(const char* basis, uint8_t rawGear, uint8_t doors) {
@@ -539,7 +533,7 @@ void TeslaSerial::emitTeslaDiagLine(const char* basis, uint8_t rawGear, uint8_t 
         char line[256];
         snprintf(line, sizeof(line), "[Tesla] Speed: %d km/h | Gear: %c | HOLD: %d | Unit: %s | Doors: %02X | Range: %d km | SOC: %d%% | Time: %02d:%02d | RawGear: %d | Basis: %s | Turn: L%dR%d", s_car.speed, s_car.gear, s_car.isHold ? 1 : 0, s_car.unitIsMph ? "MPH" : "KM/H", (unsigned)doors, s_car.remainRangeKm, s_car.batterySoc, s_car.hour, s_car.minute, (int)rawGear, basis, s_car.isTurnLeft ? 1 : 0, s_car.isTurnRight ? 1 : 0);
 #if FLIGHTLOG_ENABLE
-        {   // §47：事件立即入檔；純速度變化每 500ms 取樣
+        {   // 事件（檔位/HOLD/車門）立即入檔；純速度變化每 500ms 取樣
             static uint32_t s_last_log_ms = 0;
             static char f_gear = 0; static bool f_hold = false; static uint8_t f_doors = 0xFF;
             bool event_changed = (f_gear != s_car.gear || f_hold != s_car.isHold || f_doors != doors);
@@ -576,7 +570,7 @@ void TeslaSerial::update() {
     }
 
     // 監聽超時：12 秒無車況且無 BLE 連線 ⇒ 未連線
-    //（§75n：一定要用 hud_elapsed_ms，裸減會喺 millis 回捲時誤判）
+    //（一定要用 hud_elapsed_ms，裸減會喺 millis 回捲時誤判）
     if (s_car.isLinked && !s_nimbleClientConnected &&
         (hud_elapsed_ms(s_car.lastUpdateMs, now) > 12000)) {
         s_car.isLinked = false;
@@ -591,8 +585,9 @@ void TeslaSerial::update() {
     }
 
     // ==========================================================================
-    // §80 單一重連引擎：native NimBLE 掃描（非阻塞，3s @ 10% 佔空比）。
-    //   斷線或開機重連：縮短退避至 2000ms（對齊微信小程式 startTimer 2e3 ms）。
+    // 單一重連引擎：native NimBLE 掃描（非阻塞；掃描窗 3 s）。
+    //   未連線時最快每 2000 ms 起一輪；自動重連（watchdog）仲要多一條
+    //   「距最後成功封包 >3 s」嘅閘，手動 ~R 直接穿透。
     // ==========================================================================
     if (m_bootConnectPending && !s_car.isLinked) {
         m_bootConnectPending = false;
@@ -602,7 +597,7 @@ void TeslaSerial::update() {
         return;
     }
 
-    const bool forceAttempt = m_forceReconnect;   // 手動 ~R 無條件生效（§39）
+    const bool forceAttempt = m_forceReconnect;   // 手動 ~R 無條件生效
     if (forceAttempt
         || (!s_car.isLinked
             && now - m_lastReconnectAttemptMs > 2000u)) {
@@ -625,7 +620,8 @@ BleDiagnostics TeslaSerial::getBleDiag() {
 
 void TeslaSerial::requestReconnect() {
     m_forceReconnect = true;
-    // §39 教訓：手動重連唔准俾掃描器內部 15s 節流靜默吞掉（假確認）
+    // 手動重連一定要清咗掃描節流時間戳，否則會被 startNimBleFallbackScan() 嘅
+    //   2 s 節流靜默吞掉（假確認：印咗「requested」但根本冇起掃）。
     s_lastNimbleScanMs = 0;
     Serial.println("[BLEDBG] Manual reconnect requested");
 }
@@ -646,9 +642,8 @@ void TeslaSerial::addScanDiag(const char* name, const char* mac, int16_t rssi, b
     diagAddScan(name, mac, rssi, matched);
 }
 
-// §80：呢條係唯一車況鏈路。低占空比掃描（100ms 間隔 / 50ms 窗口 × 3s）；
-// §82 計劃：斷線／失敗重試間隔縮至 **2 秒**（對齊小程序 startTimer 2e3 ms），
-// 兼顧連線成功率與渲染效能。
+// 唯一車況鏈路。掃描：active，interval 100 ms／window 50 ms，時長 3 s；
+// 同一輪起掃最快相隔 **2 秒**（見上面重連引擎），兼顧連線成功率與渲染效能。
 void TeslaSerial::startNimBleFallbackScan() {
     if (s_nimbleClientConnected || s_nimbleClientConnecting) return;
 
@@ -685,9 +680,9 @@ void TeslaSerial::connectNimBleTarget(const void* devPtr) {
         s_titaNimbleClient->setConnectTimeout(6);
     }
 
-    // §82b 實車 log 抓出嘅重連死鎖根因：subscribe 失敗／断線後舊连接路徑從未
-    //   disconnect()，NimBLE 棧掛住舊连接（"Client busy, connected to …, id=3"）
-    //   ⇒ 之後每次 connect() 即刻假失敗，掃描循環永遠連唔返。連線前強制清殘留。
+    // 連線前強制清殘留：subscribe 失敗／断線後如果唔 disconnect()，NimBLE 棧會
+    //   掛住舊连接（"Client busy, connected to …, id=3"）⇒ 之後每次 connect()
+    //   即刻假失敗，掃描循環永遠連唔返。
     if (s_titaNimbleClient->isConnected()) {
         Serial.println("[TeslaBleHost] Stale connection found -> forced disconnect");
         s_titaNimbleClient->disconnect();
@@ -695,9 +690,9 @@ void TeslaSerial::connectNimBleTarget(const void* devPtr) {
 
     if (s_titaNimbleClient->connect(targetAddr, false)) {
         Serial.println("[TeslaBleHost] Connected! Discovering V1.70 (4fafc201...) service...");
-        // 微信小程式地面真相：只連接 4fafc201 服務與 beb5483e 特徵（§82 計劃：
-        //   FFE0/FFE1、FFF0/FFF1 屬已刪除嘅 CH9141 透明鏈路服務，呢條流永遠收
-        //   唔到 76-byte raw76，多餘往返查詢整組移除；保留最後两道列舉兜底）。
+        // 只認 4fafc201 服務與 beb5483e 特徵（76-byte raw76 嘅正牌載體）；
+        //   掃唔到就先喺本服務搵第一條可 notify／indicate 嘅特徵，再 fallback 去
+        //   列舉所有服務兜底。
         NimBLERemoteService* pSvc = s_titaNimbleClient->getService(NimBLEUUID(TITA_V170_SERVICE_UUID));
         NimBLERemoteCharacteristic* pChr = nullptr;
         if (pSvc) {
@@ -755,7 +750,7 @@ void TeslaSerial::connectNimBleTarget(const void* devPtr) {
         Serial.println("[TeslaBleHost] Connect failed.");
     }
 
-    // §82b：失敗結尾一律釋放物理連接先返 FAILED——發射器只容一個 central，
+    // 失敗結尾一律釋放物理連接先返 FAILED——發射器只容一個 central，
     //   掛住舊 link 會令下一輪掃描連新目標都即刻 busy。
     if (s_titaNimbleClient && s_titaNimbleClient->isConnected()) {
         s_titaNimbleClient->disconnect();
@@ -765,7 +760,7 @@ void TeslaSerial::connectNimBleTarget(const void* devPtr) {
     diagSetState(BLE_FAILED, BLE_ERR_CONN_REJECT);
 }
 
-// §80：V1.70 notify 內容＝76-byte 二進位原始幀（§79 定案：Raw76Codec 正路解碼）。
+// V1.70 notify 內容＝76-byte 二進位原始幀（解碼一律走 Raw76Codec／ingestRaw76）。
 //   呢度只做「長度分流 ＋ 未知內容取證」；解碼／仲裁／診斷行全部收喺 ingestRaw76。
 void TeslaSerial::onNimBleData(const uint8_t* pData, size_t length) {
     if (length == 76) {

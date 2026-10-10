@@ -11,26 +11,24 @@
 // · **為什麼背景任務優先權是 1 且綁 Core 1**：與 taskReadSerial 同核同優先權，
 //   由 FreeRTOS 時間切片輪替，不會搶佔。日誌可以延遲，車況解析不行。
 //
-// · **flush 節流（§47 改）**：累積 ≥4 KB 或最舊未落盤 ≥10 s 才 flush。
-//   舊版「每批都 flush」等於每秒觸一次 flash —— 分頁寫入暫停 cache、
-//   凍結雙核，造成 Core 0 每秒 ~1 s 渲染尖峰（fps 0.4）。代價：斷電
-//   最壞損失約 10 秒日誌（關鍵事件仍可用 flightLogSync() 立即落盤）。
+// · **flush 節流**：累積 ≥16 KB 或最舊未落盤 ≥30 s 先 flush（見下方
+//   FLUSH_MIN_BYTES／FLUSH_MAX_AGE_MS）。flush 會觸 flash 寫入（含偶發 sector
+//   erase），期間 SPI0 cache 暫停、雙核凍結 ⇒ 必須稀薄化，唔可以每批都 flush。
+//   代價：斷電最壞損失一段未落盤嘅 staging（關鍵事件仍可用 flightLogSync() 立即落盤）。
 //
-// · **littlefs write() 也要節流（§47 再改，實測證明才是主因）**：環排空
-//   不再直接 write()，而是先進 4 KB RAM staging，湊滿 2 KB 或滿 4 s 才
-//   寫一次。實測同一負載下「每 20 ms write 一次」= fps 2.3、
-//   「完全不寫 flash」= fps 11.1 ⇒ 瓶頸是**呼叫頻率**而非流量。
-//   細節與數據見 flightLogTask 上方註解。
+// · **littlefs write() 都要節流**：環排空後唔直接 write()，而是先進 16 KB RAM
+//   staging，湊滿 12 KB 或最舊位元組超過 20 s 先寫一次。瓶頸係**呼叫頻率**
+//   而非流量：每次 write() 都可能觸發頁寫入／元資料 RMW，期間 SPI0 cache 暫停、
+//   PSRAM（LVGL 繪圖緩衝）一起凍結 ⇒ Core 0 渲染被打斷。寧愿一批大、不要頻繁。
 //
 // ==============================================================================
-// ★★★ 容量預算（2026-09-22 §38 修）—— 這一段是這個檔案最重要的事
+// ★★★ 容量預算 —— 這一段是這個檔案最重要的事
 // ------------------------------------------------------------------------------
-// 症狀：實機每次開機都印
+// 失敗症狀（分區爆滿時）：
 //     [E][vfs_api.cpp:332] VFSFileImpl(): fopen(/spiffs/boot.log) failed
 //     [FlightLog] WARNING: cannot open log file; flash logging disabled.
-//   連續 8 次開機無一例外 ⇒ 持久化日誌完全失效。
 //
-// 取證（唯讀傾印裝置 SPIFFS 分區，esptool read_flash 0x690000 0x160000）：
+// 分區佈局（唯讀傾印裝置 SPIFFS 分區，esptool read_flash 0x690000 0x160000）：
 //   partitions_ota.csv  spiffs = 0x690000, 0x160000 = 1,441,792 B（1408 KB）
 //   由裝置實際佈局解出：block = 4096 B（★不是 64 KB）、16 頁/塊、
 //                        每塊第 0 頁是物件查找表（256 B）、其餘 15 頁是資料頁。
@@ -38,31 +36,18 @@
 //     ⇒ **可用資料容量只有 5,280 × 256 = 1,351,680 B（1.29 MB）**
 //       查找表本身就吃掉 352 × 256 = 90,112 B。
 //
-//   實測（同一份傾印）：
-//     free    =    29 頁 =   7,424 B（0.55%）   ← 幾乎沒有可用頁
-//     deleted =   900 頁 = 230,400 B（17.05%）
-//     live    =  4,351 頁 = 1,113,856 B（82.41%）
-//     /boot.log   邏輯大小 =   837,759 B
-//     /boot.log.1 邏輯大小 = 1,048,891 B   ← 剛好超過舊的 1 MB 上限
-//
-// ⇒ 根因：**舊的 LOG_MAX_BYTES = 1 MB 與 1408 KB 分區在算術上不相容。**
-//   輪替必須同時容納 boot.log + boot.log.1，最壞情況需要 2 MB；
-//   而整個檔案系統只有 1.29 MB 的資料容量。單一檔案 1 MB 就已佔掉 76%，
-//   SPIFFS 是日誌式檔案系統，寫入需要「先配置新頁、舊頁才標為 deleted」，
-//   回收要靠 GC（CONFIG_SPIFFS_GC_MAX_RUNS=10）。空間不足時：
-//     rename(boot.log → boot.log.1) 成功（只改索引，頁面全標 deleted）
-//     → open("/boot.log", "a") 需要一個全新頁 → 沒有 → ENOSPC
-//     → vfs_api.cpp:332 → s_ready = false → 該次開機日誌全失。
-//   而這個狀態永遠不會自行改善（分區一直是滿的）⇒ **每次開機都失敗**。
-//
-// ★ 通則：**在 SPIFFS 上做「雙檔輪替」，兩個檔案的總上限必須 ≤ 可用容量的
-//   約一半**，剩下的一半要留給日誌式寫入與 GC。320 KB × 2 = 640 KB（47%），
-//   餘下 53%（約 711 KB）作為 GC 餘裕 —— 這是本檔選 320 KB 的理由。
+// ⇒ 硬約束：**雙檔輪替（boot.log + boot.log.1）的總上限必须 ≤ 可用容量的約一半**，
+//   因為 SPIFFS 是日誌式檔案系統，寫入要「先配置新頁、舊頁才標為 deleted」，
+//   回收靠 GC（CONFIG_SPIFFS_GC_MAX_RUNS=10）；空間不足時
+//   rename(boot.log → boot.log.1) 只改索引會成功，但之後
+//   open("/boot.log", "a") 配置唔到全新頁 → ENOSPC → s_ready = false。
+//   320 KB × 2 = 640 KB（47%），餘下 53%（約 711 KB）作為 GC 餘裕 ——
+//   這是本檔選 320 KB 的理由。
 //   以 135 B/s 的日誌速率計，320 KB ≈ 40 分鐘，足夠涵蓋一次實車行程。
 //
-// ★ 另外兩條由此衍生的硬規則（都已在此檔落實）：
+// ★ 由此衍生的兩條硬規則（都已在此檔落實）：
 //   ① **`FILE_APPEND`（"a"）在分區滿時不會建立檔案**，必須先確認檔案存在
-//      （用 `FILE_WRITE` 建）再以 APPEND 開啟。原程式直接 open(APPEND) 是錯的。
+//      （用 `FILE_WRITE` 建）再以 APPEND 開啟。
 //   ② **寫入失敗不可靜默**：`File::write()` 的回傳值必須檢查，否則
 //      `s_bytes` 會繼續累加而實際位元組早已丟失。
 // ==============================================================================
@@ -85,7 +70,7 @@ namespace {
 constexpr const char* LOG_PATH      = "/boot.log";
 constexpr const char* LOG_PREV_PATH = "/boot.log.1";
 
-// ★ 320 KB —— 理由見檔首「容量預算」。舊值 1 MB 讓輪替必然 ENOSPC。
+// ★ 320 KB —— 理由見檔首「容量預算」（雙檔輪替上限必須 ≤ 可用容量一半）。
 constexpr size_t      LOG_MAX_BYTES = 320 * 1024;
 
 constexpr size_t      RING_SIZE     = 16384;          // 環形緩衝（吸收開機／掃描期的輸出暴衝）
@@ -94,11 +79,8 @@ constexpr uint32_t    STAGE_POLL_PERIOD = 20;        // 巡迴週期 (ms)，有�
 // ★ staging 的存在理由 = **降低 littlefs write() 的呼叫頻率**。
 //   每次 write() 都可能觸發頁寫入／元資料 RMW，期間 SPI0 cache 暫停、
 //   PSRAM（LVGL 的繪圖緩衝就在這裡）一起凍結 ⇒ Core 0 渲染被打斷。
-//   A/B 實測（同一負載、同一工具）：
-//     · 4 KB 一批（寫得較頻繁）   → 中位 fps 1.80（最差 0.0）
-//     · 16 KB 一批（寫得較少）    → 中位 fps 8.25（最好 22.0）
-//   ⇒ 頻率才是主因，宁可一批大、也不要頻繁。環同步放大到 16 KB，
-//   讓「一次 12 KB 的大寫」期間呼叫端仍不會溢出丟日誌。
+//   瓶頸係呼叫頻率而非流量 ⇒ 宁宁可一批大、也不要頻繁。
+//   環同 staging 都放大到 16 KB，讓「一次 12 KB 的大寫」期間呼叫端仍不會溢出丟日誌。
 constexpr size_t      STAGE_SIZE    = 16384;         // RAM staging（內部 SRAM，不走 SPI0）
 constexpr size_t      STAGE_MIN_BYTES = 12 * 1024;   // staging 達此量才 write()
 constexpr uint32_t    STAGE_MAX_AGE_MS = 20000;      // staging 最舊位元組超過此齡即 write()
@@ -130,7 +112,7 @@ uint32_t          s_bytes = 0;       // 目前檔案已寫入位元組數
 TaskHandle_t      s_task = nullptr;
 uint32_t          s_nextRetryMs = 0; // 下次允許嘗試恢復的時間點
 
-// ---- RAM staging（§47）----
+// ---- RAM staging ----
 // ★ 只有背景任務會碰 littlefs 的寫路徑（見下方 requestFlushAndWait 註解）。
 //   staging 與之相關計數因此都放在檔案層級，讓 sync/dump 與 fallback 共用。
 char              s_staging[STAGE_SIZE];
@@ -139,10 +121,10 @@ uint32_t          s_stage_since = 0;
 size_t            s_pendingFlushBytes = 0;   // 已 write()、尚未 flush() 落盤的位元組
 uint32_t          s_lastFlushMs = 0;
 
-// ---- §75w 事件計數（軸③要喺**冇 USB** 都睇到）----
-//   `[FLLOG]` 只出 USB ⇒ 實車 log（SPIFFS 匯出）入面冇呢啲行，軸③（littlefs 寫入
-//   ↔ 幀距尖峰）喺唯一真正有問題嘅場景下失明。故這裡把同一組數字攞個**窗口計數**
-//   （取走即清零），由 main.cpp 嘅 `[UI]` 行帶出 —— `[UI]` 行有鏡射入 flash，
+// ---- littlefs 事件計數（要喺**冇 USB** 都睇到）----
+//   `[FLLOG]` 只出 USB ⇒ 實車 log（SPIFFS 匯出）入面冇呢啲行，「littlefs 寫入
+//   ↔ 幀距尖峰」嘅歸因喺真正有問題嘅場景下會失明。故這裡把同一組數字做個
+//   **窗口計數**（取走即清零），由 main.cpp 嘅 `[UI]` 行帶出 —— `[UI]` 行有鏡射入 flash，
 //   匯出就攞得到。計數本身唔印嘢、唔碰 flash，成本四次 32-bit 加數。
 volatile uint32_t s_evt_wr = 0;         // write() 次數
 volatile uint32_t s_evt_fs = 0;         // flush() 次數
@@ -212,17 +194,15 @@ void reclaimLogs() {
 bool openFresh();
 
 // ---- 內部：恢復用「不輪替」開啟 ----
-// ★ 為什麼恢復不能借用了 openFresh()（實測逼出來嘅改法）：
+// ★ 為什麼恢復不能借用 openFresh()：
 //   openFresh() 的第一步就是 rotateLog()，而 rotateLog() 先刪掉 /boot.log.1
 //   再把 /boot.log 改名。如果本次開機根本未有寫入（檔案 0 B），後果係：
 //     · 上一程留低嘅 /boot.log.1 **被無條件刪走**（證據消失），
 //     · /boot.log.1 變成一個 0 B 空檔，
 //     · 每 RETRY_PERIOD（10 s）重試一次 ⇒ 每 10 s 做一輪 littlefs
 //       remove+rename+create 元資料提交。
-//   枱架 2026-09-25 三次「重開機 → 70 s → 匯出」實測：`SPIFFS used=708,322`
-//   而日誌檔只有 0 B／13 KB ⇒ 分區被元資料震盪食到近乎無頁可分配 ⇒
-//   更頻繁 ENOSPC ⇒ 更多輪替 —— 惡性循環。所以恢復只應該「攞返一個可寫
-//   嘅 handle」，把舊證據留在原處。
+//   元資料震盪會食晒分區嘅可用頁 ⇒ 更頻繁 ENOSPC ⇒ 更多輪替 —— 惡性循環。
+//   所以恢復只應該「攞返一個可寫嘅 handle」，把舊證據留在原處。
 bool reopenForRecovery() {
     if (!ensureLogFile()) {
         // 真的無空間建新檔時才犧牲日誌（本身已是最後手段）
@@ -236,12 +216,9 @@ bool reopenForRecovery() {
 }
 
 // 恢復連續失敗次數（只有背景任務會碰）
-// ★ 為什麼「不輪替」的恢復一定要有一個升級台階（2026-09-25 枱架實測）：
-//   分區被孤兒頁食到 `used=799,435/1,318,001`（實際日誌只有 90 KB）時，
-//   其中一次開機整個 boot 都 `bytes=0 / dropped=21,398` —— 檔案存在但
-//   `open()` 一直失敗。呢種情況下 reopenForRecovery() 自己永遠走唔出，
-//   而舊寫法之所以「睇落得」係靠 openFresh() 嗰下 **FILE_WRITE 截斷**
-//   （間接把條路硬開返，但順手銷毀上一程日誌）。
+// ★ 為什麼「不輪替」的恢復一定要有一個升級台階：
+//   分區被孤兒頁食到冇頁可分配時，可以出現「檔案存在但 `open()` 一直失敗」，
+//   成個 boot 都 `bytes=0`。呢種情況下 reopenForRecovery() 自己永遠走唔出，
 //   ⇒ 台階：連續 3 次先轉做「輪替後再試」（保留 .1），再 3 次先轉做
 //     「清掉兩個日誌檔」（最後手段）。每一級都有自己一行 USB 輸出，
 //     事後由 log 本身講出用咗邊一級。
@@ -276,7 +253,7 @@ void logBeginStatus() {
 bool s_inOpenFresh = false;
 
 // ---- 內部：把 staging 一次寫進 littlefs ----
-// ★ 這裡是 §47 流暢度問題的正主：littlefs 的 write() 每呼叫一次，
+// ★ 流暢度嘅關鍵點：littlefs 的 write() 每呼叫一次，
 //   就可能觸發一頁 flash 程式寫入（期間 SPI0 cache 暫停、雙核凍結）。
 //   所以非 force 時要湊滿 STAGE_MIN_BYTES、或 staging 裡最舊位元組
 //   已等超過 STAGE_MAX_AGE_MS，才真的呼叫一次 write()。
@@ -286,17 +263,16 @@ size_t stagingFlush(bool force) {
         (uint32_t)(millis() - s_stage_since) < STAGE_MAX_AGE_MS) return 0;
 
     size_t n = s_stage_n;
-    // ★ §75v 儀表（需求② 歸因）：呢一次 write() 期間 SPI0 cache 暫停＝**雙核凍結**，
-    //   佢係「偶發半秒」嘅頭號候選，但此前喺 log 面前**完全隱形** ⇒ 判詞只能靠
-    //   「換 nolog 版有冇變快」呢種 eyeball 對照，而 40 s 窗構造上得返 ~2 次事件
-    //   （門檻：STAGE_MIN_BYTES 12 KB／齡 20 s）。而家把「每次事件＋耗時」直接印出嚟，
-    //   歸因就變成「尖峰有冇同事件對齊、密度夾唔夾」呢種可判嘅嘢。
+    // ★ 儀表：呢一次 write() 期間 SPI0 cache 暫停＝**雙核凍結**，係「偶發半秒」嘅
+    //   頭號候選 ⇒ 把「每次事件＋耗時」直接印出嚟，歸因就變成
+    //   「尖峰有冇同事件對齊、密度夾唔夾」呢種可判嘅嘢。
+    //   事件密度低係設計使然（門檻：STAGE_MIN_BYTES 12 KB／齡 20 s）。
     //   ⚠ 本檔冇 `#define Serial g_FlightLogSerial` ⇒ 呢行只出 USB、**唔會入 flash**
     //     （唔係自己加多一次 cache 停擺）；亦唔准改做 flightLogPrintf（那就係自我污染）。
     const uint32_t t_wr = micros();
     size_t w = s_file.write((const uint8_t*)s_staging, n);
     const uint32_t d_wr_ms = (uint32_t)(micros() - t_wr) / 1000u;
-    // §75w：照樣計數（`s_dumping` 期間都計 —— cache 凍結係真發生咗，
+    // 照樣計數（`s_dumping` 期間都計 —— cache 凍結係真發生咗，
     //   被靜默嘅只係 USB 嗰一行，唔係事件本身）。
     s_evt_wr++;
     s_evt_busy_ms += d_wr_ms;
@@ -309,7 +285,7 @@ size_t stagingFlush(bool force) {
         s_pendingFlushBytes += n;
     } else {
         // ★ 必須檢查回傳值：分區滿時 write() 會短寫或回 0，
-        //   若不檢查，s_bytes 會照樣累加而資料早已丟失（舊版的缺陷）。
+        //   若不檢查，s_bytes 會照樣累加而實際位元組早已丟失。
         s_dropped += (uint32_t)(n - w);
         if ((int32_t)(millis() - s_nextRetryMs) >= 0) {
             s_nextRetryMs = millis() + RETRY_PERIOD;
@@ -325,12 +301,12 @@ size_t stagingFlush(bool force) {
 
 // ---- 內部：真正落盤（flush() 是唯一真正觸 flash 的時刻）----
 void fileFlushNow() {
-    // ★ §75v：flush() 先係真正觸 flash 嘅時刻（含偶發 sector erase），同 write() 一樣
+    // ★ flush() 先係真正觸 flash 嘅時刻（含偶發 sector erase），同 write() 一樣
     //   會關 cache。呢度照樣只印 USB，令「事件密度＋耗時」變成可判嘅數。
     const uint32_t t_fs = micros();
     if (s_file) s_file.flush();
     const uint32_t d_fs_ms = (uint32_t)(micros() - t_fs) / 1000u;
-    s_evt_fs++;                        // §75w：flush 先係真正觸 flash（含偶發 sector erase）
+    s_evt_fs++;                        // flush 先係真正觸 flash（含偶發 sector erase）
     s_evt_busy_ms += d_fs_ms;
     if (d_fs_ms > s_evt_max_ms) s_evt_max_ms = d_fs_ms;
     s_pendingFlushBytes = 0;
@@ -361,15 +337,12 @@ bool openFresh() {
 }
 
 // ---- 背景任務：把環裡的資料批次寫進 flash ----
-// ★★ 2026-09-23（§47 A/B 實測）為什麼要再加一層 RAM staging ★★
-//   實測數據（同一注入負載、同一工具、hw_fps_load）：
-//     · 每 ~20ms 呼叫一次 s_file.write()（512 B 環排空節奏）→ fps 2.3
-//     · 完全繞過 flash 寫入                                → fps 11.1
+// ★★ 為什麼要有一層 RAM staging ★★
 //   差異不在「寫了多少位元組」，而在「呼叫 littlefs 的頻率」：
 //   每次 write() 都可能觸發 littlefs 的快程回寫／元資料 RMW，
 //   而**任何 flash 操作期間 SPI0 cache 暫停 → 雙核凍結**，
 //   Core 0 的 lv_timer_handler 因此從 5–7 ms 劣化成 50–250 ms。
-//   解法：環 → RAM staging（STAGE_SIZE 16 KB），湊滿 STAGE_MIN_BYTES 或最舊位元組
+//   做法：環 → RAM staging（STAGE_SIZE 16 KB），湊滿 STAGE_MIN_BYTES 或最舊位元組
 //   ≥ STAGE_MAX_AGE_MS 才**一次** write()；flush 門檻再放寬到
 //   ≥ FLUSH_MIN_BYTES / ≥ FLUSH_MAX_AGE_MS。
 //   斷電最壞損失：~FLUSH_MAX_AGE_MS（目前 30 s）日誌（取證上可接受，換回渲染流暢度）。
@@ -383,10 +356,10 @@ void flightLogTask(void*) {
     s_lastFlushMs = millis();
 
     for (;;) {
-        // ★ 匯出期間「自願讓路」（取代 vTaskSuspend）—— 這是實測逼出來的改法：
+        // ★ 匯出期間「自願讓路」（唔好用 vTaskSuspend）：
         //   dump 會讀 SPIFFS，而本任務可能正**拿著 littlefs 的 FS mutex** 在
         //   write()/flush() 中途。用 vTaskSuspend 把它凍結在鎖的持有區內，
-        //   dump 的下一次 SPIFFS 呼叫就永遠等不到鎖 —— 實測徵狀是匯出印到
+        //   dump 的下一次 SPIFFS 呼叫就永遠等不到鎖 —— 徵狀係匯出印到
         //   `#FLIGHTLOG bytes=…` 之後永久靜止（不是截斷，是死鎖）。
         //   自願讓路沒有這個窗口：本任務只在完全離開檔案系統的空檔檢查旗標。
         //   （期間 flightLogWrite 也已暫停入環，所以沒有資料要排。）
@@ -433,10 +406,8 @@ void flightLogTask(void*) {
 
         // 環 → staging：一次把整環排空（最多 RING_SIZE），
         // 讓 write() 的次數只取決於 staging 的水位，不取決於巡迴次數。
-        // ★ 但 `!s_file` 時**完全唔好排空**（2026-09-25 枱架實測：某次開機
-        //   `bytes=0 / dropped=20,937`，即全場日誌一字未落盤）。舊寫法照樣把環
-        //   倒進 staging，而 stagingFlush() 在 `!s_file` 時直接回 0 ⇒ staging
-        //   永遠排唔空 ⇒ 後備環一滿就在下面把整批 `s_dropped += n` 即棄。
+        // ★ 但 `!s_file` 時**完全唔好排空**：stagingFlush() 在 `!s_file` 時直接回 0，
+        //   倒進 staging 就永遠排唔空 ⇒ 後備環一滿就在下面把整批 `s_dropped += n` 即棄。
         //   留喺環裡反而係最優選擇：環滿嘅策略係「丟新留舊」（見 ringPut），
         //   所以保住嘅係**最早**嘅開機證據 —— 嗰啲先係真正要睇嘅嘢
         //   （點解無空間、掛載結果、邊一步開始失敗）。
@@ -526,7 +497,7 @@ void flightLogBegin() {
 
     // ---- 2. 診斷：先把檔案系統實況印出來 ----
     // ★ 這幾行是為了讓「分區滿」這種失效下次能一眼看出，而不是只看到
-    //   一句 `fopen failed` 卻無從判斷（§38 花了整整一輪取證才定位）。
+    //   一句 `fopen failed` 卻無從判斷。
     {
         size_t total = SPIFFS.totalBytes();
         size_t used  = SPIFFS.usedBytes();
@@ -607,7 +578,7 @@ void flightLogWrite(const char* text) {
     if (s_dumping) { s_dumpSuppressed++; return; }   // 匯出期間暂停鏡像，見 s_dumping 註解
 
     // 時戳：[T+ss.mmm]  用開機相對時間（裝置沒有 wall clock，且「開機後多久」
-    // 對定位問題比絕對時間更有用 —— 同 §23 螢幕面板的取捨）。
+    // 對定位問題比絕對時間更有用）。
     char stamp[24];
     uint32_t ms = millis();
     snprintf(stamp, sizeof(stamp), "[T+%u.%03u] ",
@@ -615,9 +586,9 @@ void flightLogWrite(const char* text) {
     const size_t stamp_len = strlen(stamp);
 
     // ★★ 整筆原子性：環不夠位就**整列丟棄**，絕不寫半截 ★★
-    //   舊寫法逐位元組 ringPut()，環一滿就把「時戳／內文」的中間切掉，
+    //   逐位元組 ringPut() 會在環滿時把「時戳／內文」從中間切掉，
     //   留下 `[T+43.4 ` 這種殘行再接下一條 —— 事後取證時根本分不清那是
-    //   「沒發生」還是「被丟掉」（實測本輪 62,758 B 被丟 ⇒ 到處都是呢類殘行）。
+    //   「沒發生」還是「被丟掉」。
     //   寧缺勿誤同樣適用於日誌：**缺整行**比**半行**有價值得多。
     size_t text_len = strlen(text);
     size_t extra    = 0;                    // 內文每个 \n 之後要補一條時戳
@@ -685,7 +656,7 @@ bool     flightLogReady()   { return s_ready; }
 uint32_t flightLogBytes()   { return s_bytes; }
 uint32_t flightLogDropped() { return s_dropped; }
 
-// §75w：取走並清零「這一段窗口」的 littlefs 事件計數，供 `[UI]` 行的 `fev=` 欄使用。
+// 取走並清零「這一段窗口」的 littlefs 事件計數，供 `[UI]` 行的 `fev=` 欄使用。
 // 呼叫端 = TaskDisplay（Core 0）每 2 秒一次，屬**讀取路徑**，不在渲染臨界區內。
 // ⚠ 只准喺 `[UI]` 嗰種週期性視窗用：佢係「取走即清零」，兩處呼叫會互相吞數。
 // ⚠ 計數端（Core 1）嘅 `max` 係非原子 read-modify-write，與這裡的讀清交錯時
@@ -708,11 +679,10 @@ bool     flightLogDumping() { return s_dumping; }
 
 void flightLogDump(Stream* out) {
     if (!out) return;
-    // ★ §47：先把 staging 與「已 write 未 flush」的尾貨推到 flash 才讀檔，
+    // ★ 先把 staging 與「已 write 未 flush」的尾貨推到 flash 才讀檔，
     //   否則匯出會少掉最後一段（最壞一個 STAGE_MAX_AGE／FLUSH_MAX_AGE 窗口）。
-    // ★ 400 ms 實測**唔夠**（2026-09-25 枱架：`bytes=16,510` 但檔案只有
-    //   `625 B` ⇒ 背景任務未及處理請求，匯出讀到嘅係舊檔案）。主機端喺呢段
-    //   本來就等 180 s，所以俾滿 2 s；更重要的是**把結果如實寫落 header**
+    // ★ 等待窗口俾滿 2 s（requestFlushAndWait）：請求只係遞增計數器，背景任務
+    //   未及處理就讀檔會攞到舊檔案。更重要係**把結果如實寫落 header**
     //   （`flushed=0` ⇒ 下面 `#=== FILE (n B)` 只係已落盤嘅部分，
     //   唔准解讀成「成程日誌都喺度」）。寧缺勿誤對統計行同樣適用。
     const bool flushed = requestFlushAndWait(2000);
@@ -779,10 +749,9 @@ void flightLogClear() {
     //   staging 屬於「被清掉的內容」⇒ 一併作廢（呼叫端明確要求抹除）。
     //
     // ⚠ 但「清檔就能騰出空間」只對**檔案本身佔用**有效，對 littlefs 的
-    //   **孤兒頁**無效：枱架 2026-09-25 實測 `used=835,579 B` 而兩個日誌檔
-    //   加起來 ≤40 KB，`reclaimLogs()` 一次只把 used 由 835,579 降到 801,192
-    //   （≈34 KB）⇒ 剩低嘅 ~800 KB 係刪唔甩嘅元資料頁。呢種狀態下 `~C`
-    //   **唔係**解藥，得返 `~F`（見 flightLogFormatPartition）。
+    //   **孤兒頁**無效：`reclaimLogs()` 一次只能釋出日誌檔實際佔用嘅空間，
+    //   剩低嘅元資料頁刪唔甩。呢種狀態下 `~C` **唔係**解藥，得返 `~F`
+    //   （見 flightLogFormatPartition）。
     s_stage_n = 0;
     s_pendingFlushBytes = 0;
     reclaimLogs();

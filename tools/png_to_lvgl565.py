@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-§91③ tools/png_to_lvgl565.py — PNG → LVGL 8 `lv_img_dsc_t`（TRUE_COLOR RGB565）C 檔。
+tools/png_to_lvgl565.py — PNG → LVGL 8 `lv_img_dsc_t`（TRUE_COLOR RGB565）C 檔。
 
 點解要自己轉：塊板冇檔案系統、`lv_conf.h` 冇開 `LV_USE_PNG`／`LV_USE_LODEPNG`
 （見 .pio/libdeps/…/lvgl/src/lv_conf_internal.h：LV_USE_PNG 0），所以 PNG 必須預先
 焗成 C 常數數組先可以用 `lv_img_set_src(&desc)`。
 
-無損 crop（預設開）：邊框如果成行／成列都係**純黑 (0,0,0)**，削咗睇唔到——AMOLED
-黑＝熄燈，而削咗嘅區域露出下面嘅 `s_bg_layer`（都係黑）。所以 crop 只減 flash，
-唔改畫面；像素嘅絕對螢幕座標靠 `.x_off/.y_off` output 俾 `lv_obj_set_pos()` 還原。
+無損 crop（預設開，`--no-crop` 可關）：成行／成列都係**純黑 (0,0,0)** 嘅邊框削咗睇唔到
+——AMOLED 黑＝熄燈，削咗嘅區域露出下面嘅 `s_bg_layer`（都係黑）⇒ crop 只減 flash，
+唔改畫面。TRUE_COLOR 冇 `.x_off/.y_off`，所以 crop 起點寫落 generated .h 嘅註解：
+畫布要擺喺螢幕 (dx,dy) 時用 `lv_obj_set_pos(obj, dx+x0, dy+y0)` 還原絕對位置。
 
 用法：
     python3 tools/png_to_lvgl565.py assets/modely_3d.png \

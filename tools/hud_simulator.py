@@ -1,32 +1,29 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-HUD 離車調試介面（§83／§83.5）— 唔使落車，喺桌面直接模擬 76-byte raw76 幀注入 TITA HUD。
+HUD 離車調試介面 — 唔使落車，喺桌面直接模擬 76-byte raw76 幀注入 TITA HUD。
 
-原理：韌體 TeslaSerial §80 嘅 USB 調試通道狀態機（processStreamByte），信封
-前綴 `0xA5 0xA5 0x5A`（**§91④ 起**），跟住 76 byte 先係 payload。
-⚠ 版本要夾：§80～§91③ 嘅韌體只認兩粒 A5（冇 check 0x5A），嗰時多送一粒 0x5A
-  會變成 payload[0] ⇒ 成幀移位一格、解碼全亂（§83 RXPROBE 實測過）。呢個「移位一格」
-  同「USB 漏一粒 byte」係同一個失效形態，而舊狀態機兩者都冇保護 ⇒ 正正係 §5.8
-  「欄位竄入（speed=256/380）」嘅根因。§91④ 補咗第三粒同位 byte 之後：漏 byte ⇒
-  讀唔到 0x5A ⇒ 丟幀並重新對齊，唔會渲染錯位欄位（偽同機率 1/65,536 → 1/16,777,216）。
-  所以**用本工具之前先確認板入面係咪 §91④ 或之後嘅映像**；`inject_scenarios.py
-  --selfcheck` 會點名呢條契約（源碼有冇 check 0x5A × ENVELOPE 有冇 3 byte）。
+原理：韌體 TeslaSerial::processStreamByte() 嘅 USB 調試通道狀態機食信封前綴
+`0xA5 0xA5 0x5A`，跟住 76 byte 先係 payload。第三粒 0x5A 係對齊同位 byte：
+狀態機讀唔中 0x5A ⇒ 丟幀並重新對齊，唔會將錯就錯渲染移位一格嘅欄位。
+⚠ 工具送嘅 ENVELOPE 一定要同板入面映像嘅狀態機一致（有冇 check 0x5A、信封幾粒
+  byte）；`inject_scenarios.py --selfcheck` 會點名呢條契約有冇漂移。
+
 本工具按 Raw76Codec.cpp 嘅 RAW76_FIELDS 位表（LSB-first）即時砌幀，
 10Hz 推送 ⇒ 檔位/車速/舵角/燈/煞車/充電/車門/亮度/胎壓/AP 全部可調，目視驗證 UI 渲染。
 
-§83.5 新增：
+可調欄位（對上位表）：
   * 車機光暗：displayBrightness（位表 7 bit ⇒ 上限 127，非 255）＋ displayOn／
     isDarkMode／ambientLightColor（16bit RGB565 raw）。
   * 胎壓 TPMS：協議係 mux（每幀只報一輪）⇒ 本工具每幀循環
-    FL→FR→RL→RR（Raw76Codec.cpp:437 官方編碼 0=FL/1=FR/2=RL/3=RR），
+    FL→FR→RL→RR（Raw76Codec.cpp 官方編碼 0=FL/1=FR/2=RL/3=RR），
     pressure raw ×0.025 bar（韌體只收 0<raw<200，見同處守門）。
     「模擬TPMS發送」唔打勾 ⇒ tpmsPressure=0（raw=0 俾韌體丟棄 ⇒
     car.tpmsReceived 永遠唔會 set ＝ 無數據態）。
   * 燈效/AP 測試場景控件：autopilotState、handsOnState、accState、
     fusedSpeedLimit、forwardCollisionWarning(0-3)、laneDepartureWarning、
     brakeLightStatus、lightingState(0-7 選單)、highBeamStatus、frontFog、
-    hazard、BSM、horn、sentry、simpleLock、chargeStatus、加热電池、odometer。
+    hazard、BSM、horn、sentry、simpleLock、chargeStatus、加熱電池、odometer。
 
 用法（⚠ 必須用 brew python：系統 /usr/bin/python3 嘅 Tk 8.5 喺新版 macOS
      係出了名嘅「空白窗」bug；brew python 先要 `brew install python-tk@3.14`）：
@@ -57,9 +54,8 @@ except ImportError:
     sys.exit("需要 pyserial：pip3 install --user pyserial")
 
 FRAME_BYTES = 76
-# §91④（2026-10-10）：信封補返第三粒同位 byte 0x5A（§83 嗰條「唔好再 prepend 0x5A」
-#   係記錄**舊韌體冇 check** 呢件事，唔係協議設計；而家韌體 check 咗，工具就要送）。
-#   ⇒ 信封 = A5 A5 5A，跟住先係 76-byte raw76 payload。
+# 信封 = A5 A5 5A，跟住先係 76-byte raw76 payload（第三粒 0x5A 係同位 byte，
+#   對應韌體 processStreamByte() state 2 嘅 check）。
 ENVELOPE = bytes([0xA5, 0xA5, 0x5A])
 VDF_SRC = Path(__file__).resolve().parent.parent / "src" / "Raw76Codec.cpp"
 
@@ -76,14 +72,12 @@ def load_fields(path: Path):
 FIELDS = load_fields(VDF_SRC)
 
 # ============================================================================
-# ★ §86⑤（2026-10-09 取證）：欄位「顯示單位 → raw76 tic」嘅增益表
+# ★ 欄位「顯示單位 → raw76 tic」嘅增益表
 # ----------------------------------------------------------------------------
-# raw76 嘅 `steeringAngle` 係 14-bit、0.1°/tic、中心 8192（src/Raw76Codec.cpp:43
-# ＋ :195 `raw−8192` ＋ :367 `/10`）。本 GUI 嘅 slider 一直寫「舵角 °」、範圍 ±360，
-# 但 collect() 將個數**直接**加 8192 入欄 ⇒ 拖到 360 实际只係 36.0°，差 10 倍。
-# 老實講：用家投訴「光毯喺 python 試唔到車上效果」有兩半原因，呢度係其中一半
-# （另一半係 D 檔場景車速設 45 km/h ⇒ 光毯根本唔顯示，見 inject_scenarios.py）。
-# 修法：slider 以「度」為準，pack 時乘返增益；label 唔使改，因為佢講嘅先至啱。
+# raw76 嘅 `steeringAngle` 係 14-bit、0.1°/tic、中心 8192（見 Raw76Codec.cpp：
+# 位表 X(steeringAngle, 137, 14) ＋ 解碼 `raw−8192` ＋ 落狀態模型時 `/10`）。
+# GUI slider 以「度」為準（範圍 ±360＝方向盤 lock-to-lock 物理限位），
+# collect() pack 時先乘返增益再加 offset ⇒ 1° = 10 tic。
 # ============================================================================
 FIELD_GAIN = {"steeringAngle": 10}
 
@@ -108,13 +102,188 @@ def unpack_frame(frame: bytes, name: str) -> int:
         v |= (frame[b >> 3] >> (b & 7) & 1) << k
     return v
 
+# ============================================================================
+# Zengge IOTBT 燈帶協定（純編碼器，鏡像 src/LedLink.cpp namespace led）
+# ----------------------------------------------------------------------------
+# 幀格式：0x00 + seq + 0x80 + 0x00 + 0x00 + (bodyLen-1) + bodyLen + 0x0A +
+#         payload + checksum(u8, payload 逐 byte 累加低 8 位)
+# body = 0x0A + payload + checksum
+# 用途：① GUI 顯示「韌體會送咩 frame」供目視核對
+#        ② --selfcheck 交叉驗證 Python ↔ C++ 編碼一致
+# ============================================================================
+ZENGGE_MARKER = 0x0A
+ZENGGE_MAX_PAYLOAD = 64
+
+class ZenggeEffect:
+    OFF = 0
+    TURN_LEFT = 1; TURN_RIGHT = 2
+    BSM_WARN = 3; BSM_STRONG = 4
+    WELCOME = 5; CHARGE_FLOW = 6; AEB = 7; DOOR_OPEN = 8
+    HARD_BRAKE = 9; HAZARD = 10
+    AP_WEAK = 11; AP_STRONG = 12; AP_EXIT = 13; AP_CRUISE = 14
+    OTA_PROGRESS = 15; CRUISE_STEADY = 16
+    NAMES = {
+        0: "OFF", 1: "TURN_LEFT", 2: "TURN_RIGHT",
+        3: "BSM_WARN", 4: "BSM_STRONG", 5: "WELCOME",
+        6: "CHARGE_FLOW", 7: "AEB", 8: "DOOR_OPEN",
+        9: "HARD_BRAKE", 10: "HAZARD",
+        11: "AP_WEAK", 12: "AP_STRONG", 13: "AP_EXIT", 14: "AP_CRUISE",
+        15: "OTA_PROGRESS", 16: "CRUISE_STEADY",
+    }
+
+class ZenggeZone:
+    FULL = 0; LEFT = 1; RIGHT = 2; CENTER = 3; FRONT = 4; REAR = 5
+    NAMES = {0: "FULL", 1: "LEFT", 2: "RIGHT", 3: "CENTER", 4: "FRONT", 5: "REAR"}
+
+# 效果預設表（鏡像 LedLink.cpp kPresets）
+ZENGGE_PRESETS = {
+    1:  (ZenggeZone.LEFT,  (0,255,0)),
+    2:  (ZenggeZone.RIGHT, (0,255,0)),
+    3:  (ZenggeZone.FULL,  (255,128,0)),
+    4:  (ZenggeZone.FULL,  (255,0,0)),
+    5:  (ZenggeZone.FULL,  (0,96,255)),
+    6:  (ZenggeZone.FULL,  (0,255,0)),
+    7:  (ZenggeZone.FULL,  (255,64,0)),
+    8:  (ZenggeZone.FULL,  (255,255,0)),
+    9:  (ZenggeZone.FULL,  (255,0,0)),
+    10: (ZenggeZone.FULL,  (255,255,0)),
+    11: (ZenggeZone.FULL,  (0,96,255)),
+    12: (ZenggeZone.FULL,  (255,128,0)),
+    13: (ZenggeZone.FULL,  (255,0,0)),
+    14: (ZenggeZone.FULL,  (0,96,255)),
+    15: (ZenggeZone.FULL,  (255,255,255)),
+    16: (ZenggeZone.FULL,  (0,96,255)),
+}
+
+def rgb_to_hsv(r, g, b):
+    """RGB888 → Zengge HSV (hue 0-0xFF, sat/val 0-0x64)
+
+    Zengge uses a non-standard hue mapping:
+    - Red (0°) → 0x00
+    - Green (120°) → 0x3C (60)
+    - Blue (240°) → 0xAA (170)
+    Piecewise linear interpolation between these points.
+    """
+    rf, gf, bf = r / 255.0, g / 255.0, b / 255.0
+    maxc = max(rf, gf, bf)
+    minc = min(rf, gf, bf)
+    delta = maxc - minc
+
+    # Standard HSV hue calculation (0-360°)
+    h = 0.0
+    if delta > 0.001:
+        if maxc == rf:
+            h = 60.0 * (((gf - bf) / delta) % 6.0)
+        elif maxc == gf:
+            h = 60.0 * ((bf - rf) / delta + 2.0)
+        else:
+            h = 60.0 * ((rf - gf) / delta + 4.0)
+        if h < 0:
+            h += 360.0
+
+    s = (delta / maxc) if maxc > 0.001 else 0.0
+    v = maxc
+
+    # Zengge non-standard hue mapping (piecewise linear)
+    # 0°-120°: 0x00-0x3C (0-60)
+    # 120°-240°: 0x3C-0xAA (60-170)
+    # 240°-360°: 0xAA-0xFF (170-255)
+    if h < 120:
+        hue = int(h / 2)
+    elif h < 240:
+        hue = int(60 + (h - 120) * 110 / 120)
+    else:
+        hue = int(170 + (h - 240) * 85 / 120)
+    hue &= 0xFF
+
+    sat = int(s * 100.0)
+    val = int(v * 100.0)
+    return hue, sat, val
+
+def zengge_checksum(payload):
+    return sum(payload) & 0xFF
+
+def zengge_encode_frame(seq, payload):
+    """Zengge envelope: 0x00 + seq + 0x80 + 0x00 + 0x00 + (bodyLen-1) + bodyLen + 0x0A + payload + ck"""
+    if len(payload) > ZENGGE_MAX_PAYLOAD:
+        return b''
+    # body = marker(1) + payload + checksum(1)
+    body_len = 1 + len(payload) + 1
+    frame = bytes([0x00, seq, 0x80, 0x00, 0x00, body_len - 1, body_len, ZENGGE_MARKER])
+    frame += payload
+    frame += bytes([zengge_checksum(payload)])
+    return frame
+
+def zengge_encode_static_hsv(seq, hue, sat, val, brightness):
+    """3B A1 靜態 HSV 色（繞過 effect mode）"""
+    payload = bytes([0x3B, 0xA1, hue, sat, val, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, brightness])
+    return zengge_encode_frame(seq, payload)
+
+def zengge_encode_color(seq, r, g, b, brightness=0x32):
+    """RGB → 3B A1 靜態色"""
+    hue, sat, val = rgb_to_hsv(r, g, b)
+    return zengge_encode_static_hsv(seq, hue, sat, val, brightness)
+
+def zengge_encode_power_on(seq, brightness=0x32):
+    """3B 23 開燈"""
+    payload = bytes([0x3B, 0x23, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, brightness, 0x00, 0x00])
+    return zengge_encode_frame(seq, payload)
+
+def zengge_encode_power_off(seq):
+    """3B 24 熄燈"""
+    payload = bytes([0x3B, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+    return zengge_encode_frame(seq, payload)
+
+def zengge_encode_effect_preset(seq, effect_id, zone_override=0xFF,
+                                rgb_override=None, timing_override=0xFFFF):
+    """效果預設 → 3B A1 靜態色"""
+    if effect_id == 0:
+        return zengge_encode_color(seq, 0, 0, 0, 0x32)
+    p = ZENGGE_PRESETS.get(effect_id)
+    if not p:
+        return b''
+    zone, (r, g, b) = p
+    if rgb_override:
+        r, g, b = rgb_override
+    return zengge_encode_color(seq, r, g, b, 0x32)
+
+# LED 效果 → 觸發佢需要嘅 car 信號（GUI preset 用）
+# 格式：{effect_id: (label, state_dict)}
+LED_EFFECT_PRESETS = {
+    "turn_left":    ("← 左轉向", {"gear": 4, "uiSpeed": 30, "indicatorLeft": 2}),
+    "turn_right":   ("→ 右轉向", {"gear": 4, "uiSpeed": 30, "indicatorRight": 2}),
+    "hazard":       ("⚠ 雙閃",   {"gear": 4, "uiSpeed": 30, "hazardLightRequest": 1,
+                                   "indicatorLeft": 2, "indicatorRight": 2}),
+    "bsm_left":     ("BSM 左",   {"gear": 4, "uiSpeed": 50, "blindSpotRearLeft": 2}),
+    "bsm_right":    ("BSM 右",   {"gear": 4, "uiSpeed": 50, "blindSpotRearRight": 2}),
+    "bsm_strong_l": ("BSM 左＋打燈", {"gear": 4, "uiSpeed": 50, "blindSpotRearLeft": 2,
+                                      "indicatorLeft": 2}),
+    "welcome":      ("迎賓",     {"gear": 1, "uiSpeed": 0, "displayOn": 1}),
+    "charge_flow":  ("充電流水", {"gear": 1, "uiSpeed": 0, "chargeStatus": 2, "uSOE": 60}),
+    "aeb":          ("AEB",      {"gear": 4, "uiSpeed": 45, "forwardCollisionWarning": 3}),
+    "door_open":    ("開門",     {"gear": 1, "uiSpeed": 0, "doorStatusFL": 1}),
+    "hard_brake":   ("急煞",     {"gear": 4, "uiSpeed": 80, "driverBrakeApply": 1,
+                                  "brakeLightStatus": 2}),
+    "ap_cruise":    ("AP 巡航",  {"gear": 4, "uiSpeed": 70, "autopilotState": 2,
+                                  "accState": 1}),
+    "ap_weak":      ("AP 扶手提醒", {"gear": 4, "uiSpeed": 60, "autopilotState": 3,
+                                    "autopilotHandsOnState": 3}),
+    "ap_exit":      ("AP 退出",  {"gear": 4, "uiSpeed": 60, "autopilotState": 8}),
+    "off":          ("全部熄",   {"gear": 1, "uiSpeed": 0}),
+}
+
 # ---------------------------------------------------------------- 默認车况
 DEFAULTS = {
     "protocolVer": 0, "messageType": 0, "isFastFrame": 0,
     "mapRegion": 1, "distanceUnits": 0, "drivetrainType": 0,
     "rightHandDrive": 0,
     "timeStamp": int(time.time()),
-    "displayOn": 1, "isSunUp": 0, "isDarkMode": 1, "displayBrightness": 80,
+    "displayOn": 1, "displayBrightness": 80,
+    # §93：`isDarkMode`（bit66）由「裝飾性主題旗」升格做**夜間亮度判據**
+    # （`night_mode = 車燈著 || isDarkMode`）⇒ 中性 baseline 必須係**淺色主題（0）**，
+    # 否則所有scenario 喺 §93 映像之下都變夜間模式、旧預測（200/254）全部對唔住。
+    # 夜行場景要夜間亮度請用 `night_lights` preset／`lights_night` scenario（佢哋顯式送 1）。
+    "isSunUp": 0, "isDarkMode": 0,
     "ambientLightColor": 0,
     "gear": 1, "pedalMap": 0, "trackModeState": 0, "hornSwitchPressed": 0,
     "sentryModeState": 0, "simpleLockStatus": 0,
@@ -131,6 +300,7 @@ DEFAULTS = {
     "autopilotState": 0, "autopilotHandsOnState": 0,
     "fusedSpeedLimit": 0, "accState": 0, "autoparkReady": 0,
     "forwardCollisionWarning": 0, "laneDepartureWarning": 0,
+    "tcControlLightState": 0, "tcControlDistance": 255,
     "doorStatusFL": 0, "doorStatusFR": 0, "doorStatusRL": 0, "doorStatusRR": 0,
     "doorStatusFrunk": 0, "doorStatusTrunk": 0,
     "driverUnbuckled": 0, "passengerUnbuckled": 0,
@@ -148,11 +318,11 @@ DEFAULTS = {
 GEAR_RAW = {"P": 1, "R": 2, "N": 3, "D": 4}
 
 # ---------------------------------------------------------------- TPMS mux
-# 證據（src/Raw76Codec.cpp）：
-#   * :437 註解「官方 location 0FL/1FR/2RL/3RR；UNKNOWN=4 表達唔到（2bit 欄）」。
-#   * :439 守門 `tpmsPressureRaw > 0 && < 200 && tpmsLocation <= 3` 先收，
-#     raw ×0.025 bar（§65 三源＋§74 官方第四證）⇒ 有效區間 raw 1..199
-#     ＝ 0.025..4.975 bar（0.36..72.3 PSI）；raw=0/≥200 俾丟 ⇒ tpmsReceived 唔 set。
+# 對應韌體 src/Raw76Codec.cpp：
+#   * 官方 location 0FL/1FR/2RL/3RR；UNKNOWN=4 表達唔到（2bit 欄）。
+#   * 守門 `tpmsPressureRaw > 0 && < 200 && tpmsLocation <= 3` 先收，
+#     raw ×0.025 bar ⇒ 有效區間 raw 1..199 ＝ 0.025..4.975 bar（0.36..72.2 PSI）；
+#     raw=0/≥200 俾丟 ⇒ tpmsReceived 唔 set。
 #   * X(tpmsPressure, 386, 8, false)、X(TPMSLocation, 384, 2, false)。
 TPMS_WHEELS = ["FL", "FR", "RL", "RR"]   # index == 協議 location 值
 TPMS_BAR_PER_RAW = 0.025                  # raw × 0.025 = bar
@@ -191,6 +361,30 @@ class Sender(threading.Thread):
         self.rate = 10.0
         self.auto_ts = True
         self.tx_frames = 0
+        self.led_lines = []          # [LED] log lines (capped)
+        self.led_max_lines = 200
+        self._reader = threading.Thread(target=self._read_loop, daemon=True)
+        self._reader.start()
+
+    def _read_loop(self):
+        buf = b""
+        while not self.stop_evt.is_set():
+            try:
+                chunk = self.ser.read(512)
+            except Exception:
+                break
+            if not chunk:
+                continue
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                text = line.decode("utf-8", "replace").rstrip("\r").strip()
+                if "[LED]" in text:
+                    ts = time.strftime("%H:%M:%S")
+                    entry = f"[{ts}] {text}"
+                    self.led_lines.append(entry)
+                    if len(self.led_lines) > self.led_max_lines:
+                        self.led_lines = self.led_lines[-self.led_max_lines:]
 
     def run(self):
         period = lambda: 1.0 / max(1.0, self.rate)
@@ -250,7 +444,8 @@ class App:
         row2 = ttk.Frame(pf); row2.pack(anchor="w")
         for txt, name in [("AP 需要扶手", "ap_handson"), ("AP 將退出", "ap_exit"),
                           ("AEB 預警", "aeb"), ("胎壓警報（FL 低）", "tpms_fl_low"),
-                          ("夜行全燈", "night_lights")]:
+                          ("夜行全燈", "night_lights"), ("交通燈紅燈", "traffic_red"),
+                          ("交通燈綠燈", "traffic_green")]:
             ttk.Button(row2, text=txt, width=14,
                        command=lambda n=name: self.preset(n)).pack(side="left", padx=3, pady=1)
 
@@ -260,6 +455,7 @@ class App:
         tpmsf = ttk.Frame(nb); nb.add(tpmsf, text="胎壓 TPMS")
         apf = ttk.Frame(nb); nb.add(apf, text="AP / 警示燈效")
         misc = ttk.Frame(nb); nb.add(misc, text="充電 / 其他")
+        ledtab = ttk.Frame(nb); nb.add(ledtab, text="LED 燈帶")
 
         # ================================================== 行車 / 顯示
         gf = ttk.Frame(drive); gf.pack(anchor="w", pady=2)
@@ -285,13 +481,18 @@ class App:
         self.check(drive, "踩腳煞 driverBrake", "driverBrakeApply")
         self.check(drive, "手煞 brakePark", "brakePark", one_of=True)
         self.check(drive, "里製單位 mph", "distanceUnits")
+        # ★ 盲點破解（2026-10-10）：vehicleHeading 係羅盤方位角，0=正北、90=正東
+        self.slider(drive, "羅盤方位 vehicleHeading °（0=北、90=東、180=南、270=西）",
+                    "vehicleHeading", 0, 359)
 
-        ttk.Label(drive, text="—— 車機螢幕光暗（§81）——").pack(anchor="w", pady=(8, 0))
+        ttk.Label(drive, text="—— 車機螢幕光暗（§81 亮度＋§93 日夜判據）——").pack(anchor="w", pady=(8, 0))
         # 位表 X(displayBrightness,67,7) ⇒ raw 上限 127（唔係 255；韌體 /127 映射）
         self.slider(drive, "顯示亮度（7bit 欄：0-127 raw，127=最光）",
                     "displayBrightness", 0, 127)
         self.check(drive, "顯示開 displayOn", "displayOn")
-        self.check(drive, "深色模式 isDarkMode", "isDarkMode")
+        # §93：呢粒唔再多數裝飾 — 韌體 `night_mode = 車燈著 || isDarkMode`，
+        # 即「深色主題 ⇒ 夜間亮度（托底 75）」；唔打勾＝淺色主題＋冇燈＝日間（托底 200）。
+        self.check(drive, "深色模式 isDarkMode（§93＝夜間亮度判據）", "isDarkMode")
         self.slider(drive, "氛圍燈色 ambientLightColor（16bit RGB565 raw）",
                     "ambientLightColor", 0, 65535)
 
@@ -305,7 +506,9 @@ class App:
         self.spin(lights, "左轉向 indicatorLeft（2=著）", "indicatorLeft", 0, 3)
         self.spin(lights, "右轉向 indicatorRight（2=著）", "indicatorRight", 0, 3)
         self.slider(lights, "雙閃 hazardLightRequest", "hazardLightRequest", 0, 15)
-        self.spin(lights, "煞車燈 brakeLightStatus", "brakeLightStatus", 0, 3)
+        # ★ 盲點破解（2026-10-10）：brakeLightStatus 包含 Regen 減速亮燈，
+        # UI 應綁定此訊號渲染車模煞車燈（唔係 driverBrakeApply）
+        self.spin(lights, "煞車燈 brakeLightStatus（含 Regen 減速亮燈）", "brakeLightStatus", 0, 3)
         self.spin(lights, "BSM 左 blindSpotRearLeft", "blindSpotRearLeft", 0, 3)
         self.spin(lights, "BSM 右 blindSpotRearRight", "blindSpotRearRight", 0, 3)
 
@@ -361,14 +564,23 @@ class App:
                     [(0, "0 熄"), (1, "1 低"), (2, "2 中"), (3, "3 高/AEB")])
         self.spin(apf, "車道偏離 laneDepartureWarning", "laneDepartureWarning", 0, 7)
         self.check(apf, "倒車預備 autoparkReady", "autoparkReady")
+        ttk.Label(apf, text="—— 交通燈號誌（D 檔專屬背景圓）——").pack(anchor="w", pady=(8, 0))
+        self.option(apf, "交通燈狀態 tcControlLightState", "tcControlLightState",
+                    [(0, "0 無號誌"), (1, "1 紅燈"), (2, "2 綠燈")])
+        self.slider(apf, "距離停止線 tcControlDistance (m, 254/255=SNA)",
+                    "tcControlDistance", 0, 255)
+        ttk.Label(apf, text="提示：紅→綠轉換時綠燈會閃爍兩次（1.2s）").pack(anchor="w", pady=(2, 0))
         ttk.Label(apf, text="—— 其他狀態 ——").pack(anchor="w", pady=(8, 0))
         self.check(apf, "喇叭 hornSwitchPressed", "hornSwitchPressed")
-        self.spin(apf, "哨兵模式 sentryModeState", "sentryModeState", 0, 7)
-        self.spin(apf, "簡易上鎖 simpleLockStatus", "simpleLockStatus", 0, 3)
+        # ★ 盲點破解（2026-10-10）：值域 0=關閉/行車中、1=哨兵武裝待命
+        self.spin(apf, "哨兵 sentryModeState（0=關/1=待命）", "sentryModeState", 0, 7)
+        # ★ 盲點破解（2026-10-10）：值域 1=駐車上鎖、2=行車自動落鎖
+        self.spin(apf, "車鎖 simpleLockStatus（1=駐車鎖/2=行車鎖）", "simpleLockStatus", 0, 3)
 
         # ================================================== 充電 / 其他
         self.slider(misc, "chargeStatus（1-5=充電畫面）", "chargeStatus", 0, 7)
-        self.slider(misc, "剩餘充電時間（分鐘，§82 實名）", "chargeHoursRemaining", 0, 4095)
+        # ★ 盲點（2026-10-10）：SOC>90% 涓流充電時輸出 0，UI 需防呆
+        self.slider(misc, "剩餘充電時間（分鐘，SOC>90%=0）", "chargeHoursRemaining", 0, 4095)
         self.check(misc, "電池加熱 isHeatingBattery", "isHeatingBattery")
         self.slider(misc, "電壓 raw（×0.1V? 未定案，純渲染唔食）", "battVoltage", 0, 65535)
         self.slider(misc, "電流 raw（signed）", "smoothBattCurrent", -32768, 32767)
@@ -378,6 +590,107 @@ class App:
         ttk.Entry(ef, textvariable=odo, width=12).pack(side="left")
         self.var("odometer", odo)
         self.slider(misc, "車頭溫度 temperature raw（純渲染）", "temperature", 0, 2047)
+        # ★ 盲點破解（2026-10-10）：tempIdx 多工溫度感知器
+        self.option(misc, "溫度源 tempIdx（多工器）", "tempIdx",
+                    [(0, "0 車內"), (1, "1 車外"), (2, "2 電池"), (3, "3 電池"),
+                     (6, "6 壓縮機")])
+        # ★ 盲點破解（2026-10-10）：brakeTemp °C = raw - 40（靜止 raw=70 ⇒ 30°C）
+        self.slider(misc, "剎車溫度 brakeTemp raw（°C=raw-40）", "brakeTemp", 0, 1023)
+
+        ttk.Label(misc, text="—— G-Force 動態傳感器（÷30≈0.X G）——").pack(anchor="w", pady=(8, 0))
+        # ★ 盲點破解（2026-10-10）：accelLongitudinal/Lateral 可用繪製 G-Force 球標
+        self.slider(misc, "縱向 G-Force accelLongitudinal（signed，÷30≈G）",
+                    "accelLongitudinal", -128, 127)
+        self.slider(misc, "橫向 G-Force accelLateral（signed，÷30≈G）",
+                    "accelLateral", -128, 127)
+
+        ttk.Label(misc, text="—— 電機功率/扭矩（盲點公式）——").pack(anchor="w", pady=(8, 0))
+        # ★ 盲點破解（2026-10-10）：frontPower/rearPower kW = raw - 1024（靜止=1024）
+        self.slider(misc, "前馬達功率 frontPower raw（kW=raw-1024）",
+                    "frontPower", 0, 2047)
+        self.slider(misc, "後馬達功率 rearPower raw（kW=raw-1024）",
+                    "rearPower", 0, 2047)
+        # ★ 盲點破解（2026-10-10）：frontTorque/rearTorque Nm = raw - 4096（靜止=4096）
+        self.slider(misc, "前馬達扭矩 frontTorque raw（Nm=raw-4096）",
+                    "frontTorque", 0, 8191)
+        self.slider(misc, "後馬達扭矩 rearTorque raw（Nm=raw-4096）",
+                    "rearTorque", 0, 8191)
+        self.slider(misc, "前定子溫度 frontStatorTemp raw", "frontStatorTemp", 0, 255)
+        self.slider(misc, "後定子溫度 rearStatorTemp raw", "rearStatorTemp", 0, 255)
+
+        ttk.Label(misc, text="—— 能量統計（單位 Wh）——").pack(anchor="w", pady=(8, 0))
+        # ★ 盲點破解（2026-10-10）：kwhChargeTotal/kwhDischargeTotal 單位 Wh（唔係 kWh）
+        ef2 = ttk.Frame(misc); ef2.pack(anchor="w", pady=2)
+        ttk.Label(ef2, text="充電能量 kwhChargeTotal (Wh):").pack(side="left")
+        kwh_c = tk.IntVar(value=DEFAULTS["kwhChargeTotal"])
+        ttk.Entry(ef2, textvariable=kwh_c, width=12).pack(side="left")
+        self.var("kwhChargeTotal", kwh_c)
+        ef3 = ttk.Frame(misc); ef3.pack(anchor="w", pady=2)
+        ttk.Label(ef3, text="放電能量 kwhDischargeTotal (Wh):").pack(side="left")
+        kwh_d = tk.IntVar(value=DEFAULTS["kwhDischargeTotal"])
+        ttk.Entry(ef3, textvariable=kwh_d, width=12).pack(side="left")
+        self.var("kwhDischargeTotal", kwh_d)
+
+        # ================================================== LED 燈帶
+        ttk.Label(ledtab, foreground="#555", justify="left", text=(
+            "LED 燈帶透過 BLE 連接（Zengge IOTBT 協定）。呢度嘅按鈕會設定對應嘅車況信號，\n"
+            "韌體 ledLinkMapSignals() 會自動映射成燈效推送。下方顯示韌體嘅 [LED] 串口 log。"
+        )).pack(anchor="w", pady=2)
+
+        # -- 燈效按鈕（分三行）--
+        ttk.Label(ledtab, text="—— 燈效測試（設車況 → 韌體自動映射）——").pack(anchor="w", pady=(6, 0))
+        led_groups = [
+            ["turn_left", "turn_right", "hazard"],
+            ["bsm_left", "bsm_right", "bsm_strong_l", "aeb", "hard_brake", "door_open"],
+            ["ap_cruise", "ap_weak", "ap_exit", "welcome", "charge_flow", "off"],
+        ]
+        for group in led_groups:
+            r = ttk.Frame(ledtab); r.pack(fill="x", padx=4)
+            for key in group:
+                label = LED_EFFECT_PRESETS[key][0]
+                ttk.Button(r, text=label, width=14,
+                           command=lambda k=key: self.led_preset(k)).pack(side="left", padx=2, pady=1)
+
+        # -- Zengge frame 預覽 --
+        ttk.Label(ledtab, text="—— Zengge 幀預覽（Python 編碼 ＝ 韌體應送嘅 hex）——").pack(anchor="w", pady=(8, 0))
+        pf = ttk.Frame(ledtab); pf.pack(fill="x", padx=4)
+        ttk.Label(pf, text="效果:").pack(side="left")
+        self.tl_fx_var = tk.IntVar(value=0)
+        tl_fx_choices = [(eid, ZenggeEffect.NAMES.get(eid, f"FX_{eid}"))
+                         for eid in sorted(ZenggeEffect.NAMES.keys())]
+        self.tl_fx_cb = ttk.Combobox(pf, width=18, state="readonly",
+                                     values=[f"{eid} {nm}" for eid, nm in tl_fx_choices])
+        self.tl_fx_cb.set("0 OFF")
+        self.tl_fx_cb.bind("<<ComboboxSelected>>", lambda _e: self._tl_update())
+        self.tl_fx_cb.pack(side="left", padx=4)
+
+        ttk.Label(pf, text="Zone:").pack(side="left", padx=(8, 0))
+        self.tl_zone_var = tk.IntVar(value=0)
+        tl_zone_choices = [(z, ZenggeZone.NAMES.get(z, str(z))) for z in range(6)]
+        self.tl_zone_cb = ttk.Combobox(pf, width=10, state="readonly",
+                                       values=[f"{z} {nm}" for z, nm in tl_zone_choices])
+        self.tl_zone_cb.set("0 FULL")
+        self.tl_zone_cb.bind("<<ComboboxSelected>>", lambda _e: self._tl_update())
+        self.tl_zone_cb.pack(side="left", padx=4)
+
+        self.tl_hex_lbl = ttk.Label(ledtab, text="Frame: (未產生)",
+                                    font=("Menlo", 11), foreground="#333")
+        self.tl_hex_lbl.pack(anchor="w", padx=4, pady=2)
+        self.tl_seq = 0
+        self._tl_update()
+
+        # -- [LED] 串口 log --
+        ttk.Label(ledtab, text="—— [LED] 連線狀態 log（韌體串口回讀）——").pack(anchor="w", pady=(8, 0))
+        lf = ttk.Frame(ledtab); lf.pack(fill="both", expand=True, padx=4)
+        self.led_log = tk.Text(lf, height=10, font=("Menlo", 10), state="disabled",
+                               bg="#1a1a2e", fg="#e0e0e0", insertbackground="white")
+        self.led_log.pack(fill="both", expand=True)
+        btn_f = ttk.Frame(lf); btn_f.pack(fill="x", pady=2)
+        ttk.Button(btn_f, text="清除 log", width=10,
+                   command=self._led_clear_log).pack(side="left")
+        self.led_status_lbl = ttk.Label(btn_f, text="未連接", foreground="#888")
+        self.led_status_lbl.pack(side="left", padx=8)
+        self._led_log_poll()
 
         self.push()
 
@@ -391,12 +704,12 @@ class App:
 
     @staticmethod
     def to_units(key, raw, offset=0):
-        """raw76 欄值 → GUI 顯示單位（§86⑤：steeringAngle 之类 0.1°/tic 欄）。"""
+        """raw76 欄值 → GUI 顯示單位（steeringAngle 呢類 0.1°/tic 欄）。"""
         return int(round((raw - offset) / FIELD_GAIN.get(key, 1)))
 
     def slider(self, parent, label, key, lo, hi, offset=0):
         f = ttk.Frame(parent); f.pack(fill="x", pady=1)
-        # §86⑤：初始值要經「顯示單位」換算，唔可以擺 raw 入 IntVar（否則 8192
+        # 初始值要經「顯示單位」換算，唔可以擺 raw 入 IntVar（否則 8192
         #   俾 scale 鉗到 360，再俾 collect() 當 360° 加返 8192 ⇒ 一開機就偏舵）。
         v = tk.IntVar(value=self.to_units(key, DEFAULTS.get(key, 0), offset))
         lbl = ttk.Label(f, text=f"{label}: {v.get()}")
@@ -471,7 +784,7 @@ class App:
             if kind == "bool":
                 vals[key] = on_value if raw else 0
             else:
-                # §86⑤：顯示單位 × 增益先落欄（steeringAngle：度 → 0.1°/tic）。
+                # 顯示單位 × 增益先落欄（steeringAngle：度 → 0.1°/tic）。
                 vals[key] = int(raw) * FIELD_GAIN.get(key, 1) + offset
         vals["gear"] = GEAR_RAW.get(self.gear_var.get(), 1)
         # TPMS mux 欄由 Sender 每幀覆寫；呢度擺 base 值保持 dict 完整
@@ -501,6 +814,80 @@ class App:
                 "pressure": list(self.tpms["pressure"]),
                 "soft": list(self.tpms["soft"]),
                 "hard": list(self.tpms["hard"])}
+
+    # ---------------- LED 燈帶 ----------------
+    def led_preset(self, name):
+        """設車況信號 → 韌體 ledLinkMapSignals() 自動映射成 LED 燈效。"""
+        _label, st = LED_EFFECT_PRESETS.get(name, ("", {}))
+        base = dict(DEFAULTS)
+        base.update(st)
+        self.gear_var.set({1: "P", 2: "R", 3: "N", 4: "D"}.get(base["gear"], "P"))
+        for key, (v, kind, offset, _on_value) in self.vars.items():
+            if key not in base:
+                continue
+            val = base[key]
+            if kind == "bool":
+                v.set(bool(val))
+            else:
+                v.set(self.to_units(key, int(val), offset))
+        for fn in self._refreshers:
+            fn()
+        self.push()
+
+    def _tl_update(self):
+        """更新 Zengge frame hex 預覽。"""
+        try:
+            fx_text = self.tl_fx_cb.get()
+            fx_id = int(fx_text.split()[0])
+            zone_text = self.tl_zone_cb.get()
+            zone_id = int(zone_text.split()[0])
+        except (ValueError, AttributeError):
+            fx_id, zone_id = 0, 0
+        frame = zengge_encode_effect_preset(self.tl_seq, fx_id, zone_override=zone_id)
+        self.tl_seq = (self.tl_seq + 1) & 0xFF
+        if frame:
+            hex_str = frame.hex().upper()
+            spaced = " ".join(hex_str[i:i+2] for i in range(0, len(hex_str), 2))
+            fx_name = ZenggeEffect.NAMES.get(fx_id, f"FX_{fx_id}")
+            zone_name = ZenggeZone.NAMES.get(zone_id, str(zone_id))
+            self.tl_hex_lbl.configure(
+                text=f"Frame ({len(frame)}B): {spaced}    ; {fx_name} zone={zone_name}")
+        else:
+            self.tl_hex_lbl.configure(text="Frame: (編碼失敗)")
+
+    def _led_clear_log(self):
+        self.led_log.configure(state="normal")
+        self.led_log.delete("1.0", "end")
+        self.led_log.configure(state="disabled")
+        if self.sender:
+            self.sender.led_lines.clear()
+
+    def _led_log_poll(self):
+        """定期刷新 [LED] log 同狀態標籤。"""
+        if self.sender:
+            lines = self.sender.led_lines
+            if lines:
+                self.led_log.configure(state="normal")
+                self.led_log.delete("1.0", "end")
+                self.led_log.insert("end", "\n".join(lines[-50:]))
+                self.led_log.see("end")
+                self.led_log.configure(state="disabled")
+                last = lines[-1]
+                if "Ready" in last:
+                    self.led_status_lbl.configure(text="已連線", foreground="#0f0")
+                elif "失敗" in last or "找不到" in last:
+                    self.led_status_lbl.configure(text="連線失敗", foreground="#f00")
+                elif "候選" in last:
+                    self.led_status_lbl.configure(text="掃描中…", foreground="#ff0")
+                elif "行車門" in last:
+                    self.led_status_lbl.configure(text="行車門鎖", foreground="#f80")
+                else:
+                    self.led_status_lbl.configure(text="連線中…", foreground="#0af")
+            else:
+                self.led_status_lbl.configure(text="暫無 [LED] log", foreground="#888")
+        else:
+            self.led_status_lbl.configure(text="未連接串口", foreground="#888")
+        self.root.after(500, self._led_log_poll)
 
     def toggle_conn(self):
         if self.sender:
@@ -543,8 +930,7 @@ class App:
         elif name == "drive":
             base.update(gear=4, uiSpeed=52, fusedSpeedLimit=10, uSOE=88, uiRange=350)
         elif name == "reverse":
-            # §86⑤：舊寫法 −240 tic 喺 0.1°/tic 之下係 −24°（唔係 −240°）；
-            #   倒車示範要見到彎，改做 −120°（= −1200 tic）。
+            # 舵角欄位係 0.1°/tic ⇒ −1200 tic = −120°；倒車示範要見到彎。
             base.update(gear=2, uiSpeed=6, steeringAngle=8192 - 1200)
         elif name == "night_brake":
             base.update(gear=4, uiSpeed=30, lightingState=4, highBeamStatus=0,
@@ -558,6 +944,7 @@ class App:
                         blindSpotRearRight=0, autopilotState=0,
                         autopilotHandsOnState=0, accState=0,
                         forwardCollisionWarning=0, laneDepartureWarning=0,
+                        tcControlLightState=0, tcControlDistance=255,
                         chargeStatus=0, tpmsTellTale=0)
             for key, (_v, kind, _o, _ov) in self.vars.items():
                 if kind == "bool" and key not in ("displayOn",):
@@ -583,6 +970,10 @@ class App:
                         displayBrightness=40, lightingState=4, highBeamStatus=1,
                         frontFogStatus=1, rearFogStatus=0, ambientLightColor=0xF800,
                         brakeLightStatus=0)
+        elif name == "traffic_red":  # 交通燈紅燈（D 檔，距離 50m）
+            base.update(gear=4, uiSpeed=40, tcControlLightState=1, tcControlDistance=50)
+        elif name == "traffic_green":  # 交通燈綠燈（D 檔，距離 30m，會觸發閃爍）
+            base.update(gear=4, uiSpeed=35, tcControlLightState=2, tcControlDistance=30)
 
         self.gear_var.set({1: "P", 2: "R", 3: "N", 4: "D"}.get(base["gear"], "P"))
         for key, (v, kind, offset, _on_value) in self.vars.items():
@@ -592,7 +983,7 @@ class App:
             if kind == "bool":
                 v.set(bool(val))
             else:
-                v.set(self.to_units(key, int(val), offset))   # §86⑤
+                v.set(self.to_units(key, int(val), offset))   # preset 都要換算返顯示單位
 
         if tpms_override is not None:
             if "pressure" in tpms_override:

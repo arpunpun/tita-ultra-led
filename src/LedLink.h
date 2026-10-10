@@ -1,64 +1,48 @@
 #pragma once
 // ==============================================================================
-// LedLink — TL$（Tita LED 燈帶協定）韌體端：幀編碼器 ＋ BLE GATT Client
+// LedLink — Zengge IOTBT 協議韌體端：幀編碼器 ＋ BLE GATT Client
 // ==============================================================================
 //
 // 為什麼需要
 // ----------
-// HUD 後續要經藍牙連 LED 燈帶，把車況燈光訊息（轉向/盲區/AP/充電…）推過去。
-// 目標燈帶的實際訊號格式**尚未收集**（2026-09-25 指示：先按常見 LED 燈帶協議
-// 準備好）。本模組按 tools/led_spec.json（單一真相來源）實作候補協定 TL$，
-// 燈效集合對齊兩張產品燈效圖（IMG_6018/IMG_6019，對照表見 docs/LED_PROTOCOL.md）。
+// HUD 要經藍牙連 LED 燈帶（IOTBTCD0），把車況燈光訊息推送過去。
+// 本模組實作 Zengge IOTBT Segment 分支協議（0x0A 命令族）。
 //
-// 分層（與 §48 藍牙共存的教訓對齊）
-// ------------------------------
-// 1. **編碼器是純函式**：不依賴 Arduino/NimBLE，可在 PC 上編譯，
-//    由 tests/test_led_codec_crosscheck.py 與 Python 第二實作逐位元組對撞。
-// 2. **BLE Client 狀態機**在 `#ifdef ENABLE_LED_LINK` 之後（預設關閉 ⇒ 產線映像零變化）。
-//    非阻塞 tick 由 taskReadSerial 週期呼叫，不開專屬任務 —— 內部 SRAM 只剩 ~36 KB，
-//    再養一支 6 KB 棧的任務要過 §49 的 xTaskCreate 實測閘門，故先掛既有任務。
-// 3. **掃描禮讓**：NimBLEScan 是全域單例，已被發射器（TeslaSerial fallback）共用
-//    （§48 的實測教訓）。LED client 只在發射器不活躍時才起掃，
-//    且優先走 NVS 記住的 MAC 直連。
+// 協議詳情
+// --------
+// 見 docs/ZENGGE_IOTBT_PROTOCOL.md
 //
-// ⚠ 未定案欄位（實物定案後只改 led_spec.json + 本檔常數，交叉驗證閘門強制對齊）：
-//   · 燈帶的 GATT service/char UUID（候補 FFE0/FFE1，見 spec ble 節）
-//   · 燈帶是否吃 TL$（若吃 Govee/B-luxee 私有格式，只需在 ledEncode* 之下
-//     換一層 transport 適配器，呼叫端不動）
-// ✅ §84b（2026-10-09）已定案：掃描目標＝廣播名稱前綴 **IOTBTCD**（實物 IOTBTCD0）。
+// 關鍵命令
+// --------
+// - 3B A1：靜態 HSV 色（繞過 effect mode，全條燈帶顯示同一顏色）
+// - 3B 23/3B 24：開燈/熄燈
+// - E1 03：Segment HSV（會被 effect mode 覆蓋，暫時唔用）
+//
+// 分層
+// ----
+// 1. **編碼器是純函式**：只依賴 <cstdint>/<cstddef>，喺 PC 上都可以直接編譯。
+// 2. **BLE GATT Client 狀態機**在 `#ifdef ENABLE_LED_LINK` 之後（預設關閉）。
+// 3. **FF02 訂閱**：必須先訂閱 FF02 notify，設備先會接受命令。
+//
+// ⚠ 動態效果（閃爍/呼吸/流水）暫時未實現，所有效果映射到靜態色。
+//   日後可研究 E1 01 場景命令或軟件模擬。
 // ==============================================================================
 
 #include <cstdint>
 #include <cstddef>
+#include <cmath>
 
 // ------------------------------------------------------------------------------
-// 協定常數（鏡像 tools/led_spec.json；test_led_codec_crosscheck.py 逐欄對撞）
+// Zengge 協議常數（幀格式：0x00 + seq + 0x80 + 0x00 + 0x00 + (len-1) + len +
+// 0x0A + payload + checksum）
 // ------------------------------------------------------------------------------
 namespace led {
 
-constexpr uint8_t SIG0 = 'T', SIG1 = 'L', SIG2 = '$';
-constexpr uint8_t VERSION = 1;
+constexpr uint8_t MARKER = 0x0A;  // Segment/IOTBT 命令族標記
 constexpr size_t  MAX_PAYLOAD = 64;
-constexpr size_t  MAX_FRAME = 3 + 1 + 1 + 2 + MAX_PAYLOAD + 1;   // = 72
+constexpr size_t  MAX_FRAME = 7 + 1 + MAX_PAYLOAD + 1;  // envelope + marker + payload + ck = 73
 
-enum Cmd : uint8_t {
-    CMD_PING = 0, CMD_ACK = 1, CMD_SET_EFFECT = 2, CMD_SET_COLOR = 3,
-    CMD_SET_PIXELS = 4, CMD_SET_BRIGHTNESS = 5, CMD_SET_SPEED = 6,
-    CMD_EVENT = 7, CMD_STOP_EFFECT = 8,
-};
-
-enum Zone : uint8_t {
-    ZONE_FULL = 0, ZONE_LEFT = 1, ZONE_RIGHT = 2,
-    ZONE_CENTER = 3, ZONE_FRONT = 4, ZONE_REAR = 5,
-};
-
-enum Mode : uint8_t {
-    MODE_SOLID = 0, MODE_FLASH = 1, MODE_DOUBLE_FLASH = 2, MODE_BREATHING = 3,
-    MODE_FLOW = 4, MODE_RAINBOW_CYCLE = 5, MODE_SWEEP_TO_SIDES = 6,
-    MODE_PULSE = 7, MODE_AURORA = 8,
-};
-
-// 效果 ID = led_spec.json effects[].id（16 項，對齊兩張燈效圖）
+// 效果 ID（保留兼容原 TL$ 定義，信號映射層唔使改）
 enum Effect : uint8_t {
     FX_OFF = 0,
     FX_TURN_LEFT = 1, FX_TURN_RIGHT = 2,
@@ -69,14 +53,24 @@ enum Effect : uint8_t {
     FX_OTA_PROGRESS = 15, FX_CRUISE_STEADY = 16,
 };
 
-// 顏色常量（RGB888；燈帶端自行轉 GRB 的是 SET_PIXELS，SET_EFFECT 帶純 RGB）
+// Zone（保留兼容，Zengge 協議唔分區，全條燈帶同一顏色）
+enum Zone : uint8_t {
+    ZONE_FULL = 0, ZONE_LEFT = 1, ZONE_RIGHT = 2,
+    ZONE_CENTER = 3, ZONE_FRONT = 4, ZONE_REAR = 5,
+};
+
+// Mode（保留兼容，Zengge 協議暫時只支持靜態色）
+enum Mode : uint8_t {
+    MODE_SOLID = 0, MODE_FLASH = 1, MODE_DOUBLE_FLASH = 2, MODE_BREATHING = 3,
+    MODE_FLOW = 4, MODE_RAINBOW_CYCLE = 5, MODE_SWEEP_TO_SIDES = 6,
+    MODE_PULSE = 7, MODE_AURORA = 8,
+};
+
+// 顏色常量（RGB888）
 namespace color {
-// ⚠ 命名刻意用 CamelCase：Arduino_GFX.h 有全域巨集 RED/GREEN/BLUE/YELLOW/
-//   WHITE/ORANGE/…（`#define RED RGB565_RED`），全大寫常量在含 GFX 的 TU
-//   （main.cpp）會先被巨集展開而編譯錯誤。spec 的色名對映見 crosscheck 測試。
 constexpr uint8_t Red[3]        = {255, 0, 0};
 constexpr uint8_t Orange[3]     = {255, 128, 0};
-constexpr uint8_t OrangeRed[3]  = {255, 64, 0};    // IMG_6019「橙红色」（AEB）
+constexpr uint8_t OrangeRed[3]  = {255, 64, 0};
 constexpr uint8_t Amber[3]      = {255, 191, 0};
 constexpr uint8_t Yellow[3]     = {255, 255, 0};
 constexpr uint8_t Green[3]      = {0, 255, 0};
@@ -85,7 +79,7 @@ constexpr uint8_t White[3]      = {255, 255, 255};
 constexpr uint8_t Off[3]        = {0, 0, 0};
 }  // namespace color
 
-// 充電流水三段色（IMG_6019：≤8% 紅 | ≤20% 黃 | >20% 綠）
+// 充電流水三段色（≤8% 紅 | ≤20% 黃 | >20% 綠）
 inline const uint8_t* chargeColor(int socPercent) {
     if (socPercent <= 8)  return color::Red;
     if (socPercent <= 20) return color::Yellow;
@@ -93,47 +87,89 @@ inline const uint8_t* chargeColor(int socPercent) {
 }
 
 // ------------------------------------------------------------------------------
+// RGB → HSV 轉換（Zengge 協議用 HSV：hue 0-0xFF, sat/val 0-0x64）
+// ------------------------------------------------------------------------------
+struct HsvColor {
+    uint8_t h, s, v;
+};
+
+/** RGB888 → Zengge HSV（hue 0-0xFF, sat/val 0-0x64） */
+inline HsvColor rgbToHsv(uint8_t r, uint8_t g, uint8_t b) {
+    const float rf = r / 255.0f, gf = g / 255.0f, bf = b / 255.0f;
+    const float maxc = rf > gf ? (rf > bf ? rf : bf) : (gf > bf ? gf : bf);
+    const float minc = rf < gf ? (rf < bf ? rf : bf) : (gf < bf ? gf : bf);
+    const float delta = maxc - minc;
+
+    float h = 0.0f;
+    if (delta > 0.001f) {
+        if (maxc == rf) {
+            h = 60.0f * fmodf((gf - bf) / delta, 6.0f);
+        } else if (maxc == gf) {
+            h = 60.0f * ((bf - rf) / delta + 2.0f);
+        } else {
+            h = 60.0f * ((rf - gf) / delta + 4.0f);
+        }
+        if (h < 0) h += 360.0f;
+    }
+
+    const float s = (maxc > 0.001f) ? (delta / maxc) : 0.0f;
+    const float v = maxc;
+
+    // 映射到 Zengge 範圍：hue 0-0xFF, sat/val 0-0x64
+    // ⚠ Zengge 用非標準分段線性 hue 映射（唔係簡單嘅 degrees/360*256）：
+    //   Red(0°)→0x00, Green(120°)→0x3C(60), Blue(240°)→0xAA(170)
+    HsvColor out;
+    uint8_t hue;
+    if (h < 120.0f) {
+        hue = static_cast<uint8_t>(h / 2.0f);
+    } else if (h < 240.0f) {
+        hue = static_cast<uint8_t>(60.0f + (h - 120.0f) * 110.0f / 120.0f);
+    } else {
+        hue = static_cast<uint8_t>(170.0f + (h - 240.0f) * 85.0f / 120.0f);
+    }
+    out.h = hue & 0xFF;
+    out.s = static_cast<uint8_t>(s * 100.0f);
+    out.v = static_cast<uint8_t>(v * 100.0f);
+    return out;
+}
+
+// ------------------------------------------------------------------------------
 // 純編碼器（回傳寫入緩衝的位元組數；緩衝不足回 0）
 // ------------------------------------------------------------------------------
 struct EffectSpec {
     uint8_t id;
-    uint8_t zone;      // ZONE_*（BSM 由呼叫端填 LEFT/RIGHT）
-    uint8_t mode;      // MODE_*
+    uint8_t zone;
+    uint8_t mode;
     uint8_t r, g, b;
     uint16_t timingMs;
 };
 
-/** 查表取效果預設（spec effects 節）；未知 id 回 false。 */
+/** 查表取效果預設；未知 id 回 false。 */
 bool effectDefaults(uint8_t effectId, EffectSpec* out);
 
-/** 通用幀：TL$ + ver + len + cmd + seq + payload + checksum。回寫入長度。 */
-size_t encodeFrame(uint8_t* buf, size_t cap, uint8_t cmd, uint8_t seq,
+/** Zengge envelope：0x00 + seq + 0x80 + 0x00 + 0x00 + (len-1) + len + 0x0A + payload + ck */
+size_t encodeFrame(uint8_t* buf, size_t cap, uint8_t seq,
                    const uint8_t* payload, size_t payloadLen);
 
-/** SET_EFFECT；tlv 可選（0xF0/0xF1 節流/亮度），tlvLen≤8。 */
-size_t encodeSetEffect(uint8_t* buf, size_t cap, uint8_t seq, const EffectSpec& fx,
-                       const uint8_t* tlv = nullptr, size_t tlvLen = 0);
+/** 3B A1 靜態 HSV 色（繞過 effect mode） */
+size_t encodeStaticHsv(uint8_t* buf, size_t cap, uint8_t seq,
+                       uint8_t hue, uint8_t sat, uint8_t val, uint8_t brightness);
 
-/** SET_EFFECT 的查表版：只給 effectId，呼叫端可覆寫 zone/顏色/timing。 */
+/** RGB → 3B A1 靜態色 */
+size_t encodeSetColor(uint8_t* buf, size_t cap, uint8_t seq,
+                      uint8_t r, uint8_t g, uint8_t b, uint8_t brightness);
+
+/** 3B 23 開燈 */
+size_t encodePowerOn(uint8_t* buf, size_t cap, uint8_t seq, uint8_t brightness);
+
+/** 3B 24 熄燈 */
+size_t encodePowerOff(uint8_t* buf, size_t cap, uint8_t seq);
+
+/** 效果預設 → 3B A1 靜態色（暫時所有效果都映射到靜態色） */
 size_t encodeEffectPreset(uint8_t* buf, size_t cap, uint8_t seq, uint8_t effectId,
                           uint8_t zoneOverride = 0xFF,
                           const uint8_t* rgbOverride = nullptr,
                           uint16_t timingOverride = 0xFFFF);
-
-/** SET_COLOR（5 或 7 位元組；fadeMs=0 時省略尾 2 欄）。 */
-size_t encodeSetColor(uint8_t* buf, size_t cap, uint8_t seq, uint8_t zone,
-                      uint8_t r, uint8_t g, uint8_t b, uint16_t fadeMs);
-
-/** SET_PIXELS：GRB 序（WS2812），count ≤ 19/幀。 */
-size_t encodeSetPixels(uint8_t* buf, size_t cap, uint8_t seq,
-                       uint16_t start, uint16_t count, uint8_t flags,
-                       const uint8_t* rgbTriples);
-
-size_t encodeSetBrightness(uint8_t* buf, size_t cap, uint8_t seq, uint8_t level);
-size_t encodeSetSpeed(uint8_t* buf, size_t cap, uint8_t seq, uint8_t percent);
-size_t encodeEvent(uint8_t* buf, size_t cap, uint8_t seq, uint8_t eventId);
-size_t encodeStopEffect(uint8_t* buf, size_t cap, uint8_t seq, uint8_t scope);
-size_t encodePing(uint8_t* buf, size_t cap, uint8_t seq);
 
 enum Event : uint8_t {
     EV_POWER_ON = 1, EV_WELCOME = 2, EV_CHARGE_START = 3,
@@ -151,7 +187,7 @@ enum Event : uint8_t {
 // ------------------------------------------------------------------------------
 void ledLinkBegin();                 // 需在 NimBLEDevice::init() 之後（hudBleServerBegin 內）
 void ledLinkTick();                  // 狀態機推進一步，不阻塞
-/** §86：行車／倒車連線門。true ⇒ 唔准发起掃描／連線（阻塞呼叫會釘住遙測主鏈），
+/** 行車／倒車連線門。true ⇒ 唔准发起掃描／連線（阻塞呼叫會釘住遙測主鏈），
  *  只准「已連線 ⇒ 推送效果」。由 taskReadSerial 依車況每 10 ms 覆寫。 */
 void ledLinkSetDriveGate(bool busy);
 /** 車況 → 燈效仲裁＋去抖發送（同 tick 一起在 taskReadSerial 呼叫）。 */
@@ -166,11 +202,5 @@ bool ledLinkPlayEffect(uint8_t effectId, uint8_t zoneOverride = 0xFF,
 bool ledLinkStopAll();
 uint32_t ledLinkTxCount();
 uint32_t ledLinkTxDropped();
-
-/* §71(d) 高德導航退役：曾經這裡宣告 `ancsRestoreScanCallbacks()`，讓 LED 燈帶掃完
- * 把全域 NimBLEScan 回調交還給 ANCS（NimBLEScan 只有一根 private 回調指標、無 getter）。
- * ANCS 係唯一需要「交還」嘅消費者（發射器每輪起掃自己重設），所以刪咗 ANCS 之後
- * 唔再需要交還動作；LedLink 端嘅 `ledReleaseScanCb()` 一併消失。
- */
 
 #endif  // ENABLE_LED_LINK

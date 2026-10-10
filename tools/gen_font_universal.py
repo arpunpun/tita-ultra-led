@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-§84b tools/gen_font_universal.py — 由 Universal-Sans-Display TTF 烘焙 LVGL8 fmt_txt 字體。
+tools/gen_font_universal.py — 由 Universal-Sans-Display TTF 烘焙 LVGL8 fmt_txt 字體（純 PIL，無外部工具）。
 
-（重建版：原 gen_font_universal.py 不在機上；本版以 src/lv_font_uni_297.c 逐位元反推驗證：
-  · 4bpp mask，低 nibble＝左像素，行補整 byte（ceil(w/2) stride），alpha>>4（floor）；
-  · glyph 盒框取自 getbbox(mode="L")（origin=ascent 線）：ofs_y = -(bbox_bot - ascent)；
+編碼規則（輸出格式）：
+  · 4bpp mask，整 glyph **連續位流**：行內唔補 byte；偶數像素放 HIGH nibble、
+    奇數像素放 LOW nibble；glyph 起點 byte 對齊、尾補半 byte。
+  · alpha >> 4（floor）後 clamp 到 0..15。
+  · glyph 盒框取自 getbbox(mode="L")（origin=ascent 線）：ofs_y = -(bbox_bot - ascent)。
   · 數字 tabular：adv = 最闊數字 advance，ofs_x = round((adv_px - box_w)/2)（Python 銀行家捨入）；
-    非數字 adv = 自身 advance，ofs_x = bbox left；
-  · line_height = max(ascent - bbox_top) + max(bbox_bot - ascent)；base_line = 後者；
+    非數字 adv = 自身 advance，ofs_x = bbox left；adv_w 一律 ×16 儲存。
+  · line_height = max(ascent - bbox_top) + max(bbox_bot - ascent)；base_line = 後者。
   · cmap SPARSE_TINY，range_start=32，unicode offset 升序 = dsc 順序（id0 reserved）。
+  · 無 kerning（跳數會晃）。
 用法：
     python3 tools/gen_font_universal.py --size 270 \
         --symbols "0123456789.- STOPNHLD" \
@@ -62,8 +65,7 @@ def main():
     lh = max_above + max_below
     bl = max_below
 
-    # 4bpp 打包：LVGL v8 位流順序＝偶數像素放 HIGH nibble、奇數放 LOW（以 src/lv_font_uni_297.c
-    #   逐像素比對 PIL mask 實證：even→byte>>4 吻合 96.7%，反轉則錯位）；
+    # 4bpp 打包：LVGL v8 位流順序＝偶數像素放 HIGH nibble、奇數放 LOW nibble；
     #   整 glyph 連續位流（行唔補 byte），glyph 起點 byte 對齊、尾補半 byte。
     bmp = bytearray()
     for g in glyphs:

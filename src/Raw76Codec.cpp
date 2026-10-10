@@ -193,6 +193,8 @@ bool raw76Extract(const uint8_t* frame, size_t len, Raw76Snapshot& snap) {
     snap.uiSpeed           = uint16_t(vdfGet(frame, F_uiSpeed));
     // ★ 羅盤方位：vehicleHeading 9u@114，0~359°（0=正北，90=正東）。——
     snap.vehicleHeading    = uint16_t(vdfGet(frame, F_vehicleHeading));
+    // §95 哨兵狀態：3u@104（0=關閉／行車中、1=武裝待命；2+ 語義未證 ⇒ 只准入取證行）。
+    snap.sentryModeState   = uint8_t(vdfGet(frame, F_sentryModeState));
     // ★ 舵角：官方 SteeringAngle129 係 14-bit **無號**、factor 0.1、**offset −819.2**
     //   ⇒ raw 8192 = 0°，讀法為無號值減 8192 偏移（0.1°/tic，直行=0）。
     snap.steeringAngle01   = int16_t(vdfGet(frame, F_steeringAngle) - 8192u);
@@ -515,6 +517,11 @@ void raw76ApplyTo(TeslaCarStatus& car, const Raw76Snapshot& s) {
     //    ⚠ `isSunUp`（bit65）語義未經實車證實 ⇒ 只准落取證欄，唔准入任何決策。——
     car.isDarkMode = s.isDarkMode;
     car.isSunUp = s.isSunUp;
+
+    // —— §95 哨兵狀態（bit104，3u）：只准入數據層＋取證行，渲染閘待實車 log 定案 ——
+    //   已證 0＝關閉／行車中、1＝武裝待命；其餘取值語義未證 ⇒ 消費者一律唔准食佢
+    //   （要接渲染先改呢段註解＋過 docs/raw76_signal_table.md 嘅定案記錄）。
+    car.sentryModeState = s.sentryModeState;
 
     // —— 內容靜默（raw76 版）：dataChangedMs 由「畫面可見欄位逐項比較」寫入：
     //    只有渲染食嘅欄位先算「內容變更」；時間戳／TPMS mux 輪詢／取證欄一律唔算。

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""§86 守門：C 位表 ↔ tools/vdf_fields.json ↔ hud_simulator.FIELDS。
+"""守門：C 位表 ↔ tools/vdf_fields.json ↔ hud_simulator.FIELDS。
 
 Raw76Codec.cpp / .h 寫明呢條閘；JSON 失咗之後改表就冇人對帳。
 本腳本唔連車、唔開串口，秒級跑完。

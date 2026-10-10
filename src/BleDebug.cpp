@@ -2,7 +2,7 @@
 // BleDebug.cpp — 無線調試通道實作（詳見 BleDebug.h 的設計說明）
 // ==============================================================================
 #include "BleDebug.h"
-#include "HudFeatures.h"   // §71(b)：HUD_DEBUG_UI = 出廠版唔建立無線調試服務
+#include "HudFeatures.h"   // HUD_DEBUG_UI = 出廠版唔建立無線調試服務的總閘
 
 #include <NimBLEDevice.h>
 #include <string.h>
@@ -58,7 +58,7 @@ class BleDebugCharCB : public NimBLECharacteristicCallbacks {
 // ------------------------------------------------------------------------------
 void bleDebugBegin(NimBLEServer* server) {
 #if !HUD_DEBUG_UI
-    // §71(b)：出廠版不建立 BLE 調試服務（可寫特徵 = 無線注入通道）。
+    // 出廠版不建立 BLE 調試服務（可寫特徵 = 無線注入通道）。
     //   呢個係**唯一**的總閘：服務唔存在 ⇒ bleDebugRead 永遠回 0、
     //   bleDebugNotify 因為 s_notify==nullptr 而自己唔發出，串列/渲染兩邊
     //   都唔需要各自再判一次旗標。

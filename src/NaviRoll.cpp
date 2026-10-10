@@ -72,11 +72,10 @@ int NaviRoll::update(int target, uint32_t now_ms) {
     // 節流：未到時距不推進
     if ((uint32_t)(now_ms - m_last_ms) < m_delay_ms) return m_shown;
 
-    // ★ §75（2026-10-06）：一次補足「實際過咗幾個步距」，唔再「每幀一步」。
-    //   舊寫法把節拍綁喺**渲染幀率**：光毯重繪可以把 TaskDisplay 壓到 ~1.4 Hz，
-    //   於是一格數字都要等一整幀 ⇒ 用家回報「<=15 km/h 跳數慢半秒」有相當部分
-    //   唔係資料到得慢，係滾動器追得慢。設計取捨①（固定步進＋固定時距）照留：
-    //   每 m_delay_ms 行一步，m_last_ms 用 `+=` 而不係 `= now_ms`，先至唔會漂拍。
+    // ★ 一次補足「實際過咗幾個步距」，唔係「每幀一步」：節拍獨立於渲染幀率，
+    //   光毯重繪把 TaskDisplay 壓到 ~1.4 Hz 時滾動器都照追得切。
+    //   設計取捨：固定步進＋固定時距 ⇒ 每 m_delay_ms 行一步；
+    //   m_last_ms 用 `+=` 而不係 `= now_ms`，先至唔會漂拍。
     //   steps 先被 gap 夾住 ⇒ 唔會補過頭、亦唔會因長時間停頓而跑空迴圈。
     int gap = (m_shown < m_target) ? (m_target - m_shown) : (m_shown - m_target);
     int steps = (int)((uint32_t)(now_ms - m_last_ms) / m_delay_ms);

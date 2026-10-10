@@ -14,8 +14,8 @@ extern "C" {
 
 LV_IMG_DECLARE(lv_bg_modely3d);
 
-/* 無損 crop：數組覆蓋「縮後畫布」x=7..301, y=60..284 ⇒ 若畫布本身要擺喺
-   螢幕 (dx,dy)，則 lv_obj_set_pos(obj, dx+7, dy+60)（尺寸 295x225，132750 bytes flash）。 */
+/* 無損 crop：數組覆蓋「縮後畫布」x=0..442, y=0..442 ⇒ 若畫布本身要擺喺
+   螢幕 (dx,dy)，則 lv_obj_set_pos(obj, dx+0, dy+0)（尺寸 443x443，392498 bytes flash）。 */
 #endif /* LV_BG_MODELY3D */
 
 #ifdef __cplusplus
