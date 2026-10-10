@@ -413,12 +413,14 @@ class Sender(threading.Thread):
             while not self.stop_evt.is_set():
                 if self.auto_ts:
                     self.state["timeStamp"] = int(time.time())
-                frame = pack_frame(mux_tpms(self.state, self.tpms, self.tx_frames))
+                # pack 都要入 try：位表改咗而 DEFAULTS 未跟 ⇒ pack_frame KeyError，
+                #   舊版唔設 error ⇒ poll_stat 永遠顯示「注入中」但 frames 凍住，誤導。
                 try:
+                    frame = pack_frame(mux_tpms(self.state, self.tpms, self.tx_frames))
                     with self._wlock:
                         self.ser.write(ENVELOPE + frame)
                 except Exception as e:
-                    self.error = f"寫串口失敗: {e}"
+                    self.error = f"注入幀失敗: {e}"
                     break
                 self.tx_frames += 1
                 next_t += period()
