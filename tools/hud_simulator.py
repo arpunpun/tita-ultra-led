@@ -976,19 +976,22 @@ class App:
             return
         self.conn_btn.configure(text="Disconnect")
         self.stat_lbl.configure(text=f"注入中 @ {port}")
-        self.poll_stat()   # root.after 自排程；唔好另開線程碰 Tk（非線程安全）
+        self.poll_stat(self.sender)   # root.after 自排程；唔好另開線程碰 Tk（非線程安全）
 
-    def poll_stat(self):
+    def poll_stat(self, bound=None):
         """統計行更新。⚠ 必須行喺 Tk 主線程：之前用背景線程直接 configure/讀
-        TkVar，macOS Tk 會隨機 crash／卡死。"""
-        if not self.sender:
+        TkVar，macOS Tk 會隨機 crash／卡死。
+        bound 綁紧開鏈時嘅 Sender：只認「自己嗰條鏈」— 否則 Disconnect 後 500 ms
+        內速再 Connect，舊鏈見到新 sender 會續跑，每 toggle 一次疊多一條 after 鏈。"""
+        s = self.sender
+        if not s or (bound is not None and s is not bound):
             return
-        n = self.sender.tx_frames
-        self.sender.rate = self.rate_var.get()
-        self.sender.auto_ts = self.ts_var.get()
+        n = s.tx_frames
+        s.rate = self.rate_var.get()
+        s.auto_ts = self.ts_var.get()
         self.stat_lbl.configure(
             text=f"注入中，frames={n}（TPMS 當前輪={TPMS_WHEELS[n % 4]}）")
-        self.root.after(500, self.poll_stat)
+        self.root.after(500, lambda: self.poll_stat(s))
 
     # ---------------- preset ----------------
     def preset(self, name):
