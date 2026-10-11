@@ -205,6 +205,11 @@ static lv_obj_t* s_charge_range_lbl = nullptr;
 static lv_obj_t* s_charge_km_lbl = nullptr;    // 「KM」細字（montserrat_28）
 static lv_obj_t* s_charge_clock_lbl = nullptr;   // 時鐘「HH:MM」單段（montserrat_28；§91② 曾用 uni_80）
 static int       s_charge_ring_soc = -1;   // 進度環快取（-1 = 未寫過；只准喺變更時寫）
+// §103 smooth：環狀態由「int state（90 步 × 30 級）」拆做兩個連續量——
+//   fill_q4 = 1/4° 單位嘅 fill 進度（0..1440），fade_k = 整環開度（0..255）。
+//   cache 兩條都 -1/0xFFFF 起步，確保第一幀一定寫。
+static uint16_t  s_charge_ring_fill_q4 = 0xFFFFu;
+static uint8_t   s_charge_ring_fade_k  = 0xFFu;
 // 漸變動態充電環＝lv_canvas 直寫（12 段弧版本每 tick 令 12×466×466 bbox 失效、
 //   再逐弧全 bbox raster ⇒ 卡屏，故淘汰）。PSRAM RGB565 buffer +
 //   TRUE_COLOR_CHROMA_KEYED（key=純黑，見 lv_conf.h）⇒ 帶以外全部透明；
@@ -213,12 +218,12 @@ static lv_obj_t* s_charge_ring_cv = nullptr;
 static uint16_t* s_ring_buf = nullptr;      // 466×466 RGB565（PSRAM）
 static uint32_t* s_ring_px = nullptr;       // 帶像素 LUT：bits18..=deg(0..359)，bits0..17=idx
 static uint32_t  s_ring_px_n = 0;
-static int       s_charge_ring_phase = -1; // -1 = 未寫過
 
-// 重畫充電環（填充脈衝）：state ∈ [0, FILL_STEPS)＝填滿段（SOC 弧嘅前 (state+1)/90
-//   度數係分級色）；state = FILL_STEPS＝全弧實色；再往後 FADE_LEVELS 級＝整弧向純黑
-//   （=chroma key=透明）漸退。分級色喺 AMOLED 黑底上「變黑」視覺等同淡出。
-//  ⚠ 只准喺 SOC 或 state 變更時呼叫；呼叫端自己 invalidate。
+// 重畫充電環（填充脈衝，§103 smooth）：fill_q4 = 1/4° 單位嘅 fill 進度（0..1440）；
+//   fade_k = 整環開度（0..255，255=全亮、0=全黑/透明）。頭部像素（deg == fill_q4>>2）
+//   按「fill_q4 低 2 位 × fade_k」再乘一層 1/4° 反鋸齒 ⇒ 逐幀 4° 掃描下都有连续頭。
+//   分級色喺 AMOLED 黑底上「變黑」視覺等同淡出（chroma-key 黑 = 面板熄滅）。
+// ⚠ 只准喺 SOC 或 (fill_q4, fade_k) 變更時呼叫；呼叫端自己 invalidate。
 static lv_color_t charge_ring_color(int soc_pct) {
     // §92① 用家分級：>50 綠／21..50 橙／0..20 紅（50 歸橙，見 NaviUI.h 註）。
     if (soc_pct > CHARGE_RING_SOC_GREEN_ABOVE) return lv_color_make(0x00, 0xE6, 0x76);
@@ -226,31 +231,40 @@ static lv_color_t charge_ring_color(int soc_pct) {
     return lv_color_make(255, 30, 56);
 }
 
-static void charge_ring_repaint(int soc_pct, int state) {
+static void charge_ring_repaint(int soc_pct, uint16_t fill_q4, uint8_t fade_k) {
     if (!s_charge_ring_cv || !s_ring_buf || !s_ring_px) return;
-    const uint32_t total_deg = (uint32_t)(soc_pct < 0 ? 0 : (soc_pct > 100 ? 100 : soc_pct))
-                                   * 360u / 100u;
+    // §103 smooth：fill_q4 以 1/4° 為單位（0..1440），fade_k 以整環開度（0..255）。
+    //   舊版用 int state（90 步／30 級）＋ tick 33ms ⇒ 每 tick 跳 ~3 步 = 12°，
+    //   加上一樣嘅 25k LUT 掃描，肉眼見到「一格一格」。新版把兩個維度都做連續，
+    //   喺前端第 (fill_deg_full) 度嗰粒像素做 1/4° 反鋸齒混合 ⇒ 邊界有渐变，
+    //   後段（未 fill）同前段（已 fill）依然硬切，中後段因為 fill_q4 每次 +16
+    //   跳 4°，呢 4° 就係可見「流水點」，係 canvas 冇真正逐像素 AA 下嘅地板。
     const lv_color_t tier = charge_ring_color(soc_pct);
-    uint32_t fill_deg;
-    uint16_t col;
-    if (state < CHARGE_RING_FILL_STEPS) {
-        fill_deg = (uint32_t)((uint64_t)total_deg * (uint32_t)(state + 1)
-                              / (uint32_t)CHARGE_RING_FILL_STEPS);
-        col = tier.full;
-    } else if (state == CHARGE_RING_FILL_STEPS) {
-        fill_deg = total_deg;
-        col = tier.full;
-    } else {
-        const uint32_t f = (uint32_t)(state - CHARGE_RING_FILL_STEPS - 1);   // 0..FADE_LEVELS-1
-        fill_deg = total_deg;
-        const uint8_t k = (uint8_t)(255u * (uint32_t)(CHARGE_RING_FADE_LEVELS - f)
-                                    / (uint32_t)CHARGE_RING_FADE_LEVELS);    // 255→~8
-        // lv_color_mix(fg,bg,mix) = fg·mix + bg·(255−mix) ⇒ k=255 全色、k→0 返黑（透明）
-        col = lv_color_mix(tier, lv_color_black(), k).full;
-    }
+    const uint32_t fill_deg_full = (uint32_t)(fill_q4 >> 2);          // 0..360
+    const uint8_t  fill_head_q   = (uint8_t)(fill_q4 & 0x3u);         // 0..3（1/4°）
+    const uint16_t col_full = (fade_k >= 255u)
+                              ? tier.full
+                              : ((fade_k == 0u) ? 0x0000u
+                                                : lv_color_mix(tier, lv_color_black(),
+                                                               (lv_opa_t)fade_k).full);
     for (uint32_t k = 0; k < s_ring_px_n; k++) {
         const uint32_t p = s_ring_px[k];
-        s_ring_buf[p & 0x3FFFFu] = ((p >> 18) < fill_deg) ? col : 0x0000u;
+        const uint32_t deg = (p >> 18);
+        const uint32_t idx = (p & 0x3FFFFu);
+        uint16_t out;
+        if (deg < fill_deg_full) {
+            out = col_full;
+        } else if (deg == fill_deg_full && fill_head_q != 0u && fade_k != 0u) {
+            // 邊緣 AA：頭像素按「已 fill 幾多 1/4°」乘埋整環開度 fade_k。
+            const uint32_t mix = ((uint32_t)fade_k * (uint32_t)fill_head_q) >> 2;
+            out = (mix >= 255u) ? tier.full
+                                : ((mix == 0u) ? 0x0000u
+                                               : lv_color_mix(tier, lv_color_black(),
+                                                              (lv_opa_t)mix).full);
+        } else {
+            out = 0x0000u;   // 未 fill 或整環全退 ⇒ CHROMA_KEYED 當透明
+        }
+        s_ring_buf[idx] = out;
     }
     lv_obj_invalidate(s_charge_ring_cv);
 }
@@ -3894,36 +3908,48 @@ void NaviUI::update(const TeslaCarStatus& car) {
                 navi_set_text_color(s_charge_val_label, soc_col);
             }
 
-            // ---- 充電環「填充脈衝」：透明→90 步填滿橙（3 s）→停 1 s→漸退透明（1 s）→循環 ----
-            //  效能紅線：canvas 係 466×466 物件，重繪+invalidate 只准喺「SOC 或 state
-            //  變更」嗰一刻（tick 33.3 ms）；未入電 ⇒ state 恆 FILL_STEPS＝靜態橙弧。
+            // ---- 充電環「填充脈衝」：透明→3 s 填滿分級色→停 1 s→1 s 漸退透明→循環 ----
+            //  §103 smooth：state 拆做兩條連續量 fill_q4（1/4° 單位）＋ fade_k（0..255），
+            //  喺 repaint 內做頭像素反鋸齒。舊版 int state 90 步 × tick 33 ms ⇒ 每幀跳 3 步
+            //  = 12° 視覺；新版同一 tick 下每幀 fill_q4 += 48（=12°），但頂端有 1/4° AA，
+            //  加上 SOC 低嗰陣 total_q4 細、每幀增量亦細，肉眼見到连续掃描。
+            //  效能紅線：canvas 係 466×466 物件，重繪+invalidate 只准喺「SOC 或 (fill,k)
+            //  變更」嗰一刻；未入電 ⇒ state 恆 = 全弧靜態分級色。
             //  降級路徑（PSRAM 攞唔起 buffer）：改寫 s_arc_charging 實色 INDICATOR 角度。
             {
                 int soc_ring = car.batterySoc < 0 ? 0 : (car.batterySoc > 100 ? 100 : car.batterySoc);
-                // 脈衝狀態機：一個 cycle = FILL＋HOLD＋FADE = 5 s，tick 對齊 33.3 ms。
-                //  state：0..89 填滿步｜90 全弧實橙（含靜態態）｜91..120 漸退級
+                const uint16_t total_q4 = (uint16_t)((uint32_t)soc_ring * 4u * 360u / 100u); // 0..1440
                 const uint32_t cyc_ms = (uint32_t)CHARGE_RING_FILL_MS + CHARGE_RING_HOLD_MS
                                         + (uint32_t)CHARGE_RING_FADE_MS;
                 const uint32_t t = now % cyc_ms;
-                int state;
+                uint16_t fill_q4;
+                uint8_t  fade_k;
                 if (!actively_charging) {
-                    state = CHARGE_RING_FILL_STEPS;              // 靜態：SOC 弧實橙
+                    fill_q4 = total_q4;                     // 靜態：SOC 弧實色
+                    fade_k  = 255u;
                 } else if (t < (uint32_t)CHARGE_RING_FILL_MS) {
-                    state = int(t * (uint32_t)CHARGE_RING_FILL_STEPS / (uint32_t)CHARGE_RING_FILL_MS);
+                    // 填滿段：0 → total_q4 連續（每 ms 走 total_q4/3000，tick 33ms 走 ~1.1%）。
+                    fill_q4 = (uint16_t)(((uint32_t)total_q4 * t) / (uint32_t)CHARGE_RING_FILL_MS);
+                    fade_k  = 255u;
                 } else if (t < (uint32_t)(CHARGE_RING_FILL_MS + CHARGE_RING_HOLD_MS)) {
-                    state = CHARGE_RING_FILL_STEPS;              // 停 1 秒
+                    fill_q4 = total_q4;                     // 停 1 秒
+                    fade_k  = 255u;
                 } else {
-                    state = CHARGE_RING_FILL_STEPS + 1
-                          + int((t - (uint32_t)(CHARGE_RING_FILL_MS + CHARGE_RING_HOLD_MS))
-                                * (uint32_t)CHARGE_RING_FADE_LEVELS / (uint32_t)CHARGE_RING_FADE_MS);
+                    fill_q4 = total_q4;
+                    const uint32_t tf = t - (uint32_t)(CHARGE_RING_FILL_MS + CHARGE_RING_HOLD_MS);
+                    // 漸退段：255 → 0 連續（每一步都寫，唔再 30 級量化）。
+                    fade_k  = (uint8_t)(255u * ((uint32_t)CHARGE_RING_FADE_MS - tf)
+                                        / (uint32_t)CHARGE_RING_FADE_MS);
                 }
-                const bool soc_changed = (soc_ring != s_charge_ring_soc);
-                const bool state_changed = (state != s_charge_ring_phase);
-                if (soc_changed || state_changed) {
-                    s_charge_ring_soc = soc_ring;
-                    s_charge_ring_phase = state;
+                const bool soc_changed   = (soc_ring != s_charge_ring_soc);
+                const bool phase_changed = (fill_q4 != s_charge_ring_fill_q4
+                                            || fade_k != s_charge_ring_fade_k);
+                if (soc_changed || phase_changed) {
+                    s_charge_ring_soc     = soc_ring;
+                    s_charge_ring_fill_q4 = fill_q4;
+                    s_charge_ring_fade_k  = fade_k;
                     if (s_charge_ring_cv) {
-                        charge_ring_repaint(soc_ring, state);
+                        charge_ring_repaint(soc_ring, fill_q4, fade_k);
                     } else if (soc_changed) {
                         // 降級路徑（冇 canvas）：實色 INDICATOR 都要食同一套分級色
                         //（呢度要嘅係 INDICATOR 層，唔可以使 navi_set_arc_color ⇒ 佢寫 MAIN）

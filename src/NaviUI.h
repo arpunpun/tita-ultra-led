@@ -56,14 +56,15 @@
 #define CHARGE_RING_SOC_GREEN_ABOVE 50
 #define CHARGE_RING_SOC_RED_ABOVE   20
 // 充電環動態＝lv_canvas 直寫「填充脈衝」（弧版 12 段／漸變轉圈版本均已淘汰）：
-//   由透明起，順時針逐 90 步（4°/步、3 s）將 SOC 弧填滿分級色 → 停 1 s →
-//   1 s 內整弧漸變回透明（30 級）→ 重複。未充電／完成／停止＝靜態弧到 SOC。
-//   PSRAM RGB565 buffer、CHROMA_KEYED（key=純黑）⇒ 「透明」即填黑、AMOLED 熄滅。
-#define CHARGE_RING_FILL_STEPS   90   // 填滿：4°/步（90×33.3ms ≈ 3 s）
+//   由透明起，順時針將 SOC 弧連續填滿分級色（3 s）→ 停 1 s → 1 s 內整弧漸變回透明
+//   → 重複。未充電／完成／停止＝靜態弧到 SOC。
+//   PSRAM RGB565 buffer、CHROMA_KEYED（key=純黑）⇒「透明」即填黑、AMOLED 熄滅。
+// §103 smooth：填滿／漸退皆係**連續量**（fill_q4 = 1/4° 單位、fade_k = 0..255），
+//   頭像素做 1/4° 反鋸齒 ⇒ tick 33ms 下每幀 12° 位移仍然有連續邊界。舊版 int state
+//   (90 步 × 30 級) 已淘汰。
 #define CHARGE_RING_FILL_MS    3000
 #define CHARGE_RING_HOLD_MS    1000
 #define CHARGE_RING_FADE_MS    1000
-#define CHARGE_RING_FADE_LEVELS  30   // 透明漸退：8.5 級/33ms，k 255→0
 
 // ============================================================================
 // P 檔版面 ＋ 背景車身圖
