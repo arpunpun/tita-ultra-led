@@ -160,7 +160,10 @@ void hudRingPushSetEnabled(bool on);
 void hudRingScanGateSetEnabled(bool on);
 // §106f 幀格式掃描（`~SLF=<hdrcmd hex>,<addrmode 0..3>,<dummy bits>`）：即時改
 //   CO5300 0x45 讀幀組合並 rearm（dead/計數清零），免逐組合重燒。临时，定案後刪。
-void hudRingScanGateSetFraming(uint8_t cmd, uint8_t addrmode, uint8_t dummy);
+void hudRingScanGateSetFraming(uint8_t cmd, uint8_t addrmode, uint8_t dummy, uint8_t dcs);
+// §106g 全幀漸進推送 A/B（`~RG=2`，main.cpp 實裝）：rect push 改推整屏一筆
+//   （行-major、WRMC 自增，同 LVGL 整屏 flush 同路）；~RG=1 返 bbox 模式。
+void hudRingPushSetFullframe(bool on);
 // 充電環而家係咪真係郁緊（彗星帶掃緊）⇒ main.cpp 用嚟豁免 60 fps 檔。
 bool naviui_charge_ring_animating();
 // 量測面（HUD_DEBUG_UI）：本窗口直寫推送次數／單次最大推送**邊長**（喂 [UI] rg=）。

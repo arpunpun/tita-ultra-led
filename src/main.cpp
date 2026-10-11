@@ -500,10 +500,19 @@ static uint16_t* s_ringFlushFb = nullptr;
 //   Phase A 定案（2026-10-11）：OFF 時凹口消失、帶一卡一卡 ⇒ 元兇係 60Hz 逐行
 //   rect 寫同面板掃描赛跑（無 TE）。对策見下面嘅單筆 staging；探針保留待定案。
 static bool s_rg_push_enabled = true;
+static bool s_rg_fullframe = true;   // §106g 默認 ON（bench 實測 pu=27.5 ms、25Hz 漸進整屏）
+                                     //   ~RG=1 可即時返 bbox 做 A/B；用家目測凹口定案
 void hudRingPushSetEnabled(bool on) {
     s_rg_push_enabled = on;
+    if (!on) s_rg_fullframe = false;
     Serial.printf("[RG] rect push = %s（A/B 探針；複寫照做，環更新率改由整屏幀決定）\n",
                   on ? "ON" : "OFF");
+}
+void hudRingPushSetFullframe(bool on) {
+    s_rg_fullframe = on;
+    if (on) s_rg_push_enabled = true;
+    Serial.printf("[RG] 推送模式 = %s（§106g 全幀漸進 A/B）\n",
+                  on ? "FULL（整屏一筆，行漸進）" : "BBOX（變化像素）");
 }
 // §106c rect 單筆 staging：將 rect 歸併成一筆推（內部 RAM，行內連續）。
 static uint16_t s_rg_scratch[9216];   // 18 KB：夠最壞 136×135，實測最大 ~8.7k px
@@ -520,11 +529,13 @@ static uint32_t s_rg_push_us_max = 0; // §106d 臨時探針：本窗口單筆 p
 static bool s_sl_gate_enabled = false;   // §106f A/B：默認 OFF——閘碼變死碼，測注入是否照樣死（環境定韌體）
 static bool s_sl_dead = false;
 static bool s_sl_inited = false;
-// 讀幀格式（`~SLF=<hdrcmd hex>,<addrmode 0..3>,<dummy bits 0..16>` 可即時改）：
-//   addrmode：0=c<<8（ mid，鏡照 0x02 寫幀）1=(c<<1)<<8 2=(c<<1)<<16 3=c<<16
+// 讀幀格式（`~SLF=<hdrcmd hex>,<addrmode 0..6>,<dummy bits 0..16>[,<dcs hex>]` 可即時改）：
+//   addrmode：0=c<<8（mid，鏡照 0x02 寫幀）1=(c<<1)<<8 2=(c<<1)<<16 3=c<<16
+//             4=(c<<8)|1（W/R#=讀）5=((c<<1)<<8)|1 6=(c<<8)|0x80
 static uint8_t  s_sl_cmd = 0x33;
 static uint8_t  s_sl_addrmode = 0;
 static uint8_t  s_sl_dummy = 8;
+static uint8_t  s_sl_dcs = 0x45;   // §106f sweep7：探測目標寄存器（默認 GETSL）
 static uint32_t s_sl_bad_n = 0;       // 連續不合理讀數
 static uint32_t s_sl_samples = 0;
 static uint16_t s_sl_last = 0xFFFF;
@@ -541,20 +552,27 @@ static bool hudRingScanline(uint16_t *v) {
         bus->endWrite();
     }
     uint8_t rx[2] = {0xFF, 0xFF};
-    const uint32_t dcs = 0x45;   // GETSL
+    const uint32_t dcs = s_sl_dcs;   // 默認 0x45 GETSL；~SLF 第 4 欄可改探測目標（0x04/0x0A 等）
+    // §106f sweep6：MIPI DBI-2 QSPI 表頭低字節嘅 bit0 = **W/R#**（寫交易 addr=(c<<8)
+    //   所以 bit0 恒 0）。之前 7 組 framing 全部 bit0=0 ⇒ 面板當寫處理、永不驅動
+    //   MISO ⇒ 全部 floating 0xEEEE。am4/am5 先係真正嘅讀表頭。
     const uint32_t addr24 =
         (s_sl_addrmode == 0) ? (dcs << 8) :
         (s_sl_addrmode == 1) ? ((dcs << 1) << 8) :
         (s_sl_addrmode == 2) ? ((dcs << 1) << 16) :
-                               (dcs << 16);
+        (s_sl_addrmode == 3) ? (dcs << 16) :
+        (s_sl_addrmode == 4) ? ((dcs << 8) | 0x01u) :
+        (s_sl_addrmode == 5) ? (((dcs << 1) << 8) | 0x01u) :
+                               ((dcs << 8) | 0x80u);
     static_cast<Arduino_ESP32QSPI *>(bus)
         ->readDcs4line(s_sl_cmd, addr24, rx, 2, s_sl_dummy);
     const uint16_t val = ((uint16_t)rx[0] << 8) | rx[1];
     if (s_sl_log_left > 0u) {
         s_sl_log_left--;
-        Serial.printf("[SLRD] hdr=%02X am=%u dm=%u raw=%02X %02X v=%u t=%u\n",
+        Serial.printf("[SLRD] hdr=%02X am=%u dm=%u dcs=%02X raw=%02X %02X v=%u t=%u\n",
                       s_sl_cmd, (unsigned)s_sl_addrmode, (unsigned)s_sl_dummy,
-                      rx[0], rx[1], (unsigned)val, (unsigned)(millis() % 100000u));
+                      (unsigned)s_sl_dcs, rx[0], rx[1], (unsigned)val,
+                      (unsigned)(millis() % 100000u));
     }
     if (val > (SCREEN_HEIGHT + 14u)) {   // 面板內部 480 行，超過即錯幀
         if (++s_sl_bad_n >= 32u) {
@@ -581,10 +599,11 @@ void hudRingScanGateSetEnabled(bool on) {
                   on ? "ON" : "OFF");
 }
 // §106f 幀格式掃描（`~SLF`）：換組合即時重試，免逐個組合重燒。
-void hudRingScanGateSetFraming(uint8_t cmd, uint8_t addrmode, uint8_t dummy) {
+void hudRingScanGateSetFraming(uint8_t cmd, uint8_t addrmode, uint8_t dummy, uint8_t dcs) {
     s_sl_cmd = cmd;
     s_sl_addrmode = addrmode;
     s_sl_dummy = dummy;
+    if (dcs) s_sl_dcs = dcs;
     s_sl_gate_enabled = true;   // rearm 亦要開閘（SLF 存在嘅目的就是試讀）
     s_sl_dead = false;
     s_sl_bad_n = 0;
@@ -592,8 +611,8 @@ void hudRingScanGateSetFraming(uint8_t cmd, uint8_t addrmode, uint8_t dummy) {
     s_sl_last = 0xFFFF;
     s_sl_changed = false;
     s_sl_log_left = 8;
-    Serial.printf("[SLGATE] framing = hdr=%02X addrmode=%u dummy=%u（rearm 重試）\n",
-                  cmd, (unsigned)addrmode, (unsigned)dummy);
+    Serial.printf("[SLGATE] framing = hdr=%02X addrmode=%u dummy=%u dcs=%02X（rearm 重試）\n",
+                  cmd, (unsigned)addrmode, (unsigned)dummy, (unsigned)s_sl_dcs);
 }
 static uint16_t* hudRingFb(void) { return s_ringFlushFb; }
 static void hudRingPushRect(int x0, int y0, int x1, int y1) {
@@ -601,6 +620,13 @@ static void hudRingPushRect(int x0, int y0, int x1, int y1) {
     if (!s_ringFlushFb) return;
     if (x0 < 0 || y0 < 0 || x1 < x0 || y1 < y0) return;
     if (x1 >= SCREEN_WIDTH || y1 >= SCREEN_HEIGHT) return;
+    // §106g 全幀漸進推送 A/B（~RG=2）：Route A（0x45 掃描線閘）已被實測判死——
+    //   21 組 framing × 探測寄存器（04/0A/45）讀值只隨主機 dummy/opcode 變、
+    //   永不隨目標寄存器變 ⇒ 面板永不驅動讀線，無從知掃描相位。
+    //   實證旁證：LVGL 整屏推送（2–3 fps）從冇凹口，rect 推送有 ⇒ 整屏由上推到落
+    //   嘅漸進寫法同掃描方向同质，old/new 縫只有帶位移 ~1 px，視覺唔見。
+    //   呢度把 ring 嘅 bbox 推擴成成屏（fb 本来就係全屏），行漸進 1024px 一筆。
+    if (s_rg_fullframe) { x0 = 0; y0 = 0; x1 = SCREEN_WIDTH - 1; y1 = SCREEN_HEIGHT - 1; }
     // §106 用家指令：推**變化咗嘅像素**（本幀 bbox），唔准由上推到落。
     // ⚠ writeAddrWindow/writePixels 係 Arduino_TFT 層方法，`gfx` 靜態類型
     //   Arduino_GFX* ⇒ 一定要 cast（同 mf_push_bbox 同一出入口）。
@@ -636,7 +662,11 @@ static void hudRingPushRect(int x0, int y0, int x1, int y1) {
     const uint32_t t_push = micros();
     tft->startWrite();
     tft->writeAddrWindow(x0, y0, w, h);
-    if (npx <= (uint32_t)(sizeof(s_rg_scratch) / sizeof(s_rg_scratch[0]))) {
+    if (s_rg_fullframe) {
+        // §106g：fb 本来就係行-major 全屏緩衝 ⇒ 整屏一次過交俾 writePixels
+        //   （內部 1024px 一筆、WRMC 指標自增，同 LVGL 整屏 flush 同一條路）。
+        tft->writePixels(s_ringFlushFb, (uint32_t)SCREEN_WIDTH * SCREEN_HEIGHT);
+    } else if (npx <= (uint32_t)(sizeof(s_rg_scratch) / sizeof(s_rg_scratch[0]))) {
         // §106c：逐行推送＝每行一次交易（~25 µs 頭＋POLL），h 行拉長成 ~2–3 ms
         //   寫窗 ⇒ 面板掃描（無 TE）经常撞入半寫好嘅帶：帶頭已亮、帶尾未清（或反
         //   返）嘅混合態被掃出嚟，就係跟住亮帶走嘅黑凹口（Phase A 實證）。

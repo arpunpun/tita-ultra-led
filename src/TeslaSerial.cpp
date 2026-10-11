@@ -332,30 +332,35 @@ static bool teslaHandleCommandChar(uint8_t c) {
                     }
                 }
             } else if (strncmp(name, "RG", 2) == 0 && name[2] == '=') {
-                // §106c 臨時 A/B 探針：~RG=0 關 rect 推送、~RG=1 開
+                // §106c/§106g A/B 探針：~RG=0 關 rect 推送、~RG=1 bbox 推、~RG=2 全幀漸進推
                 const char* v = name + 3;
                 if (v[0] == '0' && !v[1]) {
                     hudRingPushSetEnabled(false);
                 } else if (v[0] == '1' && !v[1]) {
-                    hudRingPushSetEnabled(true);
+                    hudRingPushSetFullframe(false);
+                } else if (v[0] == '2' && !v[1]) {
+                    hudRingPushSetFullframe(true);
                 } else {
-                    Serial.println("[TeslaSerial] cmd: 格式 ~RG=0 或 ~RG=1");
+                    Serial.println("[TeslaSerial] cmd: 格式 ~RG=0 / 1 / 2");
                 }
             } else if (strncmp(name, "SLF=", 4) == 0) {
-                // §106f 讀幀掃描探針：~SLF=<hdrcmd hex>,<addrmode 0..3>,<dummy bits 0..16>
+                // §106f 讀幀掃描探針：~SLF=<hdrcmd hex>,<addrmode 0..6>,<dummy bits 0..16>[,<dcs hex>]
                 const char* p = name + 4;
-                char* e1 = nullptr; char* e2 = nullptr; char* e3 = nullptr;
+                char* e1 = nullptr; char* e2 = nullptr; char* e3 = nullptr; char* e4 = nullptr;
                 const unsigned long cmd = strtoul(p, &e1, 16);
                 const bool has_am = (e1 && *e1 == ',');
                 const unsigned long am = has_am ? strtoul(e1 + 1, &e2, 10) : 0xFF;
                 const bool has_dm = (e2 && *e2 == ',');
                 const unsigned long dm = has_dm ? strtoul(e2 + 1, &e3, 10) : 0xFF;
-                if (cmd <= 0xFF && has_am && am <= 3 && has_dm && dm <= 16 &&
-                    e3 && !*e3) {
-                    hudRingScanGateSetFraming((uint8_t)cmd, (uint8_t)am, (uint8_t)dm);
+                const bool has_dcs = (e3 && *e3 == ',');
+                const unsigned long dcs = has_dcs ? strtoul(e3 + 1, &e4, 16) : 0;
+                if (cmd <= 0xFF && has_am && am <= 6 && has_dm && dm <= 16 &&
+                    (!has_dcs || (dcs <= 0xFF && e4 && !*e4)) &&
+                    (has_dcs || (e3 && !*e3))) {
+                    hudRingScanGateSetFraming((uint8_t)cmd, (uint8_t)am, (uint8_t)dm, (uint8_t)dcs);
                 } else {
-                    Serial.println("[TeslaSerial] cmd: 格式 ~SLF=<hex>,<0..3>,<0..16> "
-                                   "例 ~SLF=33,0,8");
+                    Serial.println("[TeslaSerial] cmd: 格式 ~SLF=<hex>,<0..6>,<0..16>[,<dcs hex>] "
+                                   "例 ~SLF=33,4,8 或 ~SLF=33,4,8,0A");
                 }
             } else if (strncmp(name, "SL", 2) == 0 && name[2] == '=') {
                 // §106f 臨時 A/B 探針：~SL=0 關掃描線閘（§106e 行為）、~SL=1 開

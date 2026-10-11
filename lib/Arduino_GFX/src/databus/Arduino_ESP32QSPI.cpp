@@ -686,8 +686,15 @@ bool Arduino_ESP32QSPI::readDcs4line(uint8_t hdr_cmd, uint32_t addr24, uint8_t *
   POLL_END();
   CS_HIGH();
   memcpy(out, _spi_tran_ext.base.rx_data, len);
+  // §106f 崩潰修復：spi_transaction_t 入面 rx_data 同 rx_buffer 係 **union**，而
+  //   rxlength 係獨立欄。讀完如果唔清：返嚟嘅 EE EE 會令 rx_buffer 變成指標 0x0000EEEE，
+  //   加上 rxlength=16 漏落下一筆寫交易 ⇒ ROM DMA 當有 RX leg，向 0x0000EEEE 落資料
+  //   ⇒ Core 0 StoreProhibited（sweep5 實測崩潰）。讀完必清此三者。
+  _spi_tran_ext.base.rxlength = 0;
+  _spi_tran_ext.base.rx_buffer = NULL;
   // 讀完清走讀用 flag，避免下一筆寫交易（全部自行設 flags）以外嘅路徑誤用 VARIABLE_DUMMY
   _spi_tran_ext.dummy_bits = 0;
+  _spi_tran_ext.base.flags = 0;
   return true;
 }
 

@@ -10,8 +10,11 @@ import hud_simulator as hs
 import serial
 
 PORT = '/dev/cu.usbmodem101'
-COMBOS = [(0x33, 0, 8), (0x33, 0, 0), (0x33, 0, 4), (0x33, 0, 16),
-          (0x33, 1, 8), (0x33, 2, 8), (0x33, 3, 8)]
+# sweep8: hdr=03 gave FE EE at dcs=04 (vs FF/EE floating elsewhere) — could be a
+# REAL response. Discriminate: does the returned value change with dcs? Vary dummy.
+COMBOS = [(0x03, 4, 8, 0x0A), (0x03, 4, 8, 0x45), (0x03, 4, 0, 0x45),
+          (0x03, 4, 9, 0x45), (0x03, 4, 10, 0x45), (0x03, 4, 4, 0x45),
+          (0x03, 4, 16, 0x45)]
 HOLD = 4.0
 
 ser = serial.Serial(PORT, 115200, timeout=0.05)
@@ -53,8 +56,8 @@ def send(st, tx):
 tx = 0
 t_next = time.monotonic()
 t_start = time.monotonic()
-for ci, (cmd, am, dm) in enumerate(COMBOS):
-    msg = '~SLF=%x,%d,%d\n' % (cmd, am, dm)
+for ci, (cmd, am, dm, dcs) in enumerate(COMBOS):
+    msg = '~SLF=%x,%d,%d,%x\n' % (cmd, am, dm, dcs)
     print('>>> %s' % msg.strip(), flush=True)
     ser.write(msg.encode()); ser.flush()
     win_end = time.monotonic() + HOLD
