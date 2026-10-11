@@ -10,6 +10,22 @@
 //   ⚠ 代價：img 混合由 memcpy 直通改為逐像素 key 檢查＋alpha mask 混合（8.3 sw 路徑）。
 #define LV_COLOR_CHROMA_KEY lv_color_make(0x00, 0x00, 0x00)
 
+/* §107 空間維度：LVGL 原生漸變（bg_grad_*）的抖動。
+ * RGB565 得 32/64/32 級，長距離漸變（功率帶 s_pedal_layer、AEB「35」全屏紅底）
+ * 必然出現可見色帶（一格一格、每 ~15 行跳一級 R）。
+ * ⚠ §107b 實證修正：呢兩條 define 只係**編譯期**把 dither 碼鏈入映像；LVGL 8.3 喺
+ *   畫嘅時候讀**逐物件 style 屬性** bg_dither_mode（預設 LV_DITHER_NONE，
+ *   lv_obj_draw.c:74 → lv_draw_sw_rect.c:177）⇒ 冇調 lv_obj_set_style_bg_dither_mode()
+ *   嘅物件照樣冇抖動（「35」橫紋嘅真正成因）。現行套用：s_aeb_layer／s_pedal_layer
+ *   設 LV_DITHER_ERR_DIFF（見 NaviUI.cpp 建立處）。
+ * 機制：dither 開啟後 LVGL 由「每行一個純色」改成**逐行重填整行 map**（466 寬、
+ *   按 (x,y) 索引）⇒ 行內都有細噪點，唔再整行同一 565 值。
+ * 成本（台架 [MEM] 實測 LV_MEM 用 16%，max_used≈16.6KB／160KB）：
+ *   ERR_DIFF 每條漸變多一塊 error_acc（w×lv_scolor24_t≈2.8KB）＋高精度 hmap（≈1.9KB），
+ *   CPU 約有序 3–4 倍／行；AEB 係罕有緊急幀、功率帶 60ms 節流，可接受。 */
+#define LV_DITHER_GRADIENT 1
+#define LV_DITHER_ERROR_DIFFUSION 1
+
 /* ==============================================================================
  * LVGL 內部堆積配置（可切換，預設關閉）
  * ==============================================================================

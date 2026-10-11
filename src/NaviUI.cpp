@@ -242,17 +242,26 @@ void naviui_ring_stat(uint32_t* push_n, uint32_t* push_rows_max, uint32_t* comp_
 //   又係喺環頭掃過幾十至幾百 ms 之前組好——唔複寫就會用舊環位扯走而家嘅帶（撕裂）。
 //   ⚠ 退回 canvas 弄污路徑（提示弧可見／冇直寫口）時**唔准複寫**：嗰陣環由 canvas
 //     喺 LVGL z 序入面畫，提示弧要贏過充電環（用家紅線），flat 複寫會反轉呢個次序。
-bool naviui_ring_composite(uint16_t* buf) {
+bool naviui_ring_composite_rows(uint16_t* buf, int y_first, int y_last) {
     if (!s_ring_cv_direct || !buf || !s_ring_buf || !s_ring_px) return false;
     if (!s_p_charging_box || lv_obj_has_flag(s_p_charging_box, LV_OBJ_FLAG_HIDDEN))
         return false;                       // 充電版面唔喺屏：唔准塗改別嘅版面
     s_comp_n++;                             // §106b 臨時探針（commit 前刪）
+    // §107：buf 係「行距 466、起點 (0, y_first)」嘅全屏切片（mf 模式 rounder 鎖
+    //   全寬後先成立）。s_ring_px 生成時 y 外循環逐行 ⇒ idx 單調升，跟行用
+    //   移動閾值就夠，唔使逐像素除法。
+    uint32_t row = 0, next_row = 466u;
     for (uint32_t k = 0; k < s_ring_px_n; k++) {
         const uint32_t idx = s_ring_px[k] & 0x3FFFFu;
-        buf[idx] = s_ring_buf[idx];
+        while (idx >= next_row) { next_row += 466u; row++; }
+        if (row < (uint32_t)y_first) continue;
+        if (row > (uint32_t)y_last) break;
+        buf[(size_t)(row - (uint32_t)y_first) * 466u + (idx - row * 466u)] =
+            s_ring_buf[idx];
     }
     return true;
 }
+bool naviui_ring_composite(uint16_t* buf) { return naviui_ring_composite_rows(buf, 0, 465); }
 
 // §92① 用家分級：>50 綠／21..50 橙／0..20 紅（50 歸橙，見 NaviUI.h 註）。
 static lv_color_t charge_ring_color(int soc_pct) {
@@ -664,12 +673,12 @@ static lv_area_t s_fsd_geom_bbwin = {0, 0, -1, -1};
 //  係「改一處忘一處」嘅漂移源頭。
 // 「節拍目標」同「退避門檻」必須分開：同一個數（300）會令真正轉舵嗰段 300 ms 先補
 //  一格彎度；150 ms 先係渲染鏈負擔得起嘅節奏（光毯靜態幀 60–85 ms、變更幀 143–227 ms）。
-//  · FSD_MIN_UPDATE_MS_BASE = 150 ⇒ 有得畫就尽量畫（跟手，配合車速插值先流暢）。
+//  · FSD_MIN_UPDATE_MS_BASE = 45 ⇒ §108 解鎖 ~22 fps（Step 1 局部清零後渲染快咗）。
 //  · FSD_BACKOFF_GAP_MS = 300  ⇒ 退避門檻唔准低於光毯幾何幀本身嘅地板成本
 //  （~245 ms），否則「畫緊光毯」會被誤判成渲染鏈塞死、cad 釘死 600/1200；
 //  即係話退避照舊要真·塞死先觸發。
 //  ⚠ 呢個拆分只解決「跟手度」；R 檔嘅**卡**要靠舵角噪音閘（停等零重繪）。
-static const uint32_t FSD_MIN_UPDATE_MS_BASE = 150;
+static const uint32_t FSD_MIN_UPDATE_MS_BASE = 45;
 static const uint32_t FSD_MIN_UPDATE_MS_MAX  = 1200;
 static const uint32_t FSD_BACKOFF_GAP_MS     = 300;
 static uint32_t s_fsd_min_update_ms = FSD_MIN_UPDATE_MS_BASE;
@@ -977,6 +986,15 @@ static lv_obj_t* s_traffic_light_circle = nullptr;
 //  **5 級**、再加 120 ms 節流（只有「熄」即時放行），閒時 HIDDEN ⇒ 零寫入。
 //  z-order：一定要喺 s_aeb_layer 之後、其他內容之前建立（見 init），否則會盖住字。
 static lv_obj_t* s_pedal_layer = nullptr;
+
+// §109② 用家「功率和動能回收的漸變效果太亮，暗少少」：端色亮度 ×0.72
+//   （§94④ 滿色口徑 255,149,10 輸出／6,210,120 回收）。
+// ⚠ 只改端色、**唔改 bg_opa、唔改長度階級 pw_h[]**：頂端本来就係純黑，縮端色
+//   等比例壓低整條漸變 ⇒ 帶形同位置一字冇改，低功率照舊係一条清晰嘅帶
+//   （§94④ 條紅線：唔准返轉用「深淺＝功率」，否則 1 級又睇唔到）。
+//   init 同 runtime 共用呢兩個常量 ⇒ 唔准兩處各寫一份數（會漂）。
+static const lv_color_t PW_COL_OUTPUT = lv_color_make(184, 107, 7);
+static const lv_color_t PW_COL_REGEN  = lv_color_make(4, 151, 86);
 
 // §95 哨兵告警：全屏閃動三次（視覺已就緒；**觸發閘未接**，見 NaviUI.h 嗰段）
 //  466×466 覆蓋層，喺 lv_layer_top ⇒ 任何版面（D／R／P 充電／熄屏前告別圖）都蓋得住。
@@ -1423,39 +1441,74 @@ static void updateFsdGeometry(float steeringAngleDeg, bool isR) {
 //   1 px 階梯；段間共邊唔再双重混合 ⇒ 舊「較亮橫縫」效應同時消失。
 static uint32_t s_fsd_paint_px = 0;   // 本次 render 實際寫入像素（[FSD86] clip 欄）
 
+// §107 空間維度：8×8 有序抖動（閾值矩陣同 LVGL lv_draw_sw_dither.c 完全同款，
+//   全部元素 = 原矩陣 − 32 ⇒ factor ∈ [-32, 31]）。光毯係「分段定色＋逐段遞減
+//   opa」嘅手寫漸變，段界喺 RGB565 量化後就係可見色帶；落 565 之前先按像素
+//   真座標偏移，段界打散成細噪點。
+//   ⚠ 只在**手寫**量化點用（LVGL 原生 bg_grad 已由 LV_DITHER_GRADIENT 處理）。
+static const int8_t kDither8x8[64] = {
+    -32,  16, -20,  28, -29,  19, -17,  31,
+      0, -16,  12,  -4,   3, -13,  15,  -1,
+    -24,  24, -28,  20, -21,  27, -25,  23,
+      8,  -8,   4, -12,  11,  -5,   7,  -9,
+    -30,  18, -18,  30, -31,  17, -19,  29,
+      2, -14,  14,  -2,   1, -15,  13,  -3,
+    -22,  26, -26,  22, -23,  25, -27,  21,
+     10,  -6,   6, -10,   9,  -7,   5, -11
+};
+
+static inline uint8_t dither_clamp8(int v) {
+    return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+}
+// 抖動後打包 RGB565（x,y 用真座標 ⇒ 同一像素喺任何段都食同一偏移，段界先至打得散）
+static inline uint16_t rgb888_dither565(uint8_t r, uint8_t g, uint8_t b, int x, int y) {
+    const int8_t f = kDither8x8[(((unsigned)y & 7u) << 3) | ((unsigned)x & 7u)];
+    return (uint16_t)(((dither_clamp8((int)r + f) >> 3) << 11) |
+                      ((dither_clamp8((int)g + f) >> 2) << 5)  |
+                       (dither_clamp8((int)b + f) >> 3));
+}
+
 static inline void fsd_cv_px(int x, int y, uint8_t r, uint8_t g, uint8_t b, uint16_t a) {
     if (a == 0 || x < 0 || x > 465 || y < 0 || y > 465) return;
+
+    // §108 漏洞 B：Pre-multiply alpha 落黑色背景（光毯底下係純黑 0x0000）
+    // 點解：LVGL lv_draw_sw_blend 做 alpha blend 時直接整數截斷、無 dither ⇒ 色階斷層。
+    // 解法：喺呢度預乘黑色背景，alpha 設 255 ⇒ LVGL 跳過 alpha blend、直接 fast-copy
+    // 已抖動嘅像素。消滅色階＋慳 CPU（唔使再逐像素 software blend）。
+    const uint16_t premul_r = ((uint32_t)r * a + 127u) / 255u;
+    const uint16_t premul_g = ((uint32_t)g * a + 127u) / 255u;
+    const uint16_t premul_b = ((uint32_t)b * a + 127u) / 255u;
+
     uint8_t* p = s_fsd_cbuf + ((size_t)y * 466u + (size_t)x) * 3u;
     const uint16_t da = p[2];
     if (da == 0) {                       // 目的透明 ⇒ 直接落色（fast path，絕大部分像素）
-        const uint16_t c565 = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+        const uint16_t c565 = rgb888_dither565((uint8_t)premul_r, (uint8_t)premul_g, (uint8_t)premul_b, x, y);
         p[0] = (uint8_t)(c565 & 0xFFu);
         p[1] = (uint8_t)(c565 >> 8);
-        p[2] = (uint8_t)a;
+        p[2] = 255;  // §108：強制 alpha=255 ⇒ LVGL 跳過 software blend
         s_fsd_paint_px++;
         return;
     }
-    // src-over（straight alpha 儲存）：na = a + da(255−a)/255；
-    //   outC = (C·a·255 + Dc·da·(255−a)) / (na·255)
+    // src-over with pre-multiplied alpha：dest 已經係 pre-multiplied，所以直接用
+    //   outC = srcC + destC * (1 - srcA)
     const uint16_t ia = (uint16_t)(255u - a);
-    uint32_t na = (uint32_t)a + ((uint32_t)da * ia * 257u >> 16);
-    if (na == 0) { p[2] = 0; return; }
-    if (na > 255u) na = 255u;
     const uint16_t dc565 = (uint16_t)(p[0] | (p[1] << 8));
     const uint16_t dr = (dc565 >> 11) & 0x1Fu, dg = (dc565 >> 5) & 0x3Fu, db = dc565 & 0x1Fu;
-    const uint32_t den = na * 255u;
-    const uint32_t wr = (uint32_t)((uint32_t)r * a * 255u + (uint32_t)((dr * 255u + 15u) / 31u) * da * ia
-                                   + den / 2u) / den;
-    const uint32_t wg = (uint32_t)((uint32_t)g * a * 255u + (uint32_t)((dg * 255u + 31u) / 63u) * da * ia
-                                   + den / 2u) / den;
-    const uint32_t wb = (uint32_t)((uint32_t)b * a * 255u + (uint32_t)((db * 255u + 15u) / 31u) * da * ia
-                                   + den / 2u) / den;
-    const uint16_t c565 = (uint16_t)((((wr > 255u ? 255u : wr) >> 3) << 11)
-                                     | (((wg > 255u ? 255u : wg) >> 2) << 5)
-                                     | ((wb > 255u ? 255u : wb) >> 3));
+    // dest 已經 pre-multiplied，所以 dr/dg/db 要還原返真色先可以混合
+    const uint32_t dest_r = (da > 0) ? ((uint32_t)dr * 255u * 31u / (da * 255u + 15u)) : 0;
+    const uint32_t dest_g = (da > 0) ? ((uint32_t)dg * 255u * 63u / (da * 255u + 31u)) : 0;
+    const uint32_t dest_b = (da > 0) ? ((uint32_t)db * 255u * 31u / (da * 255u + 15u)) : 0;
+    // outC = srcC * srcA + destC * destA * (1 - srcA)
+    const uint32_t out_r = premul_r + (dest_r * da * ia + 32512u) / 65025u;
+    const uint32_t out_g = premul_g + (dest_g * da * ia + 32512u) / 65025u;
+    const uint32_t out_b = premul_b + (dest_b * da * ia + 32512u) / 65025u;
+    // §107：混色路徑照抖（段界主要出現喺呢度——兩段重疊先會行到 src-over）
+    const uint16_t c565 = rgb888_dither565(dither_clamp8((int)out_r),
+                                           dither_clamp8((int)out_g),
+                                           dither_clamp8((int)out_b), x, y);
     p[0] = (uint8_t)(c565 & 0xFFu);
     p[1] = (uint8_t)(c565 >> 8);
-    p[2] = (uint8_t)na;
+    p[2] = 255;  // §108：強制 alpha=255 ⇒ LVGL 跳過 software blend
     s_fsd_paint_px++;
 }
 
@@ -1524,7 +1577,25 @@ static void fsd_cv_line(const lv_point_t* p0, const lv_point_t* p1, int w,
 static void fsd_canvas_render(void) {
     if (!s_fsd_cbuf || s_fsd_opa == 0) return;
     s_fsd_paint_px = 0;
-    memset(s_fsd_cbuf, 0, FSD_CV_BYTES);
+
+    // §108 Step 1：局部 bbox 清零（取代全屏 651KB memset）
+    // 點解要聯集：上一幀畫過嘅區域（s_fsd_dirty_prev）必須抹走先唔會有殘影；
+    //   這一幀將會畫嘅區域（s_fsd_geom_bb）必須先清零先可以落新像素。
+    //   只清 union ⇒ 大部分靜態幀只需清 132×466 ≈ 61KB（原 651KB 嘅 9.4%）。
+    lv_area_t clear_bb = s_fsd_geom_bb;
+    if (s_fsd_dirty_prev.x2 >= s_fsd_dirty_prev.x1) {
+        if (s_fsd_dirty_prev.x1 < clear_bb.x1) clear_bb.x1 = s_fsd_dirty_prev.x1;
+        if (s_fsd_dirty_prev.y1 < clear_bb.y1) clear_bb.y1 = s_fsd_dirty_prev.y1;
+        if (s_fsd_dirty_prev.x2 > clear_bb.x2) clear_bb.x2 = s_fsd_dirty_prev.x2;
+        if (s_fsd_dirty_prev.y2 > clear_bb.y2) clear_bb.y2 = s_fsd_dirty_prev.y2;
+    }
+    if (clear_bb.x2 >= clear_bb.x1 && clear_bb.y2 >= clear_bb.y1) {
+        const int row_bytes = (clear_bb.x2 - clear_bb.x1 + 1) * 3;
+        for (int y = clear_bb.y1; y <= clear_bb.y2; y++) {
+            uint8_t* row = s_fsd_cbuf + ((size_t)y * 466u + (size_t)clear_bb.x1) * 3u;
+            memset(row, 0, row_bytes);
+        }
+    }
 #if HUD_DEBUG_UI
     const uint32_t t86_t0 = micros();
     uint32_t t86_a = 0, t86_b = 0, t86_c = 0, t86_rul = 0;
@@ -1616,23 +1687,28 @@ static void navi_invalidate_fsd_carpet(void)
     // （舊 DRAW_MAIN cb 路徑冇呢步：繪圖喺 invalidate 之後嘅 render 先發生。）
     if (s_fsd_cbuf != nullptr) fsd_canvas_render();
 
-    lv_coord_t x1 = 466, x2 = -1;
-    for (int i = 0; i <= FSD_SAMPLES; i++) {
-        if (s_fsd_pts_l[i].x < x1) x1 = s_fsd_pts_l[i].x;
-        if (s_fsd_pts_l[i].x > x2) x2 = s_fsd_pts_l[i].x;
-        if (s_fsd_pts_r[i].x < x1) x1 = s_fsd_pts_r[i].x;
-        if (s_fsd_pts_r[i].x > x2) x2 = s_fsd_pts_r[i].x;
-    }
-    if (x2 < x1) return;                 // 幾何尚未算過
-    x1 -= 6; x2 += 6;
-    if (x1 < 0) x1 = 0;
-    if (x2 > 465) x2 = 465;
+    // §108 Step 1：縮小掃描區——用實際幾何 bbox 取代全屏高度（0..465）
+    // 點解：光毯只佔屏幕下半部（典型 y=200..465），全屏失效會令 LVGL 掃描成個 466×466
+    //   髒矩形，即使大部分區域冇變更。用 s_fsd_geom_bb（已計好實際繪圖區域）可以
+    //   將失效範圍收窄到真正需要更新嘅部分。
+    if (s_fsd_geom_bb.x2 < s_fsd_geom_bb.x1) return;   // 幾何尚未算過
 
-    lv_area_t cur = {x1, 0, x2, 465};
+    lv_coord_t x1 = s_fsd_geom_bb.x1 - 6;
+    lv_coord_t y1 = s_fsd_geom_bb.y1 - 6;
+    lv_coord_t x2 = s_fsd_geom_bb.x2 + 6;
+    lv_coord_t y2 = s_fsd_geom_bb.y2 + 6;
+    if (x1 < 0) x1 = 0;
+    if (y1 < 0) y1 = 0;
+    if (x2 > 465) x2 = 465;
+    if (y2 > 465) y2 = 465;
+
+    lv_area_t cur = {x1, y1, x2, y2};
     lv_area_t uni = cur;
     if (s_fsd_dirty_prev.x2 >= s_fsd_dirty_prev.x1) {   // 有上一筆才聯集
         if (s_fsd_dirty_prev.x1 < uni.x1) uni.x1 = s_fsd_dirty_prev.x1;
+        if (s_fsd_dirty_prev.y1 < uni.y1) uni.y1 = s_fsd_dirty_prev.y1;
         if (s_fsd_dirty_prev.x2 > uni.x2) uni.x2 = s_fsd_dirty_prev.x2;
+        if (s_fsd_dirty_prev.y2 > uni.y2) uni.y2 = s_fsd_dirty_prev.y2;
     }
     s_fsd_dirty_prev = cur;
 
@@ -1786,7 +1862,7 @@ static void arc_band_draw_cb(lv_event_t* e)
 }
 
 // §105 外環帶弧註冊表：create_arc_helper 全部係 ARC_BAND_R=233 外環帶（車門／
-//   BSM／轉向／大燈／煞車環…），同充電環帶 r222..232 重疊。直寫路徑會蓋住佢哋
+//   BSM／轉向／大燈／煞車環…），同充電環帶 r224..232（§109① W=8）重疊。直寫路徑會蓋住佢哋
 //   ⇒ **任何一粒可見 ⇒ 本幀退回 canvas 弄污路徑**（提示弧永遠贏，用家紅線）。
 static lv_obj_t* s_band_box_pool[ARC_BAND_MAX];
 static uint32_t  s_band_box_n = 0;
@@ -1931,6 +2007,12 @@ void NaviUI::init() {
     lv_obj_set_style_bg_color(s_aeb_layer, lv_color_make(255, 30, 56), 0);
     lv_obj_set_style_bg_grad_color(s_aeb_layer, lv_color_make(24, 0, 4), 0);
     lv_obj_set_style_bg_grad_dir(s_aeb_layer, LV_GRAD_DIR_VER, 0);
+    // §107b→§108：LVGL 8.3 嘅 dither 係**逐物件 style**（bg_dither_mode，預設 NONE）⇒
+    //   光開 lv_conf.h 兩條 define「35」照樣橫紋。改用 LV_DITHER_ORDERED（零記憶體分配，
+    //   100% 保證生效）取代 LV_DITHER_ERR_DIFF（動態分配 gradient error buffer 可能失敗）。
+    //   Ordered dither 用 Bayer 矩陣逐像素加噪，雖然視覺略遜於 error diffusion，但
+    //   保證唔會因為 heap 唔夠而靜默 fallback 返 LV_DITHER_NONE。
+    lv_obj_set_style_bg_dither_mode(s_aeb_layer, LV_DITHER_ORDERED, 0);
     lv_obj_set_style_bg_opa(s_aeb_layer, LV_OPA_TRANSP, 0);
     lv_obj_center(s_aeb_layer);
     lv_obj_add_flag(s_aeb_layer, LV_OBJ_FLAG_HIDDEN);
@@ -1944,8 +2026,10 @@ void NaviUI::init() {
     lv_obj_set_style_bg_color(s_pedal_layer, lv_color_black(), 0);            // 頂（屏中心）
     // §94④ 端色改成**滿功率實色**（原本隨功率變深淺）：功率語義由「漸變覆蓋幾高」承載，
     //   端色恒深 ⇒ 低功率都係一條清晰嘅紅（綠）→黑漸變帶，唔再係「睇唔到嘅淡色」。
-    lv_obj_set_style_bg_grad_color(s_pedal_layer, lv_color_make(255, 149, 10), 0);  // 底（預設輸出）
+    lv_obj_set_style_bg_grad_color(s_pedal_layer, PW_COL_OUTPUT, 0);  // 底（預設輸出）
     lv_obj_set_style_bg_grad_dir(s_pedal_layer, LV_GRAD_DIR_VER, 0);
+    // §107b→§108：同上，改用 LV_DITHER_ORDERED（零記憶體分配，保證生效）
+    lv_obj_set_style_bg_dither_mode(s_pedal_layer, LV_DITHER_ORDERED, 0);
     lv_obj_set_style_bg_opa(s_pedal_layer, LV_OPA_COVER, 0);
     lv_obj_align(s_pedal_layer, LV_ALIGN_BOTTOM_MID, 0, 0);
     lv_obj_add_flag(s_pedal_layer, LV_OBJ_FLAG_HIDDEN);
@@ -2428,8 +2512,8 @@ void NaviUI::init() {
     lv_arc_set_rotation(s_arc_charging, CHARGE_RING_ROT);
     lv_arc_set_bg_angles(s_arc_charging, 0, 360);
     lv_arc_set_angles(s_arc_charging, 0, 0);
-    // 線寬 CHARGE_RING_W(14)：LVGL 嘅 arc radius 係**外緣**，筆畫帶 = [radius−width, radius]
-    //   ⇒ 外緣黐面板邊（r 219..233）；軌跡同進度同寬先係「粗框」而唔係「雙線」。
+    // 線寬 CHARGE_RING_W：LVGL 嘅 arc radius 係**外緣**，筆畫帶 = [radius−width, radius]
+    //   ⇒ 外緣黐面板邊；軌跡同進度同寬先係「粗框」而唔係「雙線」。
     lv_obj_set_style_arc_width(s_arc_charging, CHARGE_RING_W, LV_PART_MAIN);
     lv_obj_set_style_arc_color(s_arc_charging, lv_color_make(0x0b, 0x3a, 0x27), LV_PART_MAIN);
     lv_obj_set_style_arc_rounded(s_arc_charging, false, LV_PART_MAIN);
@@ -2441,10 +2525,11 @@ void NaviUI::init() {
     lv_obj_center(s_arc_charging);
 
     // 漸變動態充電環＝lv_canvas 直寫（淘汰 12 段弧：每 tick 12×全屏 bbox 失效＋逐弧
-    //   raster 會卡屏）。環帶 r∈(CHARGE_RING_R_IN=219,233]、中心 232.5，同 arc radius
-    //   語義一致（寬 14：框幼咗兩档，外緣照舊黐面板邊）；
+    //   raster 會卡屏）。環帶 r∈(CHARGE_RING_R_IN,CHARGE_RING_R_OUT]、中心 232.5，
+    //   同 arc radius 語義一致（寬一律食 CHARGE_RING_W ⇒ 軌跡同彗星帶同步幼，
+    //   外緣照舊黐面板邊）；
     //   deg = 12 點鐘起順時針（CHARGE_RING_ROT=270 嘅 canvas 等價）。
-    //   帶像素預列成 LUT ⇒ 每次重繪只寫 s_ring_px_n（~2.5 萬）像素，
+    //   帶像素預列成 LUT ⇒ 每次重繪只寫 s_ring_px_n（W=8 時 11,456）像素，
     //   帶以外填 chroma key（純黑）⇒ canvas 混合時透明，唔蓋背景車身圖。
     do {
         const size_t buf_bytes = (size_t)466 * 466 * sizeof(uint16_t);
@@ -2484,6 +2569,14 @@ void NaviUI::init() {
             }
         }
         s_ring_px_n = k;
+        // §109① 取證：環帶幾何一行落檔 ⇒ 用家唔使目測 2px 有冇生效。`px`＝LUT 条目
+        //   數（正比於帶面積）：W 10→8 ⇒ r∈(222,232] 變 (232−8,232]=(224,232]，
+        //   逐像素重算（同上面兩個循環同款數學）實得 **14324 → 11456**（−20.2%）。
+        //   ⚠ 呢行喺 boot 早期、USB-CDC 未俾 host 接上嘅窗口入面，枱架通常睇唔到
+        //   （開端口先 reset ⇒ reset 後首 ~2 s 嘅 print 會掉）；實車/後期接線先有用。
+        Serial.printf("[CHGRING] w=%d r=%d..%d px=%u\n",
+                      (int)CHARGE_RING_W, (int)CHARGE_RING_R_IN, (int)CHARGE_RING_R_OUT,
+                      (unsigned)k);
         s_charge_ring_cv = lv_canvas_create(s_p_charging_box);
         lv_canvas_set_buffer(s_charge_ring_cv, s_ring_buf, 466, 466,
                              LV_IMG_CF_TRUE_COLOR_CHROMA_KEYED);
@@ -3055,6 +3148,8 @@ void NaviUI::update(const TeslaCarStatus& car) {
     // ⚠ 點解唔再用深淺度：舊版把端色 × 增益（lvl1 得 50/255 ⇒ 深褐），
     //   低功率喺 AMOLED 上幾近睇唔到（用家實測回報）。改成「固定滿色端＋長度階級」後，
     //   最小一級都係一条 40px、端色完整嘅漸變帶 ⇒ 輕加速都有清晰回饋。
+    // §109② 用家「漸變效果太亮，暗少少」⇒ 兩個端色一次性 ×0.72（見 PW_COL_* 定義）。
+    //   階級／長度／opa 全冇郁 ⇒ 只降「刺眼程度」，唔降「睇唔睇到」。
     // 成本模型：量化＋60 ms 節流 ⇒ ≤16 次/秒且**只喺跨級嗰下**先寫；閒時 HIDDEN 零寫入。
     //  兩端滿刻度照 Raw76Codec.cpp:417–422 實測：輸出 135 kW／回收 81 kW。
     {
@@ -3080,8 +3175,8 @@ void NaviUI::update(const TeslaCarStatus& car) {
             s_pw_regen_last = is_regen;
             s_pw_apply_ms = now;
             // 端色只分「輸出／回收」兩個固定值，功率大小一律由高度表達。
-            lv_color_t c = is_regen ? lv_color_make(6, 210, 120)
-                                    : lv_color_make(255, 149, 10);
+            //  §109②：兩個值抽成 PW_COL_* 常量（亮度 ×0.72），init 同呢度同一份數。
+            const lv_color_t c = is_regen ? PW_COL_REGEN : PW_COL_OUTPUT;
             lv_obj_set_style_bg_grad_color(s_pedal_layer, c, 0);
             // BOTTOM_MID 唔係持久佈局：改高度一定要重新 align，
             //  否則物件由左上角長高 ⇒ 底緣跌出螢幕外（漸變帶睇唔到）。
@@ -3781,7 +3876,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
         //  ⇒ 每秒一次 126 ms 重繪 ⇒ fps 中位 1.0 ⇒ 使用者見到嘅「欄」狀撕裂。
         //  量化另有第二重收益：單步位移細（聯集條帶狲 ⇒ flush 面積約半）。
         // 與 教訓相容：s_last_fsd_angle 而家儲存**量化後**角度（sentinel 9999 保留）。
-        const int FSD_ANGLE_DEADBAND_DEG = 3;  // 1°→3° 噪音閘（見下面  插值段）
+        const float FSD_ANGLE_DEADBAND_DEG = 1.5f;  // §108 Step 3：3°→1.5° 噪音閘（解鎖 22 fps 後跟手度提升）
         // perf：100ms→300ms——光毯條帶一次重繪實測 50–130ms（面板頻寬上限），
         //  10Hz 舵角重繪會把整個顯示任務塞滿（等速 D 檔 fps 掉到 0.5）。
         //  3Hz 對引導線視覺仍連續。
@@ -3860,7 +3955,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
             s_fsd_anim_valid = true;
         }
         const float fsd_delta = (float)raw_angle - s_fsd_anim_angle;
-        const bool angle_moved = (fabsf(fsd_delta) >= (float)FSD_ANGLE_DEADBAND_DEG);
+        const bool angle_moved = (fabsf(fsd_delta) >= FSD_ANGLE_DEADBAND_DEG);
         bool rate_ok = (now - s_fsd_last_upd_ms >= FSD_MIN_UPDATE_MS);
         // 車速數字優先於光毯幾何（延遲優化②嘅主修）：
         //  b244-renderdiag 枱架取證（舵角掃描＝低速泊位載荷，17.9 幀/秒注入）：

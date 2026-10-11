@@ -46,9 +46,14 @@
 //   ⚠ 「0° 喺 3 點鐘 ⇒ +90 使起點落 12 點」係錯：+90 只係把 0% 推到
 //   **6 點鐘（正下方）**。0% 起點喺 12 點鐘嘅正確旋轉 = **270**。
 //   半徑語義同轉向弧：`lv_arc.c:777–791 get_center()` ⇒ r = min(w,h)/2 − pad = 233，
-//   而筆畫帶 = [r−width, r] ⇒ 環寬 14 之下外緣照樣黐面板邊（219..233）。
-#define CHARGE_RING_W        10   // 環線寬；MAIN 軌跡＋canvas 環帶同寬（18→16→14→10：用家「幼D」）
-#define CHARGE_RING_R_IN    222   // 墨跡內緣 = R_OUT − W（232−10=222，跟 CHARGE_RING_W=10）
+//   而筆畫帶 = [r−width, r] ⇒ 外緣照舊黐面板邊，只有內緣跟 CHARGE_RING_W 郁。
+// §109① 用家「充電和充電動畫減 2px」：環寬 10→8。單一旋钮同時收兩邊 ⇒
+//   MAIN 暗軌跡（lv_arc 筆畫帶 = [r−width, r]）＋ canvas 彗星帶 LUT（r∈(R_IN, R_OUT]）
+//   食同一個 CHARGE_RING_W，所以「充電環」同「充電動畫」一定同步幼 2px，唔會分化。
+//   （§109①／② 兩項係 §102 嗰批口頭清單嘅尾數：§102–§108 個號已被素材修復／
+//    充電環重做／推送模式／光毯用晒 ⇒ 呢度先至記 §109，唔係新需求。）
+#define CHARGE_RING_W        8    // 環線寬；MAIN 軌跡＋canvas 環帶同寬（18→16→14→10→8：用家「幼D」）
+#define CHARGE_RING_R_IN    224   // 墨跡內緣 = R_OUT − W（232−8=224，跟 CHARGE_RING_W=8）
 #define CHARGE_RING_ROT     270   // 0% 起點 = 12 點鐘（順時針掃到 SOC%）
 #define CHARGE_RING_R_OUT   232   // 墨跡外緣（= 屏半徑）
 // 充電環分色（§92①）：`soc > GREEN_ABOVE` 綠／`soc > RED_ABOVE` 橙／否則紅。
@@ -151,6 +156,10 @@ void naviui_attach_ring_direct(const NaviUIRingDirect* api);
 //   用幾百 ms 前嘅舊環位扯走而家嘅帶（用家相片所見嘅黑凹口／撕裂）。
 //   充電版面唔喺屏（canvas 連父盒唔可見）⇒ 回 false，唔准塗改別嘅版面。
 bool naviui_ring_composite(uint16_t* buf);
+// §107：區間版 composite。buf 係「行距 466、起點 (0, y_first)」嘅切片（mf 局部刷新
+//   模式下，rounder 已把每個髒區鎖成全寬 ⇒ 區 buffer 天然係全屏布局嘅一段行）。
+//   只複寫 [y_first, y_last] 內嘅環像素 ⇒ 抄陰影之前環內容唔會俾冇環嘅背景抹走。
+bool naviui_ring_composite_rows(uint16_t* buf, int y_first, int y_last);
 // §106c A/B 探針（`~RG=0/1`，main.cpp 實裝）：關掉 60Hz rect 直寫推送，
 //   環改由整屏 composite 更新（~2 fps，內容照舊啱）⇒ 用家目測區分
 //   「rect 推送同面板掃描赛跑」定「帶嘅像素內容本身錯」。临时，commit 前刪。

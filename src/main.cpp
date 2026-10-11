@@ -179,8 +179,19 @@ static lv_color_t *buf2;
 //        （光毯 canvas／背景圖收到實際幾何、`bb=`／`bbw=` 取實數），
 //        因為 reg/幀≈1 ＋ 面積細 ⇒ 現行逐區推送已經係一幀一筆，根本唔使合併。
 // ==============================================================================
+// ==============================================================================
+// §107 時間維度：合併推送＋rounder 全寬鎖 ⇒ 局部刷新正式接管（2026-10-11）
+//   §99 時 mf 只係台架結構招（partial-X bbox 有凹口風險、抄檔成本又抵返）。
+//   §106g/h 定咗治理規則（**所有直接推送必須 X=0..465 全寬，只准裁 Y**）之後，
+//   rounder_cb 將每個髒區鎖成全寬＋偶數 Y：
+//     · 推送形態 ≡ §106h Y-band（陰影行距 466 == 區寬 ⇒ 天然連續、免 staging）；
+//     · 一幀一筆嘅構造保證唔變（係 is_last 先推合併 bbox）；
+//     · 渲染成本由「整屏 217k px（~116 ms）」跌到「全寬 h 行」⇒ 功率帶／AP 頂帶
+//       等低频跳色嘅更新從「每秒幾步」升到同 LVGL 節拍同步（60Hz 結構上可达）。
+//   full_refresh=1 保留作降級路徑（陰影攞唔到／`HUD_MERGED_FLUSH=0` env 重編）。
+// ==============================================================================
 #ifndef HUD_MERGED_FLUSH
-#define HUD_MERGED_FLUSH 0
+#define HUD_MERGED_FLUSH 1
 #endif
 
 // 合併推送揀邊條推法，用**成本模型**估，唔准用「bbox 細就一定慳」呢種直覺：
@@ -485,6 +496,22 @@ static uint32_t mf_push_bbox(const lv_area_t *bb) {
 }
 #endif  // HUD_MERGED_FLUSH
 
+#if HUD_MERGED_FLUSH
+// §107 全寬鎖：LVGL 8.3 喺 `_lv_inv_area`（partial 模式）對每個髒區呼叫 rounder，
+//   再喺 `get_max_row` 用同一 rounder 校行數 ⇒ 函數必須純幾何、冪等、唔准讀外部狀態。
+//   做法：x 鎖死 0..465（治理規則：partial-X 窗口遇 0x3C 分塊 ⇒ CO5300 column
+//   counter 行內折返＝黑凹口源頭，§106h 用家實證）、Y 向外擴到偶數界
+//   （y1 取偶、y2 取奇 ⇒ 對齊 GRAM 32-bit 字，外擴行內容照舊正確）。
+static void disp_rounder_fullwidth(lv_disp_drv_t *drv, lv_area_t *area) {
+    (void)drv;
+    area->x1 = 0;
+    area->x2 = SCREEN_WIDTH - 1;
+    area->y1 &= ~1;
+    area->y2 |= 1;
+    if (area->y2 >= SCREEN_HEIGHT) area->y2 = SCREEN_HEIGHT - 1;
+}
+#endif
+
 // ---- §106c DCache 寫回：CPU 寫入（composite／repaint 鏡像）行 DCache，----
 //   整屏推送嘅 SPI 交易若直接讀 PSRAM，會讀到**未落盤**嘅舊內容 ⇒ 剛寫過嘅環形段
 //   推唔上屏（用家所見「隨住亮帶走嘅黑凹口」）。ROM 函數，S3 專屬。
@@ -492,9 +519,12 @@ static uint32_t mf_push_bbox(const lv_area_t *bb) {
 
 // ---- §106 充電環直寫推送 API（俾 NaviUI；理由／讓位規則見 NaviUI.h CHARGE_RING 段）----
 //   s_ringFlushFb = 最近一次**整屏推上面板**嗰塊 draw buffer ⇒「面板所見」。
-//   只有 full_refresh（一幀一筆整屏）先至有意義：mf／逐區模式唔 attach，
-//   NaviUI 攞到 nullptr 自然退回 canvas 弄污路徑（唔准靜默半直寫）。
+//   §107 起 mf 模式都准直寫：嗰陣鏡像係陰影面板（見 s_ringMirrorShadow），
+//   兩邊都攞唔到 ⇒ NaviUI 退回 canvas 弄污路徑（唔准靜默半直寫）。
 static uint16_t* s_ringFlushFb = nullptr;
+// §107：mf（局部刷新）模式底下嘅「面板所見」就係陰影面板（shadow==面板 invariant
+//   由 flush 維持），環直寫鏡像改指佢；full_refresh 降級路徑仍用整屏 draw buffer。
+static bool s_ringMirrorShadow = false;
 // §106c 臨時 A/B 探針（`~RG=0/1`）：0 ⇒ hudRingPushRect 變 no-op，環只靠
 //   整屏 composite 更新（~2 fps、內容啱）；用家目測凹口會唔會跟住消失。
 //   Phase A 定案（2026-10-11）：OFF 時凹口消失、帶一卡一卡 ⇒ 元兇係 60Hz 逐行
@@ -625,10 +655,17 @@ void hudRingScanGateSetFraming(uint8_t cmd, uint8_t addrmode, uint8_t dummy, uin
     Serial.printf("[SLGATE] framing = hdr=%02X addrmode=%u dummy=%u dcs=%02X（rearm 重試）\n",
                   cmd, (unsigned)addrmode, (unsigned)dummy, (unsigned)s_sl_dcs);
 }
-static uint16_t* hudRingFb(void) { return s_ringFlushFb; }
+static uint16_t* hudRingFb(void) {
+#if HUD_MERGED_FLUSH
+    return s_ringMirrorShadow ? s_panelShadow : s_ringFlushFb;   // §107：mf 模式鏡像＝陰影
+#else
+    return s_ringFlushFb;
+#endif
+}
 static void hudRingPushRect(int x0, int y0, int x1, int y1) {
     if (!rg_push_on()) return;        // §106c A/B（~RG=0）
-    if (!s_ringFlushFb) return;
+    uint16_t *fb = hudRingFb();
+    if (!fb) return;
     if (x0 < 0 || y0 < 0 || x1 < x0 || y1 < y0) return;
     if (x1 >= SCREEN_WIDTH || y1 >= SCREEN_HEIGHT) return;
     // §106g 全幀漸進推送（~RG=2）：Route A（0x45 掃描線閘）已被實測判死——
@@ -692,11 +729,11 @@ static void hudRingPushRect(int x0, int y0, int x1, int y1) {
     if (s_rg_mode == RG_FULLFRAME) {
         // §106g：fb 本来就係行-major 全屏緩衝 ⇒ 整屏一次過交俾 writePixels
         //   （內部 1024px 一筆、WRMC 指標自增，同 LVGL 整屏 flush 同一條路）。
-        tft->writePixels(s_ringFlushFb, (uint32_t)SCREEN_WIDTH * SCREEN_HEIGHT);
+        tft->writePixels(fb, (uint32_t)SCREEN_WIDTH * SCREEN_HEIGHT);
     } else if (s_rg_mode == RG_YBAND) {
         // §106h：全寬 ⇒ 帶內 h 行喺 fb 完全連續（行距==寬）⇒ 唔使 staging，
         //   直接交段指針俾 writePixels（同上，1024px 一筆、WRMC 指標自增）。
-        tft->writePixels(&s_ringFlushFb[(uint32_t)y0 * SCREEN_WIDTH], npx);
+        tft->writePixels(&fb[(uint32_t)y0 * SCREEN_WIDTH], npx);
     } else if (npx <= (uint32_t)(sizeof(s_rg_scratch) / sizeof(s_rg_scratch[0]))) {
         // §106c：逐行推送＝每行一次交易（~25 µs 頭＋POLL），h 行拉長成 ~2–3 ms
         //   寫窗 ⇒ 面板掃描（無 TE）经常撞入半寫好嘅帶：帶頭已亮、帶尾未清（或反
@@ -705,7 +742,7 @@ static void hudRingPushRect(int x0, int y0, int x1, int y1) {
         //   同縫長同時縮细 ⇒ 凹口變成唔察覺。
         for (uint16_t r = 0; r < h; r++) {
             memcpy(&s_rg_scratch[(uint32_t)r * w],
-                   &s_ringFlushFb[(uint32_t)(y0 + r) * SCREEN_WIDTH + x0],
+                   &fb[(uint32_t)(y0 + r) * SCREEN_WIDTH + x0],
                    (size_t)w * sizeof(uint16_t));
         }
         tft->writePixels(s_rg_scratch, npx);
@@ -713,7 +750,7 @@ static void hudRingPushRect(int x0, int y0, int x1, int y1) {
         // 超大 rect（理論上唔會：實測 w×h ≤ ~8.7k px）：退回逐行，視窗一次唔重设
         //   （0x2C 重设指標返左上 ⇒ 行行重疊變橫帶，舊教訓照守）。
         for (uint16_t r = 0; r < h; r++) {
-            tft->writePixels(&s_ringFlushFb[(uint32_t)(y0 + r) * SCREEN_WIDTH + x0], w);
+            tft->writePixels(&fb[(uint32_t)(y0 + r) * SCREEN_WIDTH + x0], w);
         }
     }
     tft->endWrite();
@@ -743,10 +780,24 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
 #if HUD_MERGED_FLUSH
     if (s_panelShadow) {
         const uint16_t *src = (const uint16_t *)&color_p->full;
+        // §107：direct 模式下 LVGL 唔畫環（canvas 已摘走）⇒ 任何同環帶重疊嘅區
+        //   未複寫就抄陰影，會用「冇環嘅背景」抹走環像素（§106b 教訓喺 mf 模式移植）。
+        //   rounder 已鎖 x=0..465 ⇒ 區 buffer 行距 == 466 == 全屏行距，直接當切片複寫。
+        //   （x 唔全寬嘅話 buffer 行距係 w，切片假設唔成立 ⇒ 寧願唔複寫，
+        //     由 is_last 後嘅環 tick 自行補返。）
+        if (area->x1 == 0 && area->x2 == SCREEN_WIDTH - 1) {
+            naviui_ring_composite_rows((uint16_t *)&color_p->full, area->y1, area->y2);
+        }
         // ① 本區原樣抄入陰影（陰影 = 我哋認為面板而家應該係嘅完整內容）
         for (uint32_t row = 0; row < h; row++) {
             memcpy(&s_panelShadow[(uint32_t)(area->y1 + row) * SCREEN_WIDTH + area->x1],
                    &src[row * w], (size_t)w * sizeof(uint16_t));
+        }
+        // §107 DCache 寫回：抄檔係 CPU 寫，而推送由陰影讀起（§106c 教訓）⇒
+        //   推之前把本區涉及嘅陰影行全部落盤。全寬下就係一段連續位址。
+        if (area->x1 == 0 && w == SCREEN_WIDTH) {
+            Cache_WriteBack_Addr((uint32_t)&s_panelShadow[(uint32_t)area->y1 * SCREEN_WIDTH],
+                                 (uint32_t)h * SCREEN_WIDTH * sizeof(uint16_t));
         }
         // ② 併入本幀外接矩形（手動 min/max：LVGL 8.3 嘅 `_lv_area_join` 係內部符號，唔准靠）
         if (s_mf_bbox.x2 < s_mf_bbox.x1) {
@@ -2443,16 +2494,32 @@ void setup() {
     }
     disp_drv.full_refresh = (HUD_FULL_REFRESH && s_full_buf_ok) ? 1 : 0;
 #endif
+#if HUD_MERGED_FLUSH
+    // §107：partial 模式先至食 rounder（full_refresh 降級路徑每幀本来就整屏，
+    //   rounder 唔會改佢嘅區 ⇒ 照註冊都無害，但唔准喺度夾私貨）。
+    if (disp_drv.full_refresh == 0) {
+        disp_drv.rounder_cb = disp_rounder_fullwidth;
+        Serial.println("[LVGL] §107 rounder: 全部髒區鎖 X=0..465 全寬＋Y 偶數界");
+    }
+#endif
     lv_disp_drv_register(&disp_drv);
 
     // 5. 初始化 1:1 UI
     Serial.println("[UI] Initializing 1:1 NaviUI components...");
     g_NaviUI.init();
-    // §105：只有「整屏雙緩衝＋full_refresh（一幀一筆）」成立先接直寫模式；
-    //   mf／逐區模式唔接 ⇒ NaviUI 退回 canvas 弄污路徑（唔准半直寫）。
+    // §105：直寫模式要有「面板所見」嘅完整座標系先可接。
+    // §107：mf（局部刷新＋全寬 rounder）模式都接——嗰陣「面板所見」由陰影面板
+    //   承載（shadow==面板 invariant 喺 flush 維持），鏡像改指 s_panelShadow。
+    //   兩邊都成立唔到（冇陰影冇全屏 buffer）⇒ 唔接，NaviUI 退回 canvas 弄污路徑。
+#if HUD_MERGED_FLUSH
+    s_ringMirrorShadow = (disp_drv.full_refresh == 0 && s_merged_ok);
+    if (disp_drv.full_refresh || s_merged_ok) {
+#else
     if (disp_drv.full_refresh) {
+#endif
         naviui_attach_ring_direct(&s_ring_direct_api);
-        Serial.println("[UI] charge ring direct-push attached");
+        Serial.printf("[UI] charge ring direct-push attached (mirror=%s)\n",
+                      s_ringMirrorShadow ? "shadow" : "full-frame");
     }
 #if HUD_DRAW_STATS
     naviui_attach_draw_stats();   // UI 建好之後掛事件，逐物件量渲染畫素

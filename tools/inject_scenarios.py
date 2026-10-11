@@ -14,7 +14,7 @@
   成幀欄位移位一格 ⇒ 工具＋映像要同一批。`--selfcheck` 嘅 ⑥ 信封閘會點名
   源碼／ENVELOPE 有冇漂移。
 """
-import sys, time, threading, random
+import sys, os, time, threading, random
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -188,17 +188,27 @@ def _turn_flush_seq(sec=16.0):
                    hazardLightRequest=hz)
 
 
-def _pedal_ramp_seq(sec=22.0):
-    """驗「胎壓只在 D 檔顯示（前輪向上 10px／後輪向下 10px）」＋「加速踏板改為下半屏
-    漸變綠色」：一條場景同時驗三件事——D 檔四角膠囊新版面 ＋ 踏板漸變全行程。
+def _pedal_ramp_seq(sec=26.0):
+    """驗「功率／動能回收 ⇒ 下半屏漸變帶」全行程＋D 檔四角胎壓版面。
 
       · gear=D、speed=40 ⇒ 光毯唔喺屏（D 檔 `speed<=15` 閘門），畫面得返「車速＋四角
-        膠囊＋能耗條＋踏板漸變」，先至睇得清膠囊搬咗 10px 之後同能耗條（361..377）
-        嗰 11 行重疊到底嚴唔嚴重。
+        膠囊＋功率漸變帶」，先至睇清膠囊搬咗 10px 之後同帶重疊嚴唔嚴重。
       · 四輪胎壓一律 raw=100（0.025 bar ⇒ 2.5 bar，見下 ⚠）⇒ 四顆全部「有效讀數」態。
-      · accelPedalPos 0→255（8 s 線性）→滿開 hold 2 s→線性放回 0（6 s）→idle
-        ⇒ 下半屏綠漸變應該跟住「由屏中心向下慢慢著綠、放腳即退黑」，而且 5 級量化
-        唔應該睇到逐格跳（AMOLED 上屬剛可分辨）。
+      · ⚠ §109② 修正：呢條場景**舊版只掟 `accelPedalPos`**，而 §94④ 起帶食嘅係
+        `car.powerKw = battVoltageRaw × smoothBattCurrentRaw / 1e6`（DEFAULTS 兩個
+        raw 都係 0 ⇒ powerKw 恆 0 ⇒ lvl 恆 0 ⇒ 帶永遠 HIDDEN）。即係話 §94④／§109②
+        嘅「枱架驗證」過去注入嘅係**空場景**。而家真係掟功率：
+        38400 rawV ⇒ 384.0 V，電流 raw = 10 A/tic ⇒ kW = 38400×rawI/1e6 = 0.0384×rawI。
+      · 行程（輸出 135 kW 滿刻度／回收 81 kW 滿刻度，同 NaviUI `full` 對齊）：
+          0–8 s   輸出 0→135 kW（rawI 0→3515）：帶 40→233px 逐級向上
+          8–10 s  滿功率 hold（8 級、紅橙端色）
+          10–14 s 回收 0→−81 kW（rawI 0→−2110）：**跨級＋翻regen** ⇒ 帶即刻變綠端
+          14–16 s 滿回收 hold
+          16–20 s 放回 0（帶收返屏中心、最終 HIDDEN）
+          20–26 s idle（必須完全冇帶：閒時零寫入）
+        ⇒ §109② 判詞：端色應該係**暗咗一檔**嘅琥珀 #B86B07（輸出）／綠 #049756
+          （回收），亮度大約係舊滿色（#FF9500／#06D278）嘅 72%；帶嘅**長度階級**
+          一字冇改 ⇒ 1 級都係一条清晰嘅帶，唔准返轉「淡到睇唔到」。
     ⚠ 呢條場景**唔使**注入 `driverBrakeApply`：煞車紅環嘅**力度**係短窗車速斜率推估
       （protocol 只有 1-bit 旗標，見 NaviUI.cpp 煞車效果段）⇒ 旗標只決定「有冇紅環」，
       要見到粗亮嘅紅環就要令車速同時跌，唔好指望掟旗標本身有漸變。
@@ -209,18 +219,26 @@ def _pedal_ramp_seq(sec=22.0):
     cfg = hs.default_tpms_cfg()
     cfg["pressure"] = [100, 100, 100, 100]
     TPMS_CFG = cfg
+    V_RAW = 38400                      # 384.0 V（rawV=/100）
+    I_OUT_FULL = int(round(135.0 * 1e6 / V_RAW))    # ⇒ 135 kW
+    I_REGEN_FULL = -int(round(81.0 * 1e6 / V_RAW))  # ⇒ −81 kW
     t0 = time.monotonic()
     while time.monotonic() - t0 < sec:
         el = time.monotonic() - t0
-        if el < 8.0:                                  # 踩落：0→255
-            pedal = int(255 * el / 8.0)
-        elif el < 10.0:                               # 滿開 hold
-            pedal = 255
-        elif el < 16.0:                               # 放腳：6 s 线性退到 0
-            pedal = int(255 * (1.0 - (el - 10.0) / 6.0))
-        else:                                         # idle（應該完全返黑）
-            pedal = 0
-        yield base(gear=4, uiSpeed=40, accelPedalPos=pedal)
+        if el < 8.0:                                   # 踩落：輸出 0→135 kW
+            cur = int(I_OUT_FULL * el / 8.0)
+        elif el < 10.0:                                # 滿功率 hold
+            cur = I_OUT_FULL
+        elif el < 14.0:                                # 轉回收 0→−81 kW
+            cur = int(I_REGEN_FULL * (el - 10.0) / 4.0)
+        elif el < 16.0:                                # 滿回收 hold
+            cur = I_REGEN_FULL
+        elif el < 20.0:                                # 放回 0
+            cur = int(I_REGEN_FULL * (1.0 - (el - 16.0) / 4.0))
+        else:                                          # idle（帶必須 HIDDEN）
+            cur = 0
+        yield base(gear=4, uiSpeed=40, accelPedalPos=min(255, abs(cur) // 14),
+                   battVoltage=V_RAW, smoothBattCurrent=cur)
 
 
 def _charge_restyle_seq(sec=24.0):
@@ -360,7 +378,8 @@ SCENARIOS = {
     "r_stress":        lambda: _r_stress_seq(),
     # ---- 轉向弧貼邊（左右＋雙閃，16 s 一轮）
     "turn_flush":      lambda: _turn_flush_seq(),
-    # ---- 踏板下半屏漸變＋D 檔四角胎壓版面（22 s：踩 8／hold 2／放 6／idle 6）
+    # ---- 功率／回收漸變帶全行程＋D 檔四角胎壓版面（26 s：輸出 8／hold 2／回收 4／
+    #      hold 2／放回 4／idle 6。§109② 起真正掟 battVoltage×smoothBattCurrent）
     "pedal_ramp":      lambda: _pedal_ramp_seq(),
     # ---- 充電版面三態（未入電→入電 SOC 3→100→COMPLETE），24 s
     "charge_restyle":  lambda: _charge_restyle_seq(),
@@ -726,6 +745,22 @@ def main():
     stop = threading.Event()
     rt = threading.Thread(target=reader, daemon=True)
     rt.start()
+    # §109 取證開關：`RESET=1` ⇒ 喺 reader 已經郁起之後**先**脈衝 RTS（EN），
+    #   等於是「先掛住個耳、再㧬 reset」。用家個串口口徑（見 project memory
+    #   bench-serial-rx-wedge）：单纯 open 端口**唔保證** reset，所以 boot 期
+    #   print（`[CHGRING]`／`[TILES]`／`[UI] ...`）好多時掉咗——嗰啲係 USB-CDC
+    #   未俾 host 接上時 TX buffer 溢出被丟（`setTxTimeoutMs(0)`），唔係冇執行。
+    #   呢個開關令「只喺 init 印一次」嘅幾何行變成枱架可重現證據。
+    if os.environ.get("RESET") == "1":
+        # ⚠ 一定要先放低 DTR：pyserial open 時預設 DTR=RTS=True，若 DTR 有接落
+        #   IO0（boot strap），RTS 脈衝會把芯片送進**燒錄模式**而唔係重啟 app ⇒
+        #   boot 行一行都冇（實測踩過）。先 dtr=False 再脈衝 RTS（EN）先至真 reset。
+        ser.dtr = False
+        ser.rts = True
+        time.sleep(0.2)
+        ser.rts = False
+        time.sleep(1.0)
+        print("[inject] RESET=1 ⇒ 已脈衝 RTS（DTR 已放低），boot 行會入 log")
 
     gen = SCENARIOS[name]()
     tx = 0
