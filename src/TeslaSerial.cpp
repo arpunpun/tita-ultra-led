@@ -341,6 +341,32 @@ static bool teslaHandleCommandChar(uint8_t c) {
                 } else {
                     Serial.println("[TeslaSerial] cmd: 格式 ~RG=0 或 ~RG=1");
                 }
+            } else if (strncmp(name, "SLF=", 4) == 0) {
+                // §106f 讀幀掃描探針：~SLF=<hdrcmd hex>,<addrmode 0..3>,<dummy bits 0..16>
+                const char* p = name + 4;
+                char* e1 = nullptr; char* e2 = nullptr; char* e3 = nullptr;
+                const unsigned long cmd = strtoul(p, &e1, 16);
+                const bool has_am = (e1 && *e1 == ',');
+                const unsigned long am = has_am ? strtoul(e1 + 1, &e2, 10) : 0xFF;
+                const bool has_dm = (e2 && *e2 == ',');
+                const unsigned long dm = has_dm ? strtoul(e2 + 1, &e3, 10) : 0xFF;
+                if (cmd <= 0xFF && has_am && am <= 3 && has_dm && dm <= 16 &&
+                    e3 && !*e3) {
+                    hudRingScanGateSetFraming((uint8_t)cmd, (uint8_t)am, (uint8_t)dm);
+                } else {
+                    Serial.println("[TeslaSerial] cmd: 格式 ~SLF=<hex>,<0..3>,<0..16> "
+                                   "例 ~SLF=33,0,8");
+                }
+            } else if (strncmp(name, "SL", 2) == 0 && name[2] == '=') {
+                // §106f 臨時 A/B 探針：~SL=0 關掃描線閘（§106e 行為）、~SL=1 開
+                const char* v = name + 3;
+                if (v[0] == '0' && !v[1]) {
+                    hudRingScanGateSetEnabled(false);
+                } else if (v[0] == '1' && !v[1]) {
+                    hudRingScanGateSetEnabled(true);
+                } else {
+                    Serial.println("[TeslaSerial] cmd: 格式 ~SL=0 或 ~SL=1");
+                }
             } else if (strcmp(name, "SENT") == 0) {
                 // §95 哨兵閃動**視覺**測試（觸發閘未接：sentryModeState 語義待實車 log 定案）
                 naviui_sentry_flash_request();
@@ -353,7 +379,8 @@ static bool teslaHandleCommandChar(uint8_t c) {
             } else {
                 Serial.printf("[TeslaSerial] cmd: unknown '~%.16s' "
                               "(known: ~R, ~D, ~L, ~C, ~F[=GO], "
-                              "~SEAM[=<秒>|=OFF], ~RG=<0|1>, ~SENT, ~BYE)\n", name);
+                              "~SEAM[=<秒>|=OFF], ~RG=<0|1>, ~SL=<0|1>, ~SLF=<h>,<a>,<d>, "
+                              "~SENT, ~BYE)\n", name);
             }
             s_cmdLen = 0;
             return true;

@@ -508,6 +508,93 @@ void hudRingPushSetEnabled(bool on) {
 // §106c rect 單筆 staging：將 rect 歸併成一筆推（內部 RAM，行內連續）。
 static uint16_t s_rg_scratch[9216];   // 18 KB：夠最壞 136×135，實測最大 ~8.7k px
 static uint32_t s_rg_push_us_max = 0; // §106d 臨時探針：本窗口單筆 push 最大耗時 µs
+
+// ---- §106f Route A：CO5300 0x45 Get Scanline 閘 --------------------------------
+//   Phase A 實證：黑凹口＝rect 寫窗（~0.4–1.4 ms）被面板掃描（無 TE）撞中半寫狀態。
+//   修法：推送前讀掃描線，若佢喺 [y0-GUARD, y1+GUARD] 內就等佢出行先推；
+//   等唔使犧牲 60Hz（區高 ~40–90 行 ⇒ 典型等待 1.5–3 ms，封頂 2 幀 = 34 ms 強推）。
+//   讀路徑係 TITA patch：Arduino_ESP32QSPI::readDcs4line（0x33 4-4-4 表頭）。
+//   證據先決：頭 8 次原始讀入 [SLRD] log；讀唔到（恆 0/0xFFFF/不變）⇒ 自動 dead，
+//   退回無閘推送，唔會卡死。`~SL=0/1` 做 A/B（默認 baked ON）。
+#define SL_GUARD_ROWS 24
+static bool s_sl_gate_enabled = false;   // §106f A/B：默認 OFF——閘碼變死碼，測注入是否照樣死（環境定韌體）
+static bool s_sl_dead = false;
+static bool s_sl_inited = false;
+// 讀幀格式（`~SLF=<hdrcmd hex>,<addrmode 0..3>,<dummy bits 0..16>` 可即時改）：
+//   addrmode：0=c<<8（ mid，鏡照 0x02 寫幀）1=(c<<1)<<8 2=(c<<1)<<16 3=c<<16
+static uint8_t  s_sl_cmd = 0x33;
+static uint8_t  s_sl_addrmode = 0;
+static uint8_t  s_sl_dummy = 8;
+static uint32_t s_sl_bad_n = 0;       // 連續不合理讀數
+static uint32_t s_sl_samples = 0;
+static uint16_t s_sl_last = 0xFFFF;
+static bool     s_sl_changed = false;
+static uint8_t  s_sl_log_left = 8;    // 尚餘原樣列印次數（每次 rearm 設 8）
+static uint32_t s_sl_gate_n = 0;      // 本窗口被延遲嘅 push 數（[UI] 讀後清）
+static uint32_t s_sl_wait_us_max = 0; // 本窗口單次最長等待 µs（[UI] 讀後清）
+static bool hudRingScanline(uint16_t *v) {
+    if (s_sl_dead) return false;
+    if (!s_sl_inited) {
+        s_sl_inited = true;
+        bus->beginWrite();
+        bus->writeCommand(0x47);   // CO5300 SPI read ON（0x46 為 off；默認組合唔定）
+        bus->endWrite();
+    }
+    uint8_t rx[2] = {0xFF, 0xFF};
+    const uint32_t dcs = 0x45;   // GETSL
+    const uint32_t addr24 =
+        (s_sl_addrmode == 0) ? (dcs << 8) :
+        (s_sl_addrmode == 1) ? ((dcs << 1) << 8) :
+        (s_sl_addrmode == 2) ? ((dcs << 1) << 16) :
+                               (dcs << 16);
+    static_cast<Arduino_ESP32QSPI *>(bus)
+        ->readDcs4line(s_sl_cmd, addr24, rx, 2, s_sl_dummy);
+    const uint16_t val = ((uint16_t)rx[0] << 8) | rx[1];
+    if (s_sl_log_left > 0u) {
+        s_sl_log_left--;
+        Serial.printf("[SLRD] hdr=%02X am=%u dm=%u raw=%02X %02X v=%u t=%u\n",
+                      s_sl_cmd, (unsigned)s_sl_addrmode, (unsigned)s_sl_dummy,
+                      rx[0], rx[1], (unsigned)val, (unsigned)(millis() % 100000u));
+    }
+    if (val > (SCREEN_HEIGHT + 14u)) {   // 面板內部 480 行，超過即錯幀
+        if (++s_sl_bad_n >= 32u) {
+            s_sl_dead = true;
+            Serial.printf("[SLGATE] 0x45 讀唔通（恆 >480/垃圾）⇒ 自動關閘，退回無閘推送\n");
+        }
+        return false;
+    }
+    s_sl_bad_n = 0;
+    if (val != s_sl_last) s_sl_changed = true;
+    s_sl_last = val;
+    if (s_sl_samples >= 128u && !s_sl_changed) {
+        s_sl_dead = true;
+        Serial.printf("[SLGATE] 0x45 讀到死值 %u（128 次冇變）⇒ 自動關閘\n", (unsigned)val);
+        return false;
+    }
+    s_sl_samples++;
+    *v = val;
+    return true;
+}
+void hudRingScanGateSetEnabled(bool on) {
+    s_sl_gate_enabled = on;
+    Serial.printf("[SLGATE] 掃描線閘 = %s（~SL A/B；dead 狀態下閘恒 OFF）\n",
+                  on ? "ON" : "OFF");
+}
+// §106f 幀格式掃描（`~SLF`）：換組合即時重試，免逐個組合重燒。
+void hudRingScanGateSetFraming(uint8_t cmd, uint8_t addrmode, uint8_t dummy) {
+    s_sl_cmd = cmd;
+    s_sl_addrmode = addrmode;
+    s_sl_dummy = dummy;
+    s_sl_gate_enabled = true;   // rearm 亦要開閘（SLF 存在嘅目的就是試讀）
+    s_sl_dead = false;
+    s_sl_bad_n = 0;
+    s_sl_samples = 0;
+    s_sl_last = 0xFFFF;
+    s_sl_changed = false;
+    s_sl_log_left = 8;
+    Serial.printf("[SLGATE] framing = hdr=%02X addrmode=%u dummy=%u（rearm 重試）\n",
+                  cmd, (unsigned)addrmode, (unsigned)dummy);
+}
 static uint16_t* hudRingFb(void) { return s_ringFlushFb; }
 static void hudRingPushRect(int x0, int y0, int x1, int y1) {
     if (!s_rg_push_enabled) return;   // §106c A/B
@@ -528,6 +615,24 @@ static void hudRingPushRect(int x0, int y0, int x1, int y1) {
     const uint16_t w = (uint16_t)(x1 - x0 + 1);
     const uint16_t h = (uint16_t)(y1 - y0 + 1);
     const uint32_t npx = (uint32_t)w * h;
+    // §106f 掃描線閘：等面板掃描行离开 [y0-GUARD, y1+GUARD] 先開寫窗（撞中＝黑凹口）。
+    //   封頂 2 幀（34 ms）強推：寧可極低概率赛跑，不可凍住推送。
+    if (s_sl_gate_enabled && !s_sl_dead) {
+        const uint32_t t_gate0 = micros();
+        bool deferred = false;
+        for (;;) {
+            uint16_t sl;
+            if (!hudRingScanline(&sl)) break;   // 讀唔到／已 dead ⇒ 唔阻推送
+            if ((int)sl < (int)y0 - SL_GUARD_ROWS || (int)sl > (int)y1 + SL_GUARD_ROWS) break;
+            deferred = true;
+            if (micros() - t_gate0 > 34000u) break;
+        }
+        if (deferred) {
+            s_sl_gate_n++;
+            const uint32_t w_us = micros() - t_gate0;
+            if (w_us > s_sl_wait_us_max) s_sl_wait_us_max = w_us;
+        }
+    }
     const uint32_t t_push = micros();
     tft->startWrite();
     tft->writeAddrWindow(x0, y0, w, h);
@@ -1848,15 +1953,19 @@ void TaskDisplay(void *pvParameters) {
                 naviui_ring_stat(&rg_n, &rg_rows_max, &rg_comp);
                 const uint32_t rg_push_us = s_rg_push_us_max;   // §106d（印完即清）
                 s_rg_push_us_max = 0;
-                char lag_suf[232];
+                // §106f 掃描閘量測：本窗口被延遲嘅 push 數／單次最長等待 µs（印完即清）
+                const uint32_t slg_n = s_sl_gate_n, slg_wait = s_sl_wait_us_max;
+                s_sl_gate_n = 0; s_sl_wait_us_max = 0;
+                char lag_suf[272];
                 snprintf(lag_suf, sizeof(lag_suf),
-                         " | lag=%u/%u/%u t=%u o=%u c=%u f=%u p=%u q=%u w=%u rg=%u/%u c=%u pu=%u",
+                         " | lag=%u/%u/%u t=%u o=%u c=%u f=%u p=%u q=%u w=%u rg=%u/%u c=%u pu=%u slg=%u/%uu",
                          (unsigned)lag_max, (unsigned)lag_avg, (unsigned)lag_n,
                          (unsigned)lag_trail, (unsigned)open_ms,
                          (unsigned)cad_ms, (unsigned)fsd_opa, (unsigned)tick_ms,
                          (unsigned)pix_max, (unsigned)pix_n,
                          (unsigned)rg_n, (unsigned)rg_rows_max, (unsigned)rg_comp,
-                         (unsigned)rg_push_us);
+                         (unsigned)rg_push_us,
+                         (unsigned)slg_n, (unsigned)slg_wait);
                 size_t used = strlen(ui_line);
                 strncat(ui_line, lag_suf, sizeof(ui_line) - used - 1);
             }

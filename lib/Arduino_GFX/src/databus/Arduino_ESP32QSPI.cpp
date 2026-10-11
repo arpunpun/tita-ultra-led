@@ -666,6 +666,31 @@ void Arduino_ESP32QSPI::writeYCbCrPixels(uint8_t *yData, uint8_t *cbData, uint8_
     CS_HIGH();
   }
 }
+bool Arduino_ESP32QSPI::readDcs4line(uint8_t hdr_cmd, uint32_t addr24, uint8_t *out, uint8_t len, uint8_t dummy_bits)
+{
+  // TITA §106f: configurable read header (0x33 = 4-4-4 read on DBI-2 panels);
+  // the DCS opcode placement inside addr24 is decided by the caller.
+  if (!out || len == 0 || len > 4)
+  {
+    return false;
+  }
+  CS_LOW();
+  _spi_tran_ext.base.flags = SPI_TRANS_MODE_QIO | SPI_TRANS_USE_RXDATA | SPI_TRANS_VARIABLE_DUMMY;
+  _spi_tran_ext.base.cmd = hdr_cmd;
+  _spi_tran_ext.base.addr = addr24 & 0xFFFFFF;
+  _spi_tran_ext.dummy_bits = dummy_bits;
+  _spi_tran_ext.base.tx_buffer = NULL;
+  _spi_tran_ext.base.length = 0;
+  _spi_tran_ext.base.rxlength = len << 3;
+  POLL_START();
+  POLL_END();
+  CS_HIGH();
+  memcpy(out, _spi_tran_ext.base.rx_data, len);
+  // 讀完清走讀用 flag，避免下一筆寫交易（全部自行設 flags）以外嘅路徑誤用 VARIABLE_DUMMY
+  _spi_tran_ext.dummy_bits = 0;
+  return true;
+}
+
 /******** low level bit twiddling **********/
 
 GFX_INLINE void Arduino_ESP32QSPI::CS_HIGH(void)

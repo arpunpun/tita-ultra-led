@@ -54,6 +54,11 @@ public:
   void writeIndexedPixelsDouble(uint8_t *data, uint16_t *idx, uint32_t len) override;
   void writeYCbCrPixels(uint8_t *yData, uint8_t *cbData, uint8_t *crData, uint16_t w, uint16_t h) override;
 
+  // TITA §106f patch: DCS read via configurable QSPI header (e.g. 0x33 for 4-4-4 read).
+  // addr24 carries the panel-side header payload (DCS placement framing varies per
+  // controller — caller decides). len must be 1..4 (rx_data, no DMA buf).
+  bool readDcs4line(uint8_t hdr_cmd, uint32_t addr24, uint8_t *out, uint8_t len, uint8_t dummy_bits);
+
 protected:
 private:
   GFX_INLINE void CS_HIGH(void);

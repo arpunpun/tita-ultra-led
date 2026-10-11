@@ -4107,11 +4107,18 @@ void NaviUI::update(const TeslaCarStatus& car) {
 #endif
                         if (fb) {
                             if (bbox[1] <= bbox[3]) {   // 本幀冇像素變 ⇒ 唔推
-                                s_ring_direct->push_rect(bbox[0], bbox[1],
-                                                         bbox[2], bbox[3]);
+                                // §106e 安全外擴 2px：帶頭/帶尾量化喺整 degree，±1px
+                                //   邊界像素（尤其 6 點鐘方向弧線近水平、Y 步距細）好易
+                                //   擦少一至兩列 ⇒ 殘亮梳齒。外擴像素取自 fb（唔變嘅像素
+                                //   fb 本来就等喺真相）⇒ 多推都係啱嘅內容，零副作用。
+                                const int bx0 = bbox[0] > 2 ? bbox[0] - 2 : 0;
+                                const int by0 = bbox[1] > 2 ? bbox[1] - 2 : 0;
+                                const int bx1 = bbox[2] < 463 ? bbox[2] + 2 : 465;
+                                const int by1 = bbox[3] < 463 ? bbox[3] + 2 : 465;
+                                s_ring_direct->push_rect(bx0, by0, bx1, by1);
                                 s_ring_push_n++;
-                                const int w = bbox[2] - bbox[0] + 1;
-                                const int h = bbox[3] - bbox[1] + 1;
+                                const int w = bx1 - bx0 + 1;
+                                const int h = by1 - by0 + 1;
                                 const uint32_t side = (uint32_t)(w > h ? w : h);
                                 if (side > s_ring_push_rows_max) s_ring_push_rows_max = side;
 #if HUD_DEBUG_UI   // §106 臨時探針：睇 rect 推送嘅真實 bbox＋改變像素數（commit 前刪）
@@ -4135,6 +4142,29 @@ void NaviUI::update(const TeslaCarStatus& car) {
                         } else {
                             lv_obj_invalidate(s_charge_ring_cv);
                         }
+#if HUD_DEBUG_UI   // §106e 探針：帶离开 6 點鐘方向（166°..204°）後計殘留像素——
+                   //   buf_stale>0 ⇒ 尾部擦除邏輯少算（內容 bug）；
+                   //   fb_stale>0 而 buf_stale=0 ⇒ s_ring_buf 啱但 fb/面板追唔上（推送漏）。
+                   //   两者皆 0 ⇒ 底部光點係動態瞬閃（掃描赛跑），並非殘留。（commit 前刪）
+                        if (fb && comet) {
+                            static uint32_t rg_tm_n = 0;
+                            if ((++rg_tm_n & 31u) == 0u &&
+                                (head_q4 < 640u || head_q4 > 840u)) {
+                                uint32_t sb = 0, sf = 0;
+                                const uint16_t trk = lv_color_make(0x0b, 0x3a, 0x27).full;
+                                for (uint32_t k = 0; k < s_ring_px_n; k++) {
+                                    const uint32_t v = s_ring_px[k];
+                                    const uint32_t degq = ((v >> 18) & 0x3FFu) * 4u;
+                                    if (degq < 664u || degq > 816u) continue;
+                                    const uint32_t idx = v & 0x3FFFFu;
+                                    if (s_ring_buf[idx] != trk) sb++;
+                                    if (fb[idx] != trk) sf++;
+                                }
+                                Serial.printf("[RGBTM] buf_stale=%u fb_stale=%u head=%u\n",
+                                              (unsigned)sb, (unsigned)sf, (unsigned)head_q4);
+                            }
+                        }
+#endif
                     } else {
                         // 降級路徑（冇 canvas）：實色 INDICATOR 都要食同一套分級色
                         //（呢度要嘅係 INDICATOR 層，唔可以使 navi_set_arc_color ⇒ 佢寫 MAIN）

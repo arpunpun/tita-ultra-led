@@ -155,6 +155,12 @@ bool naviui_ring_composite(uint16_t* buf);
 //   環改由整屏 composite 更新（~2 fps，內容照舊啱）⇒ 用家目測區分
 //   「rect 推送同面板掃描赛跑」定「帶嘅像素內容本身錯」。临时，commit 前刪。
 void hudRingPushSetEnabled(bool on);
+// §106f 掃描線閘 A/B（`~SL=0/1`，main.cpp 實裝）：ON⇒rect 推送前等 CO5300 0x45
+//   掃描行离开 rect Y 區先開寫窗（封頂 34 ms 強推）；OFF⇒唔讀直接推（§106e 行為）。
+void hudRingScanGateSetEnabled(bool on);
+// §106f 幀格式掃描（`~SLF=<hdrcmd hex>,<addrmode 0..3>,<dummy bits>`）：即時改
+//   CO5300 0x45 讀幀組合並 rearm（dead/計數清零），免逐組合重燒。临时，定案後刪。
+void hudRingScanGateSetFraming(uint8_t cmd, uint8_t addrmode, uint8_t dummy);
 // 充電環而家係咪真係郁緊（彗星帶掃緊）⇒ main.cpp 用嚟豁免 60 fps 檔。
 bool naviui_charge_ring_animating();
 // 量測面（HUD_DEBUG_UI）：本窗口直寫推送次數／單次最大推送**邊長**（喂 [UI] rg=）。
