@@ -201,7 +201,6 @@ static lv_obj_t* s_arc_charging = nullptr;
 static lv_obj_t* s_charge_val_label = nullptr;
 static lv_obj_t* s_charge_lightning = nullptr;  // 閃電圖標（64x64 RGB565+A8，墨跡喺 x 15..48）
 static lv_obj_t* s_charge_spec_label = nullptr;
-static lv_obj_t* s_charge_power_lbl = nullptr;   // §111① 充電功率「x.xkW」（續航行右側）
 static lv_obj_t* s_charge_range_lbl = nullptr;
 static lv_obj_t* s_charge_km_lbl = nullptr;    // 「KM」細字（montserrat_28）
 static lv_obj_t* s_charge_clock_lbl = nullptr;   // 時鐘「HH:MM」單段（montserrat_28；§91② 曾用 uni_80）
@@ -277,6 +276,14 @@ static lv_color_t charge_ring_track_color(int soc_pct) {
     if (soc_pct > CHARGE_RING_SOC_GREEN_ABOVE) return lv_color_make(0x0b, 0x3a, 0x27);
     if (soc_pct > CHARGE_RING_SOC_RED_ABOVE)   return lv_color_make(0x3a, 0x22, 0x08);
     return lv_color_make(0x3a, 0x0d, 0x18);
+}
+
+// §112 溫度色帶（用家定案）：>25 柔和紅／18..25 白／<18 冰藍。紅刻意唔食最鮮
+//   （屏上 0xFF1E38 級別太刺），冰藍同 0x8A939E 灰同明度級別、頂帶細字先睇得清。
+static lv_color_t temp_band_color(int8_t t) {
+    if (t > 25) return lv_color_make(0xE8, 0x5C, 0x5C);
+    if (t < 18) return lv_color_make(0x6F, 0xB6, 0xFF);
+    return lv_color_white();
 }
 
 // 產生充電環一幀（§106）：
@@ -958,7 +965,12 @@ static lv_obj_t* s_tpms_unit[4]   = {nullptr, nullptr, nullptr, nullptr};  // "P
 //  擺位：頂部中軸真空區——四角胎壓膠囊（dx ±115／dy −138、+125）之間 x±90 無物件，
 //  最遠繪製像素 r≈192 < 215 安全半徑。全部 hidden 預設、write-only-on-change。
 static lv_obj_t* s_limit_label = nullptr;
-static lv_obj_t* s_temp_label = nullptr;
+// §112 溫度「車外/車內」三段標籤（out／sep／in）：各數值食自己色帶，
+//   單標籤無法分色 ⇒ 拆三段，位置用固定槽（±14）砌出居中「24/22」。
+static lv_obj_t* s_temp_out_lbl = nullptr;
+static lv_obj_t* s_temp_sep_lbl = nullptr;
+static lv_obj_t* s_temp_in_lbl = nullptr;
+static bool      s_temp_grp_hidden = true;   // 頂帶閘（充電版面）成組可見態
 static lv_obj_t* s_light_label = nullptr;   // 車燈文字指示（恆隱藏，圖形由 s_light_arc 承載）
 static int s_light_last_pack = -1;          // bit2=HI bit1=LO bit0=FOG；-1＝未寫過
 static lv_obj_t* s_light_arc = nullptr; // 車燈上方 90° 弧（3px 同色）
@@ -2329,12 +2341,30 @@ void NaviUI::init() {
     lv_obj_align(s_limit_label, LV_ALIGN_CENTER, 0, -158);
     lv_obj_add_flag(s_limit_label, LV_OBJ_FLAG_HIDDEN);
 
-    s_temp_label = lv_label_create(lv_scr_act());
-    lv_obj_set_style_text_font(s_temp_label, &lv_font_montserrat_16, 0);
-    lv_obj_set_style_text_color(s_temp_label, lv_color_make(0x8A, 0x93, 0x9E), 0);
-    lv_label_set_text(s_temp_label, "");
-    lv_obj_align(s_temp_label, LV_ALIGN_CENTER, 0, -160);   // 盒 y 61..83：避開 AP 方向盤圖標；限速牌停用中，佢重開时要連同本行一併搬
-    lv_obj_add_flag(s_temp_label, LV_OBJ_FLAG_HIDDEN);
+    // §112 車內外溫度：三段標籤砌「24/22」（左＝車外、右＝車內，冇 °、冇 IN/OUT 文字）。
+    //   兩數各自食 temp_band_color 色帶；「/」恆灰 #8A939E。固定槽 ±14 置中
+    //   （ms16 兩位數寬 ~18px ⇒ 離分隔符 ~2px 縫）；单边 valid 時該邊改置中、分隔符隱藏。
+    //   盒 y 61..83：避開 AP 方向盤圖標；限速牌停用中，佢重開时要連同本行一併搬
+    s_temp_out_lbl = lv_label_create(lv_scr_act());
+    lv_obj_set_style_text_font(s_temp_out_lbl, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(s_temp_out_lbl, lv_color_white(), 0);
+    lv_label_set_text(s_temp_out_lbl, "");
+    lv_obj_align(s_temp_out_lbl, LV_ALIGN_CENTER, -14, -160);
+    lv_obj_add_flag(s_temp_out_lbl, LV_OBJ_FLAG_HIDDEN);
+
+    s_temp_sep_lbl = lv_label_create(lv_scr_act());
+    lv_obj_set_style_text_font(s_temp_sep_lbl, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(s_temp_sep_lbl, lv_color_make(0x8A, 0x93, 0x9E), 0);
+    lv_label_set_text(s_temp_sep_lbl, "/");
+    lv_obj_align(s_temp_sep_lbl, LV_ALIGN_CENTER, 0, -160);
+    lv_obj_add_flag(s_temp_sep_lbl, LV_OBJ_FLAG_HIDDEN);
+
+    s_temp_in_lbl = lv_label_create(lv_scr_act());
+    lv_obj_set_style_text_font(s_temp_in_lbl, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(s_temp_in_lbl, lv_color_white(), 0);
+    lv_label_set_text(s_temp_in_lbl, "");
+    lv_obj_align(s_temp_in_lbl, LV_ALIGN_CENTER, 14, -160);
+    lv_obj_add_flag(s_temp_in_lbl, LV_OBJ_FLAG_HIDDEN);
 
     // 車燈狀態指示圖標：pack 口徑 C==4 近光、y==1 遠光、T==1 前霧燈。
     //   擺位喺中軸帶右側（x 半寬 64，最遠像素 r≈183 <215）。
@@ -2647,14 +2677,7 @@ void NaviUI::init() {
     lv_obj_set_style_text_font(s_charge_km_lbl, &lv_font_montserrat_28, 0);
     lv_obj_set_style_text_color(s_charge_km_lbl, lv_color_white(), 0);
     lv_label_set_text(s_charge_km_lbl, "km");
-
-    // §111① 充電功率：ms16 白，掛續航行右側；右緣 ≤378（y≈395 處車身圓半弦 148
-    //   ⇒ x≤381，留 3px），同 3 位數「384 km」組合尾端（~290）有 ≥40px 縫。
-    s_charge_power_lbl = lv_label_create(s_p_charging_box);
-    lv_obj_set_style_text_font(s_charge_power_lbl, &lv_font_montserrat_16, 0);
-    lv_obj_set_style_text_color(s_charge_power_lbl, lv_color_white(), 0);
-    lv_label_set_text(s_charge_power_lbl, "");
-    lv_obj_add_flag(s_charge_power_lbl, LV_OBJ_FLAG_HIDDEN);
+    // §111③：充電功率唔再設右側獨立標籤（s_charge_power_lbl 已撤），改併狀態行。
 
     // （6 粒流水點已刪除 ⇒ 充電動態全部由 canvas 漸變環承擔）
 
@@ -3432,30 +3455,52 @@ void NaviUI::update(const TeslaCarStatus& car) {
             navi_show(s_limit_label);
         }
 
-        // 車內外溫度：各自有 Valid 閘（raw∈{0,2047}=SNA 唔顯示）；其中一邊有效就顯示。
-        //  write-only-on-change：整數 °C 無變 → 零寫入；Valid 消失 → 隱藏。
+        // §112 車內外溫度「外/內」：兩邊各自 Valid 閘（raw∈{0,2047}=SNA 唔顯示）、
+        //   各食自己 temp_band_color 色帶；write-only-on-change：整數 °C 無變 → 零寫入。
+        //   充電時頂帶閘收晒成組（s_temp_grp_hidden 明文記成組可見態，唔再靠單標籤探測）。
         int8_t tin  = car.insideTempValid  ? (int8_t)lroundf(car.insideTempC)  : INT8_MIN;
         int8_t tout = car.outsideTempValid ? (int8_t)lroundf(car.outsideTempC) : INT8_MIN;
-        bool any_valid = (tin != INT8_MIN) || (tout != INT8_MIN);
-        bool want_hidden = !any_valid || charge_ui_topband_off;   // 充電時隱藏溫度
-        bool is_hidden = lv_obj_has_flag(s_temp_label, LV_OBJ_FLAG_HIDDEN);
+        bool out_ok = (tout != INT8_MIN);
+        bool in_ok  = (tin  != INT8_MIN);
+        bool want_hidden = !(out_ok || in_ok) || charge_ui_topband_off;
         if (tin != s_temp_in_last || tout != s_temp_out_last) {
             s_temp_in_last = tin;
             s_temp_out_last = tout;
-            if (any_valid) {
-                char buf[24];
-                if (tin != INT8_MIN && tout != INT8_MIN)
-                    snprintf(buf, sizeof(buf), "%d\xb0|%d\xb0", (int)tin, (int)tout);
-                else if (tin != INT8_MIN)
-                    snprintf(buf, sizeof(buf), "%d\xb0", (int)tin);
-                else
-                    snprintf(buf, sizeof(buf), "%d\xb0", (int)tout);
-                navi_label_set_text(s_temp_label, buf);
+            char buf[8];
+            if (out_ok) {
+                snprintf(buf, sizeof(buf), "%d", (int)tout);
+                navi_label_set_text(s_temp_out_lbl, buf);
+                lv_color_t want = temp_band_color(tout);
+                if (lv_color_to32(lv_obj_get_style_text_color(s_temp_out_lbl, 0)) != lv_color_to32(want))
+                    lv_obj_set_style_text_color(s_temp_out_lbl, want, 0);
+                // 獨显示時置中；配對先返左槽（±14）
+                lv_obj_align(s_temp_out_lbl, LV_ALIGN_CENTER, in_ok ? -14 : 0, -160);
+            }
+            if (in_ok) {
+                snprintf(buf, sizeof(buf), "%d", (int)tin);
+                navi_label_set_text(s_temp_in_lbl, buf);
+                lv_color_t want = temp_band_color(tin);
+                if (lv_color_to32(lv_obj_get_style_text_color(s_temp_in_lbl, 0)) != lv_color_to32(want))
+                    lv_obj_set_style_text_color(s_temp_in_lbl, want, 0);
+                lv_obj_align(s_temp_in_lbl, LV_ALIGN_CENTER, out_ok ? 14 : 0, -160);
+            }
+            if (!want_hidden) {   // 成組可見才郁個別顯隱（充電態由下面成組閘統一收）
+                if (out_ok) navi_show(s_temp_out_lbl); else lv_obj_add_flag(s_temp_out_lbl, LV_OBJ_FLAG_HIDDEN);
+                if (in_ok)  navi_show(s_temp_in_lbl);  else lv_obj_add_flag(s_temp_in_lbl, LV_OBJ_FLAG_HIDDEN);
+                if (out_ok && in_ok) navi_show(s_temp_sep_lbl); else lv_obj_add_flag(s_temp_sep_lbl, LV_OBJ_FLAG_HIDDEN);
             }
         }
-        if (want_hidden != is_hidden) {
-            if (want_hidden) lv_obj_add_flag(s_temp_label, LV_OBJ_FLAG_HIDDEN);
-            else navi_show(s_temp_label);
+        if (want_hidden != s_temp_grp_hidden) {
+            s_temp_grp_hidden = want_hidden;
+            if (want_hidden) {
+                lv_obj_add_flag(s_temp_out_lbl, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_add_flag(s_temp_sep_lbl, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_add_flag(s_temp_in_lbl, LV_OBJ_FLAG_HIDDEN);
+            } else {
+                if (out_ok) navi_show(s_temp_out_lbl);
+                if (in_ok)  navi_show(s_temp_in_lbl);
+                if (out_ok && in_ok) navi_show(s_temp_sep_lbl);
+            }
         }
 
         // 車燈＝上方 90° 單弧：3px 同色；全熄 ⇒ 收弧。pack 不變 ⇒ 零寫入。
@@ -4295,15 +4340,33 @@ void NaviUI::update(const TeslaCarStatus& car) {
             }
 
             // ---- 狀態字：只喺充電語意下有意義（：P 檔未充電呢行恆空）----
-            const char* charge_lbl = "";
-            if (!charging_view)                charge_lbl = "";
-            else if (car.chargeComplete)       charge_lbl = "CHARGE COMPLETE";
-            else if (car.chargeStatusCode == 5u) charge_lbl = "CHARGE STOPPED";
+            // §111③ 用家指令：充電功率并入呢行（「x.xkW 2H50M LEFT」，綠 ms16 置中），
+            //   即「續航數字下面」。⚠ COMPLETE/STOPPED 時功率已由 §111① 歸零 ⇒ 唔會
+            //   拼出「7.2kW CHARGE COMPLETE」撐爆底帶可用寬 221（最長組合 ~198px）。
+            const char* charge_base_lbl = "";
+            if (!charging_view)                  charge_base_lbl = "";
+            else if (car.chargeComplete)         charge_base_lbl = "CHARGE COMPLETE";
+            else if (car.chargeStatusCode == 5u) charge_base_lbl = "CHARGE STOPPED";
             else if (car.isChargingNow && car.chargeRemainMin > 0) {
                 static char remain_buf[16];
                 const int mins = (int)car.chargeRemainMin;
                 snprintf(remain_buf, sizeof(remain_buf), "%dH%02dM LEFT", mins / 60, mins % 60);
-                charge_lbl = remain_buf;
+                charge_base_lbl = remain_buf;
+            }
+            static char charge_lbl_buf[40];
+            const char* charge_lbl = charge_base_lbl;
+            if (car.chargingPowerKw > 0.05f) {
+                char kw_part[12];
+                if (car.chargingPowerKw >= 100.0f)
+                    snprintf(kw_part, sizeof(kw_part), "%.0fkW", (double)car.chargingPowerKw);
+                else
+                    snprintf(kw_part, sizeof(kw_part), "%.1fkW", (double)car.chargingPowerKw);
+                if (charge_base_lbl[0] != '\0')
+                    snprintf(charge_lbl_buf, sizeof(charge_lbl_buf), "%s %s",
+                             kw_part, charge_base_lbl);
+                else
+                    snprintf(charge_lbl_buf, sizeof(charge_lbl_buf), "%s", kw_part);
+                charge_lbl = charge_lbl_buf;
             }
             navi_label_set_text(s_charge_spec_label, charge_lbl);
 
@@ -4321,25 +4384,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
                 navi_set_pos(s_charge_km_lbl, rng_x + w_rng + km_gap,
                              CHG_Y_RANGE + lv_font_montserrat_48.line_height
                                           - lv_font_montserrat_28.line_height - 3);
-                // §111① 充電功率「x.xkW」：右緣钉 378（幾何見 init 註），歸零即隱。
-                {
-                    const float kw = car.chargingPowerKw;
-                    if (kw > 0.05f) {
-                        char pw_buf[16];
-                        if (kw >= 100.0f) snprintf(pw_buf, sizeof(pw_buf), "%.0fkW", kw);
-                        else              snprintf(pw_buf, sizeof(pw_buf), "%.1fkW", kw);
-                        navi_label_set_text(s_charge_power_lbl, pw_buf);
-                        lv_coord_t w_pw = lv_txt_get_width(pw_buf, strlen(pw_buf),
-                                                           &lv_font_montserrat_16, 0,
-                                                           LV_TEXT_FLAG_NONE);
-                        navi_set_pos(s_charge_power_lbl, 378 - w_pw,
-                                     CHG_Y_RANGE + lv_font_montserrat_48.line_height
-                                                  - lv_font_montserrat_16.line_height - 3);
-                        lv_obj_clear_flag(s_charge_power_lbl, LV_OBJ_FLAG_HIDDEN);
-                    } else {
-                        lv_obj_add_flag(s_charge_power_lbl, LV_OBJ_FLAG_HIDDEN);
-                    }
-                }
+                // §111③：kW 已併入上方狀態行（續航數字下面），呢度唔再畫右側標籤。
                 // 時鐘改單段「HH:MM」montserrat_28（縮細），幾何置中。
                 char clk_buf[8];
                 snprintf(clk_buf, sizeof(clk_buf), "%02d:%02d", car.hour, car.minute);
