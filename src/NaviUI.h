@@ -55,16 +55,24 @@
 // ⚠ 用家原文「>50 綠／21-49 橙／0-20 紅」冇交代 50 ⇒ 依上述式 50 歸**橙**（保守）。
 #define CHARGE_RING_SOC_GREEN_ABOVE 50
 #define CHARGE_RING_SOC_RED_ABOVE   20
-// 充電環動態＝lv_canvas 直寫「填充脈衝」（弧版 12 段／漸變轉圈版本均已淘汰）：
-//   由透明起，順時針將 SOC 弧連續填滿分級色（3 s）→ 停 1 s → 1 s 內整弧漸變回透明
-//   → 重複。未充電／完成／停止＝靜態弧到 SOC。
-//   PSRAM RGB565 buffer、CHROMA_KEYED（key=純黑）⇒「透明」即填黑、AMOLED 熄滅。
-// §103 smooth：填滿／漸退皆係**連續量**（fill_q4 = 1/4° 單位、fade_k = 0..255），
-//   頭像素做 1/4° 反鋸齒 ⇒ tick 33ms 下每幀 12° 位移仍然有連續邊界。舊版 int state
-//   (90 步 × 30 級) 已淘汰。
-#define CHARGE_RING_FILL_MS    3000
-#define CHARGE_RING_HOLD_MS    1000
-#define CHARGE_RING_FADE_MS    1000
+// 充電環動態（§106 用家重定義，取代 §105 嘅「180° 帶＋540° 掃＋空環 GAP」）＝
+//   **20° 漸變彗星帶無限循環**：頭在最前全綠、向後 20° 線性漸暗至軌跡色，
+//   帶後全部清空（只剩暗綠軌跡環）；頭 12 點鐘起順時針**連續**掃，3 s 一圈，
+//   冇停頓、冇空檔、唔會「去到 180° 停低再全部熄黑」。
+//   ⚠ §105 bug 實錄：dist=head−deg **冇模 360° wrap** ⇒ 頭過 12 點縫後點亮窗口
+//   成塊錯位（視覺＝停低＋倒卷＋清空）。而家 dist 以 `+1440` 歸一化到 [0,1440)。
+//   未充電／完成／停止＝靜態 SOC 弧實色（呢個先係承載「進度到 SOC%」嘅形態）。
+// §106 推送口徑（用家：「每次推屏幕應該推唔到 100px」）：
+//   full_refresh 下 LVGL 任何弄污＝整屏重組＋434 KB 推送（§105 實測 5.5–8.1 fps），
+//   所以動畫幀繞過 LVGL：像素直寫 s_ring_buf（真相源）＋鏡入已推送全屏 draw
+//   buffer，然後**只推本幀改變咗嘅像素嘅最小包圍矩形**（彗星帶幾何 ⇒ 對角
+//   ≤~100px ⇒ 每幀 ≤~20 KB ⇒ 亞毫秒級推送）。常規事件（時鐘／SOC 脈動）照走
+//   LVGL 整屏重組，屆時 canvas 由 s_ring_buf 重新 blit ⇒ 內容恆一致。
+//   ⚠ 頂層外環帶弧（ARC_BAND 232：車門／BSM／轉向／煞車環）任何一粒可見 ⇒
+//     該幀退回 canvas 弄污路徑：提示弧永遠贏過充電環，唔准遮（用家紅線）。
+#define CHARGE_RING_TAIL_DEG   20   // 彗星帶長度（度）：頭全綠 → 20° 後全清空
+#define CHARGE_RING_SWEEP_MS   3000 // 頭掃一圈（360°）嘅時長；無限循環，冇 GAP
+// （§103–§105 嘅 90°/180° 帶、FILL/HOLD/FADE 三段、540° 掃法同 GAP 全部淘汰；旧注見 git。）
 
 // ============================================================================
 // P 檔版面 ＋ 背景車身圖
@@ -122,6 +130,26 @@ extern uint32_t g_navi_fullinv[NAVI_FULLINV_N];
 void naviui_attach_draw_stats();                 // 於 NaviUI::init() 之後呼叫一次
 void naviui_draw_stats_tick(uint32_t now_ms);    // TaskDisplay 每幀呼叫（內部每秒印一行）
 #endif
+
+// ============================================================================
+// §106 充電環直寫推送 API（理由見上 CHARGE_RING 段）
+// ----------------------------------------------------------------------------
+// main.cpp 於 display＋NaviUI init 完成、且確證「全屏雙緩衝＋full_refresh」後
+// attach 一次；未 attach（或 PSRAM 攞唔起）⇒ 充電環自動退回 canvas 弄污路徑。
+//   fb()       = 而家**推上屏**嗰塊 466×466 draw buffer（= 面板所見，行距 466）；
+//   push_rect()= 把 fb 嘅 [x0..x1]×[y0..y1] 一筆推上面板。§106 用家指令：推
+//     **變化咗嘅像素**（20° 帶每幀聯集 bbox ≤~100px），唔准由上推到落。
+//     行距 466 ≠ rect 寬 ⇒ 行內連續、逐行 writePixels（§99 形態 B）。
+// ============================================================================
+struct NaviUIRingDirect {
+    uint16_t* (*fb)(void);
+    void (*push_rect)(int x0, int y0, int x1, int y1);
+};
+void naviui_attach_ring_direct(const NaviUIRingDirect* api);
+// 充電環而家係咪真係郁緊（彗星帶掃緊）⇒ main.cpp 用嚟豁免 60 fps 檔。
+bool naviui_charge_ring_animating();
+// 量測面（HUD_DEBUG_UI）：本窗口直寫推送次數／單次最大推送**邊長**（喂 [UI] rg=）。
+void naviui_ring_stat(uint32_t* push_n, uint32_t* push_rows_max);
 
 // ============================================================================
 // 車速顯示延遲計數器（量測面，只在 HUD_DEBUG_UI=1 存在）

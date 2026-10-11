@@ -485,6 +485,33 @@ static uint32_t mf_push_bbox(const lv_area_t *bb) {
 }
 #endif  // HUD_MERGED_FLUSH
 
+// ---- §106 充電環直寫推送 API（俾 NaviUI；理由／讓位規則見 NaviUI.h CHARGE_RING 段）----
+//   s_ringFlushFb = 最近一次**整屏推上面板**嗰塊 draw buffer ⇒「面板所見」。
+//   只有 full_refresh（一幀一筆整屏）先至有意義：mf／逐區模式唔 attach，
+//   NaviUI 攞到 nullptr 自然退回 canvas 弄污路徑（唔准靜默半直寫）。
+static uint16_t* s_ringFlushFb = nullptr;
+static uint16_t* hudRingFb(void) { return s_ringFlushFb; }
+static void hudRingPushRect(int x0, int y0, int x1, int y1) {
+    if (!s_ringFlushFb) return;
+    if (x0 < 0 || y0 < 0 || x1 < x0 || y1 < y0) return;
+    if (x1 >= SCREEN_WIDTH || y1 >= SCREEN_HEIGHT) return;
+    // §106 用家指令：推**變化咗嘅像素**（本幀 bbox），唔准由上推到落。
+    // rect 行距 466 ≠ rect 寬 ⇒ 視窗一次＋逐行 writePixels（§99 形態 B；
+    // 唔准逐行重设視窗：0x2C 會 reset 指標返左上 ⇒ 行行重疊變橫帶）。
+    // ⚠ writeAddrWindow/writePixels 係 Arduino_TFT 層方法，`gfx` 靜態類型
+    //   Arduino_GFX* ⇒ 一定要 cast（同 mf_push_bbox 同一出入口）。
+    Arduino_TFT *tft = static_cast<Arduino_TFT *>(gfx);
+    const uint16_t w = (uint16_t)(x1 - x0 + 1);
+    const uint16_t h = (uint16_t)(y1 - y0 + 1);
+    tft->startWrite();
+    tft->writeAddrWindow(x0, y0, w, h);
+    for (uint16_t r = 0; r < h; r++) {
+        tft->writePixels(&s_ringFlushFb[(uint32_t)(y0 + r) * SCREEN_WIDTH + x0], w);
+    }
+    tft->endWrite();
+}
+static NaviUIRingDirect s_ring_direct_api = { hudRingFb, hudRingPushRect };
+
 void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color_p) {
     // Xtensa 記憶體屏障：確保 CPU 渲染寫入已完全 Commit
     __asm__ __volatile__ ("memw" : : : "memory");
@@ -530,6 +557,10 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
     {
         // 逐區直推：`full_refresh=1` 之下每幀只有一區（=整屏），所以都係一幀一筆
         gfx->draw16bitRGBBitmap(area->x1, area->y1, (uint16_t *)&color_p->full, w, h);
+        // §105：整屏一筆之後先至有「面板所見」嘅完整座標系——記低呢塊 buffer
+        if (w == SCREEN_WIDTH && h == SCREEN_HEIGHT) {
+            s_ringFlushFb = (uint16_t *)&color_p->full;
+        }
         dt_flush_us = micros() - t0;
         push_px     = w * h;
         pushed      = true;
@@ -1755,13 +1786,18 @@ void TaskDisplay(void *pvParameters) {
                 naviui_speed_lag_read_75i(now_ms, &lag_max, &lag_avg, &lag_n,
                                           &lag_trail, &open_ms, &cad_ms, &fsd_opa, &tick_ms,
                                           &pix_max, &pix_n);
-                char lag_suf[192];
+                // §106 `rg=`：本窗口充電環直寫推送次數／單次最大推送**邊長**——直接係
+                //   「環郁緊無、推幾多」嘅實數（60 fps 目標下 rg-n≈50-60/s）。
+                uint32_t rg_n = 0, rg_rows_max = 0;
+                naviui_ring_stat(&rg_n, &rg_rows_max);
+                char lag_suf[232];
                 snprintf(lag_suf, sizeof(lag_suf),
-                         " | lag=%u/%u/%u t=%u o=%u c=%u f=%u p=%u q=%u w=%u",
+                         " | lag=%u/%u/%u t=%u o=%u c=%u f=%u p=%u q=%u w=%u rg=%u/%u",
                          (unsigned)lag_max, (unsigned)lag_avg, (unsigned)lag_n,
                          (unsigned)lag_trail, (unsigned)open_ms,
                          (unsigned)cad_ms, (unsigned)fsd_opa, (unsigned)tick_ms,
-                         (unsigned)pix_max, (unsigned)pix_n);
+                         (unsigned)pix_max, (unsigned)pix_n,
+                         (unsigned)rg_n, (unsigned)rg_rows_max);
                 size_t used = strlen(ui_line);
                 strncat(ui_line, lag_suf, sizeof(ui_line) - used - 1);
             }
@@ -1914,18 +1950,24 @@ void TaskDisplay(void *pvParameters) {
         //     `isChargingNow`（raw76 BMS_uiChargeStatus≥2）或官方編號 1–5。
         const bool charge_view_like = car.isChargingNow ||
             (car.chargeStatusCode >= 1u && car.chargeStatusCode <= 5u);
-        // 兩條「AnimationMustRunFast」豁免：降頻唔准污染呢兩個場景
+        // 三條「AnimationMustRunFast」豁免：降頻唔准污染呢三個場景
         //   · 撕裂探針測嘅係「一筆整屏推送途中有冇俾掃描 cross 過」⇒ 節拍必須係
         //     正常行車嗰個 16 ms，否則量到嘅幀距係策略造成嘅，唔係面板行為。
         //   · §95 哨兵閃動（3 下、900 ms）係**動畫**，狀態機住喺 update() 內
         //     ⇒ 50 ms 檔會把「閃三下」变成「抖三下」，用家無法判讀。
-        const bool anim_must_be_smooth = hudSeamProbeActive() || naviui_sentry_flash_active();
+        //   · §105 用家定案「充電時 P 檔保持 60 fps」：彗星帶掃描照行車檔心跳
+        //     （直寫推送繞過整屏重組，見 NaviUI.h；未入電／完成＝靜弧 ⇒ 照落 33 ms 檔）。
+        const bool anim_must_be_smooth = hudSeamProbeActive() || naviui_sentry_flash_active() ||
+                                         naviui_charge_ring_animating();
         if (anim_must_be_smooth || !park_idle) {
             tick_ms = HUD_TICK_DRIVE_MS;       apply_ms = HUD_APPLY_DRIVE_MS;
         } else if (targetBrightness == 0) {
             tick_ms = HUD_TICK_PANEL_OFF_MS;   apply_ms = HUD_APPLY_PANEL_OFF_MS;
         } else if (charge_view_like) {
-            tick_ms = HUD_TICK_P_CHARGE_MS;    apply_ms = HUD_APPLY_P_CHARGE_MS;
+            // §106 用家重新定義「60fps」：充電時（P 定非 P）都要**全速刷新**，
+            //   唔准俾功率檔拖慢 ⇒ 33 ms 檔取消，節拍同行車檔；apply 窗口保留
+            //   （只合併連續數值，唔影響動畫節奏）。
+            tick_ms = HUD_TICK_DRIVE_MS;       apply_ms = HUD_APPLY_P_CHARGE_MS;
         } else {
             tick_ms = HUD_TICK_P_IDLE_MS;      apply_ms = HUD_APPLY_P_IDLE_MS;
         }
@@ -2177,6 +2219,12 @@ void setup() {
     // 5. 初始化 1:1 UI
     Serial.println("[UI] Initializing 1:1 NaviUI components...");
     g_NaviUI.init();
+    // §105：只有「整屏雙緩衝＋full_refresh（一幀一筆）」成立先接直寫模式；
+    //   mf／逐區模式唔接 ⇒ NaviUI 退回 canvas 弄污路徑（唔准半直寫）。
+    if (disp_drv.full_refresh) {
+        naviui_attach_ring_direct(&s_ring_direct_api);
+        Serial.println("[UI] charge ring direct-push attached");
+    }
 #if HUD_DRAW_STATS
     naviui_attach_draw_stats();   // UI 建好之後掛事件，逐物件量渲染畫素
 #endif

@@ -38,7 +38,7 @@
 #endif
 
 #ifndef HUD_AUX_BADGES
-#define HUD_AUX_BADGES 1      // 預設開（effort bar 喺 -89 新位，唔撞其他帶）
+#define HUD_AUX_BADGES 0      // 關閉：能耗條＋驅動模式徽章（用家要求刪除）
 #endif
 
 #endif  // TITA_HUD_FEATURES_H

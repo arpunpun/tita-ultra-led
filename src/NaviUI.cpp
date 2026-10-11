@@ -205,11 +205,14 @@ static lv_obj_t* s_charge_range_lbl = nullptr;
 static lv_obj_t* s_charge_km_lbl = nullptr;    // 「KM」細字（montserrat_28）
 static lv_obj_t* s_charge_clock_lbl = nullptr;   // 時鐘「HH:MM」單段（montserrat_28；§91② 曾用 uni_80）
 static int       s_charge_ring_soc = -1;   // 進度環快取（-1 = 未寫過；只准喺變更時寫）
-// §103 smooth：環狀態由「int state（90 步 × 30 級）」拆做兩個連續量——
-//   fill_q4 = 1/4° 單位嘅 fill 進度（0..1440），fade_k = 整環開度（0..255）。
-//   cache 兩條都 -1/0xFFFF 起步，確保第一幀一定寫。
-static uint16_t  s_charge_ring_fill_q4 = 0xFFFFu;
-static uint8_t   s_charge_ring_fade_k  = 0xFFu;
+// §106 彗星帶：head_q4 = 頭位（1/4°，循環 0..1439 = 360°×4）；
+//   s_charge_ring_anim = 而家係咪彗星模式（false = 靜態 SOC 實弧）。
+//   cache 由 0xFFFF 起步，確保第一幀一定寫。
+static uint16_t  s_charge_ring_head_q4 = 0xFFFFu;
+static bool      s_charge_ring_anim = false;
+static bool      s_ring_animating = false;         // 對外旗（main.cpp 60fps 豁免）
+static const NaviUIRingDirect* s_ring_direct = nullptr;
+static uint32_t  s_ring_push_n = 0, s_ring_push_rows_max = 0;
 // 漸變動態充電環＝lv_canvas 直寫（12 段弧版本每 tick 令 12×466×466 bbox 失效、
 //   再逐弧全 bbox raster ⇒ 卡屏，故淘汰）。PSRAM RGB565 buffer +
 //   TRUE_COLOR_CHROMA_KEYED（key=純黑，見 lv_conf.h）⇒ 帶以外全部透明；
@@ -218,55 +221,93 @@ static lv_obj_t* s_charge_ring_cv = nullptr;
 static uint16_t* s_ring_buf = nullptr;      // 466×466 RGB565（PSRAM）
 static uint32_t* s_ring_px = nullptr;       // 帶像素 LUT：bits18..=deg(0..359)，bits0..17=idx
 static uint32_t  s_ring_px_n = 0;
+#if HUD_DEBUG_UI   // §106 臨時探針：本幀首 6 個改變像素嘅 (x,y)（commit 前刪）
+static uint16_t s_rg_probe[12];
+static uint32_t s_rg_probe_n = 0;
+#endif
 
-// 重畫充電環（填充脈衝，§103 smooth）：fill_q4 = 1/4° 單位嘅 fill 進度（0..1440）；
-//   fade_k = 整環開度（0..255，255=全亮、0=全黑/透明）。頭部像素（deg == fill_q4>>2）
-//   按「fill_q4 低 2 位 × fade_k」再乘一層 1/4° 反鋸齒 ⇒ 逐幀 4° 掃描下都有连续頭。
-//   分級色喺 AMOLED 黑底上「變黑」視覺等同淡出（chroma-key 黑 = 面板熄滅）。
-// ⚠ 只准喺 SOC 或 (fill_q4, fade_k) 變更時呼叫；呼叫端自己 invalidate。
+void naviui_attach_ring_direct(const NaviUIRingDirect* api) { s_ring_direct = api; }
+bool naviui_charge_ring_animating() { return s_ring_animating; }
+void naviui_ring_stat(uint32_t* push_n, uint32_t* push_rows_max) {
+    *push_n = s_ring_push_n; *push_rows_max = s_ring_push_rows_max;
+    s_ring_push_n = 0; s_ring_push_rows_max = 0;
+}
+
+// §92① 用家分級：>50 綠／21..50 橙／0..20 紅（50 歸橙，見 NaviUI.h 註）。
 static lv_color_t charge_ring_color(int soc_pct) {
-    // §92① 用家分級：>50 綠／21..50 橙／0..20 紅（50 歸橙，見 NaviUI.h 註）。
     if (soc_pct > CHARGE_RING_SOC_GREEN_ABOVE) return lv_color_make(0x00, 0xE6, 0x76);
     if (soc_pct > CHARGE_RING_SOC_RED_ABOVE)   return lv_color_make(255, 149, 10);
     return lv_color_make(255, 30, 56);
 }
 
-static void charge_ring_repaint(int soc_pct, uint16_t fill_q4, uint8_t fade_k) {
-    if (!s_charge_ring_cv || !s_ring_buf || !s_ring_px) return;
-    // §103 smooth：fill_q4 以 1/4° 為單位（0..1440），fade_k 以整環開度（0..255）。
-    //   舊版用 int state（90 步／30 級）＋ tick 33ms ⇒ 每 tick 跳 ~3 步 = 12°，
-    //   加上一樣嘅 25k LUT 掃描，肉眼見到「一格一格」。新版把兩個維度都做連續，
-    //   喺前端第 (fill_deg_full) 度嗰粒像素做 1/4° 反鋸齒混合 ⇒ 邊界有渐变，
-    //   後段（未 fill）同前段（已 fill）依然硬切，中後段因為 fill_q4 每次 +16
-    //   跳 4°，呢 4° 就係可見「流水點」，係 canvas 冇真正逐像素 AA 下嘅地板。
+// 產生充電環一幀（§106）：
+//   彗星模式（comet）：dist = (head_q4 − deg_q4) mod 1440（1/4°，全環 360°×4）。
+//     ⚠ §105 冇取模 ⇒ 頭掃過 12 點鐘 seam 後 dist≤0 全域熄火、帶喺 180° 位
+//     剝落（用家實見「去咗 180° 就停、之後全黑淨返軌跡」）；mod 之後帶永久
+//     跟頭行循環。
+//     dist ∈ [0, TAIL_Q4) ⇒ a = 255·(TAIL−dist)/TAIL（頭全色 → 20° 後全軌跡）；
+//     dist ≥ TAIL_Q4（帶後、即「掃過清走」位）= 軌跡暗綠。
+//   靜態模式：deg < arc_end_q4 即實色分級 SOC 弧，其餘軌跡色。
+//   ⚠ §106：未點亮像素寫**軌跡色**（0x0B3A27）而唔係 chroma 黑：軌跡由本 canvas
+//     自繪（同 LUT 幾何、完美對齊、外緣 r=232 全入屏），466 框嘅 `s_arc_charging`
+//     MAIN（外緣 233 > 屏半徑 232.5）喺 canvas 模式已經 HIDDEN——佢先係「頂部
+//     1px 黑線」來源：r∈[232.5,233] 嗰層像素被面板邊裁走，弧頂露出參差切口。
+//   寫入 s_ring_buf（真相源：LVGL 下次整屏重組照佢 blit，內容恆一致）；
+//   若 fb≠nullptr（直寫路徑）同步鏡入「已推上屏」嘅全屏 draw buffer，並以
+//   bbox[4]={x0,y0,x1,y1} 回報本幀真係改變咗嘅像素包圍盒（差圖：fb[idx] ≠ out
+//   先算改變）⇒ 呼叫端只推呢個細 rect（§106 用家指令：推變化像素，唔推全行）。
+// ⚠ 只准喺 SOC／模式／head 變更時呼叫；呼叫端自己決定 invalidate 定 push_rect。
+static void charge_ring_repaint(int soc_pct, bool comet, uint16_t head_q4,
+                                uint16_t arc_end_q4, uint16_t* fb,
+                                int* bbox, uint32_t* changed_out) {
+    if (!s_ring_buf || !s_ring_px) return;
     const lv_color_t tier = charge_ring_color(soc_pct);
-    const uint32_t fill_deg_full = (uint32_t)(fill_q4 >> 2);          // 0..360
-    const uint8_t  fill_head_q   = (uint8_t)(fill_q4 & 0x3u);         // 0..3（1/4°）
-    const uint16_t col_full = (fade_k >= 255u)
-                              ? tier.full
-                              : ((fade_k == 0u) ? 0x0000u
-                                                : lv_color_mix(tier, lv_color_black(),
-                                                               (lv_opa_t)fade_k).full);
+    const lv_color_t track = lv_color_make(0x0b, 0x3a, 0x27);   // 同 s_arc_charging MAIN 同色
+    const uint32_t TAIL_Q4 = (uint32_t)CHARGE_RING_TAIL_DEG * 4u;   // 20°×4 = 80
+    int x0 = 466, y0 = 466, x1 = -1, y1 = -1;
+#if HUD_DEBUG_UI   // §106 臨時探針：改變像素數＋首 6 個樣本座標（commit 前刪）
+    uint32_t n_ch = 0;
+    const bool sampling = (changed_out != nullptr);
+#endif
     for (uint32_t k = 0; k < s_ring_px_n; k++) {
         const uint32_t p = s_ring_px[k];
-        const uint32_t deg = (p >> 18);
+        const uint32_t deg_q4 = (p >> 18) * 4u;
         const uint32_t idx = (p & 0x3FFFFu);
         uint16_t out;
-        if (deg < fill_deg_full) {
-            out = col_full;
-        } else if (deg == fill_deg_full && fill_head_q != 0u && fade_k != 0u) {
-            // 邊緣 AA：頭像素按「已 fill 幾多 1/4°」乘埋整環開度 fade_k。
-            const uint32_t mix = ((uint32_t)fade_k * (uint32_t)fill_head_q) >> 2;
-            out = (mix >= 255u) ? tier.full
-                                : ((mix == 0u) ? 0x0000u
-                                               : lv_color_mix(tier, lv_color_black(),
-                                                              (lv_opa_t)mix).full);
+        if (comet) {
+            int32_t dist = (int32_t)head_q4 - (int32_t)deg_q4;
+            if (dist < 0) dist += 1440;           // §106：環上取模，帶永久跟頭
+            uint32_t a = 0u;
+            if ((uint32_t)dist < TAIL_Q4)
+                a = (uint32_t)(TAIL_Q4 - (uint32_t)dist) * 255u / TAIL_Q4;
+            out = (a >= 255u) ? tier.full
+                  : (a == 0u) ? track.full
+                              : lv_color_mix(tier, track, (lv_opa_t)a).full;
         } else {
-            out = 0x0000u;   // 未 fill 或整環全退 ⇒ CHROMA_KEYED 當透明
+            out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
         }
         s_ring_buf[idx] = out;
+        if (fb && fb[idx] != out) {
+            fb[idx] = out;
+            const int x = (int)(idx % 466u);
+            const int y = (int)(idx / 466u);
+            if (x < x0) x0 = x;
+            if (x > x1) x1 = x;
+            if (y < y0) y0 = y;
+            if (y > y1) y1 = y;
+#if HUD_DEBUG_UI
+            n_ch++;
+            if (sampling && s_rg_probe_n < 12u) {
+                s_rg_probe[s_rg_probe_n++] = (uint16_t)x;
+                s_rg_probe[s_rg_probe_n++] = (uint16_t)y;
+            }
+#endif
+        }
     }
-    lv_obj_invalidate(s_charge_ring_cv);
+    if (bbox) { bbox[0] = x0; bbox[1] = y0; bbox[2] = x1; bbox[3] = y1; }
+#if HUD_DEBUG_UI
+    if (changed_out) *changed_out = n_ch;
+#endif
 }
 
 // 進入「充電版面」嘅唯一判準（主視圖分派同 AP 上移提示共用）：
@@ -1723,6 +1764,32 @@ static void arc_band_draw_cb(lv_event_t* e)
     lv_draw_arc(lv_event_get_draw_ctx(e), &dsc, &center, ARC_BAND_R, g->start, g->end);
 }
 
+// §105 外環帶弧註冊表：create_arc_helper 全部係 ARC_BAND_R=233 外環帶（車門／
+//   BSM／轉向／大燈／煞車環…），同充電環帶 r222..232 重疊。直寫路徑會蓋住佢哋
+//   ⇒ **任何一粒可見 ⇒ 本幀退回 canvas 弄污路徑**（提示弧永遠贏，用家紅線）。
+static lv_obj_t* s_band_box_pool[ARC_BAND_MAX];
+static uint32_t  s_band_box_n = 0;
+static bool ring_band_arc_visible(int* culprit_out = nullptr) {
+    for (uint32_t i = 0; i < s_band_box_n; i++) {
+        lv_obj_t* b = s_band_box_pool[i];
+        // ⚠ 有啲弧靠 HIDDEN 收（車門／BSM／大燈），有啲**常駐靠 MAIN arc_opa 收**
+        //   （煞車環 §修復7「切換靠 opa」）⇒ 單睇 HIDDEN 會將常駐透明弧當可見，
+        //   令直寫推送永久退回弄污路徑。兩個都要食。
+        if (b && !lv_obj_has_flag(b, LV_OBJ_FLAG_HIDDEN)
+            && lv_obj_get_style_arc_opa(b, LV_PART_MAIN) > LV_OPA_TRANSP) {
+            if (culprit_out) *culprit_out = (int)i;
+            return true;
+        }
+    }
+    // AP 頂帶（466×140，蓋住環帶頂部弧段）：都係「提示贏」嘅一員。
+    if (s_ap_warning_box && !lv_obj_has_flag(s_ap_warning_box, LV_OBJ_FLAG_HIDDEN)) {
+        if (culprit_out) *culprit_out = -2;
+        return true;
+    }
+    if (culprit_out) *culprit_out = -1;
+    return false;
+}
+
 // 取代舊 create_arc_helper：同角度／同寬同色，但物件只佔條弧嘅外接矩形。
 // ⚠ width 之後若會變粗（BSM 12↔32），box 要按**最寬**嗰檔建立，否則會剪走環。
 static lv_obj_t* create_arc_helper(int16_t start_angle, int16_t end_angle, uint8_t width, lv_color_t color) {
@@ -1748,6 +1815,7 @@ static lv_obj_t* create_arc_helper(int16_t start_angle, int16_t end_angle, uint8
     // 需要「預設隱形」嘅弧（煞車環）自己寫 TRANSP。
     lv_obj_add_event_cb(box, arc_band_draw_cb, LV_EVENT_DRAW_MAIN, g);
     lv_obj_add_flag(box, LV_OBJ_FLAG_HIDDEN);
+    s_band_box_pool[s_band_box_n++] = box;
     return box;
 }
 
@@ -1980,8 +2048,10 @@ void NaviUI::init() {
     }
 
     // 1. AP 藍環 (270度，頂部封閉，底部開放，貼屏最外緣，無圓角)
+    // §106：466 框 ⇒ LVGL 弧外緣繪喺 y=−1（整數中心 232 + r 233）**出屏被裁**，
+    //   弧頂留 1px 黑切口。464 框：中心 (233,233)、外緣 232 ⇒ 完全入屏。
     s_arc_ap = lv_arc_create(lv_scr_act());
-    lv_obj_set_size(s_arc_ap, 466, 466);
+    lv_obj_set_size(s_arc_ap, 464, 464);
     lv_arc_set_angles(s_arc_ap, 135, 405);
     lv_arc_set_bg_angles(s_arc_ap, 135, 405);
     lv_obj_set_style_arc_width(s_arc_ap, 8, LV_PART_MAIN);
@@ -2261,9 +2331,9 @@ void NaviUI::init() {
     lv_obj_center(s_p_loading_box);
     lv_obj_add_flag(s_p_loading_box, LV_OBJ_FLAG_HIDDEN);
 
-    // 466x466 螢幕極致最外框呼吸燈光環 (滿版 360 度，貼合 466 圓形面板最外緣邊界)
+    // 464 框呼吸燈光環（§106：466 框弧外緣 y=−1 出屏被裁成頂部 1px 黑線 ⇒ 收 2px）
     s_p_loading_arc = lv_arc_create(s_p_loading_box);
-    lv_obj_set_size(s_p_loading_arc, 466, 466);
+    lv_obj_set_size(s_p_loading_arc, 464, 464);
     lv_arc_set_rotation(s_p_loading_arc, 0);
     lv_arc_set_bg_angles(s_p_loading_arc, 0, 360);
     lv_arc_set_angles(s_p_loading_arc, 0, 360);
@@ -2325,10 +2395,13 @@ void NaviUI::init() {
 
     // 外環 = **SOC 進度環**：MAIN 係暗底滿環（100% 嘅軌跡），INDICATOR 由亮綠按
     //   實際 SOC 掃角度。
-    //   ⚠ 466x466 lv_arc 改角度 = 全螢幕重繪，故角度**只在 SOC 變更時寫**，
-    //   唔准逐幀寫（見更新段 s_charge_ring_soc 快取）。
+    //   §106：canvas 模式（正常）呢弧**全體 HIDDEN**，軌跡＋彗星全部由 LUT 自繪
+    //   （外緣 r=232 全入屏）；466 框時佢 MAIN 外緣繪喺 y=−1 被面板邊裁走，
+    //   就係用家見到嘅「頂部 1px 黑線」。降級模式（冇 PSRAM buffer）先放行，
+    //   尺寸收 464 ⇒ 中心 (233,233)、外緣 232，同樣唔出屏。
+    //   ⚠ lv_arc 改角度 = 全螢幕重繪，故角度**只在 SOC 變更時寫**。
     s_arc_charging = lv_arc_create(s_p_charging_box);
-    lv_obj_set_size(s_arc_charging, 466, 466);
+    lv_obj_set_size(s_arc_charging, 464, 464);
     // 起點 = 12 點鐘。LVGL 8 角度映射：0°=3 點、90°=6 點（螢幕 y 向下 ⇒ 值递增係
     //   順時針）⇒ 12 點鐘係 **270°**；寫 90° 會把 0% 推到正下方。
     lv_arc_set_rotation(s_arc_charging, CHARGE_RING_ROT);
@@ -2395,6 +2468,9 @@ void NaviUI::init() {
                              LV_IMG_CF_TRUE_COLOR_CHROMA_KEYED);
         lv_obj_clear_flag(s_charge_ring_cv, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_center(s_charge_ring_cv);
+        // §106：canvas 模式 ⇒ 軌跡由 LUT 自繪，466 框弧（外緣 233 出屏）退場。
+        //   唔收：頂部「1px 黑線」就係佢 MAIN 軌跡被面板邊裁走嘅切口。
+        lv_obj_add_flag(s_arc_charging, LV_OBJ_FLAG_HIDDEN);
     } while (false);
     if (!s_charge_ring_cv) {
         // PSRAM 削到攞唔起 buffer ⇒ 降級回單一實色 INDICATOR（有環好過冇環）
@@ -2491,7 +2567,8 @@ void NaviUI::init() {
     lv_obj_add_flag(s_r_corner_r, LV_OBJ_FLAG_HIDDEN);
 
     // 檔位標籤 (底部單一檔位顯示)
-    s_gear_box = lv_obj_create(s_drive_layer);
+    // ★ 移到 lv_layer_top() 確保永遠可見，唔會被其他圖層遮擋
+    s_gear_box = lv_obj_create(lv_layer_top());
     lv_obj_set_size(s_gear_box, 48, 44);
     make_clean_box(s_gear_box);
     lv_obj_set_style_radius(s_gear_box, 12, 0);
@@ -3908,49 +3985,116 @@ void NaviUI::update(const TeslaCarStatus& car) {
                 navi_set_text_color(s_charge_val_label, soc_col);
             }
 
-            // ---- 充電環「填充脈衝」：透明→3 s 填滿分級色→停 1 s→1 s 漸退透明→循環 ----
-            //  §103 smooth：state 拆做兩條連續量 fill_q4（1/4° 單位）＋ fade_k（0..255），
-            //  喺 repaint 內做頭像素反鋸齒。舊版 int state 90 步 × tick 33 ms ⇒ 每幀跳 3 步
-            //  = 12° 視覺；新版同一 tick 下每幀 fill_q4 += 48（=12°），但頂端有 1/4° AA，
-            //  加上 SOC 低嗰陣 total_q4 細、每幀增量亦細，肉眼見到连续掃描。
-            //  效能紅線：canvas 係 466×466 物件，重繪+invalidate 只准喺「SOC 或 (fill,k)
-            //  變更」嗰一刻；未入電 ⇒ state 恆 = 全弧靜態分級色。
+            // ---- 充電環 §106：20° 彗星帶連續掃圈＋直寫只推變化像素 ----
+            //  頭 3 s 掃一圈、無限循環（冇 GAP）；帶長 20°、頭後即全軌跡 ⇒「掃過
+            //  清走」。§105 冇取模嘅掃程（0→540°）掃過 12 點鐘 seam 就熄火剝落——
+            //  用家實見嘅「去咗 180° 就停、之後全黑淨返環」係呢個 bug，唔係設計。
+            //  動畫幀繞過 LVGL（full_refresh 下任何弄污＝整屏重組 217k px canvas
+            //  混色 ⇒ §104 實測得 5.5–8.1 fps）：像素寫 s_ring_buf（真相源）＋
+            //  鏡入「已推上屏」嘅全屏 draw buffer，再一筆推本幀變化像素嘅 bbox
+            //  rect（20° 帶對角 ≤~100px ⇒ 推靚唔超過 1 ms，60fps 先至有可能）。
+            //  ⚠ 外環帶弧（車門／BSM／轉向／煞車／大燈）或 AP 頂帶任何一個可見
+            //    ⇒ 退回 canvas 弄污路徑：提示永遠贏過充電環（用家紅線）。
             //  降級路徑（PSRAM 攞唔起 buffer）：改寫 s_arc_charging 實色 INDICATOR 角度。
             {
                 int soc_ring = car.batterySoc < 0 ? 0 : (car.batterySoc > 100 ? 100 : car.batterySoc);
                 const uint16_t total_q4 = (uint16_t)((uint32_t)soc_ring * 4u * 360u / 100u); // 0..1440
-                const uint32_t cyc_ms = (uint32_t)CHARGE_RING_FILL_MS + CHARGE_RING_HOLD_MS
-                                        + (uint32_t)CHARGE_RING_FADE_MS;
-                const uint32_t t = now % cyc_ms;
-                uint16_t fill_q4;
-                uint8_t  fade_k;
-                if (!actively_charging) {
-                    fill_q4 = total_q4;                     // 靜態：SOC 弧實色
-                    fade_k  = 255u;
-                } else if (t < (uint32_t)CHARGE_RING_FILL_MS) {
-                    // 填滿段：0 → total_q4 連續（每 ms 走 total_q4/3000，tick 33ms 走 ~1.1%）。
-                    fill_q4 = (uint16_t)(((uint32_t)total_q4 * t) / (uint32_t)CHARGE_RING_FILL_MS);
-                    fade_k  = 255u;
-                } else if (t < (uint32_t)(CHARGE_RING_FILL_MS + CHARGE_RING_HOLD_MS)) {
-                    fill_q4 = total_q4;                     // 停 1 秒
-                    fade_k  = 255u;
-                } else {
-                    fill_q4 = total_q4;
-                    const uint32_t tf = t - (uint32_t)(CHARGE_RING_FILL_MS + CHARGE_RING_HOLD_MS);
-                    // 漸退段：255 → 0 連續（每一步都寫，唔再 30 級量化）。
-                    fade_k  = (uint8_t)(255u * ((uint32_t)CHARGE_RING_FADE_MS - tf)
-                                        / (uint32_t)CHARGE_RING_FADE_MS);
+                const bool comet = actively_charging && s_ring_px && s_charge_ring_cv;
+                s_ring_animating = comet;
+#if HUD_DEBUG_UI   // §105 臨時探針：comet 邊個條件假（狀態變更時才印，唔洗量 fps）
+                {
+                    static uint32_t dbg_last = 0xFFFFFFFFu;
+                    const bool fb_ok = (s_ring_direct != nullptr && s_ring_direct->fb != nullptr
+                                        && s_ring_direct->fb() != nullptr);
+                    int culprit = -9;
+                    const bool arcs_vis = ring_band_arc_visible(&culprit);
+                    const lv_obj_t* cub = (culprit >= 0 && (uint32_t)culprit < s_band_box_n)
+                                          ? s_band_box_pool[culprit] : nullptr;
+                    const uint32_t dbg_bits = (uint32_t)actively_charging
+                        | ((uint32_t)(s_ring_buf != nullptr) << 1)
+                        | ((uint32_t)(s_ring_px != nullptr) << 2)
+                        | ((uint32_t)(s_charge_ring_cv != nullptr) << 3)
+                        | ((uint32_t)(s_ring_direct != nullptr) << 4)
+                        | ((uint32_t)arcs_vis << 5)
+                        | ((uint32_t)fb_ok << 6)
+                        | ((uint32_t)(culprit + 3) << 8);
+                    if (dbg_bits != dbg_last) {
+                        dbg_last = dbg_bits;
+                        Serial.printf("[RINGDBG] avl=%d buf=%d px=%d cv=%d dir=%d arcsVis=%d"
+                                      " culprit=%d(%d,%d %dx%d) fb=%d"
+                                      " | isChg=%d comp=%d code=%u\n",
+                                      (int)actively_charging, (int)(s_ring_buf != nullptr),
+                                      (int)(s_ring_px != nullptr), (int)(s_charge_ring_cv != nullptr),
+                                      (int)(s_ring_direct != nullptr), (int)arcs_vis,
+                                      culprit,
+                                      cub ? (int)lv_obj_get_x(cub) : -1,
+                                      cub ? (int)lv_obj_get_y(cub) : -1,
+                                      cub ? (int)lv_obj_get_width(cub) : -1,
+                                      cub ? (int)lv_obj_get_height(cub) : -1,
+                                      (int)fb_ok, (int)car.isChargingNow, (int)car.chargeComplete,
+                                      (unsigned)car.chargeStatusCode);
+                    }
                 }
-                const bool soc_changed   = (soc_ring != s_charge_ring_soc);
-                const bool phase_changed = (fill_q4 != s_charge_ring_fill_q4
-                                            || fade_k != s_charge_ring_fade_k);
-                if (soc_changed || phase_changed) {
+#endif
+                uint16_t head_q4 = 0u;
+                if (comet) {
+                    // §106：連續循環，頭位 = 360°×4 取 now % SWEEP；帶靠 repaint
+                    //  嘅 mod dist 跟頭，掃過嘅位置自然還軌跡 ⇒ 冇 GAP、冇停頓。
+                    head_q4 = (uint16_t)((1440u * (now % (uint32_t)CHARGE_RING_SWEEP_MS))
+                                         / (uint32_t)CHARGE_RING_SWEEP_MS);
+                }
+                const bool state_changed = (soc_ring != s_charge_ring_soc
+                                            || comet != s_charge_ring_anim
+                                            || head_q4 != s_charge_ring_head_q4);
+                if (state_changed) {
                     s_charge_ring_soc     = soc_ring;
-                    s_charge_ring_fill_q4 = fill_q4;
-                    s_charge_ring_fade_k  = fade_k;
+                    s_charge_ring_anim    = comet;
+                    s_charge_ring_head_q4 = head_q4;
                     if (s_charge_ring_cv) {
-                        charge_ring_repaint(soc_ring, fill_q4, fade_k);
-                    } else if (soc_changed) {
+                        uint16_t* fb = nullptr;
+                        int bbox[4] = { 466, 466, -1, -1 };
+                        if (comet && s_ring_direct && !ring_band_arc_visible()) {
+                            fb = s_ring_direct->fb();
+                        }
+#if HUD_DEBUG_UI
+                        s_rg_probe_n = 0;
+                        uint32_t n_changed = 0;
+                        charge_ring_repaint(soc_ring, comet, head_q4, total_q4,
+                                            fb, fb ? bbox : nullptr, &n_changed);
+#else
+                        charge_ring_repaint(soc_ring, comet, head_q4, total_q4,
+                                            fb, fb ? bbox : nullptr, nullptr);
+#endif
+                        if (fb) {
+                            if (bbox[1] <= bbox[3]) {   // 本幀冇像素變 ⇒ 唔推
+                                s_ring_direct->push_rect(bbox[0], bbox[1],
+                                                         bbox[2], bbox[3]);
+                                s_ring_push_n++;
+                                const int w = bbox[2] - bbox[0] + 1;
+                                const int h = bbox[3] - bbox[1] + 1;
+                                const uint32_t side = (uint32_t)(w > h ? w : h);
+                                if (side > s_ring_push_rows_max) s_ring_push_rows_max = side;
+#if HUD_DEBUG_UI   // §106 臨時探針：睇 rect 推送嘅真實 bbox＋改變像素數（commit 前刪）
+                                if (side > 110u || (s_ring_push_n & 0x7Fu) == 1u) {
+                                    Serial.printf("[RGBOX] n=%u x=%d..%d y=%d..%d w=%d h=%d"
+                                                  " chg=%u head=%u px=[%d,%d %d,%d %d,%d]\n",
+                                                  (unsigned)s_ring_push_n,
+                                                  bbox[0], bbox[2], bbox[1], bbox[3],
+                                                  w, h, (unsigned)n_changed,
+                                                  (unsigned)head_q4,
+                                                  s_rg_probe_n >= 2 ? s_rg_probe[0] : -1,
+                                                  s_rg_probe_n >= 2 ? s_rg_probe[1] : -1,
+                                                  s_rg_probe_n >= 4 ? s_rg_probe[2] : -1,
+                                                  s_rg_probe_n >= 4 ? s_rg_probe[3] : -1,
+                                                  s_rg_probe_n >= 6 ? s_rg_probe[4] : -1,
+                                                  s_rg_probe_n >= 6 ? s_rg_probe[5] : -1);
+                                }
+#endif
+                            }
+                        } else {
+                            lv_obj_invalidate(s_charge_ring_cv);
+                        }
+                    } else {
                         // 降級路徑（冇 canvas）：實色 INDICATOR 都要食同一套分級色
                         //（呢度要嘅係 INDICATOR 層，唔可以使 navi_set_arc_color ⇒ 佢寫 MAIN）
                         lv_arc_set_angles(s_arc_charging, 0,

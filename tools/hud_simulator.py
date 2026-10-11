@@ -234,17 +234,28 @@ def zengge_encode_power_off(seq):
     payload = bytes([0x3B, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
     return zengge_encode_frame(seq, payload)
 
-def zengge_encode_effect_preset(seq, effect_id, zone_override=0xFF,
-                                rgb_override=None, timing_override=0xFFFF):
-    """效果預設 → 3B A1 靜態色"""
+def charge_led_color(soc):
+    """鏡像 LedLink.h chargeColor()：FX_CHARGE_FLOW 實際送嘅色跟 SOC 分級。"""
+    if soc <= 8:
+        return (255, 0, 0)
+    if soc <= 20:
+        return (255, 255, 0)
+    return (0, 255, 0)
+
+def zengge_encode_effect_preset(seq, effect_id, soc=None):
+    """效果預設 → 3B A1 靜態色。
+
+    韌體（ledLinkMapSignals）行全部效果→靜態色，kPresets 嘅 zone/mode/timing
+    唔會落幀 ⇒ 呢度唔收 zone/timing override。CHARGE_FLOW 嘅色由 chargeColor(SOC)
+    覆寫預設綠，要重現板實際所送請傳 soc（= uSOE 顯示值）。"""
     if effect_id == 0:
         return zengge_encode_color(seq, 0, 0, 0, 0x32)
     p = ZENGGE_PRESETS.get(effect_id)
     if not p:
         return b''
-    zone, (r, g, b) = p
-    if rgb_override:
-        r, g, b = rgb_override
+    _zone, (r, g, b) = p
+    if effect_id == ZenggeEffect.CHARGE_FLOW and soc is not None:
+        r, g, b = charge_led_color(soc)
     return zengge_encode_color(seq, r, g, b, 0x32)
 
 # LED 效果 → 觸發佢需要嘅 car 信號（GUI preset 用）
@@ -560,7 +571,7 @@ class App:
         self.slider(drive, "加速踏板", "accelPedalPos", 0, 255)
         self.check(drive, "HOLD", "vehicleHoldTelltaleOn")
         self.check(drive, "踩腳煞 driverBrake", "driverBrakeApply")
-        self.check(drive, "手煞 brakePark", "brakePark", one_of=True)
+        self.check(drive, "手煞 brakePark", "brakePark")
         self.check(drive, "里製單位 mph", "distanceUnits")
         # ★ 盲點破解（2026-10-10）：vehicleHeading 係羅盤方位角，0=正北、90=正東
         self.slider(drive, "羅盤方位 vehicleHeading °（0=北、90=東、180=南、270=西）",
@@ -686,6 +697,9 @@ class App:
                     "accelLateral", -128, 127)
 
         ttk.Label(misc, text="—— 電機功率/扭矩（盲點公式）——").pack(anchor="w", pady=(8, 0))
+        # ⚠ HudFeatures.h HUD_AUX_BADGES 現=0（能耗條/驅動徽章已刪）：呢段欄位
+        #   注入照送，但而家嘅映像唔會上屏 — 只係保留信令層測試途徑。
+        ttk.Label(misc, foreground="#888", text="(HUD_AUX_BADGES=0：呢段唔會上屏，淨係注入信令)").pack(anchor="w")
         # ★ 盲點破解（2026-10-10）：frontPower/rearPower kW = raw - 1024（靜止=1024）
         self.slider(misc, "前馬達功率 frontPower raw（kW=raw-1024）",
                     "frontPower", 0, 2047)
@@ -841,12 +855,12 @@ class App:
                 cb.current(idx)
         return f
 
-    def check(self, parent, label, key, inline=False, on_value=1, one_of=False):
+    def check(self, parent, label, key, inline=False, on_value=1):
         v = tk.BooleanVar(value=bool(DEFAULTS.get(key, 0)))
         kw = dict(side="left") if inline else dict(anchor="w")
         cb = ttk.Checkbutton(parent, text=label, variable=v, command=self.push)
         cb.pack(**kw)
-        self.vars[key] = (v, "bool", 0, on_value if not one_of else 1)
+        self.vars[key] = (v, "bool", 0, on_value)
 
     def _tpms_lbl(self, v, lbl, i):
         raw = int(v.get())
@@ -957,15 +971,27 @@ class App:
             zone_id = int(zone_text.split()[0])
         except (ValueError, AttributeError):
             fx_id, zone_id = 0, 0
-        frame = zengge_encode_effect_preset(self.tl_seq, fx_id, zone_override=zone_id)
+        # CHARGE_FLOW 睇 SOC 分級色（鏡像韌體 chargeColor）；uSOE 欄 7bit，
+        #   但韌體只收 1..100 落 batterySoc ⇒ 超出就唔傳 soc（用預設綠）。
+        soc = None
+        if fx_id == ZenggeEffect.CHARGE_FLOW:
+            try:
+                v = int(self.vars["uSOE"][0].get())
+                soc = v if 1 <= v <= 100 else None
+            except (tk.TclError, ValueError):
+                pass
+        frame = zengge_encode_effect_preset(self.tl_seq, fx_id, soc=soc)
         self.tl_seq = (self.tl_seq + 1) & 0xFF
         if frame:
             hex_str = frame.hex().upper()
             spaced = " ".join(hex_str[i:i+2] for i in range(0, len(hex_str), 2))
             fx_name = ZenggeEffect.NAMES.get(fx_id, f"FX_{fx_id}")
             zone_name = ZenggeZone.NAMES.get(zone_id, str(zone_id))
+            note = f"{fx_name} zone={zone_name}（zone/mode 唔落幀：全效果→靜態色）"
+            if soc is not None:
+                note += f" soc={soc}→{charge_led_color(soc)}"
             self.tl_hex_lbl.configure(
-                text=f"Frame ({len(frame)}B): {spaced}    ; {fx_name} zone={zone_name}")
+                text=f"Frame ({len(frame)}B): {spaced}    ; {note}")
         else:
             self.tl_hex_lbl.configure(text="Frame: (編碼失敗)")
 
@@ -1044,8 +1070,15 @@ class App:
             self.push()
             self.sender.start()
         except Exception as e:
-            self.stat_lbl.configure(text=f"連接失敗: {e}")
+            # ⚠ Sender.__init__ 已經開咗串口、其後 push/start 先抛錯 ⇒ 舊版只清引用：
+            #   未退嘅 _reader ＋ 未關嘅 fd 繼續佔住串口，即刻接燒錄工具食 Resource busy。
+            s = self.sender
+            if s is not None:
+                s.stop_evt.set()
+                try: s.ser.close()
+                except Exception: pass
             self.sender = None
+            self.stat_lbl.configure(text=f"連接失敗: {e}")
             return
         self.conn_btn.configure(text="Disconnect")
         self.stat_lbl.configure(text=f"注入中 @ {port}")
