@@ -36,6 +36,8 @@ def main():
     ap.add_argument("--out-c", required=True)
     ap.add_argument("--out-h", required=True)
     ap.add_argument("--no-crop", action="store_true", help="保留整幅（含純黑邊）")
+    ap.add_argument("--chroma", action="store_true",
+                    help="焗成 TRUE_COLOR_CHROMA_KEYED（純黑=透明，同充電環/時速圖標同一 convention）")
     ap.add_argument("--scale", type=float, default=1.0,
                     help="先縮圖（0.7857＝原 466 畫布縮做 366），再先做無損 crop")
     ap.add_argument("--guard", default=None, help="巨集防衛名（預設由 --name 大寫）")
@@ -87,7 +89,8 @@ def main():
             f.write("    " + ",".join("0x%02x" % b for b in data[i:i + 12]) + ",\n")
         f.write("};\n\n")
         f.write("const lv_img_dsc_t %s = {\n" % a.name)
-        f.write("    .header.cf = LV_IMG_CF_TRUE_COLOR,\n")
+        f.write("    .header.cf = LV_IMG_CF_%s,\n"
+                % ("TRUE_COLOR_CHROMA_KEYED" if a.chroma else "TRUE_COLOR"))
         f.write("    .header.always_zero = 0,\n")
         f.write("    .header.reserved = 0,\n")
         f.write("    .header.w = %d,\n" % cw)

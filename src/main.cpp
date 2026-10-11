@@ -17,8 +17,14 @@
 //
 // 執行模型（比照原廠 ELF 的雙核配置）
 // ----------------------------------
-//   Core 1  taskReadSerial  (Stack 4096, Pri 1) — 讀取並解析車況，覆寫佇列
-//   Core 0  TaskDisplay     (Stack 8192, Pri 4) — 取用最新車況，LVGL 渲染
+//   Core 0  NimBLE host     (Pri 21, 钉死 core 0) — §115：Core 0 專留蓝牙棧
+//   Core 1  TaskDisplay     (Stack 8192, Pri 4) — 取用最新車況，LVGL 渲染
+//   Core 1  taskReadSerial  (Stack 6144, Pri 5) — 讀取並解析車況，覆寫佇列
+//     §115 調度改動：TaskDisplay 由 Core 0 移入 Core 1，同通訊鏈共核；
+//     taskReadSerial 優先級 1→5（>**渲染任務**）⇒ 佇列唯一餵食點永遠唔會俾
+//     渲染長突發餓死。串口/ notify 數據由 UART ISR＋BLE host 緩衝，任務嘅
+//     每輪工作有界（drain available + 非阻塞 tick）， Blocking BLE 呼叫喺
+//     Blocked 狀態唔食 CPU ⇒ 搶返嚟嘅係 µs 級時間片，唔傷 62.5Hz 幀距。
 //   兩者以深度 1 的 xQueue 通訊（永遠只保留最新一筆，避免畫面落後）
 //
 // 明確不在架構內（勿重新引入）
@@ -381,18 +387,19 @@ static QueueHandle_t s_telemetryQueue = nullptr;
 //   而兩條映像都要輸出**同一組**取證行，先至分得到「邊個食咗 CPU」。
 //   所以呢度加嘅全部係「超過門檻先印一行」嘅事件行，閒時零流量：
 //
-//   ① `[FREEZE]`（Core 0 渲染任務）：一次迭代超過 `HUD_FREEZE_MS` ⇒ 印出
+//   ① `[FREEZE]`（渲染任務，§115 起喺 Core 1）：一次迭代超過 `HUD_FREEZE_MS` ⇒ 印出
 //      分段耗時（政策／update／lv_timer_handler＝渲染＋推屏）＋當時面板狀態。
-//      呢條回答「凍嘅嗰陣，Core 0 究竟喺邊一步、定根本冇被排到」。
+//      呢條回答「凍嘅嗰陣，渲染核究竟喺邊一步、定根本冇被排到」。
 //      ⚠ 特別要睇 `nh_prio=`／`nh_core=`：NimBLE host 任務由
 //        `.pio/libdeps/.../nimble_port_freertos.c:67` 以
 //        `configMAX_PRIORITIES-4`（=21）**钉死喺 core 0**（`CONFIG_BT_NIMBLE_PINNED_TO_CORE`
-//        預設 0），而 TaskDisplay 係 core 0 pri **4** ⇒ 任何一次 BLE 掃描／連線
-//        活動都會把渲染任務完全壓住 ⇒ 「敲檔凍喺最後一幀」呢個症狀結構上成立。
+//        預設 0）。§98 嗰陣 TaskDisplay 仲喺 core 0 pri **4** ⇒ 任何一次 BLE 掃描／連線
+//        活動都會把渲染任務完全壓住 ⇒ 「敲檔凍喺最後一幀」呢個症狀結構上成立，
+//        呢個正正係 §115 把渲染任務移去 Core 1 嘅原因（`self_core=` 應該恒 1）。
 //        呢個唔係推測：`nh_=` 就係喺卡住嗰一刻讀返嚅嘅事實。
 //   ② `[RXSTALL]`（Core 1 通訊任務）：`g_TeslaSerial.update()` 或 `ledLinkTick()`
 //      任何一步超過 `HUD_RXSTALL_MS` ⇒ 印行。為什麼要獨立一條：呢兩行
-//      （update／xQueueOverwrite）係佇列唯一嘅餵食點，一旦阻塞，Core 0 就
+//      （update／xQueueOverwrite）係佇列唯一嘅餵食點，一旦阻塞，渲染任務就
 //      「照渲染但永遠食唔到新值」＝畫面凍住；而 `startNimBleFallbackScan()`
 //      （3 s active scanning）／`connect()`（低頻但阻塞）正正喺呢兩行入面。
 //      落車再上車嗰陣發射器未連返 ⇒ 重連引擎每 2 s 起一輪掃描 ⇒ 命中窗口最大。
@@ -401,15 +408,15 @@ static QueueHandle_t s_telemetryQueue = nullptr;
 //      呢一格將兩者分開；`wake=` 欄再講「喚醒等唔等到首幀」。
 //   安全紅線：呢三行全部只讀＋只喺事件發生時印，唔改任何決策路徑。
 // ==============================================================================
-#define HUD_FREEZE_MS          300u   // Core 0 單次迭代超過 ⇒ [FREEZE]
+#define HUD_FREEZE_MS          300u   // 渲染任務（Core 1，§115）單次迭代超過 ⇒ [FREEZE]
 #define HUD_FREEZE_LOG_MIN_MS 1000u   // [FREEZE] 節流（持續慢就用 n= 累計，唔刷屏）
-#define HUD_RXSTALL_MS         200u   // Core 1 單步超過 ⇒ [RXSTALL]
+#define HUD_RXSTALL_MS         200u   // 通訊任務（Core 1）單步超過 ⇒ [RXSTALL]
 #define HUD_RXSTALL_LOG_MIN_MS 1000u
 
 // 階段標記：只係一個指針赋值（常量字串），成本可忽略；俾 [FREEZE] 講得出
 //   「上一輪停喺邊一步」。⚠ `volatile` 修飾嘅係**指針本身**（跨迭代共享嘅标记），
 //   唔係字串內容 ⇒ 讀出嚟就係普通 `const char*`，可以直接俾 `%s` 食。
-//   只喺 Core 0 寫、Core 0 讀 ⇒ 唔使鎖。
+//   只喺渲染任務（§115 起 Core 1）寫、同一任務讀 ⇒ 唔使鎖。
 static const char* volatile s_hud_phase = "boot";
 static inline void hudPhase(const char* p) { s_hud_phase = p; }
 static inline const char* hudPhaseGet()    { return s_hud_phase; }
@@ -421,14 +428,15 @@ static inline const char* hudPhaseGet()    { return s_hud_phase; }
 //                             (configMAX_PRIORITIES - 4), &host_task_h, NIMBLE_CORE);
 //   `…/src/nimconfig.h:170` ⇒ `CONFIG_BT_NIMBLE_PINNED_TO_CORE` 未覆寫時 = **0**
 //   `…/include/esp_additions/freertos/FreeRTOSConfig.h:81` ⇒ configMAX_PRIORITIES = 25
-//   ⇒ nimble_host ＝ core 0、優先級 21；而 TaskDisplay ＝ core 0、優先級 4
-//   ⇒ 「任何 BLE 活動都會把渲染任務完全壓住」係結構性事實，唔係猜。
+//   ⇒ nimble_host ＝ core 0、優先級 21。§98 嘅診斷期 TaskDisplay 仲同佢哋擠
+//     core 0（pri 4），「任何 BLE 活動都會把渲染任務完全壓住」係結構性事實；
+//     §115 已把 TaskDisplay 移去 **core 1**，Core 0 專留蓝牙棧。
 //   ⚠ 點解唔掃任務表：`uxTaskGetSystemState()`／`TaskStatus_t` 需要
 //     `CONFIG_FREERTOS_USE_TRACE_FACILITY`，而本 package 嘅預-build SDK
 //     （tools/sdk/esp32s3/qio_opi/include/sdkconfig.h）**冇**開呢條 ⇒ 行到都係
 //     「查唔到」。改用 `self_prio=`／`self_core=` 做運行期交叉核對
-//     （`uxTaskPriorityGet` 唔使 trace facility，任何配置都可用）：佢哋應該恒
-//     4／0，若某日唔係，就係有人改咗建檔順序。
+//     （`uxTaskPriorityGet` 唔使 trace facility，任何配置都可用）：§115 起應該
+//     恒 4／1，若某日唔係，就係有人改咗建檔順序。
 static void hudBleHostInfo(uint8_t* nh_prio, int8_t* nh_core,
                            uint8_t* self_prio, int8_t* self_core) {
     *nh_prio = (uint8_t)(configMAX_PRIORITIES - 4);
@@ -991,7 +999,11 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
     lv_disp_flush_ready(disp);
 }
 
-// 原廠 Core 1 串口與藍牙通訊任務: taskReadSerial (Stack 3072, Pri 1, Core 1)
+// §115：taskReadSerial 留喺 Core 1、優先級 1→**5**（>TaskDisplay 嘅 4）：
+//   佢同渲染任務共核之後，佇列唯一餵食點唔可以再俾渲染長突發餓死。
+//   開銷可控：每輪只做「drain 已buffer嘅 bytes＋非阻塞 tick」，解碼 79 B 幀
+//   係 µs 級；掃描／連線阻塞時本任務入 Blocked 狀態，CPU 立刻返俾渲染。
+// 原設計 Core 1 串口與藍牙通訊任務: taskReadSerial (Stack 6144, Pri 5, Core 1)
 #ifdef ENABLE_LED_LINK
 #include "LedLink.h"
 #endif
@@ -1037,12 +1049,13 @@ void taskReadSerial(void *pvParameters) {
         //   呢條先係「落車再上車、敲檔屏幕凍住」嘅**頭號嫌疑人**：本任務係佇列唯一
         //   餵食點，`g_TeslaSerial.update()` 入面埋咗重連引擎（每 2 s 起一輪 3 s active
         //   scanning）＋`connect()`，`ledLinkTick()` 入面埋咗燈帶 client 嘅 scan/connect；
-        //   呢啲呼叫一旦阻塞，Core 0 就「照渲染但食唔到新值」＝畫面凍喺最後一幀，
+        //   呢啲呼叫一旦阻塞，渲染任務就「照渲染但食唔到新值」＝畫面凍喺最後一幀，
         //   而且 P 檔係 LED gate 開住嘅狀態 ⇒ 落車再上車嗰陣命中窗口最大。
         //   判讀：
         //     upd= 大 ⇒ 車況鏈自己阻塞（掃描／連線／UART AT 往返）
         //     led= 大 ⇒ 燈帶 client 阻塞（lean 映像冇 LED_LINK，直接對證）
-        //     兩段都細但 iter 大 ⇒ 俾人搶咗 Core 1（睇同時間 Core 0 有冇 [FREEZE]）
+        //     兩段都細但 iter 大 ⇒ §115 後本任務（pri5）已壓住渲染（pri4），仲搶唔到
+        //     CPU 即有更短命高優先級任務／中斷臨界區 ⇒ 同時間核對 [FREEZE] 嘅 upd=/refr= 邊步肥
         {
             const uint32_t iter_us = micros() - t_iter0_us;
             if (iter_us >= (HUD_RXSTALL_MS * 1000u)) {
@@ -1191,7 +1204,7 @@ static void logBootCause() {
 
 // ============================================================================
 // 撕裂「移動縫」光學探針（規格／理由見 NaviUI.h 嗰段註解）
-// 狀態全部只喺 TaskDisplay（Core 0）用：啟動來自指令任務，但真正改 LVGL 物件
+// 狀態全部只喺 TaskDisplay（§115 起 Core 1）用：啟動來自指令任務，但真正改 LVGL 物件
 //   一律喺 loop 度做 ⇒ 唔使鎖，亦唔會撞渲染任務。
 // ============================================================================
 #define HUD_SEAM_BAR_H      6u      // 亮線粗（畫素）
@@ -1303,7 +1316,7 @@ static void hudSeamProbeTick(uint32_t now_ms, const TeslaCarStatus& car) {
 
 // ============================================================================
 // §96 落車告別圖（熄屏前 5 秒）
-// 物件只喺 TaskDisplay（Core 0）建立／刪除，同撕裂探針同一口徑：
+// 物件只喺 TaskDisplay（§115 起 Core 1）建立／刪除，同撕裂探針同一口徑：
 //   指令任務只准改旗號，改 LVGL 物件一律留喺渲染迴圈入面。
 // ============================================================================
 static lv_obj_t*  s_farewell_dim = nullptr;   // 純黑底：盖住凍住嘅正式 UI
@@ -1398,7 +1411,8 @@ static void hudFarewellTick(uint32_t now_ms) {
     s_farewell_shown_ms = now_ms + HUD_FAREWELL_MS - s_farewell_until;
 }
 
-// 原廠 Core 0 螢幕渲染任務: TaskDisplay (Stack 8192, Pri 4, Core 0)
+// §115：螢幕渲染任務 TaskDisplay (Stack 8192, Pri 4) — 由原廠 Core 0 移入 **Core 1**，
+//   Core 0 專留 nimble_host（pri21），BLE 掃描/連線唔再 preempt 62.5Hz 渲染幀距。
 #if HUD_INV_VERIFY
 // 殘影驗證器（HUD_INV_VERIFY）。原理：
 //   影子面板（由每次 flush 的區域重組）= 「我們認為面板現在的樣子」A
@@ -1502,7 +1516,7 @@ static uint32_t telemEventKey(const TeslaCarStatus& c) {
 }
 
 void TaskDisplay(void *pvParameters) {
-    Serial.println("[FreeRTOS] TaskDisplay render loop started on Core 0");
+    Serial.println("[FreeRTOS] TaskDisplay render loop started on Core 1");
     TeslaCarStatus car = g_TeslaSerial.getStatus();
     uint8_t lastBrightness = 0xFF; // 強制第一次同步
     // §93：`[DISP]` 嘅「狀態轉換」由「亮度值變」擴到「亮度值變 **或** 日夜判據來源變」。
@@ -1927,17 +1941,17 @@ void TaskDisplay(void *pvParameters) {
         lv_timer_handler();
         uint32_t t_refr_us = micros() - t_refr0;
 
-        // ---- §98 [FREEZE]：Core 0 單次迭代超過 HUD_FREEZE_MS 先印一行 ----------------
+        // ---- §98 [FREEZE]：渲染任務單次迭代超過 HUD_FREEZE_MS 先印一行 ----------------
         //   判嘅係「渲染任務本身有冇被排到／有冇食住 CPU」，同用家所報「屏幕凍住」直接對應。
         //   欄位讀法（`idle=` 先係最關鍵嗰格）：
         //     refr= 大 ⇒ 慢喺 LVGL 渲染＋QSPI 推送（幀太大／髒區太多）
         //     upd= 大 ⇒ 慢喺 NaviUI 重建失效區
         //     **idle= 大而三段都細 ⇒ 本任務冇被排到 CPU** ⇒ 就係被人搶：
-        //       `nh_prio=21 nh_core=0` vs `self_prio=4 self_core=0` ⇒ NimBLE host
-        //       同渲染任務喺**同一顆核**、優先級高 17 級，任何 BLE 活動（掃描／連線
-        //       ／notify）都足以把畫面釘喺最後一幀。 lean 映像（BLE 調試面＋燈帶 client
-        //       全滅）就係用嚟對證呢條嘅。
-        //     pkt_age 大 + link=0 ⇒ 其實係 Core 1 冇餵新值（去睇 [RXSTALL]）
+        //       §115 前係 `nh=21/0` vs `self=4/0` ⇒ 同核、優先級差 17 級，任何 BLE 活動
+        //       （掃描／連線／notify）都足以把畫面釘喺最後一幀——呢個正正係 §115 把
+        //       渲染移去 core1 嘅原因。今日 `self=4/1` 之下 `idle=` 變大而 refr= 細 ⇒
+        //       先睇 core1 有冇 pri>4 嘅嘢（taskReadSerial 而家 pri5，佢自己俾 [RXSTALL]）。
+        //     pkt_age 大 + link=0 ⇒ 其實係佇列冇餵新值（去睇 [RXSTALL]）
         //   ⚠ 呢行唔准變成長期刷屏：持續超標時用 `n=`／`max=` 累計，1 s 最多一行。
         {
             const uint32_t iter_us = micros() - t_iter0_us;
@@ -2108,7 +2122,7 @@ void TaskDisplay(void *pvParameters) {
             //   （見 src/lv_conf.h）係 DRAM 靜態用量嘅大頭。若實測水位遠低於
             //   LV_MEM_SIZE，調低 LV_MEM_SIZE 可以**零效能代價**換返內部 SRAM——
             //   呢行就係畀呢個決策做數據支撐。
-            // 安全性：本行與 update()／lv_timer_handler() 同在 TaskDisplay（Core 0）
+            // 安全性：本行與 update()／lv_timer_handler() 同在 TaskDisplay（§115 起 Core 1）
             //   同一任務內，不與其他核心競爭 LVGL 堆積；且 lv_mem_monitor 是唯讀統計。
             //   LV_MEM_CUSTOM != 0（改用 PSRAM 堆）時 LVGL 會回傳全 0，屬預期行為、不會編譯失敗。
             {
@@ -2256,7 +2270,7 @@ void TaskDisplay(void *pvParameters) {
         //
         // ★ task_wdt 防禦：vTaskDelayUntil 在本迭代耗時 ≥ 週期時「不讓步直接返回」
         //   （xTicksToDelay==0 分支不調用 vTaskDelay）。若渲染負載連續超過週期
-        //   （實測：D 檔穩定態每幀 30–150 ms 重繪 × 連續 5 秒），Core 0 的 IDLE
+        //   （實測：D 檔穩定態每幀 30–150 ms 重繪 × 連續 5 秒），渲染核嘅 IDLE
         //   將**完全拿不到時間片** ⇒ task_wdt 判 IDLE 餓死 ⇒ abort() 重啟。
         //   所以要：只要本迭代已吃掉整個週期，就顯式 vTaskDelay(1) 強制讓出一格，
         //   IDLE 無論渲染多重都保證 ≥1 kHz 的餵狗窗口。
@@ -2557,14 +2571,18 @@ void setup() {
                   (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     //    原廠對應位址（逐位元組驗證）：
     //      "taskReadSerial" 的字串載入在原廠 0x4201545d；"TaskDisplay" 在 0x42015476。
-    //    ⚠ 注意：taskReadSerial 放在 **Core 1**（原廠放 Core 0）——呢度係刻意改動
-    //      （車況鏈與 UI 分核，避免互相搶 CPU），唔好為「對齊原廠」改返 Core 0。
+    //    ⚠ §115 調度定案（唔好為「對齊原廠」改返）：
+    //      · taskReadSerial 放 **Core 1**、優先級 **5**（原廠 core0/pri1）——
+    //        佇列唯一餵食點必須壓過渲染（pri4），共核先唔會俾渲染突發餓死；
+    //        佢每輪只做有界嘅 drain/解析，阻塞 BLE 呼叫行 Blocked 唔食 CPU。
+    //      · TaskDisplay 放 **Core 1**（原廠 core0）——Core 0 讓俾 nimble_host
+    //        （pri21 钉死），BLE 掃描／連線／notify 唔再 preempt 62.5Hz 幀距。
     BaseType_t r1 = xTaskCreatePinnedToCore(
         taskReadSerial,
         "taskReadSerial",
         6144, // 充裕堆疊：高頻封包解析與 NimBLE 呼叫
         NULL,
-        1,
+        5,    // §115：1→5，壓過 TaskDisplay（4）⇒ 餵食點唔會俾渲染突發餓死
         NULL,
         1 // Core 1
     );
@@ -2577,14 +2595,15 @@ void setup() {
         NULL,
         4,
         NULL,
-        0 // Core 0
+        1 // §115：Core 0→1，Core 0 專留 NimBLE 棧
     );
     Serial.printf("[System] TaskDisplay created: %s\n", (r2 == pdPASS) ? "OK" : "FAIL");
     // §98 開機即印「任務地圖」：卡屏取證嘅對照基準，唔使等到 [FREEZE] 先知邊個搶邊個。
-    //   nimble_host 由 NimBLE 建檔（source-cited，見 hudBleHostInfo 上面嗰段），
-    //   佢同 TaskDisplay 同喺 core 0、優先級差 17 級 ⇒ BLE 一郁，渲染就讓路。
+    //   nimble_host 由 NimBLE 建檔（source-cited，見 hudBleHostInfo 上面嗰段）。
+    //   §115 口徑：display=core1/pri4、rx=core1/pri5、nimble_host=core0/pri21 ⇒
+    //   BLE 棧同渲染唔再同核；core1 內部由 rx(5) > display(4) 保證餵食點優先。
     //   呢條亦係 lean 映像嘅判詞：`led_link=0 debug_ui=0` 之下 [FREEZE] 若消失，
-    //   就證明了用家嘅假設（除錯面太多）；若仍然出現，嫌疑人就係 BLE 棧本身。
+    //   就證明了用家嘅假設（除錯面太多）；若仍然出現，嫌疑人就係渲染本身。
     {
         uint8_t nh_prio = 0, self_prio = 0;
         int8_t  nh_core = -2, self_core = -2;
@@ -2594,11 +2613,11 @@ void setup() {
 #else
         const int led_link = 0;
 #endif
-        Serial.printf("[BOOT] task map: display core%d pri%u | rx core1 pri1 | "
+        Serial.printf("[BOOT] task map: display core%d pri%u | rx core1 pri5 | "
                       "nimble_host core%d pri%u | debug_ui=%d led_link=%d\n",
                       (int)self_core, (unsigned)self_prio, (int)nh_core, (unsigned)nh_prio,
                       HUD_DEBUG_UI, led_link);
-        flightLogPrintf("[BOOT] task map: display core%d pri%u | rx core1 pri1 | "
+        flightLogPrintf("[BOOT] task map: display core%d pri%u | rx core1 pri5 | "
                         "nimble_host core%d pri%u | debug_ui=%d led_link=%d",
                         (int)self_core, (unsigned)self_prio, (int)nh_core, (unsigned)nh_prio,
                         HUD_DEBUG_UI, led_link);

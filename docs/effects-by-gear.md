@@ -13,7 +13,7 @@
 | MCU / 面板 | ESP32-S3（8MB flash, PSRAM）＋ **466×466 圓形 CO5300 QSPI AMOLED**，行距 466，col offset 6 / row offset 0 | `src/main.cpp:69-88` |
 | GUI 框架 | **LVGL 8.3.11**，`LV_COLOR_DEPTH 16`（RGB565），`LV_DISP_DEF_REFR_PERIOD 16 ms` | `src/lv_conf.h:4,147` |
 | 數據源 | Tesla 發射器 → raw76 二進位 envelope（`0xA5 0xA5 0x5A` + 76 byte），608 bit 手解码 | `src/TeslaSerial.h:21,409`、`src/Raw76Codec.cpp` |
-| 渲染執行緒 | `TaskDisplay` = **Core 0, prio 4**；`taskReadSerial` = Core 1, prio 1；NimBLE host = Core 0, **prio 21**（會 preempt 渲染） | `src/main.cpp:2562-2587` |
+| 渲染執行緒 | §115 起：`TaskDisplay` = **Core 1, prio 4**；`taskReadSerial` = Core 1, **prio 5**（壓過渲染，保證佇列餵食點）；NimBLE host = **Core 0**（prio 21，獨佔）⇒ BLE 活動唔再 preempt 渲染。`src/main.cpp` task 建立段 | `src/main.cpp:2576-2596` |
 | 動畫機制 | **完全冇 `lv_anim`／`lv_timer`** —— 全部時間行為用 `millis()/lv_tick` 手動積分喺 `NaviUI::update()` 度做 | `src/NaviUI.cpp:183-186` |
 | 外部燈帶 | Zengge IOTBT BLE 燈帶，140 LED，**唔分區** | `src/LedLink.cpp` |
 
@@ -118,7 +118,7 @@ lv_layer_top:
 |---|---|---|
 | 時鐘 | `CHG_Y_CLOCK 44` | `HH:MM`，montserrat_28，白，幾何置中 |
 | SOC Hero | `CHG_Y_SOC 92` | 數字 `lv_font_uni_80` **恆白**；`%` ms28；**64×64 閃電圖標**貼右（icon_pad_x 13、icon_gap 2，按墨跡寬置中） |
-| 車身底圖 | 全屏 | `lv_bg_neon_car` 465×465 @ (0,0)，neon 綠車轮廓 |
+| 車身底圖 | @ (46,166) | `lv_bg_neon_car` 374×138（§113 側視 neon Model Y，去底＋圓幕 mask＋無損 crop） |
 | 續航 | `CHG_Y_RANGE 346` | 數字 montserrat_**48** 白 ＋「km」ms28 白，gap 6 px，組合置中 |
 | 狀態行 | `CHG_Y_STATUS 402` | ms16、letter-space 2、**`#00E676` 綠**；`""`／`CHARGE COMPLETE`／`CHARGE STOPPED`／`2H50M LEFT` |
 

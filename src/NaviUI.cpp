@@ -16,6 +16,8 @@
 #include "lv_font_uni_105.h"
 #include "lv_font_uni_80.h"    // 充電版面時鐘字級（tools/gen_font_universal.py --size 80）
 #include "lv_bg_neon_car.h"     // P 檔背景圖（tools/png_to_lvgl565.py 焗 RGB565）
+#include "lv_ic_fan.h"          // §114 車內風扇圖標（CHROMA_KEYED，黑=透明）
+#include "lv_ic_sun.h"          // §114 車外太陽圖標
 #include "lv_icon_lightning_16.h"  // 充電閃電圖標 16x16
 #include "lv_icon_lightning_32.h"  // 充電閃電圖標 32x32
 #include "lv_icon_lightning_64.h"  // 充電閃電圖標 64x64
@@ -930,19 +932,19 @@ static lv_obj_t* s_drive_mode_label = nullptr;
 
 // AP 自動輔助接管警告
 static lv_obj_t* s_ap_warning_box = nullptr;
-// §101⑥「燈色漸變到透明」：LVGL 8.3 嘅漸變 stop 冇 alpha
-//  （lv_style.h：`lv_gradient_stop_t { lv_color_t color; uint8_t frac; }`），
-//  所以「色→透明」用不了 bg_grad_color；舊寫法 grad=黑 ⇒ 帶底變「半透明黑」，
-//  把身後的交通燈圓／車身圖一齊拖暗（用家判「好奇怪」）。改以 N 條等高子帶
-//  疊同一燈色、逐條遞減 bg_opa 表達。父盒只負責顯示／隱藏＋几何。
-#define AP_BAND_CNT 10
-static lv_obj_t* s_ap_band[AP_BAND_CNT] = {nullptr};
-// 由頂（0）到底（CNT-1）嘅相對開度（255＝全開）：頂段實、尾段接近透明
-static const uint8_t AP_BAND_FADE[AP_BAND_CNT] = {
-    255, 246, 228, 205, 179, 151, 122, 92, 58, 16
-};
-static lv_opa_t s_ap_band_opa[AP_BAND_CNT] = {0};   // 寫過嘅值，變更先寫
-static uint32_t s_ap_band_col = 0;                  // 上次燈色（rgb32）
+// §115② 改「單一漸變盒＋LV_DITHER_ORDERED」（s_aeb_layer 同款口徑）：
+//   LVGL 8.3 漸變 stop 冇 alpha（`lv_gradient_stop_t { color; frac; }`），舊 §101⑥
+//   因此用 10 條等高子帶逐條遞減 bg_opa 模擬遞淡，得不着 14px 一級嘅分段階梯感。
+//   新做法：遞淡改喺**色域**做——頂 col、底 col×16/255（尾段相對開度照舊食
+//   AP_BAND_FADE[9]=16 呢個刻度），整盒背景開度由 base 脈動統一承載；
+//   LV_DITHER_ORDERED（零記憶體分配、唔會靜默 fallback）將漸變打散成細噪點，
+//   喺黑底背景（屏底 LV_OPA_COVER 黑）上逐像素等價舊 alpha 遞淡，且慳走
+//   9 個子物件＋每拍 10 次 style 寫入。
+//   ⚠ 已知代價（枱架要盯）：底段係「近黑彩色」而唔係真透明 ⇒ 頂帶疊住
+//   交通燈圓（D 檔低速）時，底段會比舊版暗少少嘅薄紗；舊 §101⑥ 判死嘅
+//   grad=純黑 opa COVER 先係「拖暗」元兇，本版 base 恆 ≤LV_OPA_90 ⇒ 紗薄一半。
+static lv_opa_t s_ap_base_opa = 0;   // 已寫入嘅盒背景開度（變更先寫）
+static uint32_t s_ap_box_col  = 0;   // 已寫入嘅燈色（rgb32）
 
 // 檔位與狀態 (底部單一檔位徽章)
 static lv_obj_t* s_gear_box = nullptr;
@@ -965,11 +967,12 @@ static lv_obj_t* s_tpms_unit[4]   = {nullptr, nullptr, nullptr, nullptr};  // "P
 //  擺位：頂部中軸真空區——四角胎壓膠囊（dx ±115／dy −138、+125）之間 x±90 無物件，
 //  最遠繪製像素 r≈192 < 215 安全半徑。全部 hidden 預設、write-only-on-change。
 static lv_obj_t* s_limit_label = nullptr;
-// §112 溫度「車外/車內」三段標籤（out／sep／in）：各數值食自己色帶，
-//   單標籤無法分色 ⇒ 拆三段，位置用固定槽（±14）砌出居中「24/22」。
-static lv_obj_t* s_temp_out_lbl = nullptr;
-static lv_obj_t* s_temp_sep_lbl = nullptr;
-static lv_obj_t* s_temp_in_lbl = nullptr;
+// §114 溫度膠囊（取代 §112 三段標籤）：藍膠囊＝車內（風扇圖標）、橙膠囊＝車外（太陽），
+//   擺返頂帶 y−160；膠囊內文字仍食 §112 temp_band_color 色帶。
+static lv_obj_t* s_temp_pill_in = nullptr;   // 藍（車內）
+static lv_obj_t* s_temp_pill_out = nullptr;  // 橙（車外）
+static lv_obj_t* s_temp_lbl_in = nullptr;
+static lv_obj_t* s_temp_lbl_out = nullptr;
 static bool      s_temp_grp_hidden = true;   // 頂帶閘（充電版面）成組可見態
 static lv_obj_t* s_light_label = nullptr;   // 車燈文字指示（恆隱藏，圖形由 s_light_arc 承載）
 static int s_light_last_pack = -1;          // bit2=HI bit1=LO bit0=FOG；-1＝未寫過
@@ -1003,16 +1006,17 @@ static lv_obj_t* s_traffic_light_circle = nullptr;
 //  466×233 @ BOTTOM_MID(0,0)，垂直漸變「黑（屏中心）→ 綠（屏底）」，
 //  底下就是純黑（D 檔 `s_bg_layer` 恒 TRANSP），所以「把綠色乘上開度」嘅不透明填充視覺上
 //  等同半透明疊加，却行到 LVGL 嘅純填充快路徑。
-//  效能紅線：呢個層一改寫就係一次整幀推送，故踏板 0..255 先量化成
-//  **5 級**、再加 120 ms 節流（只有「熄」即時放行），閒時 HIDDEN ⇒ 零寫入。
+//  效能紅線：呢個層一改寫就係一次整幀推送，故 §115② 起高度以 **2px 偶數**
+//  對齊量化＋60 ms 節流（只有「熄」即時放行），閒時 HIDDEN ⇒ 零寫入。
 //  z-order：一定要喺 s_aeb_layer 之後、其他內容之前建立（見 init），否則會盖住字。
 static lv_obj_t* s_pedal_layer = nullptr;
 
 // §109② 用家「功率和動能回收的漸變效果太亮，暗少少」：端色亮度 ×0.72
 //   （§94④ 滿色口徑 255,149,10 輸出／6,210,120 回收）。
-// ⚠ 只改端色、**唔改 bg_opa、唔改長度階級 pw_h[]**：頂端本来就係純黑，縮端色
+// ⚠ 只改端色、**唔改 bg_opa、唔改長度語義**：頂端本来就係純黑，縮端色
 //   等比例壓低整條漸變 ⇒ 帶形同位置一字冇改，低功率照舊係一条清晰嘅帶
-//   （§94④ 條紅線：唔准返轉用「深淺＝功率」，否則 1 級又睇唔到）。
+//   （§94④ 條紅線：唔准返轉用「深淺＝功率」；§115② 把長度由 pw_h[] 階梯改成
+//   連續高度，呢條紅線照舊成立——功率仍然只由高度表達，端色恆全飽和）。
 //   init 同 runtime 共用呢兩個常量 ⇒ 唔准兩處各寫一份數（會漂）。
 static const lv_color_t PW_COL_OUTPUT = lv_color_make(184, 107, 7);
 static const lv_color_t PW_COL_REGEN  = lv_color_make(4, 151, 86);
@@ -1938,33 +1942,32 @@ static lv_obj_t* create_arc_helper(int16_t start_angle, int16_t end_angle, uint8
 }
 
 // ============================================================================
-// §101⑥ AP 頂帶上色：燈色 → 透明（10 條等高子帶）
+// §115② AP 頂帶上色：單一漸變盒（col → col×16/255）＋ Ordered Dither
 // ----------------------------------------------------------------------------
-// 只准喺「燈色跨越」或「脈動相位反相」時寫：10 次 set_style_bg_opa 落喺同一幀
-//   ⇒ LVGL 自動合併髒區，推送面積仍然係 466×140，同舊單盒漸變一樣一次 flush。
-// base_opa 係頂帶最濃嗰條嘅開度（0 ⇒ 全透明，用嚟收帶）。
+// 只准喺「燈色跨越」或「脈動相位反相」時寫，寫入紀律同舊版：
+//   · 燈色只喺「睇得見」（base > LV_OPA_MIN）先寫，隱藏期間唔准更新 cache
+//     ⇒ 下次開帶一定補到啱嘅色（舊 §101⑥ 語義原樣保留）。
+//   · 舊版一拍最多 10 次 set_style_bg_opa；新版一拍最多 1 次 ⇒ 頂層遍歷＋
+//     style 寫入成本同步減。髒區面積照舊 466×140、一次 flush。
+// base_opa 係盒嘅背景開度（0 ⇒ 全透明，用嚟收帶），色域遞淡由 init 嘅
+//   bg_grad_color（col×16/255）＋ LV_DITHER_ORDERED 承載（見常量區 §115② 註）。
 // ============================================================================
 static void navi_set_ap_band(lv_opa_t base_opa, lv_color_t col) {
     if (!s_ap_warning_box) return;
     const uint32_t rgb = lv_color_to32(col);
-    const bool col_changed = (rgb != s_ap_band_col);
-    bool col_written = false;
-    for (int i = 0; i < AP_BAND_CNT; i++) {
-        if (!s_ap_band[i]) continue;
-        // 頂帶由上而下跌：band0 = base × 255/255，band9 = base × 16/255
-        const lv_opa_t want = (lv_opa_t)((uint32_t)base_opa * AP_BAND_FADE[i] / 255u);
-        // 燈色只喺「睇得見」嘅帶上先寫：全透明（收帶中／已隱藏）時唔使改色，
-        //  都唔准更新 cache ⇒ 下次開帶一定補到啱嘅色。
-        if (col_changed && want > LV_OPA_MIN) {
-            lv_obj_set_style_bg_color(s_ap_band[i], col, 0);
-            col_written = true;
-        }
-        if (want != s_ap_band_opa[i]) {
-            s_ap_band_opa[i] = want;
-            lv_obj_set_style_bg_opa(s_ap_band[i], want, 0);
-        }
+    if (rgb != s_ap_box_col && base_opa > LV_OPA_MIN) {
+        s_ap_box_col = rgb;
+        lv_obj_set_style_bg_color(s_ap_warning_box, col, 0);
+        // 底段色 = 燈色 × 16/255（沿用舊 AP_BAND_FADE 尾段刻度，保色相唔落純黑）
+        lv_obj_set_style_bg_grad_color(s_ap_warning_box,
+            lv_color_make((uint8_t)((uint32_t)col.ch.red   * 16u / 255u),
+                          (uint8_t)((uint32_t)col.ch.green * 16u / 255u),
+                          (uint8_t)((uint32_t)col.ch.blue  * 16u / 255u)), 0);
     }
-    if (col_written) s_ap_band_col = rgb;
+    if (base_opa != s_ap_base_opa) {
+        s_ap_base_opa = base_opa;
+        lv_obj_set_style_bg_opa(s_ap_warning_box, base_opa, 0);
+    }
 }
 
 // ============================================================================
@@ -2006,8 +2009,9 @@ void NaviUI::init() {
     lv_obj_set_style_radius(s_bg_layer, LV_RADIUS_CIRCLE, 0);
     lv_obj_center(s_bg_layer);
 
-    // ／：P 檔背景車身圖—— 起素材以**原尺寸 466×466** 烘焙（唔再縮细 crop），
-    //  擺喺 (0,0)鋪滿圓幕。建立位置喺 s_bg_layer 之後、s_aeb_layer 之前 ⇒ z 序永遠
+    // ／：P 檔背景車身圖——§113 側視 neon Model Y（assets/neon_car_v2.png 去底＋
+    //  圓幕 mask 後焗，無損 crop 374×138），擺 (BG_CAR_X,BG_CAR_Y)=(46,166) 還原
+    //  465 畫布原位。建立位置喺 s_bg_layer 之後、s_aeb_layer 之前 ⇒ z 序永遠
     //  喺所有數字／圖形／AEB 紅底之下。
     // 466×466 物件，一次失效＝一次全幀推送（HUD_FULL_REFRESH=1）⇒ 只准喺**檔位
     //  切換**嗰下 show/hide（見更新段 s_bg_car_on），唔准逐幀寫座標或透明度。
@@ -2070,30 +2074,25 @@ void NaviUI::init() {
     //   ⇒ 實車「只開自動遠光都會長開」，語義閉環前唔渲染（見 s_r_border_flash 處註解）。
 
     // 0.15 AP 自動輔助接管警告
+    // §115②：單一漸變盒＋LV_DITHER_ORDERED（取代 §101⑥ 10 條 14px 等高子帶）：
+    //   頂 col、底 col×16/255（尾段開度刻度不變），整盒開度由 base 脈動承載；
+    //   黑底背景上逐像素等價舊 alpha 遞淡，冇 14px 分段階梯、冇 9 個子物件。
     s_ap_warning_box = lv_obj_create(lv_scr_act());
     lv_obj_set_size(s_ap_warning_box, 466, 140);
+    make_clean_box(s_ap_warning_box);
     lv_obj_set_style_border_width(s_ap_warning_box, 0, 0);
     lv_obj_set_style_radius(s_ap_warning_box, 0, 0);
-    // §101⑥：父盒唔再自畫漸變（舊 grad=黑 ⇒ 「燈色漸變到半透明黑」，會拖暗身後嘅
-    //  交通燈圓／車身圖）。燈色由下面 10 條子帶承載，逐條遞淡到透明。
-    lv_obj_set_style_bg_opa(s_ap_warning_box, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_bg_color(s_ap_warning_box, lv_color_make(255, 30, 56), 0);
+    lv_obj_set_style_bg_grad_color(s_ap_warning_box, lv_color_make(16, 1, 3), 0);  // 紅×16/255
+    lv_obj_set_style_bg_grad_dir(s_ap_warning_box, LV_GRAD_DIR_VER, 0);
+    // §108 口徑：LV_DITHER_ORDERED（零記憶體分配，唔會像 ERR_DIFF 般 heap 緊時
+    //   靜默 fallback 冇抖動 ⇒ 又變返階梯）；同 s_aeb_layer／s_pedal_layer 同款。
+    lv_obj_set_style_bg_dither_mode(s_ap_warning_box, LV_DITHER_ORDERED, 0);
+    lv_obj_set_style_bg_opa(s_ap_warning_box, LV_OPA_TRANSP, 0);   // 未接管 ⇒ 全透明
     lv_obj_align(s_ap_warning_box, LV_ALIGN_TOP_MID, 0, 0);
     lv_obj_add_flag(s_ap_warning_box, LV_OBJ_FLAG_HIDDEN);
-    {
-        const lv_coord_t bh = 140 / AP_BAND_CNT;         // 14 px／條
-        for (int i = 0; i < AP_BAND_CNT; i++) {
-            lv_obj_t* b = lv_obj_create(s_ap_warning_box);
-            lv_obj_set_size(b, 466, i == AP_BAND_CNT - 1 ? 140 - bh * (AP_BAND_CNT - 1) : bh);
-            lv_obj_set_pos(b, 0, i * bh);
-            make_clean_box(b);
-            lv_obj_set_style_radius(b, 0, 0);
-            lv_obj_set_style_border_width(b, 0, 0);
-            lv_obj_clear_flag(b, LV_OBJ_FLAG_CLICKABLE);
-            lv_obj_set_style_bg_color(b, lv_color_make(255, 30, 56), 0);
-            lv_obj_set_style_bg_opa(b, LV_OPA_TRANSP, 0);   // 未接管 ⇒ 全透明
-            s_ap_band[i] = b;
-        }
-    }
+    s_ap_box_col = lv_color_to32(lv_color_make(255, 30, 56));     // init 已寫嘅燈色 cache
+    s_ap_base_opa = LV_OPA_TRANSP;
 
     lv_obj_t* wheel_box = lv_obj_create(s_ap_warning_box);
     // 方向盤圖標盒：36x36 @ TOP_MID(0,20) ⇒ 實際繪製內容（30px 圓環）四角 r≈210.5，
@@ -2341,30 +2340,48 @@ void NaviUI::init() {
     lv_obj_align(s_limit_label, LV_ALIGN_CENTER, 0, -158);
     lv_obj_add_flag(s_limit_label, LV_OBJ_FLAG_HIDDEN);
 
-    // §112 車內外溫度：三段標籤砌「24/22」（左＝車外、右＝車內，冇 °、冇 IN/OUT 文字）。
-    //   兩數各自食 temp_band_color 色帶；「/」恆灰 #8A939E。固定槽 ±14 置中
-    //   （ms16 兩位數寬 ~18px ⇒ 離分隔符 ~2px 縫）；单边 valid 時該邊改置中、分隔符隱藏。
-    //   盒 y 61..83：避開 AP 方向盤圖標；限速牌停用中，佢重開时要連同本行一併搬
-    s_temp_out_lbl = lv_label_create(lv_scr_act());
-    lv_obj_set_style_text_font(s_temp_out_lbl, &lv_font_montserrat_16, 0);
-    lv_obj_set_style_text_color(s_temp_out_lbl, lv_color_white(), 0);
-    lv_label_set_text(s_temp_out_lbl, "");
-    lv_obj_align(s_temp_out_lbl, LV_ALIGN_CENTER, -14, -160);
-    lv_obj_add_flag(s_temp_out_lbl, LV_OBJ_FLAG_HIDDEN);
-
-    s_temp_sep_lbl = lv_label_create(lv_scr_act());
-    lv_obj_set_style_text_font(s_temp_sep_lbl, &lv_font_montserrat_16, 0);
-    lv_obj_set_style_text_color(s_temp_sep_lbl, lv_color_make(0x8A, 0x93, 0x9E), 0);
-    lv_label_set_text(s_temp_sep_lbl, "/");
-    lv_obj_align(s_temp_sep_lbl, LV_ALIGN_CENTER, 0, -160);
-    lv_obj_add_flag(s_temp_sep_lbl, LV_OBJ_FLAG_HIDDEN);
-
-    s_temp_in_lbl = lv_label_create(lv_scr_act());
-    lv_obj_set_style_text_font(s_temp_in_lbl, &lv_font_montserrat_16, 0);
-    lv_obj_set_style_text_color(s_temp_in_lbl, lv_color_white(), 0);
-    lv_label_set_text(s_temp_in_lbl, "");
-    lv_obj_align(s_temp_in_lbl, LV_ALIGN_CENTER, 14, -160);
-    lv_obj_add_flag(s_temp_in_lbl, LV_OBJ_FLAG_HIDDEN);
+    // §114 車內外溫度膠囊（參考圖雙色 pill）：藍＝車內（風扇＋「22°C」）喺左、
+    //   橙＝車外（太陽＋「28°C」）喺右。圖標 CHROMA_KEYED（黑=透明）直接貼漸變底；
+    //   膠囊內數字仍食 §112 temp_band_color 色帶（>25 紅／<18 冰藍／否則白）。
+    //   幾何：72×26 @ CENTER(∓40,−160) ⇒ x 157..309、y 60..86——同 FL/FR 胎壓膠囊
+    //   （y 81..109、x 77..159/307..389）只喺圓角外緣重疊 ≤2px，視覺無感。
+    //   盒避開 AP 方向盤圖標；限速牌停用中，佢重開时要連同本行一併搬
+    {
+        auto make_temp_pill = [](lv_obj_t** lbl_out, const void* icon_src,
+                                 lv_color_t bg1, lv_color_t bg2, lv_color_t bdr,
+                                 int x_off) -> lv_obj_t* {
+            lv_obj_t* pill = lv_obj_create(lv_scr_act());
+            lv_obj_set_size(pill, TEMP_PILL_W, TEMP_PILL_H);
+            make_clean_box(pill);
+            lv_obj_set_style_radius(pill, TEMP_PILL_H / 2, 0);
+            lv_obj_set_style_bg_color(pill, bg1, 0);
+            lv_obj_set_style_bg_grad_color(pill, bg2, 0);
+            lv_obj_set_style_bg_grad_dir(pill, LV_GRAD_DIR_HOR, 0);
+            lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, 0);
+            lv_obj_set_style_border_color(pill, bdr, 0);
+            lv_obj_set_style_border_width(pill, 2, 0);
+            lv_obj_set_style_border_opa(pill, LV_OPA_COVER, 0);
+            lv_obj_t* ic = lv_img_create(pill);
+            lv_img_set_src(ic, icon_src);
+            lv_obj_align(ic, LV_ALIGN_LEFT_MID, 5, 0);
+            *lbl_out = lv_label_create(pill);
+            lv_obj_set_style_text_font(*lbl_out, &lv_font_montserrat_16, 0);
+            lv_obj_set_style_text_color(*lbl_out, lv_color_white(), 0);
+            lv_label_set_text(*lbl_out, "");
+            lv_obj_align(*lbl_out, LV_ALIGN_RIGHT_MID, -6, 0);
+            lv_obj_align(pill, LV_ALIGN_CENTER, x_off, -160);
+            lv_obj_add_flag(pill, LV_OBJ_FLAG_HIDDEN);
+            return pill;
+        };
+        s_temp_pill_in = make_temp_pill(
+            &s_temp_lbl_in, &lv_ic_fan,
+            lv_color_make(0x2A, 0x6E, 0xA6), lv_color_make(0x0E, 0x2E, 0x45),
+            lv_color_make(0x8C, 0xC6, 0xF0), -40);
+        s_temp_pill_out = make_temp_pill(
+            &s_temp_lbl_out, &lv_ic_sun,
+            lv_color_make(0x4A, 0x2A, 0x08), lv_color_make(0xB9, 0x6A, 0x16),
+            lv_color_make(0xF0, 0xB2, 0x67), 40);
+    }
 
     // 車燈狀態指示圖標：pack 口徑 C==4 近光、y==1 遠光、T==1 前霧燈。
     //   擺位喺中軸帶右側（x 半寬 64，最遠像素 r≈183 <215）。
@@ -3180,51 +3197,70 @@ void NaviUI::update(const TeslaCarStatus& car) {
     }
 #endif  // HUD_AUX_BADGES（：能耗條渲染）
 
-    // =================  輸出／回收功率 ⇒ 下半屏漸變【長度＝階級】=================
+    // =================  輸出／回收功率 ⇒ 下半屏漸變【高度＝連續功率映射】=================
     //  視覺載體係輸出功率＋動能回收功率（唔係踏板開度），讀
     //  car.powerKw（Raw76Codec：電壓×電流，正＝輸出、負＝回收）：
     //  輸出＝紅橙→黑、回收＝綠→黑（端色**固定**），
-    //  §94④ 功率階級由「漸變覆蓋幾高」承載（帶越長＝功率越大）。
+    //  §94④ 功率由「漸變覆蓋幾高」承載（帶越長＝功率越大）。
     // ⚠ 點解唔再用深淺度：舊版把端色 × 增益（lvl1 得 50/255 ⇒ 深褐），
-    //   低功率喺 AMOLED 上幾近睇唔到（用家實測回報）。改成「固定滿色端＋長度階級」後，
-    //   最小一級都係一条 40px、端色完整嘅漸變帶 ⇒ 輕加速都有清晰回饋。
+    //   低功率喺 AMOLED 上幾近睇唔到（用家實測回報）⇒ 端色恆滿色，功率只用高度。
     // §109② 用家「漸變效果太亮，暗少少」⇒ 兩個端色一次性 ×0.72（見 PW_COL_* 定義）。
-    //   階級／長度／opa 全冇郁 ⇒ 只降「刺眼程度」，唔降「睇唔睇到」。
-    // 成本模型：量化＋60 ms 節流 ⇒ ≤16 次/秒且**只喺跨級嗰下**先寫；閒時 HIDDEN 零寫入。
+    // §115② 用家指令：8 級階梯（每級跳 26–28px）改**連續高度**——
+    //   h = |kW|／full × 233，鉗 [40, 233]（40px 最低可見門檻照留：圓幕底部
+    //   弦長太窄，低於 40 基本睇唔到）、2px 偶數對齊（奇數零視覺增益，唔值得
+    //   多一次整幀寫入）＋輕量 EMA（α=0.45／寫入拍，~2–3 拍收斂）。
+    // 成本模型：量化＋60 ms 節流 ⇒ ≤16 次/秒且**只喺高度變咗 ≥2px 嗰下**先寫；
+    //   閒時 HIDDEN 零寫入；歸零（鬆腳／停穩）即時 snap（唔食 EMA）。
     //  兩端滿刻度照 Raw76Codec.cpp:417–422 實測：輸出 135 kW／回收 81 kW。
     {
-        // 高度階梯（px，滿版＝下半屏 233）：第 1 級刻意畀 40px 而唔係 233/8≈29px——
-        //  圓幕底部越靠近下緣弦長越窄，29px 條帶喺 r=215 以外基本睇唔見。
-        static const uint16_t pw_h[9] = {0, 40, 66, 92, 118, 145, 172, 200, 233};
         const bool is_regen = (car.powerKw < 0.0f);
         const float mag = is_regen ? -car.powerKw : car.powerKw;
-        uint8_t lvl = 0;
-        if (!in_self_test && car.gear == 'D' && mag >= 1.0f) {  // 門檻 2kW→1kW：輕加速都有反應
+        // 目標高度：|kW| ≥ 1 先有帶（門檻照舊）；線性映射＋40px 下限＋233 上限＋偶數。
+        uint16_t target_h = 0;
+        if (!in_self_test && car.gear == 'D' && mag >= 1.0f) {
             const float full = is_regen ? 81.0f : 135.0f;
-            uint16_t q = (uint16_t)(mag * 8.0f / full + 0.5f);
-            lvl = (uint8_t)(q < 1u ? 1u : (q > 8u ? 8u : q));
+            float h = mag * 233.0f / full;
+            if (h < 40.0f) h = 40.0f;
+            if (h > 233.0f) h = 233.0f;
+            target_h = (uint16_t)(h + 0.5f);
+            target_h &= (uint16_t)~1u;
         }
-        static uint8_t s_pw_lvl_last = 0xFF;
-        static bool    s_pw_regen_last = false;
+        static float    s_pw_h_ema  = 0.0f;
+        static uint16_t s_pw_h_sent = 0xFFFF;   // 已寫屏高度（0＝隱藏）；0xFFFF＝未寫過
+        static bool     s_pw_regen_last = false;
         static uint32_t s_pw_apply_ms = 0;
-        // 節流：加壓最多 60 ms 一次（舊 120ms）；歸零（鬆腳／停穩）永遠即時放行。
-        const bool throttled = (lvl != 0) && s_pw_lvl_last != 0xFF &&
+        // 節流：加壓／回收最多 60 ms 一次；歸零（鬆腳／停穩）永遠即時放行。
+        const bool throttled = (target_h != 0) && s_pw_h_sent != 0xFFFF &&
                                (uint32_t)(now - s_pw_apply_ms) < 60u;
-        if ((lvl != s_pw_lvl_last || is_regen != s_pw_regen_last) && !throttled) {
-            s_pw_lvl_last = lvl;
-            s_pw_regen_last = is_regen;
-            s_pw_apply_ms = now;
-            // 端色只分「輸出／回收」兩個固定值，功率大小一律由高度表達。
-            //  §109②：兩個值抽成 PW_COL_* 常量（亮度 ×0.72），init 同呢度同一份數。
-            const lv_color_t c = is_regen ? PW_COL_REGEN : PW_COL_OUTPUT;
-            lv_obj_set_style_bg_grad_color(s_pedal_layer, c, 0);
-            // BOTTOM_MID 唔係持久佈局：改高度一定要重新 align，
-            //  否則物件由左上角長高 ⇒ 底緣跌出螢幕外（漸變帶睇唔到）。
-            lv_obj_set_height(s_pedal_layer, pw_h[lvl]);
-            lv_obj_align(s_pedal_layer, LV_ALIGN_BOTTOM_MID, 0, 0);
-            if (lvl == 0) lv_obj_add_flag(s_pedal_layer, LV_OBJ_FLAG_HIDDEN);
-            else navi_show(s_pedal_layer);
-            g_navi_fullinv[NAVI_FULLINV_BG]++;   // 歸因：同底色同類（一次寫＝一次整幀）
+        if (!(target_h == 0 && s_pw_h_sent == 0) && !throttled) {
+            // EMA：新會話首拍直接落 target（由零爬升無意義）；中途收斂先平滑。
+            if (target_h == 0) s_pw_h_ema = 0.0f;
+            else if (s_pw_h_ema < 40.0f) s_pw_h_ema = (float)target_h;
+            else s_pw_h_ema += ((float)target_h - s_pw_h_ema) * 0.45f;
+            uint16_t h = 0;
+            if (target_h != 0) {
+                h = (uint16_t)(s_pw_h_ema + 0.5f);
+                h &= (uint16_t)~1u;
+                if (h < 40u) h = 40u;
+                if (h > 232u) h = 232u;   // 233 係奇數：連續模式封頂取 232（偶數格）
+            }
+            const bool dir_changed = (is_regen != s_pw_regen_last);
+            if (h != s_pw_h_sent || (dir_changed && h != 0)) {
+                s_pw_h_sent = h;
+                s_pw_regen_last = is_regen;
+                s_pw_apply_ms = now;
+                // 端色只分「輸出／回收」兩個固定值，功率大小一律由高度表達。
+                //  §109②：兩個值抽成 PW_COL_* 常量（亮度 ×0.72），init 同呢度同一份數。
+                const lv_color_t c = is_regen ? PW_COL_REGEN : PW_COL_OUTPUT;
+                lv_obj_set_style_bg_grad_color(s_pedal_layer, c, 0);
+                // BOTTOM_MID 唔係持久佈局：改高度一定要重新 align，
+                //  否則物件由左上角長高 ⇒ 底緣跌出螢幕外（漸變帶睇唔到）。
+                lv_obj_set_height(s_pedal_layer, h);
+                lv_obj_align(s_pedal_layer, LV_ALIGN_BOTTOM_MID, 0, 0);
+                if (h == 0) lv_obj_add_flag(s_pedal_layer, LV_OBJ_FLAG_HIDDEN);
+                else navi_show(s_pedal_layer);
+                g_navi_fullinv[NAVI_FULLINV_BG]++;   // 歸因：同底色同類（一次寫＝一次整幀）
+            }
         }
     }
 
@@ -3455,9 +3491,8 @@ void NaviUI::update(const TeslaCarStatus& car) {
             navi_show(s_limit_label);
         }
 
-        // §112 車內外溫度「外/內」：兩邊各自 Valid 閘（raw∈{0,2047}=SNA 唔顯示）、
-        //   各食自己 temp_band_color 色帶；write-only-on-change：整數 °C 無變 → 零寫入。
-        //   充電時頂帶閘收晒成組（s_temp_grp_hidden 明文記成組可見態，唔再靠單標籤探測）。
+        // §114 溫度膠囊：藍(車內)／橙(車外)兩粒，數字仍食 §112 temp_band_color 色帶；
+        //   write-only-on-change：整數 °C 無變 → 零寫入。充電時頂帶閘收晒成組。
         int8_t tin  = car.insideTempValid  ? (int8_t)lroundf(car.insideTempC)  : INT8_MIN;
         int8_t tout = car.outsideTempValid ? (int8_t)lroundf(car.outsideTempC) : INT8_MIN;
         bool out_ok = (tout != INT8_MIN);
@@ -3466,40 +3501,34 @@ void NaviUI::update(const TeslaCarStatus& car) {
         if (tin != s_temp_in_last || tout != s_temp_out_last) {
             s_temp_in_last = tin;
             s_temp_out_last = tout;
-            char buf[8];
-            if (out_ok) {
-                snprintf(buf, sizeof(buf), "%d", (int)tout);
-                navi_label_set_text(s_temp_out_lbl, buf);
-                lv_color_t want = temp_band_color(tout);
-                if (lv_color_to32(lv_obj_get_style_text_color(s_temp_out_lbl, 0)) != lv_color_to32(want))
-                    lv_obj_set_style_text_color(s_temp_out_lbl, want, 0);
-                // 獨显示時置中；配對先返左槽（±14）
-                lv_obj_align(s_temp_out_lbl, LV_ALIGN_CENTER, in_ok ? -14 : 0, -160);
-            }
+            char buf[12];
             if (in_ok) {
-                snprintf(buf, sizeof(buf), "%d", (int)tin);
-                navi_label_set_text(s_temp_in_lbl, buf);
+                snprintf(buf, sizeof(buf), "%d\xb0C", (int)tin);
+                navi_label_set_text(s_temp_lbl_in, buf);
                 lv_color_t want = temp_band_color(tin);
-                if (lv_color_to32(lv_obj_get_style_text_color(s_temp_in_lbl, 0)) != lv_color_to32(want))
-                    lv_obj_set_style_text_color(s_temp_in_lbl, want, 0);
-                lv_obj_align(s_temp_in_lbl, LV_ALIGN_CENTER, out_ok ? 14 : 0, -160);
+                if (lv_color_to32(lv_obj_get_style_text_color(s_temp_lbl_in, 0)) != lv_color_to32(want))
+                    lv_obj_set_style_text_color(s_temp_lbl_in, want, 0);
+            }
+            if (out_ok) {
+                snprintf(buf, sizeof(buf), "%d\xb0C", (int)tout);
+                navi_label_set_text(s_temp_lbl_out, buf);
+                lv_color_t want = temp_band_color(tout);
+                if (lv_color_to32(lv_obj_get_style_text_color(s_temp_lbl_out, 0)) != lv_color_to32(want))
+                    lv_obj_set_style_text_color(s_temp_lbl_out, want, 0);
             }
             if (!want_hidden) {   // 成組可見才郁個別顯隱（充電態由下面成組閘統一收）
-                if (out_ok) navi_show(s_temp_out_lbl); else lv_obj_add_flag(s_temp_out_lbl, LV_OBJ_FLAG_HIDDEN);
-                if (in_ok)  navi_show(s_temp_in_lbl);  else lv_obj_add_flag(s_temp_in_lbl, LV_OBJ_FLAG_HIDDEN);
-                if (out_ok && in_ok) navi_show(s_temp_sep_lbl); else lv_obj_add_flag(s_temp_sep_lbl, LV_OBJ_FLAG_HIDDEN);
+                if (in_ok) navi_show(s_temp_pill_in); else lv_obj_add_flag(s_temp_pill_in, LV_OBJ_FLAG_HIDDEN);
+                if (out_ok) navi_show(s_temp_pill_out); else lv_obj_add_flag(s_temp_pill_out, LV_OBJ_FLAG_HIDDEN);
             }
         }
         if (want_hidden != s_temp_grp_hidden) {
             s_temp_grp_hidden = want_hidden;
             if (want_hidden) {
-                lv_obj_add_flag(s_temp_out_lbl, LV_OBJ_FLAG_HIDDEN);
-                lv_obj_add_flag(s_temp_sep_lbl, LV_OBJ_FLAG_HIDDEN);
-                lv_obj_add_flag(s_temp_in_lbl, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_add_flag(s_temp_pill_in, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_add_flag(s_temp_pill_out, LV_OBJ_FLAG_HIDDEN);
             } else {
-                if (out_ok) navi_show(s_temp_out_lbl);
-                if (in_ok)  navi_show(s_temp_in_lbl);
-                if (out_ok && in_ok) navi_show(s_temp_sep_lbl);
+                if (in_ok) navi_show(s_temp_pill_in);
+                if (out_ok) navi_show(s_temp_pill_out);
             }
         }
 

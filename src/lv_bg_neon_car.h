@@ -14,8 +14,8 @@ extern "C" {
 
 LV_IMG_DECLARE(lv_bg_neon_car);
 
-/* 無損 crop：數組覆蓋「縮後畫布」x=10..456, y=3..457 ⇒ 若畫布本身要擺喺
-   螢幕 (dx,dy)，則 lv_obj_set_pos(obj, dx+10, dy+3)（尺寸 447x455，406770 bytes flash）。 */
+/* 無損 crop：數組覆蓋「縮後畫布」x=46..419, y=166..303 ⇒ 若畫布本身要擺喺
+   螢幕 (dx,dy)，則 lv_obj_set_pos(obj, dx+46, dy+166)（尺寸 374x138，103224 bytes flash）。 */
 #endif /* LV_BG_NEON_CAR */
 
 #ifdef __cplusplus
