@@ -146,6 +146,11 @@ struct NaviUIRingDirect {
     void (*push_rect)(int x0, int y0, int x1, int y1);
 };
 void naviui_attach_ring_direct(const NaviUIRingDirect* api);
+// §106b 撕裂修補：main.cpp 喺**整屏推送之前**呼叫，把 s_ring_buf（環嘅真相源）
+//   複寫入呢幀 draw buffer 嘅環像素 ⇒ 推上屏嘅幀永遠帶住環嘅最新位置，唔會
+//   用幾百 ms 前嘅舊環位扯走而家嘅帶（用家相片所見嘅黑凹口／撕裂）。
+//   充電版面唔喺屏（canvas 連父盒唔可見）⇒ 回 false，唔准塗改別嘅版面。
+bool naviui_ring_composite(uint16_t* buf);
 // 充電環而家係咪真係郁緊（彗星帶掃緊）⇒ main.cpp 用嚟豁免 60 fps 檔。
 bool naviui_charge_ring_animating();
 // 量測面（HUD_DEBUG_UI）：本窗口直寫推送次數／單次最大推送**邊長**（喂 [UI] rg=）。

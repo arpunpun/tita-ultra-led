@@ -556,6 +556,11 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
 #endif
     {
         // 逐區直推：`full_refresh=1` 之下每幀只有一區（=整屏），所以都係一幀一筆
+        // §106b：推送之前先把充電環（direct 模式底下 LVGL 冇畫）複寫入呢幀 buffer
+        //   ⇒ 整屏幀永遠帶住環嘅最新位置，唔會拿舊環位扯走而家嘅彗星帶（撕裂）。
+        if (w == SCREEN_WIDTH && h == SCREEN_HEIGHT) {
+            naviui_ring_composite((uint16_t *)&color_p->full);
+        }
         gfx->draw16bitRGBBitmap(area->x1, area->y1, (uint16_t *)&color_p->full, w, h);
         // §105：整屏一筆之後先至有「面板所見」嘅完整座標系——記低呢塊 buffer
         if (w == SCREEN_WIDTH && h == SCREEN_HEIGHT) {

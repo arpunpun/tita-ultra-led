@@ -508,7 +508,8 @@ class App:
         # —— preset（常駐，唔入 tab）——
         pf = ttk.Frame(root); pf.pack(fill="x", padx=8)
         row1 = ttk.Frame(pf); row1.pack(anchor="w")
-        for txt, name in [("P檔充電", "charge"), ("D檔行車", "drive"),
+        for txt, name in [("P檔充電", "charge"), ("充電+開門", "charge_door"),
+                          ("D檔行車", "drive"),
                           ("R檔倒車", "reverse"), ("夜燈煞車", "night_brake"),
                           ("全部熄", "zero")]:
             ttk.Button(row1, text=txt, width=10,
@@ -837,6 +838,18 @@ class App:
         self.var(key, v)
         return f
 
+    @staticmethod
+    def _sync_option(v, cb, pairs):
+        """把 combobox 顯示對齊 v 嘅當前值（值唔喺選單 ⇒ 照留原本顯示）。"""
+        try:
+            cur = int(v.get())
+        except (tk.TclError, ValueError):
+            return
+        for idx, (num, _txt) in enumerate(pairs):
+            if num == cur:
+                cb.current(idx)
+                return
+
     def option(self, parent, label, key, pairs):
         f = ttk.Frame(parent); f.pack(fill="x", pady=1)
         ttk.Label(f, text=label, width=42, anchor="w").pack(side="left")
@@ -848,11 +861,10 @@ class App:
                 lambda _e: (v.set(pairs[cb.current()][0]), self.push()))
         cb.pack(side="left")
         self.var(key, v)
-        # 預設值同步顯示
-        cur = DEFAULTS.get(key, 0)
-        for idx, (num, _txt) in enumerate(pairs):
-            if num == cur:
-                cb.current(idx)
+        # cb 冇綁 textvariable ⇒ preset 改咗 v 之後顯示會滯後（面板睇住「0 熄」、
+        #   實際注入 4，同 c831f8a 修嘅 slider bug 同類）。掛 refresher 跟畫。
+        self._refreshers.append(lambda: self._sync_option(v, cb, pairs))
+        self._sync_option(v, cb, pairs)   # 初始顯示對齊 DEFAULTS
         return f
 
     def check(self, parent, label, key, inline=False, on_value=1):
@@ -1115,6 +1127,12 @@ class App:
         if name == "charge":
             base.update(gear=1, uiSpeed=0, chargeStatus=3, chargeHoursRemaining=170,
                         uSOE=97, uiRange=391, lightingState=0)
+        elif name == "charge_door":
+            # §106 讓位仲裁：頂層外環帶（ARC_BAND 232 車門弧）可见 ⇒ 充電彗星環
+            #   該幀退回 canvas 弄污路徑（提示弧永遠贏過充電環，用家紅線）。
+            #   呢粒掣一鍵重現「充電中開 FL 門」，唔使手動拗五個控件。
+            base.update(gear=1, uiSpeed=0, chargeStatus=3, uSOE=60,
+                        uiRange=300, doorStatusFL=1, lightingState=0)
         elif name == "drive":
             base.update(gear=4, uiSpeed=52, fusedSpeedLimit=10, uSOE=88, uiRange=350)
         elif name == "reverse":

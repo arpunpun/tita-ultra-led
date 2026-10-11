@@ -225,12 +225,30 @@ static uint32_t  s_ring_px_n = 0;
 static uint16_t s_rg_probe[12];
 static uint32_t s_rg_probe_n = 0;
 #endif
+// §106b：canvas 而家係咪由直寫路徑負責（canvas 被 LVGL 隱藏，環靠 composite 複寫）
+static bool      s_ring_cv_direct = false;
 
 void naviui_attach_ring_direct(const NaviUIRingDirect* api) { s_ring_direct = api; }
 bool naviui_charge_ring_animating() { return s_ring_animating; }
 void naviui_ring_stat(uint32_t* push_n, uint32_t* push_rows_max) {
     *push_n = s_ring_push_n; *push_rows_max = s_ring_push_rows_max;
     s_ring_push_n = 0; s_ring_push_rows_max = 0;
+}
+
+// §106b 撕裂修補（詳見 NaviUI.h 宣告位）：整屏推送之前把 s_ring_buf 複寫入 draw buffer。
+//   只在 direct 模式（canvas 喺 LVGL 隱藏緊）生效：呢時 LVGL 唔會畫環，而推送嘅幀
+//   又係喺環頭掃過幾十至幾百 ms 之前組好——唔複寫就會用舊環位扯走而家嘅帶（撕裂）。
+//   ⚠ 退回 canvas 弄污路徑（提示弧可見／冇直寫口）時**唔准複寫**：嗰陣環由 canvas
+//     喺 LVGL z 序入面畫，提示弧要贏過充電環（用家紅線），flat 複寫會反轉呢個次序。
+bool naviui_ring_composite(uint16_t* buf) {
+    if (!s_ring_cv_direct || !buf || !s_ring_buf || !s_ring_px) return false;
+    if (!s_p_charging_box || lv_obj_has_flag(s_p_charging_box, LV_OBJ_FLAG_HIDDEN))
+        return false;                       // 充電版面唔喺屏：唔准塗改別嘅版面
+    for (uint32_t k = 0; k < s_ring_px_n; k++) {
+        const uint32_t idx = s_ring_px[k] & 0x3FFFFu;
+        buf[idx] = s_ring_buf[idx];
+    }
+    return true;
 }
 
 // §92① 用家分級：>50 綠／21..50 橙／0..20 紅（50 歸橙，見 NaviUI.h 註）。
@@ -4001,6 +4019,19 @@ void NaviUI::update(const TeslaCarStatus& car) {
                 const uint16_t total_q4 = (uint16_t)((uint32_t)soc_ring * 4u * 360u / 100u); // 0..1440
                 const bool comet = actively_charging && s_ring_px && s_charge_ring_cv;
                 s_ring_animating = comet;
+                // §106b：direct 模式＝環完全由直寫路徑＋flush 時 composite 負責，
+                //   canvas 由 LVGL 摘走 ⇒ 整屏重組唔再 blit 217k px canvas 混色
+                //   （實測每次要 ~116 ms，即係每秒 2 次「環跳 14°」嘅元兇）。
+                const bool direct_now = comet && s_ring_direct && !ring_band_arc_visible();
+                if (direct_now != s_ring_cv_direct) {
+                    s_ring_cv_direct = direct_now;
+                    if (direct_now) {
+                        lv_obj_add_flag(s_charge_ring_cv, LV_OBJ_FLAG_HIDDEN);
+                    } else {
+                        lv_obj_clear_flag(s_charge_ring_cv, LV_OBJ_FLAG_HIDDEN);
+                        lv_obj_invalidate(s_charge_ring_cv);  // 交還畀 LVGL：即刻重畫返環
+                    }
+                }
 #if HUD_DEBUG_UI   // §105 臨時探針：comet 邊個條件假（狀態變更時才印，唔洗量 fps）
                 {
                     static uint32_t dbg_last = 0xFFFFFFFFu;
@@ -4046,6 +4077,12 @@ void NaviUI::update(const TeslaCarStatus& car) {
                 const bool state_changed = (soc_ring != s_charge_ring_soc
                                             || comet != s_charge_ring_anim
                                             || head_q4 != s_charge_ring_head_q4);
+#if HUD_DEBUG_UI   // §106 臨時探針：head 前進步（q4，(−720,720]）；負數＝時間倒帶
+                const uint16_t rg_prev = (s_charge_ring_head_q4 < 1440u)
+                                         ? s_charge_ring_head_q4 : head_q4;
+                int rg_dh_q4 = (int)head_q4 - (int)rg_prev;
+                if (rg_dh_q4 < -720) rg_dh_q4 += 1440; else if (rg_dh_q4 > 720) rg_dh_q4 -= 1440;
+#endif
                 if (state_changed) {
                     s_charge_ring_soc     = soc_ring;
                     s_charge_ring_anim    = comet;
@@ -4053,7 +4090,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
                     if (s_charge_ring_cv) {
                         uint16_t* fb = nullptr;
                         int bbox[4] = { 466, 466, -1, -1 };
-                        if (comet && s_ring_direct && !ring_band_arc_visible()) {
+                        if (direct_now) {
                             fb = s_ring_direct->fb();
                         }
 #if HUD_DEBUG_UI
@@ -4075,13 +4112,14 @@ void NaviUI::update(const TeslaCarStatus& car) {
                                 const uint32_t side = (uint32_t)(w > h ? w : h);
                                 if (side > s_ring_push_rows_max) s_ring_push_rows_max = side;
 #if HUD_DEBUG_UI   // §106 臨時探針：睇 rect 推送嘅真實 bbox＋改變像素數（commit 前刪）
-                                if (side > 110u || (s_ring_push_n & 0x7Fu) == 1u) {
+                                if (side > 110u || rg_dh_q4 < 0 || (s_ring_push_n & 0x7Fu) == 1u) {
                                     Serial.printf("[RGBOX] n=%u x=%d..%d y=%d..%d w=%d h=%d"
-                                                  " chg=%u head=%u px=[%d,%d %d,%d %d,%d]\n",
+                                                  " chg=%u head=%u dh=%d t=%u px=[%d,%d %d,%d %d,%d]\n",
                                                   (unsigned)s_ring_push_n,
                                                   bbox[0], bbox[2], bbox[1], bbox[3],
                                                   w, h, (unsigned)n_changed,
                                                   (unsigned)head_q4,
+                                                  (int)rg_dh_q4, (unsigned)(now % 3000u),
                                                   s_rg_probe_n >= 2 ? s_rg_probe[0] : -1,
                                                   s_rg_probe_n >= 2 ? s_rg_probe[1] : -1,
                                                   s_rg_probe_n >= 4 ? s_rg_probe[2] : -1,
