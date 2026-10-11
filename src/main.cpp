@@ -495,24 +495,35 @@ static uint32_t mf_push_bbox(const lv_area_t *bb) {
 //   只有 full_refresh（一幀一筆整屏）先至有意義：mf／逐區模式唔 attach，
 //   NaviUI 攞到 nullptr 自然退回 canvas 弄污路徑（唔准靜默半直寫）。
 static uint16_t* s_ringFlushFb = nullptr;
-// §106c 臨時 A/B 探針（`~RG=0/1`）：false ⇒ hudRingPushRect 變 no-op，環只靠
+// §106c 臨時 A/B 探針（`~RG=0/1`）：0 ⇒ hudRingPushRect 變 no-op，環只靠
 //   整屏 composite 更新（~2 fps、內容啱）；用家目測凹口會唔會跟住消失。
 //   Phase A 定案（2026-10-11）：OFF 時凹口消失、帶一卡一卡 ⇒ 元兇係 60Hz 逐行
 //   rect 寫同面板掃描赛跑（無 TE）。对策見下面嘅單筆 staging；探針保留待定案。
-static bool s_rg_push_enabled = true;
-static bool s_rg_fullframe = true;   // §106g 默認 ON（bench 實測 pu=27.5 ms、25Hz 漸進整屏）
-                                     //   ~RG=1 可即時返 bbox 做 A/B；用家目測凹口定案
+// §106h 推送模式（`~RG=<0..3>`）：
+//   1 = bbox（變化像素矩形——partial-X 窗口，黑凹口源頭）
+//   2 = 全幀漸進（X=0..465 全寬由上推落；bench 實測 pu=27.5 ms、~25 Hz、零凹口）
+//   3 = 全寬 Y-band（§106h 用家提議）：X 鎖死 0..465、只裁變動 Y 區 ⇒ 同 2 一樣
+//       行內連續零折返風險，但 fb 內存段直接指過去（免 staging memcpy），高度
+//       ~80–120 行 ⇒ 預算 5–7 ms/幀，60Hz 有數。
+//   用家物理分析（2026-10-11）：相鄰幀 95% 重疊，純 Tear 解釋唔到「綠色亮帶中間
+//   嘅純黑凹口」；27.5 ms 全屏每幀必被掃描追尾卻零凹口 ⇒ 元兇係 partial-X 窗口
+//   遇 0x3C 分塊時 CO5300 column counter 行內折返/錯位，將背景黑像素寫入弧線區。
+enum { RG_OFF = 0, RG_BBOX = 1, RG_FULLFRAME = 2, RG_YBAND = 3 };
+static uint8_t s_rg_mode = RG_YBAND;   // §106h 默認 baked Y-band（port 一開就 reset，runtime 指令留唔住）
+static inline bool rg_push_on(void) { return s_rg_mode != RG_OFF; }
+void hudRingPushSetMode(uint8_t m) {
+    static const char *const names[] = {
+        "OFF（環只靠整屏 composite）", "BBOX（變化像素，partial-X）",
+        "FULL（整屏一筆，行漸進）", "YBAND（X=0..465 全寬，只裁 Y）" };
+    if (m > RG_YBAND) m = RG_YBAND;
+    s_rg_mode = m;
+    Serial.printf("[RG] 推送模式 = %u：%s\n", (unsigned)m, names[m]);
+}
 void hudRingPushSetEnabled(bool on) {
-    s_rg_push_enabled = on;
-    if (!on) s_rg_fullframe = false;
-    Serial.printf("[RG] rect push = %s（A/B 探針；複寫照做，環更新率改由整屏幀決定）\n",
-                  on ? "ON" : "OFF");
+    hudRingPushSetMode(on ? (s_rg_mode == RG_OFF ? RG_FULLFRAME : s_rg_mode) : RG_OFF);
 }
 void hudRingPushSetFullframe(bool on) {
-    s_rg_fullframe = on;
-    if (on) s_rg_push_enabled = true;
-    Serial.printf("[RG] 推送模式 = %s（§106g 全幀漸進 A/B）\n",
-                  on ? "FULL（整屏一筆，行漸進）" : "BBOX（變化像素）");
+    hudRingPushSetMode(on ? RG_FULLFRAME : RG_BBOX);
 }
 // §106c rect 單筆 staging：將 rect 歸併成一筆推（內部 RAM，行內連續）。
 static uint16_t s_rg_scratch[9216];   // 18 KB：夠最壞 136×135，實測最大 ~8.7k px
@@ -616,17 +627,33 @@ void hudRingScanGateSetFraming(uint8_t cmd, uint8_t addrmode, uint8_t dummy, uin
 }
 static uint16_t* hudRingFb(void) { return s_ringFlushFb; }
 static void hudRingPushRect(int x0, int y0, int x1, int y1) {
-    if (!s_rg_push_enabled) return;   // §106c A/B
+    if (!rg_push_on()) return;        // §106c A/B（~RG=0）
     if (!s_ringFlushFb) return;
     if (x0 < 0 || y0 < 0 || x1 < x0 || y1 < y0) return;
     if (x1 >= SCREEN_WIDTH || y1 >= SCREEN_HEIGHT) return;
-    // §106g 全幀漸進推送 A/B（~RG=2）：Route A（0x45 掃描線閘）已被實測判死——
+    // §106g 全幀漸進推送（~RG=2）：Route A（0x45 掃描線閘）已被實測判死——
     //   21 組 framing × 探測寄存器（04/0A/45）讀值只隨主機 dummy/opcode 變、
     //   永不隨目標寄存器變 ⇒ 面板永不驅動讀線，無從知掃描相位。
     //   實證旁證：LVGL 整屏推送（2–3 fps）從冇凹口，rect 推送有 ⇒ 整屏由上推到落
     //   嘅漸進寫法同掃描方向同质，old/new 縫只有帶位移 ~1 px，視覺唔見。
     //   呢度把 ring 嘅 bbox 推擴成成屏（fb 本来就係全屏），行漸進 1024px 一筆。
-    if (s_rg_fullframe) { x0 = 0; y0 = 0; x1 = SCREEN_WIDTH - 1; y1 = SCREEN_HEIGHT - 1; }
+    // §106h 全寬 Y-band（~RG=3，用家提議＋目測實證）：X 鎖 0..465、只裁 Y 區。
+    //   用家矛盾分析：相鄰幀 95% 重疊，純 Tear 頂多錯位 1–2 px，切唔出「純黑凹口」；
+    //   反觀 27.5 ms 全幀每幀必被掃描追尾卻零凹口 ⇒ 元兇係 partial-X 窗口遇 0x3C
+    //   分塊交易時 CO5300 column counter 行內折返／錯位，把背景黑像素寫入弧線區。
+    //   全寬行內連續 ⇒ 同全幀一樣免疫；又因為 fb 行距==寬（466），Y-band 内存段
+    //   天然連續 ⇒ 免逐行 memcpy staging，直接指過去；80–120 行 ≈ 全屏 1/4
+    //   ⇒ 預算 5–7 ms/幀，60Hz 同零凹口兼得。
+    if (s_rg_mode == RG_FULLFRAME) {
+        x0 = 0; y0 = 0; x1 = SCREEN_WIDTH - 1; y1 = SCREEN_HEIGHT - 1;
+    } else if (s_rg_mode == RG_YBAND) {
+        x0 = 0; x1 = SCREEN_WIDTH - 1;   // 全寬
+        // §106h 用家公式：Y 偶數對齊（y1 向下取偶、y2 向上取奇）——外擴行取自 fb
+        //   真相源，推出去嘅內容照舊正確，同 2px padding 一樣無害。
+        y0 &= ~1;
+        y1 |= 1;
+        if (y1 >= SCREEN_HEIGHT) y1 = SCREEN_HEIGHT - 1;
+    }
     // §106 用家指令：推**變化咗嘅像素**（本幀 bbox），唔准由上推到落。
     // ⚠ writeAddrWindow/writePixels 係 Arduino_TFT 層方法，`gfx` 靜態類型
     //   Arduino_GFX* ⇒ 一定要 cast（同 mf_push_bbox 同一出入口）。
@@ -662,10 +689,14 @@ static void hudRingPushRect(int x0, int y0, int x1, int y1) {
     const uint32_t t_push = micros();
     tft->startWrite();
     tft->writeAddrWindow(x0, y0, w, h);
-    if (s_rg_fullframe) {
+    if (s_rg_mode == RG_FULLFRAME) {
         // §106g：fb 本来就係行-major 全屏緩衝 ⇒ 整屏一次過交俾 writePixels
         //   （內部 1024px 一筆、WRMC 指標自增，同 LVGL 整屏 flush 同一條路）。
         tft->writePixels(s_ringFlushFb, (uint32_t)SCREEN_WIDTH * SCREEN_HEIGHT);
+    } else if (s_rg_mode == RG_YBAND) {
+        // §106h：全寬 ⇒ 帶內 h 行喺 fb 完全連續（行距==寬）⇒ 唔使 staging，
+        //   直接交段指針俾 writePixels（同上，1024px 一筆、WRMC 指標自增）。
+        tft->writePixels(&s_ringFlushFb[(uint32_t)y0 * SCREEN_WIDTH], npx);
     } else if (npx <= (uint32_t)(sizeof(s_rg_scratch) / sizeof(s_rg_scratch[0]))) {
         // §106c：逐行推送＝每行一次交易（~25 µs 頭＋POLL），h 行拉長成 ~2–3 ms
         //   寫窗 ⇒ 面板掃描（無 TE）经常撞入半寫好嘅帶：帶頭已亮、帶尾未清（或反

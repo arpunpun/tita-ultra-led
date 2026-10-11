@@ -164,6 +164,9 @@ void hudRingScanGateSetFraming(uint8_t cmd, uint8_t addrmode, uint8_t dummy, uin
 // §106g 全幀漸進推送 A/B（`~RG=2`，main.cpp 實裝）：rect push 改推整屏一筆
 //   （行-major、WRMC 自增，同 LVGL 整屏 flush 同路）；~RG=1 返 bbox 模式。
 void hudRingPushSetFullframe(bool on);
+// §106h 推送模式總入口（`~RG=0..3`）：0 off／1 bbox／2 全幀漸進／3 全寬 Y-band
+//   （X 鎖 0..465、只裁變動 Y 區 ⇒ 內存段直接推、免 staging，預算 5–7 ms/幀）。
+void hudRingPushSetMode(uint8_t m);
 // 充電環而家係咪真係郁緊（彗星帶掃緊）⇒ main.cpp 用嚟豁免 60 fps 檔。
 bool naviui_charge_ring_animating();
 // 量測面（HUD_DEBUG_UI）：本窗口直寫推送次數／單次最大推送**邊長**（喂 [UI] rg=）。

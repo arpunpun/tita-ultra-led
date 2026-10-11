@@ -332,16 +332,12 @@ static bool teslaHandleCommandChar(uint8_t c) {
                     }
                 }
             } else if (strncmp(name, "RG", 2) == 0 && name[2] == '=') {
-                // §106c/§106g A/B 探針：~RG=0 關 rect 推送、~RG=1 bbox 推、~RG=2 全幀漸進推
+                // §106c/g/h A/B 探針：~RG=0 關推送、1 bbox、2 全幀漸進、3 全寬 Y-band
                 const char* v = name + 3;
-                if (v[0] == '0' && !v[1]) {
-                    hudRingPushSetEnabled(false);
-                } else if (v[0] == '1' && !v[1]) {
-                    hudRingPushSetFullframe(false);
-                } else if (v[0] == '2' && !v[1]) {
-                    hudRingPushSetFullframe(true);
+                if (v[0] >= '0' && v[0] <= '3' && !v[1]) {
+                    hudRingPushSetMode((uint8_t)(v[0] - '0'));
                 } else {
-                    Serial.println("[TeslaSerial] cmd: 格式 ~RG=0 / 1 / 2");
+                    Serial.println("[TeslaSerial] cmd: 格式 ~RG=0/1/2/3");
                 }
             } else if (strncmp(name, "SLF=", 4) == 0) {
                 // §106f 讀幀掃描探針：~SLF=<hdrcmd hex>,<addrmode 0..6>,<dummy bits 0..16>[,<dcs hex>]
@@ -384,7 +380,7 @@ static bool teslaHandleCommandChar(uint8_t c) {
             } else {
                 Serial.printf("[TeslaSerial] cmd: unknown '~%.16s' "
                               "(known: ~R, ~D, ~L, ~C, ~F[=GO], "
-                              "~SEAM[=<秒>|=OFF], ~RG=<0|1>, ~SL=<0|1>, ~SLF=<h>,<a>,<d>, "
+                              "~SEAM[=<秒>|=OFF], ~RG=<0|1|2|3>, ~SL=<0|1>, ~SLF=<h>,<a>,<d>[,<dcs>], "
                               "~SENT, ~BYE)\n", name);
             }
             s_cmdLen = 0;

@@ -3990,19 +3990,13 @@ void NaviUI::update(const TeslaCarStatus& car) {
                                            (car.chargeStatusCode != 5u);
 
             // 低電量上色（白只承載「電量正常」語意）：數字＋% 同步跳色
-            // §101②「充電百分比 灰色和白色咁閃動」：只有**真係入電**（actively_charging）
-            //  且喺白色檔（SOC>25）先脈動 ⇒ 紅／琥珀低電量嗰兩檔嘅語意唔會被「閃到睇唔清」。
+            // §106g 用家指令：取消 §101② 嘅「白→灰 500ms 脈動」——充電中數字恒常
+            //  食分級色（白／琥珀／紅），唔再閃。
             //  灰用本檔既有嘅暗灰 0x8A93A0（胎壓膠囊標籤同款），白係原本態。
-            //  500 ms 一拍 ⇒ 每秒 2 次寫入，且 navi_set_text_color 變更先寫，
-            //  影響面只係 s_charge_val_label 自己嗰塊數字墨跡。
             {
-                lv_color_t soc_col = car.batterySoc <= 10 ? lv_color_make(255, 30, 56)
-                                 : (car.batterySoc <= 25 ? lv_color_make(255, 149, 0)
-                                                         : lv_color_white());
-                if (actively_charging && car.batterySoc > 25 &&
-                    ((now / 500) % 2 == 0)) {
-                    soc_col = lv_color_make(0x8A, 0x93, 0xA0);   // 白→灰 半拍
-                }
+                const lv_color_t soc_col = car.batterySoc <= 10 ? lv_color_make(255, 30, 56)
+                                       : (car.batterySoc <= 25 ? lv_color_make(255, 149, 0)
+                                                               : lv_color_white());
                 navi_set_text_color(s_charge_val_label, soc_col);
             }
 
