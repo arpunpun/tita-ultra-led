@@ -331,6 +331,16 @@ static bool teslaHandleCommandChar(uint8_t c) {
                         hudSeamProbeStart(secs * 1000u);
                     }
                 }
+            } else if (strncmp(name, "RG", 2) == 0 && name[2] == '=') {
+                // §106c 臨時 A/B 探針：~RG=0 關 rect 推送、~RG=1 開
+                const char* v = name + 3;
+                if (v[0] == '0' && !v[1]) {
+                    hudRingPushSetEnabled(false);
+                } else if (v[0] == '1' && !v[1]) {
+                    hudRingPushSetEnabled(true);
+                } else {
+                    Serial.println("[TeslaSerial] cmd: 格式 ~RG=0 或 ~RG=1");
+                }
             } else if (strcmp(name, "SENT") == 0) {
                 // §95 哨兵閃動**視覺**測試（觸發閘未接：sentryModeState 語義待實車 log 定案）
                 naviui_sentry_flash_request();
@@ -343,7 +353,7 @@ static bool teslaHandleCommandChar(uint8_t c) {
             } else {
                 Serial.printf("[TeslaSerial] cmd: unknown '~%.16s' "
                               "(known: ~R, ~D, ~L, ~C, ~F[=GO], "
-                              "~SEAM[=<秒>|=OFF], ~SENT, ~BYE)\n", name);
+                              "~SEAM[=<秒>|=OFF], ~RG=<0|1>, ~SENT, ~BYE)\n", name);
             }
             s_cmdLen = 0;
             return true;

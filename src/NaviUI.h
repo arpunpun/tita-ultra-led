@@ -151,10 +151,16 @@ void naviui_attach_ring_direct(const NaviUIRingDirect* api);
 //   用幾百 ms 前嘅舊環位扯走而家嘅帶（用家相片所見嘅黑凹口／撕裂）。
 //   充電版面唔喺屏（canvas 連父盒唔可見）⇒ 回 false，唔准塗改別嘅版面。
 bool naviui_ring_composite(uint16_t* buf);
+// §106c A/B 探針（`~RG=0/1`，main.cpp 實裝）：關掉 60Hz rect 直寫推送，
+//   環改由整屏 composite 更新（~2 fps，內容照舊啱）⇒ 用家目測區分
+//   「rect 推送同面板掃描赛跑」定「帶嘅像素內容本身錯」。临时，commit 前刪。
+void hudRingPushSetEnabled(bool on);
 // 充電環而家係咪真係郁緊（彗星帶掃緊）⇒ main.cpp 用嚟豁免 60 fps 檔。
 bool naviui_charge_ring_animating();
 // 量測面（HUD_DEBUG_UI）：本窗口直寫推送次數／單次最大推送**邊長**（喂 [UI] rg=）。
-void naviui_ring_stat(uint32_t* push_n, uint32_t* push_rows_max);
+//   §106b 第三輸出＝composite 執行次數（臨時探針，commit 前連同參數一齊刪）。
+void naviui_ring_stat(uint32_t* push_n, uint32_t* push_rows_max,
+                      uint32_t* comp_n = nullptr);
 
 // ============================================================================
 // 車速顯示延遲計數器（量測面，只在 HUD_DEBUG_UI=1 存在）

@@ -227,11 +227,13 @@ static uint32_t s_rg_probe_n = 0;
 #endif
 // §106b：canvas 而家係咪由直寫路徑負責（canvas 被 LVGL 隱藏，環靠 composite 複寫）
 static bool      s_ring_cv_direct = false;
+static uint32_t  s_comp_n = 0;   // §106b 臨時探針：composite 實際執行次數（commit 前刪）
 
 void naviui_attach_ring_direct(const NaviUIRingDirect* api) { s_ring_direct = api; }
 bool naviui_charge_ring_animating() { return s_ring_animating; }
-void naviui_ring_stat(uint32_t* push_n, uint32_t* push_rows_max) {
+void naviui_ring_stat(uint32_t* push_n, uint32_t* push_rows_max, uint32_t* comp_n) {
     *push_n = s_ring_push_n; *push_rows_max = s_ring_push_rows_max;
+    if (comp_n) { *comp_n = s_comp_n; s_comp_n = 0; }
     s_ring_push_n = 0; s_ring_push_rows_max = 0;
 }
 
@@ -244,6 +246,7 @@ bool naviui_ring_composite(uint16_t* buf) {
     if (!s_ring_cv_direct || !buf || !s_ring_buf || !s_ring_px) return false;
     if (!s_p_charging_box || lv_obj_has_flag(s_p_charging_box, LV_OBJ_FLAG_HIDDEN))
         return false;                       // 充電版面唔喺屏：唔准塗改別嘅版面
+    s_comp_n++;                             // §106b 臨時探針（commit 前刪）
     for (uint32_t k = 0; k < s_ring_px_n; k++) {
         const uint32_t idx = s_ring_px[k] & 0x3FFFFu;
         buf[idx] = s_ring_buf[idx];

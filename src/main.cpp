@@ -485,30 +485,77 @@ static uint32_t mf_push_bbox(const lv_area_t *bb) {
 }
 #endif  // HUD_MERGED_FLUSH
 
+// ---- §106c DCache 寫回：CPU 寫入（composite／repaint 鏡像）行 DCache，----
+//   整屏推送嘅 SPI 交易若直接讀 PSRAM，會讀到**未落盤**嘅舊內容 ⇒ 剛寫過嘅環形段
+//   推唔上屏（用家所見「隨住亮帶走嘅黑凹口」）。ROM 函數，S3 專屬。
+#include "esp32s3/rom/cache.h"
+
 // ---- §106 充電環直寫推送 API（俾 NaviUI；理由／讓位規則見 NaviUI.h CHARGE_RING 段）----
 //   s_ringFlushFb = 最近一次**整屏推上面板**嗰塊 draw buffer ⇒「面板所見」。
 //   只有 full_refresh（一幀一筆整屏）先至有意義：mf／逐區模式唔 attach，
 //   NaviUI 攞到 nullptr 自然退回 canvas 弄污路徑（唔准靜默半直寫）。
 static uint16_t* s_ringFlushFb = nullptr;
+// §106c 臨時 A/B 探針（`~RG=0/1`）：false ⇒ hudRingPushRect 變 no-op，環只靠
+//   整屏 composite 更新（~2 fps、內容啱）；用家目測凹口會唔會跟住消失。
+//   Phase A 定案（2026-10-11）：OFF 時凹口消失、帶一卡一卡 ⇒ 元兇係 60Hz 逐行
+//   rect 寫同面板掃描赛跑（無 TE）。对策見下面嘅單筆 staging；探針保留待定案。
+static bool s_rg_push_enabled = true;
+void hudRingPushSetEnabled(bool on) {
+    s_rg_push_enabled = on;
+    Serial.printf("[RG] rect push = %s（A/B 探針；複寫照做，環更新率改由整屏幀決定）\n",
+                  on ? "ON" : "OFF");
+}
+// §106c rect 單筆 staging：將 rect 歸併成一筆推（內部 RAM，行內連續）。
+static uint16_t s_rg_scratch[9216];   // 18 KB：夠最壞 136×135，實測最大 ~8.7k px
+static uint32_t s_rg_push_us_max = 0; // §106d 臨時探針：本窗口單筆 push 最大耗時 µs
 static uint16_t* hudRingFb(void) { return s_ringFlushFb; }
 static void hudRingPushRect(int x0, int y0, int x1, int y1) {
+    if (!s_rg_push_enabled) return;   // §106c A/B
     if (!s_ringFlushFb) return;
     if (x0 < 0 || y0 < 0 || x1 < x0 || y1 < y0) return;
     if (x1 >= SCREEN_WIDTH || y1 >= SCREEN_HEIGHT) return;
     // §106 用家指令：推**變化咗嘅像素**（本幀 bbox），唔准由上推到落。
-    // rect 行距 466 ≠ rect 寬 ⇒ 視窗一次＋逐行 writePixels（§99 形態 B；
-    // 唔准逐行重设視窗：0x2C 會 reset 指標返左上 ⇒ 行行重疊變橫帶）。
     // ⚠ writeAddrWindow/writePixels 係 Arduino_TFT 層方法，`gfx` 靜態類型
     //   Arduino_GFX* ⇒ 一定要 cast（同 mf_push_bbox 同一出入口）。
     Arduino_TFT *tft = static_cast<Arduino_TFT *>(gfx);
+    // §106d CO5300 偶數對齊：GRAM 以 32-bit 字（2 px）為最小寫入單位 ⇒ odd x0／odd 寬
+    //   令成行內容錯位半字 ⇒ 弧邊「垂直梳齒黑紋＋斜向錯位」（實拍覆核所見）。
+    //   整屏推送之所以冇事：視窗 0,0,466,466 天然全偶。向外擴到偶數；多出嘅像素取自
+    //   fb 鏡像（同樣係真相）⇒ 推出去都係正確內容，無害。
+    if (x0 & 1) { if (x0 > 0) x0--; else x1++; }
+    if ((x1 - x0 + 1) & 1) { if (x1 + 1 < SCREEN_WIDTH) x1++; else if (x0 > 0) x0--; }
+    if (x0 < 0 || x1 >= SCREEN_WIDTH || x1 < x0) return;
     const uint16_t w = (uint16_t)(x1 - x0 + 1);
     const uint16_t h = (uint16_t)(y1 - y0 + 1);
+    const uint32_t npx = (uint32_t)w * h;
+    const uint32_t t_push = micros();
     tft->startWrite();
     tft->writeAddrWindow(x0, y0, w, h);
-    for (uint16_t r = 0; r < h; r++) {
-        tft->writePixels(&s_ringFlushFb[(uint32_t)(y0 + r) * SCREEN_WIDTH + x0], w);
+    if (npx <= (uint32_t)(sizeof(s_rg_scratch) / sizeof(s_rg_scratch[0]))) {
+        // §106c：逐行推送＝每行一次交易（~25 µs 頭＋POLL），h 行拉長成 ~2–3 ms
+        //   寫窗 ⇒ 面板掃描（無 TE）经常撞入半寫好嘅帶：帶頭已亮、帶尾未清（或反
+        //   返）嘅混合態被掃出嚟，就係跟住亮帶走嘅黑凹口（Phase A 實證）。
+        //   歸併一筆之後寫窗只剩資料時間（典型 875 px ≈ 0.1–0.2 ms），撞中概率
+        //   同縫長同時縮细 ⇒ 凹口變成唔察覺。
+        for (uint16_t r = 0; r < h; r++) {
+            memcpy(&s_rg_scratch[(uint32_t)r * w],
+                   &s_ringFlushFb[(uint32_t)(y0 + r) * SCREEN_WIDTH + x0],
+                   (size_t)w * sizeof(uint16_t));
+        }
+        tft->writePixels(s_rg_scratch, npx);
+    } else {
+        // 超大 rect（理論上唔會：實測 w×h ≤ ~8.7k px）：退回逐行，視窗一次唔重设
+        //   （0x2C 重设指標返左上 ⇒ 行行重疊變橫帶，舊教訓照守）。
+        for (uint16_t r = 0; r < h; r++) {
+            tft->writePixels(&s_ringFlushFb[(uint32_t)(y0 + r) * SCREEN_WIDTH + x0], w);
+        }
     }
     tft->endWrite();
+    // §106d 臨時探針：單筆 push 實測耗時（驗證「寫窗 0.1–0.2 ms」假設，commit 前刪）
+    {
+        const uint32_t dt_us = micros() - t_push;
+        if (dt_us > s_rg_push_us_max) s_rg_push_us_max = dt_us;
+    }
 }
 static NaviUIRingDirect s_ring_direct_api = { hudRingFb, hudRingPushRect };
 
@@ -558,8 +605,12 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
         // 逐區直推：`full_refresh=1` 之下每幀只有一區（=整屏），所以都係一幀一筆
         // §106b：推送之前先把充電環（direct 模式底下 LVGL 冇畫）複寫入呢幀 buffer
         //   ⇒ 整屏幀永遠帶住環嘅最新位置，唔會拿舊環位扯走而家嘅彗星帶（撕裂）。
+        // §106c：複寫行 CPU→DCache，而整屏推送讀嘅係 PSRAM ⇒ 唔寫回就推舊內容，
+        //   啱啱寫過嘅環形段食正 miss ⇒ 「隨住亮帶走」嘅黑凹口（用家實見）。
         if (w == SCREEN_WIDTH && h == SCREEN_HEIGHT) {
             naviui_ring_composite((uint16_t *)&color_p->full);
+            Cache_WriteBack_Addr((uint32_t)&color_p->full,
+                                 (uint32_t)SCREEN_WIDTH * SCREEN_HEIGHT * sizeof(uint16_t));
         }
         gfx->draw16bitRGBBitmap(area->x1, area->y1, (uint16_t *)&color_p->full, w, h);
         // §105：整屏一筆之後先至有「面板所見」嘅完整座標系——記低呢塊 buffer
@@ -1793,16 +1844,19 @@ void TaskDisplay(void *pvParameters) {
                                           &pix_max, &pix_n);
                 // §106 `rg=`：本窗口充電環直寫推送次數／單次最大推送**邊長**——直接係
                 //   「環郁緊無、推幾多」嘅實數（60 fps 目標下 rg-n≈50-60/s）。
-                uint32_t rg_n = 0, rg_rows_max = 0;
-                naviui_ring_stat(&rg_n, &rg_rows_max);
+                uint32_t rg_n = 0, rg_rows_max = 0, rg_comp = 0;
+                naviui_ring_stat(&rg_n, &rg_rows_max, &rg_comp);
+                const uint32_t rg_push_us = s_rg_push_us_max;   // §106d（印完即清）
+                s_rg_push_us_max = 0;
                 char lag_suf[232];
                 snprintf(lag_suf, sizeof(lag_suf),
-                         " | lag=%u/%u/%u t=%u o=%u c=%u f=%u p=%u q=%u w=%u rg=%u/%u",
+                         " | lag=%u/%u/%u t=%u o=%u c=%u f=%u p=%u q=%u w=%u rg=%u/%u c=%u pu=%u",
                          (unsigned)lag_max, (unsigned)lag_avg, (unsigned)lag_n,
                          (unsigned)lag_trail, (unsigned)open_ms,
                          (unsigned)cad_ms, (unsigned)fsd_opa, (unsigned)tick_ms,
                          (unsigned)pix_max, (unsigned)pix_n,
-                         (unsigned)rg_n, (unsigned)rg_rows_max);
+                         (unsigned)rg_n, (unsigned)rg_rows_max, (unsigned)rg_comp,
+                         (unsigned)rg_push_us);
                 size_t used = strlen(ui_line);
                 strncat(ui_line, lag_suf, sizeof(ui_line) - used - 1);
             }
