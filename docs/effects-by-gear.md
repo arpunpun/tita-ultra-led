@@ -26,7 +26,7 @@ lv_scr_act:
   3  s_aeb_layer         466×466 紅漸變（喺所有文字之下＝背景變紅）    :2010
   4  s_pedal_layer       466×233 @BOTTOM_MID 功率漸變帶               :2029
   5  s_traffic_light_circle                                             :2046
-  6  s_ap_warning_box    466×140 @TOP_MID（10 條 sub-band）            :2060
+  6  s_ap_warning_box    466×140 @TOP_MID（§115② 單盒垂直漸變）        :2060
   7  ┌─ s_rim_layer（466×466 容器，:2246）—— 下面 8..14 全部 reparent 入面，
      │   ⇒ 永遠蓋喺光毯之上（§101⑥），提示弧贏過充電環（用家紅線）
   8  s_r_border_flash    466×466 circle border                        :2127
@@ -244,7 +244,7 @@ lv_layer_top:
 
 閃 = `(now/period)%2==0` 先可見（用 HIDDEN flag 切 ⇒ 最多半個週期一次整屏弄污）。需要 `gear=='D'`。`250/400/500` 係**自訂視覺參數，未實車校準**。
 
-**`s_ap_warning_box`**（466×140 @TOP_MID）：**10 條等寬 sub-band（466×14）**，`AP_BAND_FADE = {255,246,228,205,179,151,122,92,58,16}` 由頂到底遞淡（per-band `bg_opa = base·fade/255`，只寫可見帶）。
+**`s_ap_warning_box`**（466×140 @TOP_MID）：§115② 起為**單盒垂直漸變**（舊 10 條 466×14 sub-band＋`AP_BAND_FADE` 已刪）：頂=`端色`、底=`端色×16/255`、`LV_DITHER_ORDERED`，整盒 `bg_opa = base`。黑底上同舊逐帶 alpha 階梯像素等價；已知代價＝底段近黑薄紗會蓋重疊區（枱架觀察項）。
 * Take over：紅 `#FF1E38`，base **250 ms pulse `LV_OPA_90 ↔ LV_OPA_40`**。
 * Quit soon：琥珀 `#FF9500`，base **`LV_OPA_50` 恆**。
 * 帶內方向盤圖形：36×36 @TOP_MID(0,20)；ring 30×30 border 4 px `#FF1E38`、hub 12×12、3 條輻條 10×3／3×10。純裝飾。
@@ -260,9 +260,9 @@ lv_layer_top:
 * 載體係**功率** `car.powerKw`（= battV×current，＋輸出／−回收），唔係踏板角。
 * 層：466×233 @BOTTOM_MID，**黑（頂＝屏中）→ 端色（底）豎向漸變**，`bg_opa = LV_OPA_COVER` 恆（漸淡靠黑端），`LV_DITHER_ORDERED`。
 * **端色（§109② 已 ×0.72 抽暗）**：輸出 `PW_COL_OUTPUT = rgb(184,107,7) #B86B07`；回收 `PW_COL_REGEN = rgb(4,151,86) #049756`。
-* **長度 8 級階梯** `pw_h = {0, 40, 66, 92, 118, 145, 172, 200, 233}` px；`lvl = clamp(round(|kW|·8/full),1,8)`，`full = 135 kW`（輸出）／**81 kW**（回收）；門檻 `|kW| ≥ 1.0`（舊 2）；**Lv1 強制 40 px**（圓幕底部和弦太窄，233/8≈29 px 睇唔到）。
+* **長度 §115② 連續高度**（舊 `pw_h` 8 級階梯已刪）：`h = |kW|·233/full`，`full = 135 kW`（輸出）／**81 kW**（回收）；門檻 `|kW| ≥ 1.0`；**下限 40 px**（圓幕底部和弦太窄，~29 px 睇唔到）、上限 233；**2px 偶數對齊**＋**EMA α=0.45** 平滑（新輪首幀直接對齊、唔由 0 爬；熄燈即時歸零）。
 * **端色恆全飽和——功率只由「高度」表達**（深度階喺 §94④ 被否決）。
-* 節流：升階最快 **60 ms** 一次（舊 120）；**歸 0 即時**；改高度後必須重新 `align(BOTTOM_MID,0,0)`，否則向下長出屏。淨 D 檔。
+* 節流：寫入最快 **60 ms** 一次（舊 120）；**歸 0 即時**；改高度後必須重新 `align(BOTTOM_MID,0,0)`，否則向下長出屏。淨 D 檔。
 * 加速/回收背景估測器（EMA 0.3、dt 鉗 50–2000 ms、進入 |a|≥0.8 m/s²／離開 <0.4、3 s 無速變 ⇒ 衰到 0、狀態穩定 ≥800 ms 先影響背景）：淨 D、非 HOLD。
 
 ### 5.9 煞車
