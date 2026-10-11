@@ -52,16 +52,18 @@
 //   食同一個 CHARGE_RING_W，所以「充電環」同「充電動畫」一定同步幼 2px，唔會分化。
 //   （§109①／② 兩項係 §102 嗰批口頭清單嘅尾數：§102–§108 個號已被素材修復／
 //    充電環重做／推送模式／光毯用晒 ⇒ 呢度先至記 §109，唔係新需求。）
-#define CHARGE_RING_W        8    // 環線寬；MAIN 軌跡＋canvas 環帶同寬（18→16→14→10→8：用家「幼D」）
-#define CHARGE_RING_R_IN    224   // 墨跡內緣 = R_OUT − W（232−8=224，跟 CHARGE_RING_W=8）
+#define CHARGE_RING_W        6    // 環線寬；MAIN 軌跡＋canvas 環帶同寬（18→16→14→10→8→6：§110③ 用家再幼 2px）
+#define CHARGE_RING_R_IN    226   // 墨跡內緣 = R_OUT − W（232−6=226，跟 CHARGE_RING_W=6）
 #define CHARGE_RING_ROT     270   // 0% 起點 = 12 點鐘（順時針掃到 SOC%）
 #define CHARGE_RING_R_OUT   232   // 墨跡外緣（= 屏半徑）
 // 充電環分色（§92①）：`soc > GREEN_ABOVE` 綠／`soc > RED_ABOVE` 橙／否則紅。
 // ⚠ 用家原文「>50 綠／21-49 橙／0-20 紅」冇交代 50 ⇒ 依上述式 50 歸**橙**（保守）。
 #define CHARGE_RING_SOC_GREEN_ABOVE 50
 #define CHARGE_RING_SOC_RED_ABOVE   20
+// §110② 用家指令：未點亮軌跡唔再恆定暗綠，食同一 tier 嘅暗色版（見
+//   `charge_ring_track_color`）⇒ 漸變終點同色相，橙/紅 tier 唔再撚入暗綠。
 // 充電環動態（§106 用家重定義，取代 §105 嘅「180° 帶＋540° 掃＋空環 GAP」）＝
-//   **20° 漸變彗星帶無限循環**：頭在最前全綠、向後 20° 線性漸暗至軌跡色，
+//   **40° 漸變彗星帶無限循環**：頭在最前全綠、向後 40° 線性漸暗至軌跡色，
 //   帶後全部清空（只剩暗綠軌跡環）；頭 12 點鐘起順時針**連續**掃，3 s 一圈，
 //   冇停頓、冇空檔、唔會「去到 180° 停低再全部熄黑」。
 //   ⚠ §105 bug 實錄：dist=head−deg **冇模 360° wrap** ⇒ 頭過 12 點縫後點亮窗口
@@ -75,8 +77,8 @@
 //   LVGL 整屏重組，屆時 canvas 由 s_ring_buf 重新 blit ⇒ 內容恆一致。
 //   ⚠ 頂層外環帶弧（ARC_BAND 232：車門／BSM／轉向／煞車環）任何一粒可見 ⇒
 //     該幀退回 canvas 弄污路徑：提示弧永遠贏過充電環，唔准遮（用家紅線）。
-#define CHARGE_RING_TAIL_DEG   20   // 彗星帶長度（度）：頭全綠 → 20° 後全清空
-#define CHARGE_RING_SWEEP_MS   3000 // 頭掃一圈（360°）嘅時長；無限循環，冇 GAP
+#define CHARGE_RING_TAIL_DEG   40   // §110④ 彗星帶長度（度）：頭全分級色 → 40° 後全軌跡（原 20° 用家話太短）
+#define CHARGE_RING_SWEEP_MS   3000 // 頭掃一圈基準時長（0 kW）；§111② 實際週期 = 基準/(1+kW/10)，4× 封頂（≥30 kW ⇒ 750 ms）
 // （§103–§105 嘅 90°/180° 帶、FILL/HOLD/FADE 三段、540° 掃法同 GAP 全部淘汰；旧注見 git。）
 
 // ============================================================================

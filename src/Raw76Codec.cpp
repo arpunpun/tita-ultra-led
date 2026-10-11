@@ -281,6 +281,13 @@ bool raw76Extract(const uint8_t* frame, size_t len, Raw76Snapshot& snap) {
 static int16_t s_tz_offset_minutes = 480;
 void raw76SetTzOffsetMinutes(int16_t m) { s_tz_offset_minutes = m; }
 
+// §111① 充電功率差分狀態：raw76 冇純量充電功率欄位 ⇒ 用累計充電計
+//   `kwhChargeTotal`（單位 Wh，2026-10-10 實車已證：慢充 9 s raw +24 ⇒ 9.6 kW
+//   ≈ 實測 9.3）做滾動窗口差分。錨點每 ≥8 s 滾一次，EMA 半衰抑抖。
+static bool     s_chg_pw_have = false;
+static uint32_t s_chg_pw_anchor_ms = 0;
+static uint32_t s_chg_pw_anchor_wh = 0;
+
 void raw76ApplyTo(TeslaCarStatus& car, const Raw76Snapshot& s) {
     if (!s.valid) return;
 
@@ -429,6 +436,35 @@ void raw76ApplyTo(TeslaCarStatus& car, const Raw76Snapshot& s) {
     car.isChargingNow    = (s.chargeStatus >= 2);
     car.chargeComplete   = (s.chargeStatus >= 2 && s.uSOE >= 100);
     car.chargeRemainMin  = s.chargeHoursRemaining;
+
+    // §111① 充電功率（kW）＝ ΔkwhChargeTotal/Δt 差分（Wh 累計計，實證見上）。
+    //   窗口 ≥8 s 先重算（counter 每幺增加，短窗分辨率唔夠）；EMA α=0.5 抑抖。
+    //   未插／完成／停止 ⇒ 歸零＋拆錨點（下次入電重新起算，唔吃舊值）。
+    if (!car.isChargingNow || car.chargeComplete || car.chargeStatusCode == 5u) {
+        s_chg_pw_have = false;
+        car.chargingPowerKw = 0.0f;
+    } else {
+        const uint32_t pw_ms = millis();
+        if (!s_chg_pw_have) {
+            s_chg_pw_have      = true;
+            s_chg_pw_anchor_ms = pw_ms;
+            s_chg_pw_anchor_wh = s.kwhChargeTotal;
+        } else if (pw_ms - s_chg_pw_anchor_ms >= 8000u) {
+            const int64_t d_wh = (int64_t)s.kwhChargeTotal - (int64_t)s_chg_pw_anchor_wh;
+            const float d_ms = float(pw_ms - s_chg_pw_anchor_ms);
+            if (d_wh < 0) {
+                car.chargingPowerKw = 0.0f;      // counter 復位 ⇒ 重新起錨
+            } else {
+                // kW = ΔWh×3.6/Δs = ΔWh×3600/Δms（驗證例：24 Wh/9000 ms ⇒ 9.6）
+                float inst = float(d_wh) * 3600.0f / d_ms;
+                if (inst > 300.0f) inst = 300.0f; // 物理上限防飛點
+                car.chargingPowerKw = (car.chargingPowerKw > 0.05f)
+                    ? 0.5f * car.chargingPowerKw + 0.5f * inst : inst;
+            }
+            s_chg_pw_anchor_ms = pw_ms;
+            s_chg_pw_anchor_wh = s.kwhChargeTotal;
+        }
+    }
 
     // —— 功率：kW = battVoltageRaw × smoothBattCurrentRaw / 1e6（rawV=/100 V、
     //    rawA=/10 A ⇒ V·A/1000）。

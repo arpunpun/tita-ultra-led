@@ -206,6 +206,25 @@ Build＋flash：三條 env `pio run` 全部 SUCCESS、**零 warning**。default�
 
 ⚠ 呢批**未實車**：三條目視判詞（黑框有冇真消失、L1 係唔係夠鮮、⚡ 有冇貼返數字）要你喺屏前面先計數。上一輪 6 項清單嘅第 2–6 項我唔肯亂估，等你重貼一次。
 
+## 1r. §109 批次（2026-10-11：充電環＋彗星帶幼 2px／功率・回收漸變帶加暗）
+
+> 呢兩項係 §102 嗰批口頭清單嘅**尾數**（「充電和充電動畫減2px」「功率和動能回收的漸變效果太亮，暗少少」）。
+> 佢哋一直未落地，而 §102–§108 個號已被素材花屏修復／充電環重做／推送模式／光毯用晒 ⇒ 本批記 **§109**，唔係新需求。
+
+| 項 | 用家要求 | 落地（代碼證據） | 枱架實測 |
+|---|---|---|---|
+| ① | 「充電和充電動畫減2px」 | **一個旋鈕收兩邊**：`CHARGE_RING_W 10→8`、`CHARGE_RING_R_IN 222→224`（`NaviUI.h:55-56`）。MAIN 暗軌跡（`lv_obj_set_style_arc_width(s_arc_charging, CHARGE_RING_W, LV_PART_MAIN)`，`NaviUI.cpp:2517`）＋ canvas 彗星帶 LUT（半徑閘 `r <= CHARGE_RING_R_IN || r > CHARGE_RING_R_OUT`，`2546`／`2562`）**全部食同一對常量** ⇒ 「充電環」同「充電動畫」結構上一定同步幼 2px，唔會出現「軌跡幼咗、帶冇幼」嘅分化。外緣 `CHARGE_RING_R_OUT=232` 一字冇改 ⇒ 仍然黐圓幕邊（用家紅線：弧出屏會變頂部 1px 黑線），只有**內緣**退返 2px，圓幕安全只鬆唔緊。降級路徑（冇 PSRAM buffer 嘅 INDICATOR 弧，`2591`）照食同一 `W`。⚠ 順手擰清三處**過時數字註解**（仲寫 `W(14)`／`r∈(219,233]`／「~2.5 萬像素」——呢啲講緊 §92 之前嘅幾何，留住會令下次量位照錯數計） | 加咗 boot 取證行 `[CHGRING] w=%d r=%d..%d px=%u`（`2577-2578`）。燒 default 映像後用 `RESET=1 python3 tools/inject_scenarios.py pedal_ramp`（見落「串口 boot 行取證」）實收 **`[CHGRING] w=8 r=224..232 px=11456`**；用**同式逐像素 host 複算**（466×466、中心 232.5、`hypot`＋`atan2` 一條式）計得 `W=10 ⇒ 14324`／`W=8 ⇒ 11456`（**−20.2%**），同固件報數**逐位相同** ⇒ 新半徑真係入咗 LUT，唔係只改咗註解。`charge_restyle` 26 s：SOC 3→100 全程、`[RINGDBG] avl=1 dir=1 cv=1`、`rg=126/93`、`pu≈5.6k`（帶照推）、0 個 `Guru`／`abort`／`panic`。**目視判詞（要你睇）**：環帶（暗軌跡＋20° 彗星）應該幼咗 2px，外緣照舊黐屏邊 |
+| ② | 「功率和動能回收的漸變效果太亮，暗少少」 | 端色抽成兩個檔案級常量：**`PW_COL_OUTPUT` `255,149,10`→`184,107,7`**（琥珀 ×0.72）、**`PW_COL_REGEN` `6,210,120`→`4,151,86`**（綠 ×0.72）（`NaviUI.cpp:996-997`）；init 預設（`2029`）同 runtime 跨級寫入（`3179-3180`）共用同一份數 ⇒ 唔會兩處各寫一個色、第一幀同後續幀唔同。**冇郁** `bg_opa`／`pw_h[]` 八級長度階梯／60 ms 節流 ⇒ §94④ 條紅線仍然成立（「深淺＝功率」舊路徑會令 1 級喺 AMOLED 睇唔到，呢批只降「刺眼」唔降「睇到」）；頂端本来就係純黑，縮端色等比例壓低成條漸變。呢個帶而家同時食 §107b→§108 嘅 `LV_DITHER_ORDERED`（`2032`）：加暗之後 565 級差更細，抖動正好唔好畾橫紋返嚟 | ⚠ **枱架發現一個真 bug（屬證據本身）**：`tools/inject_scenarios.py` 舊版 `_pedal_ramp_seq` **只掟 `accelPedalPos`**，而 §94④ 起帶食 `car.powerKw = battVoltageRaw × smoothBattCurrentRaw / 1e6`，兩個 raw 喺 `hud_simulator.DEFAULTS` 都係 0 ⇒ `powerKw` 恆 0 ⇒ `lvl` 恆 0 ⇒ 帶永遠 HIDDEN——即係講 §94④／呢項嘅「枱架實測」一直注入緊**空場景**。現行改做真功率行程（`inject_scenarios.py:191-241`：38400 rawV＝384.0 V，輸出 0→135 kW／回收 0→−81 kW，六段 26 s，同 NaviUI `full` 刻度對齊）。跑 `pedal_ramp` 30 s ⇒ `[FLUSH_STAT] src=bg1..bg3` **每個功率窗口都有計數**（舊場景恒 0）、`px_max` 見 45,668／82,948／95,996／110,908／181,740 逐級raise（帶由細推到大＝階級行到）、`full=0` 段係 mf 局部刷新常態、0 個 `Guru`／`abort`／`panic`。**目視判詞（要你睇）**：輸出帶應係暗咗一檔嘅琥珀（≈#B86B07）、回收帶綠（≈#049756），帶嘅**長度階級同位置一字冇改** |
+| ③ | （我自查）boot 期 print 喺枱架永遠睇唔到 | 根因唔係「冇執行」：`Serial.setTxTimeoutMs(0)`（非阻塞 USB-CDC）下，**host 未 attach 嗰段** TX buffer 溢出就丟字，而 `[CHGRING]`／`[TILES]`／`[UI] ...initialized` 全部喺 reset 後首 ~2 s 內印完；而 memory 入面記錄嘅「open 端口一定 reset」亦**唔可靠**（實測多次 open 之後 `T+110.4s` 照 count，即冇 reset）。修法：`inject_scenarios.py` 加 `RESET=1` 環境變數——**reader 郁起之後**先脈衝 RTS（`EN`），並且**一定要先 `dtr=False`**（pyserial open 預設 DTR=RTS=True，DTR 若接落 `IO0`，RTS 脈衝會送芯片入**燒錄模式**而唔係重啟 app ⇒ boot 行一行都冇，呢個坑我踩過） | 兩次對照：無 `RESET` ⇒ boot 行全部見唔到（第一次 `charge_restyle` 就係咁）；`RESET=1` ⇒ 同一條連接入面一次過收到 `[CHGRING] w=8 r=224..232 px=11456` ＋ 成個功率行程嘅 `[FLUSH_STAT]`。之後「只喺 init 印一次」嘅幾何行都可用呢個開關重現，唔使改代碼加週期性 print |
+
+Build＋flash：三條 env `pio run` 全部 SUCCESS、冇新增 warning。default Flash **2,431,073 B（77.3%）**／lean 2,414,125／`-mf` 2,431,121（RAM default 234,696／71.6%）。本批淨增量：**環寬＝編譯期常數 0 B**；② 兩個端色常量 ≈ +20 B；①＋③ 嘅 `[CHGRING]` 取證行 ≈ +110 B（format 字串＋四格實參）。已燒 default 映像到 `/dev/cu.usbmodem101`（`Hash of data verified`、`Hard resetting via RTS pin`）。
+
+⚠ **併發編輯登記（要留意先至唔會誤歸因）**：呢批開工時工作區已經有另一份**未提交**嘅 §107／§108 改動喺同一批檔案（`HUD_MERGED_FLUSH=1`＋`rounder_cb` 全寬鎖＋`naviui_ring_composite_rows`、8×8 有序抖動＋`LV_DITHER_ORDERED`、光毯局部清零＋alpha 預乘＋45 ms 解鎖）。我冇還原、冇改佢哋，只喺自己嘅行落刀；我上面報嘅體積同全部枱架行數都係「兩份改動疊埋一齊」跑出嚟——**逐項單項歸因唔成立**（要逐份 build 先拆到開）。期間檔案行號被佢移咗 ~18 行（我每次編輯前重新 read 先落刀），所以本節 line number 以而家嘅樹為準。
+
+⚠ **README 欠賬**：`§101`–`§108`（告別圖放大、外框層、AP 燈色漸變、⚡ 素材花屏、充電環 §103–§106 重做、合併推送 §107、光毯 §108）都仲未補證據表——本節只補 §109。要我接住補完定係由嗰份未提交改動一齊補，你話事。
+
+⚠ 呢批**未實車**：兩條目視判詞（環有冇真係幼 2px、功率／回收帶係咪「夠暗但仍然睇到」）要你喺屏前面先計數。加暗係我用 ×0.72 代用家估嘅「暗少少」，嫌多嫌少改一個數就搞掂（`NaviUI.cpp:996-997`）。
+
 
 
 - **中央**：巨型時速（D 檔）／ R 檔車速＋km/h（P／R／N／D 主字 uni_270 等大；§91③ **充電版面例外**——時鐘＋背景車身要佔上下兩帶，SOC 收做 uni_105，見 §1h③。§87⑥ R 檔「REV」膠囊已刪）

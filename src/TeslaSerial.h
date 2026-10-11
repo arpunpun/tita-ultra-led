@@ -187,7 +187,7 @@ struct TeslaCarStatus {
     bool chargeComplete = false;      // charging && uSOE >= 100 ⇒「充電完成」
     uint16_t chargeRemainMin = 0;     // 剩餘充電時間（**分鐘**；VDF 欄名 chargeHoursRemaining 係誤名，實際單位係分）
     bool isChargingPlugged = false;   // raw76 無「插槍／充電口開」載體 ⇒ 無寫入點；消費者一律食 isChargingNow
-    float chargingPowerKw = 0.0f;     // raw76 無純量充電功率欄位 ⇒ 無寫入點，唔驅動 UI
+    float chargingPowerKw = 0.0f;   // §111① 充電功率 kW ← Raw76Codec：ΔkwhChargeTotal(Wh)/Δt 差分＋EMA；未插/完成/停止=0
 
     // 3. 車門與車身 ← raw76 `doorBits` 低 6 位（序已證：FL FR RL RR Frunk Trunk）
     bool doorDriverOpen = false;    // 主駕門開啟   (bit 0)

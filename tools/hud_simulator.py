@@ -385,6 +385,10 @@ class Sender(threading.Thread):
         self.tpms = tpms_cfg or default_tpms_cfg()
         self.rate = 10.0
         self.auto_ts = True
+        # §111 模擬充電功率（kW）：>0 且 chargeStatus∈[2,3] ⇒ run() 逐幀把
+        #   kwhChargeTotal 依 P×dt 自增（Wh），令固件 Δ 差分讀到非零 chargingPowerKw。
+        self.sim_charge_kw = 0.0
+        self.charge_wh = None      # 自增累加器（float；停 ramp 時拆返去食人手欄）
         self.tx_frames = 0
         self.error = None            # 寫串口失敗等致命錯；GUI poll 見到就報
         # 時間斜坡：(欄名, 起點, 終點, monotonic 起点, 時長秒)。
@@ -454,6 +458,19 @@ class Sender(threading.Thread):
                 if self.auto_ts:
                     self.state["timeStamp"] = int(time.time())
                 self._advance_ramp()   # 逐幀插值（急煞等食變化率嘅效果）
+                # §111 模擬充電功率：chargeStatus 2(ABOUT_TO)/3(CHARGING) 先升 counter。
+                #   1 kW × 1 s = 1000/3600 Wh = 1/3.6 Wh；每幀 ΔWh = kW × period / 3.6。
+                #   累加器 float 保留小數（低 kW/高 Hz 時 int 增量會歸 0 餓死差分）。
+                #   ⚠ ramp 進行中本欄由自增攞權：人手改 kwhChargeTotal 下一幀即被覆寫；
+                #     停 ramp（kW=0 或 chargeStatus 出 2..3）先交還人手值重新起錨。
+                cs = self.state.get("chargeStatus", 0)
+                if self.sim_charge_kw > 0 and 2 <= cs <= 3:
+                    if self.charge_wh is None:
+                        self.charge_wh = float(self.state.get("kwhChargeTotal", 0))
+                    self.charge_wh += self.sim_charge_kw * (1.0 / max(1.0, self.rate)) / 3.6
+                    self.state["kwhChargeTotal"] = int(self.charge_wh)
+                else:
+                    self.charge_wh = None
                 # pack 都要入 try：位表改咗而 DEFAULTS 未跟 ⇒ pack_frame KeyError，
                 #   舊版唔設 error ⇒ poll_stat 永遠顯示「注入中」但 frames 凍住，誤導。
                 try:
@@ -721,6 +738,14 @@ class App:
         kwh_c = tk.IntVar(value=DEFAULTS["kwhChargeTotal"])
         ttk.Entry(ef2, textvariable=kwh_c, width=12).pack(side="left")
         self.var("kwhChargeTotal", kwh_c)
+        # §111 模擬充電功率：>0 且 chargeStatus∈[2,3] ⇒ 上面 counter 逐幀自增
+        #   （固件要食足 ~8 s 差分窗先出第一個 kW 讀數；掃速倍率 f=1+kW/10、4× 封頂）。
+        sim_kw = tk.DoubleVar(value=0.0)
+        self.sim_kw_var = sim_kw
+        ef2b = ttk.Frame(misc); ef2b.pack(anchor="w", pady=2)
+        ttk.Label(ef2b, text="模擬充電功率 kW (0=停):").pack(side="left")
+        ttk.Spinbox(ef2b, from_=0, to=250, increment=0.5, textvariable=sim_kw,
+                    width=8, justify="left").pack(side="left")
         ef3 = ttk.Frame(misc); ef3.pack(anchor="w", pady=2)
         ttk.Label(ef3, text="放電能量 kwhDischargeTotal (Wh):").pack(side="left")
         kwh_d = tk.IntVar(value=DEFAULTS["kwhDischargeTotal"])
@@ -1110,6 +1135,7 @@ class App:
         try:
             s.rate = self.rate_var.get()
             s.auto_ts = self.ts_var.get()
+            s.sim_charge_kw = self.sim_kw_var.get()   # §111 模擬充電功率（kW）
         except (tk.TclError, ValueError):
             pass
         if s.error:
@@ -1127,12 +1153,16 @@ class App:
         if name == "charge":
             base.update(gear=1, uiSpeed=0, chargeStatus=3, chargeHoursRemaining=170,
                         uSOE=97, uiRange=391, lightingState=0)
+            # §111：充電 preset 自動開 11 kW 模擬（counter 自增 ⇒ 固件 ~8 s 後差分出
+            #   非零 chargingPowerKw：kW 標籤亮、彗星掃速 3000/2.1≈1.4 s/圈）。
+            self.sim_kw_var.set(11.0)
         elif name == "charge_door":
             # §106 讓位仲裁：頂層外環帶（ARC_BAND 232 車門弧）可见 ⇒ 充電彗星環
             #   該幀退回 canvas 弄污路徑（提示弧永遠贏過充電環，用家紅線）。
             #   呢粒掣一鍵重現「充電中開 FL 門」，唔使手動拗五個控件。
             base.update(gear=1, uiSpeed=0, chargeStatus=3, uSOE=60,
                         uiRange=300, doorStatusFL=1, lightingState=0)
+            self.sim_kw_var.set(11.0)   # §111 同上
         elif name == "drive":
             base.update(gear=4, uiSpeed=52, fusedSpeedLimit=10, uSOE=88, uiRange=350)
         elif name == "reverse":

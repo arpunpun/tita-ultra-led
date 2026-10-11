@@ -201,6 +201,7 @@ static lv_obj_t* s_arc_charging = nullptr;
 static lv_obj_t* s_charge_val_label = nullptr;
 static lv_obj_t* s_charge_lightning = nullptr;  // 閃電圖標（64x64 RGB565+A8，墨跡喺 x 15..48）
 static lv_obj_t* s_charge_spec_label = nullptr;
+static lv_obj_t* s_charge_power_lbl = nullptr;   // §111① 充電功率「x.xkW」（續航行右側）
 static lv_obj_t* s_charge_range_lbl = nullptr;
 static lv_obj_t* s_charge_km_lbl = nullptr;    // 「KM」細字（montserrat_28）
 static lv_obj_t* s_charge_clock_lbl = nullptr;   // 時鐘「HH:MM」單段（montserrat_28；§91② 曾用 uni_80）
@@ -270,15 +271,23 @@ static lv_color_t charge_ring_color(int soc_pct) {
     return lv_color_make(255, 30, 56);
 }
 
+// §110② 未點亮軌跡食同 tier 暗色版（綠 tier 保留原 0x0B3A27；橙/紅為同明度級別
+//   嘅暗橙/暗紅），令彗星漸變終點同色相——以前橙/紅 tier 嘅尾会逐渐撚入暗綠變燭色。
+static lv_color_t charge_ring_track_color(int soc_pct) {
+    if (soc_pct > CHARGE_RING_SOC_GREEN_ABOVE) return lv_color_make(0x0b, 0x3a, 0x27);
+    if (soc_pct > CHARGE_RING_SOC_RED_ABOVE)   return lv_color_make(0x3a, 0x22, 0x08);
+    return lv_color_make(0x3a, 0x0d, 0x18);
+}
+
 // 產生充電環一幀（§106）：
 //   彗星模式（comet）：dist = (head_q4 − deg_q4) mod 1440（1/4°，全環 360°×4）。
 //     ⚠ §105 冇取模 ⇒ 頭掃過 12 點鐘 seam 後 dist≤0 全域熄火、帶喺 180° 位
 //     剝落（用家實見「去咗 180° 就停、之後全黑淨返軌跡」）；mod 之後帶永久
 //     跟頭行循環。
-//     dist ∈ [0, TAIL_Q4) ⇒ a = 255·(TAIL−dist)/TAIL（頭全色 → 20° 後全軌跡）；
-//     dist ≥ TAIL_Q4（帶後、即「掃過清走」位）= 軌跡暗綠。
+//     dist ∈ [0, TAIL_Q4) ⇒ a = 255·(TAIL−dist)/TAIL（頭全色 → TAIL° 後全軌跡）；
+//     dist ≥ TAIL_Q4（帶後、即「掃過清走」位）= 軌跡色。
 //   靜態模式：deg < arc_end_q4 即實色分級 SOC 弧，其餘軌跡色。
-//   ⚠ §106：未點亮像素寫**軌跡色**（0x0B3A27）而唔係 chroma 黑：軌跡由本 canvas
+//   ⚠ §106：未點亮像素寫**軌跡色**（§110② 起隨 tier：暗綠/暗橙/暗紅）而唔係 chroma 黑：軌跡由本 canvas
 //     自繪（同 LUT 幾何、完美對齊、外緣 r=232 全入屏），466 框嘅 `s_arc_charging`
 //     MAIN（外緣 233 > 屏半徑 232.5）喺 canvas 模式已經 HIDDEN——佢先係「頂部
 //     1px 黑線」來源：r∈[232.5,233] 嗰層像素被面板邊裁走，弧頂露出參差切口。
@@ -292,8 +301,8 @@ static void charge_ring_repaint(int soc_pct, bool comet, uint16_t head_q4,
                                 int* bbox, uint32_t* changed_out) {
     if (!s_ring_buf || !s_ring_px) return;
     const lv_color_t tier = charge_ring_color(soc_pct);
-    const lv_color_t track = lv_color_make(0x0b, 0x3a, 0x27);   // 同 s_arc_charging MAIN 同色
-    const uint32_t TAIL_Q4 = (uint32_t)CHARGE_RING_TAIL_DEG * 4u;   // 20°×4 = 80
+    const lv_color_t track = charge_ring_track_color(soc_pct);   // §110② 跟 tier 嘅暗軌跡
+    const uint32_t TAIL_Q4 = (uint32_t)CHARGE_RING_TAIL_DEG * 4u;   // 40°×4 = 160
     int x0 = 466, y0 = 466, x1 = -1, y1 = -1;
 #if HUD_DEBUG_UI   // §106 臨時探針：改變像素數＋首 6 個樣本座標（commit 前刪）
     uint32_t n_ch = 0;
@@ -2529,7 +2538,7 @@ void NaviUI::init() {
     //   同 arc radius 語義一致（寬一律食 CHARGE_RING_W ⇒ 軌跡同彗星帶同步幼，
     //   外緣照舊黐面板邊）；
     //   deg = 12 點鐘起順時針（CHARGE_RING_ROT=270 嘅 canvas 等價）。
-    //   帶像素預列成 LUT ⇒ 每次重繪只寫 s_ring_px_n（W=8 時 11,456）像素，
+    //   帶像素預列成 LUT ⇒ 每次重繪只寫 s_ring_px_n（§110③ W=6 時 ≈8,630），
     //   帶以外填 chroma key（純黑）⇒ canvas 混合時透明，唔蓋背景車身圖。
     do {
         const size_t buf_bytes = (size_t)466 * 466 * sizeof(uint16_t);
@@ -2638,6 +2647,14 @@ void NaviUI::init() {
     lv_obj_set_style_text_font(s_charge_km_lbl, &lv_font_montserrat_28, 0);
     lv_obj_set_style_text_color(s_charge_km_lbl, lv_color_white(), 0);
     lv_label_set_text(s_charge_km_lbl, "km");
+
+    // §111① 充電功率：ms16 白，掛續航行右側；右緣 ≤378（y≈395 處車身圓半弦 148
+    //   ⇒ x≤381，留 3px），同 3 位數「384 km」組合尾端（~290）有 ≥40px 縫。
+    s_charge_power_lbl = lv_label_create(s_p_charging_box);
+    lv_obj_set_style_text_font(s_charge_power_lbl, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(s_charge_power_lbl, lv_color_white(), 0);
+    lv_label_set_text(s_charge_power_lbl, "");
+    lv_obj_add_flag(s_charge_power_lbl, LV_OBJ_FLAG_HIDDEN);
 
     // （6 粒流水點已刪除 ⇒ 充電動態全部由 canvas 漸變環承擔）
 
@@ -4084,19 +4101,12 @@ void NaviUI::update(const TeslaCarStatus& car) {
             const bool actively_charging = car.isChargingNow && !car.chargeComplete &&
                                            (car.chargeStatusCode != 5u);
 
-            // 低電量上色（白只承載「電量正常」語意）：數字＋% 同步跳色
-            // §106g 用家指令：取消 §101② 嘅「白→灰 500ms 脈動」——充電中數字恒常
-            //  食分級色（白／琥珀／紅），唔再閃。
-            //  灰用本檔既有嘅暗灰 0x8A93A0（胎壓膠囊標籤同款），白係原本態。
-            {
-                const lv_color_t soc_col = car.batterySoc <= 10 ? lv_color_make(255, 30, 56)
-                                       : (car.batterySoc <= 25 ? lv_color_make(255, 149, 0)
-                                                               : lv_color_white());
-                navi_set_text_color(s_charge_val_label, soc_col);
-            }
+            // §110① 用家指令：充電百分比文字**恆白**——取消 §106 前低電量跳色
+            //  （白／琥珀／紅）；分級語意由環色單獨承載。建立時已係白（2607 行
+            //  lv_color_white），全檔冇其他地方改佢，呢度唔使再 set。
 
-            // ---- 充電環 §106：20° 彗星帶連續掃圈＋直寫只推變化像素 ----
-            //  頭 3 s 掃一圈、無限循環（冇 GAP）；帶長 20°、頭後即全軌跡 ⇒「掃過
+            // ---- 充電環 §106：40° 彗星帶連續掃圈＋直寫只推變化像素 ----
+            //  頭基準 3 s 掃一圈（§111② 功率越大越快，4× 封頂）、無限循環（冇 GAP）；帶長 40°（§110④）、頭後即全軌跡 ⇒「掃過
             //  清走」。§105 冇取模嘅掃程（0→540°）掃過 12 點鐘 seam 就熄火剝落——
             //  用家實見嘅「去咗 180° 就停、之後全黑淨返環」係呢個 bug，唔係設計。
             //  動畫幀繞過 LVGL（full_refresh 下任何弄污＝整屏重組 217k px canvas
@@ -4161,10 +4171,26 @@ void NaviUI::update(const TeslaCarStatus& car) {
 #endif
                 uint16_t head_q4 = 0u;
                 if (comet) {
-                    // §106：連續循環，頭位 = 360°×4 取 now % SWEEP；帶靠 repaint
-                    //  嘅 mod dist 跟頭，掃過嘅位置自然還軌跡 ⇒ 冇 GAP、冇停頓。
-                    head_q4 = (uint16_t)((1440u * (now % (uint32_t)CHARGE_RING_SWEEP_MS))
-                                         / (uint32_t)CHARGE_RING_SWEEP_MS);
+                    // §106：連續循環，頭位 = 360°×4；帶靠 repaint 嘅 mod dist 跟頭，
+                    //  掃過嘅位置自然還軌跡 ⇒ 冇 GAP、冇停頓。
+                    // §111② 功率越大掃越快：**相位累積**（取代 now%SWEEP——週期一變
+                    //   modulo 就跳相）。倍率 f = 1 + kW/10（9.6 kW ⇒ ~2×、750 ms/圈封頂 4×）。
+                    static float    s_ring_phase_deg = 0.0f;   // 0..360
+                    static uint32_t s_ring_phase_ms  = 0u;
+                    if (!s_charge_ring_anim) {                 // 靜態→動畫：由 12 點鐘重新起掃
+                        s_ring_phase_deg = 0.0f;
+                        s_ring_phase_ms  = now;
+                    }
+                    uint32_t dt = now - s_ring_phase_ms;
+                    s_ring_phase_ms = now;
+                    if (dt > 250u) dt = 250u;                  // 長復組/停頓鉗位，唔跨圈跳
+                    float f = 1.0f + car.chargingPowerKw * 0.1f;
+                    if (f > 4.0f) f = 4.0f;
+                    const float sweep_ms = (float)CHARGE_RING_SWEEP_MS / f;
+                    s_ring_phase_deg += 360.0f * (float)dt / sweep_ms;
+                    while (s_ring_phase_deg >= 360.0f) s_ring_phase_deg -= 360.0f;
+                    head_q4 = (uint16_t)(s_ring_phase_deg * 4.0f);
+                    if (head_q4 >= 1440u) head_q4 = 1439u;
                 }
                 const bool state_changed = (soc_ring != s_charge_ring_soc
                                             || comet != s_charge_ring_anim
@@ -4240,7 +4266,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
                             if ((++rg_tm_n & 31u) == 0u &&
                                 (head_q4 < 640u || head_q4 > 840u)) {
                                 uint32_t sb = 0, sf = 0;
-                                const uint16_t trk = lv_color_make(0x0b, 0x3a, 0x27).full;
+                                const uint16_t trk = charge_ring_track_color(soc_ring).full;  // §110② 基準跟 tier
                                 for (uint32_t k = 0; k < s_ring_px_n; k++) {
                                     const uint32_t v = s_ring_px[k];
                                     const uint32_t degq = ((v >> 18) & 0x3FFu) * 4u;
@@ -4261,6 +4287,9 @@ void NaviUI::update(const TeslaCarStatus& car) {
                                           (uint16_t)((uint32_t)soc_ring * 360u / 100u));
                         lv_obj_set_style_arc_color(s_arc_charging, charge_ring_color(soc_ring),
                                                    LV_PART_INDICATOR);
+                        // §110②：降級路徑嘅 MAIN 軌跡都要跟 tier 暗色
+                        lv_obj_set_style_arc_color(s_arc_charging, charge_ring_track_color(soc_ring),
+                                                   LV_PART_MAIN);
                     }
                 }
             }
@@ -4292,6 +4321,25 @@ void NaviUI::update(const TeslaCarStatus& car) {
                 navi_set_pos(s_charge_km_lbl, rng_x + w_rng + km_gap,
                              CHG_Y_RANGE + lv_font_montserrat_48.line_height
                                           - lv_font_montserrat_28.line_height - 3);
+                // §111① 充電功率「x.xkW」：右緣钉 378（幾何見 init 註），歸零即隱。
+                {
+                    const float kw = car.chargingPowerKw;
+                    if (kw > 0.05f) {
+                        char pw_buf[16];
+                        if (kw >= 100.0f) snprintf(pw_buf, sizeof(pw_buf), "%.0fkW", kw);
+                        else              snprintf(pw_buf, sizeof(pw_buf), "%.1fkW", kw);
+                        navi_label_set_text(s_charge_power_lbl, pw_buf);
+                        lv_coord_t w_pw = lv_txt_get_width(pw_buf, strlen(pw_buf),
+                                                           &lv_font_montserrat_16, 0,
+                                                           LV_TEXT_FLAG_NONE);
+                        navi_set_pos(s_charge_power_lbl, 378 - w_pw,
+                                     CHG_Y_RANGE + lv_font_montserrat_48.line_height
+                                                  - lv_font_montserrat_16.line_height - 3);
+                        lv_obj_clear_flag(s_charge_power_lbl, LV_OBJ_FLAG_HIDDEN);
+                    } else {
+                        lv_obj_add_flag(s_charge_power_lbl, LV_OBJ_FLAG_HIDDEN);
+                    }
+                }
                 // 時鐘改單段「HH:MM」montserrat_28（縮細），幾何置中。
                 char clk_buf[8];
                 snprintf(clk_buf, sizeof(clk_buf), "%02d:%02d", car.hour, car.minute);
