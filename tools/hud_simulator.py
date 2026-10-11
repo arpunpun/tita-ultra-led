@@ -262,13 +262,21 @@ LED_EFFECT_PRESETS = {
     "bsm_right_l1": ("BSM 右 L1黃", {"gear": 4, "uiSpeed": 50, "blindSpotRearRight": 1}),
     "bsm_strong_l": ("BSM 左＋打燈", {"gear": 4, "uiSpeed": 50, "blindSpotRearLeft": 2,
                                       "indicatorLeft": 2}),
-    "welcome":      ("迎賓",     {"gear": 1, "uiSpeed": 0, "displayOn": 1}),
+    # ⚠ FX_WELCOME 喺 LedLink.cpp 只有 kPresets 定義，全 repo冇 mapSignals/事件觸發者
+    #   ⇒ 呢粒掣淨係設車況（迎賓灯效目前韌體唔會播），唔好當佢係效果測試。
+    "welcome":      ("迎賓(未接)", {"gear": 1, "uiSpeed": 0, "displayOn": 1}),
     "charge_flow":  ("充電流水", {"gear": 1, "uiSpeed": 0, "chargeStatus": 2, "uSOE": 60}),
-    "aeb":          ("AEB",      {"gear": 4, "uiSpeed": 45, "forwardCollisionWarning": 3}),
+    # 韌體 LED 閘：fcwWarning==1||2 先播 FX_AEB（=3 唔喺條件內，疑韌體 bug；
+    #   UI 變紅要 3 ⇒ 用 row1「AEB 預警」preset）。燈帶測試掣用 2 先見到效果。
+    "aeb":          ("AEB(FCW2)", {"gear": 4, "uiSpeed": 45, "forwardCollisionWarning": 2}),
     "door_open":    ("開門",     {"gear": 1, "uiSpeed": 0, "doorStatusFL": 1}),
+    # FX_HARD_BRAKE 食 decelSince（300ms 窗 >=8 km/h 減速）⇒ 靜態車速永遠唔觸發；
+    #   led_preset 對呢粒掣額外跑 uiSpeed 80→20 斜坡（見 Sender.set_ramp）。
     "hard_brake":   ("急煞",     {"gear": 4, "uiSpeed": 80, "driverBrakeApply": 1,
                                   "brakeLightStatus": 2}),
-    "ap_cruise":    ("AP 巡航",  {"gear": 4, "uiSpeed": 70, "autopilotState": 2,
+    # apEngaged 閘 = autopilotState 3..5（Raw76Codec.cpp）；舊值 2 係 ACC 灰環，
+    #   LED 永远唔會播 FX_AP_CRUISE ⇒ 改用 4。
+    "ap_cruise":    ("AP 巡航",  {"gear": 4, "uiSpeed": 70, "autopilotState": 4,
                                   "accState": 1}),
     "ap_weak":      ("AP 扶手提醒", {"gear": 4, "uiSpeed": 60, "autopilotState": 3,
                                     "autopilotHandsOnState": 3}),
@@ -368,6 +376,11 @@ class Sender(threading.Thread):
         self.auto_ts = True
         self.tx_frames = 0
         self.error = None            # 寫串口失敗等致命錯；GUI poll 見到就報
+        # 時間斜坡：(欄名, 起點, 終點, monotonic 起点, 時長秒)。
+        #   用家揳「急煞」呢類食「變化率」嘅效果：靜態值永遠唔會觸發韌體取樣環，
+        #   需要喺Sender 循環內逐幀插值。任何 GUI push() 會整塊替換 state（斜坡照跑，
+        #   起點以當前值為準由 set_ramp 快照），下次再掣就重新起斜坡。
+        self.ramp = None
         self.led_lines = []          # [LED] log lines (capped)
         self.led_max_lines = 200
         self.led_total = 0           # 累計行數（單調）⇒ GUI 增量刷新靠佢對數
@@ -403,6 +416,22 @@ class Sender(threading.Thread):
                     if len(self.led_lines) > self.led_max_lines:
                         self.led_lines = self.led_lines[-self.led_max_lines:]
 
+    def set_ramp(self, field, to_val, dur=0.5):
+        """本幀起對 field 做 dur 秒線性斜坡到 to_val（未連接就唔好 call）。"""
+        self.ramp = (field, int(self.state.get(field, 0)), int(to_val),
+                     time.monotonic(), max(0.05, dur))
+
+    def _advance_ramp(self):
+        if not self.ramp:
+            return
+        field, a, b, t0, dur = self.ramp
+        p = (time.monotonic() - t0) / dur
+        if p >= 1.0:
+            self.state[field] = b
+            self.ramp = None
+        else:
+            self.state[field] = int(a + (b - a) * max(p, 0.0))
+
     def run(self):
         period = lambda: 1.0 / max(1.0, self.rate)
         next_t = time.monotonic()
@@ -413,6 +442,7 @@ class Sender(threading.Thread):
             while not self.stop_evt.is_set():
                 if self.auto_ts:
                     self.state["timeStamp"] = int(time.time())
+                self._advance_ramp()   # 逐幀插值（急煞等食變化率嘅效果）
                 # pack 都要入 try：位表改咗而 DEFAULTS 未跟 ⇒ pack_frame KeyError，
                 #   舊版唔設 error ⇒ poll_stat 永遠顯示「注入中」但 frames 凍住，誤導。
                 try:
@@ -913,6 +943,10 @@ class App:
         base = dict(DEFAULTS)
         base.update(st)
         self._apply_state(base)
+        # 急煞：韌體食 300/1200 ms 減速取樣窗，純靜態值永不觸發
+        #   ⇒ 80→20 km/h 用 0.5 s 斜坡（10Hz 下 300 ms 窗內減速 >8 ⇒ FX_HARD_BRAKE）。
+        if name == "hard_brake" and self.sender:
+            self.sender.set_ramp("uiSpeed", 20, 0.5)
 
     def _tl_update(self):
         """更新 Zengge frame hex 預覽。"""
