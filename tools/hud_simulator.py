@@ -1038,6 +1038,10 @@ class App:
             return
         try:
             self.sender = Sender(port, tpms_cfg=self.snapshot_tpms())
+            # ⚠ 面板狀態要喺 start() 前落車：Sender.state 初始係 DEFAULTS，
+            #   唔 push 嘅話 Connect 前掣嘅 preset 要等第一次拖控件先生效
+            #   （頭幾幀會渲染 DEFAULTS，同面板顯示對唔住）。
+            self.push()
             self.sender.start()
         except Exception as e:
             self.stat_lbl.configure(text=f"連接失敗: {e}")
