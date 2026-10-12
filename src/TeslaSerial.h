@@ -170,7 +170,7 @@ struct TeslaCarStatus {
     bool unitIsMph = false;         // 車速單位：true = MPH，false = KM/H ← raw76 header `distanceUnits`
     //   ⚠ 唔準即改極性：官方 CAN 幀 DBC（`DI_uiSpeedUnits`）係 1=KPH／0=MPH，同呢度相反；
     //   現行口徑（置位 ⇒ MPH）係照發射器 re-pack 嘅實證，收口要靠實車切去 mph 再擷取一次。
-    uint16_t vehicleHeading = 0;    // 羅盤方位角 0~359°（0=正北，90=正東）← raw76 vehicleHeading 9u@114
+    uint16_t vehicleHeading = 0;    // 羅盤方位角 0~359°（0=正北；§117⑦ 實車證**逆時針**，90=西）← raw76 vehicleHeading 9u@114
 
     // 1.1 多工通道：raw76 幀內無對應載體 ⇒ 呢個欄目前冇寫入點，只保留結構。
     uint16_t mux[8] = {0};          // 多工通道原始值（×10 定點數）
@@ -268,6 +268,17 @@ struct TeslaCarStatus {
     //   raw76 `steeringAngle` 係 14-bit 有號（官方 DBC factor 0.1／offset −819.2
     //   ⇒ 官方單位 0.1°/tic，直行＝0）；原值留喺 Raw76Snapshot.steeringAngle01。
     //   ⚠ 刻度未收口：本欄維持 1°/tic，待實車同 app `steeringAngle` 對數。
+
+    // §124 方向盤控制鍵（SWC）原值直通，俾 main.cpp 做「長按進入 config mode」偵測。
+    //   raw76 位：swcLeftButton 3u@272／swcleftScroll 2u@275／swcRightButton 3u@280／
+    //   swcRightScroll 2u@283（見 Raw76Codec.cpp X-macro 表）。
+    //   ⚠ **碼值語義未實車證實**（邊個碼＝按下、邊個碼＝向左滾未定案）⇒
+    //     呢四欄只准：①入 [RAW76] 取證行同實車對帳；②經配置頁 trig_source/trig_code
+    //     由用家喺實車觀察後先至揀啱嗰格。渲染層其他地方唔准食。
+    uint8_t swcLeftButton  = 0;
+    uint8_t swcLeftScroll  = 0;
+    uint8_t swcRightButton = 0;
+    uint8_t swcRightScroll = 0;
 
     bool cornerRadarLeft = false;   // 左後角障礙感應：raw76 無載體 ⇒ 無寫入點
     bool cornerRadarRight = false;  // 右後角障礙感應：同上
@@ -453,4 +464,16 @@ extern TeslaSerial g_TeslaSerial;
 // 定義在 TeslaSerial.cpp，與內部的 bleStateName()/bleFailName() 共用同一張表。
 const char* bleStateNamePublic(uint8_t s);
 const char* bleFailNamePublic(uint8_t f);
+
+// ------------------------------------------------------------------------------
+// §124 config mode 獨佔閘（無線鏈暫停）
+// ------------------------------------------------------------------------------
+// 內部 SRAM 養唔起 WiFi＋BLE 兩條無線棧（main.cpp taskReadSerial 上方有實測註解），
+// 所以進入 config mode 會 `NimBLEDevice::deinit()` 騰出控制器記憶體。本閘令
+// TeslaSerial 嘅 BLE 路徑（排空調試特徵、掃描、連線、重連引擎）全部唔做，
+// 只保 USB CDC 注入照用 ⇒ 枱架喺 config mode 都仲可以打幀。
+// ⚠ 呼叫順序：`bleDebugInvalidate()` → `teslaSetRadioPaused(true)` → `NimBLEDevice::deinit(true)`
+//   →（起 WiFi）。反序就會碰已釋放嘅 NimBLE 物件。
+void teslaSetRadioPaused(bool paused);
+bool teslaRadioPaused();
 

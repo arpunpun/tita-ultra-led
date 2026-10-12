@@ -47,6 +47,8 @@
 #include "BleDebug.h"
 #include <Preferences.h>
 #include <esp_heap_caps.h>
+#include "HudConfig.h"    // §124 用家設定（NVS）＋ config 頁資料源
+#include "HudPortal.h"    // §124 熱點 config＋OTA（HUD_WIFI_CONFIG=0 時成段唔編譯）
 #include "FlightLog.h"
 #include "lv_bg_farewell.h"   // §96② 落車告別圖素材（§101③ 365×446 RGB565，crop 起點見此 .h）
 // 版本／建置編號：讀取映像內 app_desc.version（格式 `<version>+b<build>`，
@@ -284,9 +286,8 @@ static QueueHandle_t s_telemetryQueue = nullptr;
 //   直接降低 QSPI 推屏頻率（全螢幕 434 KB @ 80 MHz 有 ~43 ms 硬下限）。
 //   事件欄位（檔位／HOLD／車門／轉向／AP／連線／單位／錯誤碼）不受限，即時套用——
 //   呢啲先係安全相關、而且本身already觸發大面積層切換。
-#ifndef HUD_TELEM_APPLY_MIN_MS
-#define HUD_TELEM_APPLY_MIN_MS 50
-#endif
+//   §124：呢個節拍（預設 50 ms）升做 NVS 設定 `telem_ms` ⇒ 使用點食
+//         `hudCfgTelemApplyMinMs()`；其餘節拍檔（P 檔／充電／熄屏）照舊寫死。
 
 // 「一幀一推」＝**預設開**：
 //   開：同一幀幾個不相交髒區合併做一筆整屏推送 ⇒ Δflush/Δframes 恆等 1.000，
@@ -319,16 +320,10 @@ static QueueHandle_t s_telemetryQueue = nullptr;
 //   晚上（亮燈 OR isDarkMode）＝車機亮度 ×2、托底 75；早上＝車機亮度 ×2 **+56**、托底 200。
 //   取證行加 `ls=`（lightSwitch 原值）＋`dm=`／`su=`（§93 判據來源欄）。
 // ==============================================================================
-#define HUD_BRIGHT_DAY            200   // 白天（無大燈＋淺色主題）亮度 0–255
-#define HUD_BRIGHT_NIGHT           75   // 夜間／大燈亮起／深色主題 → 降低亮度
-#define HUD_BRIGHT_DAY_BOOST       56   // 早上模式喺「車機亮度×2」之上再加嘅量
+// §124：以下旋鈕由 `#define` 升做 NVS 設定（src/HudConfig.cpp 係**單一真相**，
+//   含每項嘅 min/max/預設）。預設值逐項等於原本寫死嘅數 ⇒ 新板行為零變化。
+//   生效時機＝開機（config 頁 save 完即重啟），使用點一律食 hudCfg()／helper。
 #define HUD_DISP_MODE_LOG_MIN_MS 1000u  // 淨日夜判據邊沿（亮度冇變）嘅 [DISP] 行節流
-#define HUD_LINK_IDLE_OFF_MS    8000u   // ① 斷流門檻
-#define HUD_NO_PKT_FORCE_OFF_MS 180000u // ② 完全無封包門檻
-#define HUD_DATA_FROZEN_OFF_MS 120000u  // ③ 內容指紋凍結門檻
-#define HUD_EGRESS_OFF_MS       45000u  // ④ 落車（關門）後待機熄火門檻
-#define HUD_NIGHT_HOUR_START       19   // 夜間時間窗起（含）
-#define HUD_NIGHT_HOUR_END          6   // 夜間時間窗止（不含）
 
 // ==============================================================================
 // §96 落車告別圖（熄屏前 5 秒）
@@ -342,17 +337,35 @@ static QueueHandle_t s_telemetryQueue = nullptr;
 //     紅線撐住 ⇒ 行車中結構上睇唔到告別圖。
 //   一次性：一次「亮屏→熄屏」只 show 一次（`s_farewell_armed`）⇒ 5 秒完結後
 //     照原路徑落熄屏指令，唔會循環重show、把面板永久拖喺亮。
-//   素材：src/lv_bg_farewell.c（§101③ 放大後 365×446 RGB565 TRUE_COLOR，325,580 B flash；
-//     舊版 281×344／193,328 B）。由 466×466 構圖 LANCZOS 放大 1.28 倍（縮後畫布 596×596）
-//     再**無損 crop**（削走純黑邊）⇒ crop 起點 (116,130)，擺位 = 畫布左上角 (−66,−121)
-//     ＋ crop 起點 = (50,9)（見 lv_bg_farewell.h 嗰段說明）。
-//     點解揀 1.28：圓幕 r=232.5 係硬約束——枱架逐行量亮像素邊界，1.34 先係理論上限
-//     （可行域淨返 1 px），1.28 留 20 px 餘量、ink 面積 ×1.64；圓幕遮罩合成預覽確認
-//     車身＋「BYE」全部喺圓內、冇被圓邊切走。
+//   素材：src/lv_bg_farewell.c（§118 換圖：新 neon 側視車身，430×325 RGB565 TRUE_COLOR，
+//     279,500 B flash；舊 §101③ 365×446／325,580 B）。來源
+//     `assets/farewell_neon_v2_src.png`（1536²，近黑底）→ LANCZOS 0.28 → 近黑地板
+//     （max<28 ⇒ 純黑，令圓幕無縫＋俾 bake 工具削邊）→ 無損 crop（起點 x=0,y=105）
+//     ⇒ 擺位 (18,78)：車身帶中心 y≈232 ≈ 屏心 233，左右各留 18 px 圓幕餘量。
+//   §120 動畫（用家規格；v2 按「彩色外框好卡～吾用 24 段的方法～參考充電動畫」重做）：
+//     ① **彩色外框＝連續掃描**（同充電環彗星同一節奏口徑：填滿邊緣每 tick 連續推进，
+//        唔係逐段「啪」）：sweep_end = 270° + _elapsed×360°/5000 ms_ ⇒ 16 ms tick
+//        每幀 ~1.15°（r232 周長上 ~4.7 px 步），5000 ms 恰好填滿一圈 ⇒ **填滿即熄屏**。
+//        色相由 72 片×5° 切片分擔（0°→360° 一圈彩虹；5° 色阶肉眼唔會睇到格），
+//        每片一個**只佔自身外接矩形**嘅自繪 box（create_arc_helper 口徑）＋
+//        DRAW_MAIN lv_draw_arc(start..live_end)：每 tick 淨得「頭片」live_end 變
+//        ⇒ 只髒佢幾十×十幾 px，其他 71 片寫入為零（寫只變更紅線）。
+//        外緣 r=232、筆畫帶 [224,232]（紅線：唔准超出圓幕，同充電環 R_OUT 232 黐邊）。
+//        ⚠ live_end<=start 嘅空切片必須早退：LVGL 8 把 start==end 當**整圈**畫。
+//        ⚠ 節拍：告別期 park_idle 恆真 ⇒ 冇豁免就跌入 P 檔 50 ms 檔（每步 ~11°，
+//          正係 v1 被鬧卡嘅元兇之一）⇒ hudFarewellActive() 加入 anim_must_be_smooth。
+//     ② **中間圖片 1 秒漸入**：`img_opa` 由 TRANSP 16 級量化升到 COVER（每 ~62 ms
+//        寫一級，寫只變更；全 1 秒 ⇒ 16 次局部渲染，每次 430×325）。
+//     熄屏判定／一次性／取消語義一字不改（只延後、唔提早）。
 // ==============================================================================
-#define HUD_FAREWELL_MS        5000u  // 告別圖停留時長（用家指定 5 秒）
-#define FAREWELL_IMG_X           50   // 畫布(-66,-121)＋crop 起點(116,130)
-#define FAREWELL_IMG_Y            9   // 畫布 dy(-121)＋crop dy(130)
+#define HUD_FAREWELL_MS        5000u  // 告別圖停留時長＝彩框填滿時長（用家指定 5 秒，填滿即熄屏）
+#define FAREWELL_IMG_X           18   // §118 換圖：crop 起點(0,105)＋畫布(18,−27)
+#define FAREWELL_IMG_Y           78
+#define FAREWELL_FADE_IN_MS    1000u  // §120②：中間圖片漸入時長
+#define FAREWELL_RING_SEGS       72   // §120v2：色相切片數（360/72 = 5°/片；只作分色，填滿邊緣由 sweep 連續推进）
+#define FAREWELL_RING_R         232   // 外緣（筆畫帶 [R−W, R] = [224,232]）
+#define FAREWELL_RING_W           8   // 圈寬（用家規格 8 px）
+#define FAREWELL_SEG_MARGIN       2   // 外接矩形掩碼餘量（同 ARC_BAND_MARGIN 口徑）
 
 // ==============================================================================
 // §97 渲染節拍自適應（P 檔／熄屏降頻）＋喚醒出幀次序
@@ -370,7 +383,7 @@ static QueueHandle_t s_telemetryQueue = nullptr;
 //     逾時上限係安全網：寧可見到一幀舊內容，都唔准出現「叫唔醒嘅黑屏」。
 // ==============================================================================
 #define HUD_TICK_DRIVE_MS        16u
-#define HUD_APPLY_DRIVE_MS  HUD_TELEM_APPLY_MIN_MS   // 50
+#define HUD_APPLY_DRIVE_MS  hudCfgTelemApplyMinMs()  // §124：食 NVS `telem_ms`（預設 50）
 #define HUD_TICK_P_IDLE_MS       50u
 #define HUD_APPLY_P_IDLE_MS     400u
 #define HUD_TICK_P_CHARGE_MS     33u
@@ -1025,6 +1038,17 @@ void taskReadSerial(void *pvParameters) {
             xQueueOverwrite(s_telemetryQueue, &currentStatus);
         }
 
+#if HUD_WIFI_CONFIG
+        // §124 config mode 生命週期（兩步都喺本任務、Core 1 行）：
+        //   ①enterIfNeeded：有請求 ⇒ 閂 BLE 鏈 → 起 AP／DNS／網頁／portal task
+        //   ②triggerTick：方向盤鍵長按偵測（已入 mode 就自己唔做）
+        //   ⚠ 位置紅線：一定要排喺 xQueueOverwrite **之後**——進入 config mode 會
+        //     deinit 成個 NimBLE，呢一刻佇列照舊有完整副本 ⇒ TaskDisplay 唔會食到
+        //     半截狀態；反之若喺 update() 中間做就會喺回調裡碰到已釋放嘅特徵物件。
+        hudPortalEnterIfNeeded();
+        hudPortalTriggerTick(currentStatus, millis());
+#endif
+
 #ifdef ENABLE_LED_LINK
         // LED 燈帶（TL$）：BLE client 狀態機＋信號→燈效映射。
         // 掛本任務而非開新任務：內部 SRAM 只剩 ~36 KB，再養一支 6 KB 棧嘅任務會
@@ -1036,11 +1060,24 @@ void taskReadSerial(void *pvParameters) {
         const bool led_drive_busy = currentStatus.isLinked &&
             (currentStatus.gear == 'R' || currentStatus.gear == 'D' ||
              currentStatus.speed > 0);
-        ledLinkSetDriveGate(led_drive_busy);
-        const uint32_t t_led0 = micros();
-        ledLinkTick();
-        const uint32_t t_led_us = micros() - t_led0;
-        ledLinkMapSignals(currentStatus);
+        // §124 `led_on`：0 ⇒ 燈帶 BLE client 成段唔跑（唔 scan、唔連、唔推送效果）。
+        //   配置只喺開機套用 ⇒ 唔會發生「連住燈帶中途熄」，所以唔使補發 FX_OFF。
+        //   顺便攞返一條實車痛點：呢度嘅 scan/connect 係本任務內嘅**阻塞**呼叫。
+        //   ⚠ 第二條閘（結構性、唔係偏好）：config mode 已 `NimBLEDevice::deinit()`
+        //     ⇒ 燈帶 client 攞住嘅全部係已釋放物件，呢度唔准再 tick。
+        const bool led_enabled = (hudCfg().led_enabled != 0)
+#if HUD_WIFI_CONFIG
+                                 && !hudPortalActive()
+#endif
+            ;
+        uint32_t t_led_us = 0;
+        if (led_enabled) {
+            ledLinkSetDriveGate(led_drive_busy);
+            const uint32_t t_led0 = micros();
+            ledLinkTick();
+            t_led_us = micros() - t_led0;
+            ledLinkMapSignals(currentStatus);
+        }
 #else
         const uint32_t t_led_us = 0;
 #endif
@@ -1320,7 +1357,14 @@ static void hudSeamProbeTick(uint32_t now_ms, const TeslaCarStatus& car) {
 //   指令任務只准改旗號，改 LVGL 物件一律留喺渲染迴圈入面。
 // ============================================================================
 static lv_obj_t*  s_farewell_dim = nullptr;   // 純黑底：盖住凍住嘅正式 UI
-static lv_obj_t*  s_farewell_img = nullptr;   // 告別圖
+static lv_obj_t*  s_farewell_img = nullptr;   // 告別圖（§120②：1 秒 img_opa 漸入）
+// §120v2 彩虹外框：72 片×5° 只作**色相分片**；「填滿」由掃描頭 live_end 逐 tick
+//   連續推进（同充電環彗星逐幀累積相位同一節奏），唔再逐段 clear HIDDEN 啪跳。
+//   start/end＝切片固定邊界；live_end∈[start,end]＝而家填到幾多度。
+typedef struct { int16_t start, end, live_end; lv_coord_t x1, y1, x2, y2; } fw_seg_t;
+static lv_obj_t*  s_farewell_seg_box[FAREWELL_RING_SEGS];
+static fw_seg_t   s_farewell_seg_geom[FAREWELL_RING_SEGS];
+static uint8_t    s_farewell_img_opa = 0xFF;     // 上次寫入嘅 img_opa（0xFF=未寫）
 static uint32_t   s_farewell_until = 0;       // 0＝唔喺告別階段
 static bool       s_farewell_stop_req = false;
 static const char* s_farewell_stop_why = nullptr;
@@ -1362,6 +1406,57 @@ void hudFarewellStop(const char* why) {
     s_farewell_stop_why = why ? why : "stop";
 }
 
+// §120 helper：彩虹段外接矩形（口徑同 NaviUI.cpp `arc_band_calc_box`——角度樣本
+//   × 筆畫帶 [R−W, R] 嘅點集 bbox，夾 0..465、加 2 px 掩碼餘量）。
+static void farewell_seg_calc_box(fw_seg_t* g)
+{
+    const int steps = (g->end > g->start ? g->end - g->start : g->start - g->end) + 1;
+    float xmin = 1e9f, xmax = -1e9f, ymin = 1e9f, ymax = -1e9f;
+    const float k = acosf(-1.0f) / 180.0f;
+    for (int i = 0; i <= steps; i++) {
+        float t = ((float)g->start + ((float)g->end - (float)g->start) * (float)i / (float)steps) * k;
+        float sx = cosf(t), sy = sinf(t);
+        float xs[2] = { sx * (float)FAREWELL_RING_R, sx * (float)(FAREWELL_RING_R - FAREWELL_RING_W) };
+        float ys[2] = { sy * (float)FAREWELL_RING_R, sy * (float)(FAREWELL_RING_R - FAREWELL_RING_W) };
+        for (int j = 0; j < 2; j++) {
+            float x = 233.0f + xs[j], y = 233.0f + ys[j];
+            if (x < xmin) xmin = x;
+            if (x > xmax) xmax = x;
+            if (y < ymin) ymin = y;
+            if (y > ymax) ymax = y;
+        }
+    }
+    int32_t x1 = (int32_t)floorf(xmin) - FAREWELL_SEG_MARGIN;
+    int32_t x2 = (int32_t)ceilf(xmax)  + FAREWELL_SEG_MARGIN;
+    int32_t y1 = (int32_t)floorf(ymin) - FAREWELL_SEG_MARGIN;
+    int32_t y2 = (int32_t)ceilf(ymax)  + FAREWELL_SEG_MARGIN;
+    if (x1 < 0) x1 = 0;
+    if (y1 < 0) y1 = 0;
+    if (x2 > SCREEN_WIDTH  - 1) x2 = SCREEN_WIDTH  - 1;
+    if (y2 > SCREEN_HEIGHT - 1) y2 = SCREEN_HEIGHT - 1;
+    g->x1 = (lv_coord_t)x1; g->y1 = (lv_coord_t)y1;
+    g->x2 = (lv_coord_t)x2; g->y2 = (lv_coord_t)y2;
+}
+
+// 自繪回調：同 `arc_band_draw_cb` 一樣，object 只係「塊細窗」，真正畫
+//   lv_draw_arc 落絕對座標 (233,233)／r=FAREWELL_RING_R ⇒ clip 自然只留本段。
+static void farewell_seg_draw_cb(lv_event_t* e)
+{
+    lv_obj_t* o = lv_event_get_target(e);
+    const fw_seg_t* g = (const fw_seg_t*)lv_event_get_user_data(e);
+    if (!g) return;
+    // §120v2：畫到 live_end 為止；空切片早退——LVGL 8 把 start==end 當**整圈**畫。
+    if (g->live_end <= g->start) return;
+    lv_draw_arc_dsc_t dsc;
+    lv_draw_arc_dsc_init(&dsc);
+    dsc.color   = lv_obj_get_style_arc_color(o, LV_PART_MAIN);
+    dsc.width   = (lv_coord_t)FAREWELL_RING_W;
+    dsc.rounded = 0;
+    dsc.opa     = LV_OPA_COVER;
+    lv_point_t center = { 233, 233 };
+    lv_draw_arc(lv_event_get_draw_ctx(e), &dsc, &center, FAREWELL_RING_R, g->start, g->live_end);
+}
+
 // 喺 lv_timer_handler() 之前呼叫：改物件 ⇒ 同一輪就推出螢幕。
 static void hudFarewellTick(uint32_t now_ms) {
     if (s_farewell_stop_req) {
@@ -1370,8 +1465,12 @@ static void hudFarewellTick(uint32_t now_ms) {
         s_farewell_stop_req = false;
         s_farewell_stop_why = nullptr;
         if (s_farewell_img) lv_obj_del(s_farewell_img);
+        for (uint8_t i = 0; i < FAREWELL_RING_SEGS; i++) {
+            if (s_farewell_seg_box[i]) { lv_obj_del(s_farewell_seg_box[i]); s_farewell_seg_box[i] = nullptr; }
+        }
         if (s_farewell_dim) lv_obj_del(s_farewell_dim);
         s_farewell_img = nullptr;
+        s_farewell_img_opa = 0xFF;
         s_farewell_dim = nullptr;
         s_farewell_until = 0;
         s_farewell_shown_ms = 0;
@@ -1400,15 +1499,81 @@ static void hudFarewellTick(uint32_t now_ms) {
         lv_obj_set_style_pad_all(s_farewell_dim, 0, 0);
         lv_obj_clear_flag(s_farewell_dim, LV_OBJ_FLAG_SCROLLABLE);
 
+        // §120②：圖片直接擺 top layer（不再入漸填容器），img_opa 由 0 漸入。
         s_farewell_img = lv_img_create(lv_layer_top());
         lv_img_set_src(s_farewell_img, &lv_bg_farewell);
-        // crop 起點（唔係「居中」）：見 lv_bg_farewell.h——數組覆蓋「縮後畫布」（466×1.28
-        //   ＝596）嘅 x=116..480, y=130..575 ⇒ 擺位 (50,9) ＝ 畫布左上角 (−66,−121)
-        //   ＋ crop 起點，先至還原構圖（§101③ 放大；舊版 scale=1 時係 (93,104)）。
         lv_obj_set_pos(s_farewell_img, FAREWELL_IMG_X, FAREWELL_IMG_Y);
         lv_obj_clear_flag(s_farewell_img, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_style_img_opa(s_farewell_img, LV_OPA_TRANSP, 0);
+        s_farewell_img_opa = LV_OPA_TRANSP;
+
+        // §120v2：72 片×5° 彩虹（只作色相分片，填滿邊緣由 sweep 連續推进）。
+        //   角度口徑同 NaviUI 環帶：y 向下度數、0=3 點鐘、270=12 點鐘、
+        //   **遞增＝視覺順時針**（可跨 360，BSM 弧 310..410 已證）。
+        //   建立時全 HIDDEN＋live_end=start（空切片）⇒ 掃描頭跨過先亮相。
+        for (uint8_t i = 0; i < FAREWELL_RING_SEGS; i++) {
+            fw_seg_t* g = &s_farewell_seg_geom[i];
+            g->start    = (int16_t)(270 + 360 * i / FAREWELL_RING_SEGS);
+            g->end      = (int16_t)(270 + 360 * (i + 1) / FAREWELL_RING_SEGS);
+            g->live_end = g->start;
+            farewell_seg_calc_box(g);
+            lv_obj_t* box = lv_obj_create(lv_layer_top());
+            lv_obj_set_pos(box, g->x1, g->y1);
+            lv_obj_set_size(box, g->x2 - g->x1 + 1, g->y2 - g->y1 + 1);
+            lv_obj_set_style_radius(box, 0, 0);
+            lv_obj_set_style_bg_opa(box, LV_OPA_TRANSP, 0);
+            lv_obj_set_style_border_width(box, 0, 0);
+            lv_obj_set_style_pad_all(box, 0, 0);
+            lv_obj_set_style_shadow_width(box, 0, 0);
+            lv_obj_clear_flag(box, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_set_style_arc_width(box, FAREWELL_RING_W, LV_PART_MAIN);
+            // 色相沿圓週循環一圈：h 0..255（LVGL hsv 口徑）＝0°..360°
+            lv_obj_set_style_arc_color(box,
+                lv_color_hsv_to_rgb((uint8_t)((uint32_t)i * 256u / FAREWELL_RING_SEGS), 255, 255),
+                LV_PART_MAIN);
+            lv_obj_add_event_cb(box, farewell_seg_draw_cb, LV_EVENT_DRAW_MAIN, g);
+            lv_obj_add_flag(box, LV_OBJ_FLAG_HIDDEN);
+            s_farewell_seg_box[i] = box;
+        }
     }
     s_farewell_shown_ms = now_ms + HUD_FAREWELL_MS - s_farewell_until;
+
+    // §120② 漸入：頭 1000 ms 分 16 級（~62 ms 一級、寫只變更）——逐幀寫會為咗
+    //   淡入反而開 60 個渲染窗口；16 級對 1 秒漸變肉眼仍然連續。
+    {
+        const uint32_t el = s_farewell_shown_ms;
+        const uint8_t want_opa = (el >= FAREWELL_FADE_IN_MS)
+                                   ? (uint8_t)LV_OPA_COVER
+                                   : (uint8_t)(((el * 16u / FAREWELL_FADE_IN_MS) * 255u) / 16u);
+        if (want_opa != s_farewell_img_opa) {
+            s_farewell_img_opa = want_opa;
+            lv_obj_set_style_img_opa(s_farewell_img, (lv_opa_t)want_opa, 0);
+        }
+    }
+
+    // §120v2 連續填滿（參考充電環：填滿邊緣逐 tick 推进，唔係逐段啪跳）：
+    //   sweep_end = 270 + el×360°/5000 ms（四捨五入 ⇒ el≥4993 就食滿 360°，
+    //   倒數到期前一圈必填完）⇒ 16 ms tick 每幀 ~1.15°、r232 上 ~4.7 px 步。
+    //   每幺只淨得「頭片」live_end 改變 ⇒ 只髒佢嘅細框（~30×15 px），
+    //   其餘切片 ne==live_end ⇒ 零寫入（寫只變更紅線）。
+    {
+        const uint32_t el = s_farewell_shown_ms;
+        const int32_t sweep_end =
+            270 + (int32_t)(((uint32_t)el * 360u + HUD_FAREWELL_MS / 2u) / HUD_FAREWELL_MS);
+        for (uint8_t i = 0; i < FAREWELL_RING_SEGS; i++) {
+            fw_seg_t* g = &s_farewell_seg_geom[i];
+            const int16_t ne = (sweep_end >= g->end) ? g->end
+                                 : (sweep_end > g->start ? (int16_t)sweep_end : g->start);
+            if (ne == g->live_end) continue;
+            g->live_end = ne;
+            lv_obj_t* b = s_farewell_seg_box[i];
+            if (!b) continue;
+            if (lv_obj_has_flag(b, LV_OBJ_FLAG_HIDDEN)) {
+                lv_obj_clear_flag(b, LV_OBJ_FLAG_HIDDEN);
+            }
+            lv_obj_invalidate(b);   // 細框局部失效（唔會拖全屏重繪）
+        }
+    }
 }
 
 // §115：螢幕渲染任務 TaskDisplay (Stack 8192, Pri 4) — 由原廠 Core 0 移入 **Core 1**，
@@ -1583,7 +1748,7 @@ void TaskDisplay(void *pvParameters) {
         //   ⇒ 行車中理論上可以一次取樣就湊齊 `!is_active && long_dead`，「行車中唔准
         //   全黑」呢條紅線就係靠構造而非概率。
         bool is_active = car.isLinked || (car.lastUpdateMs == 0) ||
-                         (hud_elapsed_ms(car.lastUpdateMs, now_ms) < HUD_LINK_IDLE_OFF_MS);
+                         (hud_elapsed_ms(car.lastUpdateMs, now_ms) < hudCfgLinkIdleOffMs());
 
         // 安全紅線：熄屏唔能只看 is_active。
         // 為什麼：行車中 BLE 斷流 >8 秒（手機離開、2.4G 干擾、發射器瞬斷）係常見事件，
@@ -1598,7 +1763,7 @@ void TaskDisplay(void *pvParameters) {
         //   即便是非 P 殘值也一律允許熄屏省電。門檻取 180s（遠大於 8s 活躍窗口）
         //   是為了排除「行車中偶發長斷流」仍被誤熄的窗口。
         bool long_dead = (car.lastUpdateMs != 0) &&
-                         (hud_elapsed_ms(car.lastUpdateMs, now_ms) >= HUD_NO_PKT_FORCE_OFF_MS);
+                         (hud_elapsed_ms(car.lastUpdateMs, now_ms) >= hudCfgNoPktForceOffMs());
 
         // ★ 第三條熄屏證據：**車機螢幕關／車輛休眠但封包照送**。
         //   熄屏條件本要 `!is_active`，即 BLE 真的靜 >8 s。但發射器由手機 App 餵
@@ -1609,7 +1774,7 @@ void TaskDisplay(void *pvParameters) {
         //   ⚠ 方向性保守：任何一格真・live 欄位變咗就會喚醒，所以最壞情況係「該熄未熄」，
         //   唔會出現行車中被熄呢種安全問題（同上條「行車中永不熄屏」紅線）。
         bool data_frozen = (car.dataChangedMs != 0) &&
-                           (hud_elapsed_ms(car.dataChangedMs, now_ms) >= HUD_DATA_FROZEN_OFF_MS);
+                           (hud_elapsed_ms(car.dataChangedMs, now_ms) >= hudCfgDataFrozenOffMs());
         bool head_unit_off = park_idle && data_frozen;
 
         // ★ 門訊號：把「人在唔喺車上」呢格用**車門**講清楚，而唔係只等指紋凍結 120 s。
@@ -1630,7 +1795,7 @@ void TaskDisplay(void *pvParameters) {
         bool any_door_open = car.doorDriverOpen || car.doorPassOpen ||
                              car.doorRearLeftOpen || car.doorRearRightOpen;
         bool door_open_live = any_door_open && (car.lastUpdateMs != 0) &&
-                              (hud_elapsed_ms(car.lastUpdateMs, now_ms) < HUD_LINK_IDLE_OFF_MS);
+                              (hud_elapsed_ms(car.lastUpdateMs, now_ms) < hudCfgLinkIdleOffMs());
         static bool s_door_open_seen = false;      // 開住門 ⇒ 未算落車
         static uint32_t s_egress_closed_ms = 0;    // 「門全部關咗」嘅時刻；0＝未構成落車事件
         if (any_door_open) {
@@ -1642,7 +1807,7 @@ void TaskDisplay(void *pvParameters) {
         }
         if (!park_idle) s_egress_closed_ms = 0;    // 郁車／非 P ⇒ 錨點作廢，要重新開門先再成立
         bool data_quiet = (car.dataChangedMs != 0) &&
-                          (hud_elapsed_ms(car.dataChangedMs, now_ms) >= HUD_EGRESS_OFF_MS);
+                          (hud_elapsed_ms(car.dataChangedMs, now_ms) >= hudCfgEgressOffMs());
         bool egress_off = park_idle && !any_door_open && (s_egress_closed_ms != 0) &&
                           // ★ 呢度**唔准**經 `hud_elapsed_ms()`：該 helper 專治「時間戳喺
                           //   `now` 取樣**之後**先寫」（跨核佇列／同核後續賦值）⇒ `then > now`
@@ -1654,7 +1819,7 @@ void TaskDisplay(void *pvParameters) {
                           //   49.7 日**（直到 `now_ms` 再次行到該值）⇒ 證據④條 45 s 快速倒數整個
                           //   死咗（方向只係「該熄未熄」，唔會提早熄 ⇒ 冇碰「行車中永不熄屏」紅線，
                           //   但 ③ 嘅快速路徑會靜靜變成永不成立）。
-                          (now_ms - s_egress_closed_ms >= HUD_EGRESS_OFF_MS) && data_quiet;
+                          (now_ms - s_egress_closed_ms >= hudCfgEgressOffMs()) && data_quiet;
 
         // 撕裂光學探針期間唔准熄屏（熄咗就無嘢好望，探針形同白做）。
         //   探針本身只喺 P 檔静止先准運行（見 hudSeamProbeTick 嘅安全紅線），
@@ -1677,6 +1842,14 @@ void TaskDisplay(void *pvParameters) {
         //   內容凍結／關門待機）行於 `is_active` 分支，完全唔受影響。
         if (!is_active && !long_dead) screen_off = false;
         if (hudSeamProbeActive()) screen_off = false;
+#if HUD_WIFI_CONFIG
+        // ★ §124 config mode 豁免：QR＋PIN 就係要喺圓屏睇到，熄屏等于冇入口。
+        //   呢條尤其必要：入 mode 之後 BLE 已閂 ⇒ 封包必然靜，180 s 後證據②
+        //   （ev2_nopkt）一定成立。口徑同撕裂探針：豁免寫成獨立一行，唔准改
+        //   `screen_off` 嘅形狀（取證閘門釘住嘅規格）。
+        //   方向：只准「延後熄屏」；portal 结束即 esp_restart ⇒ 唔會永久壓住政策。
+        if (hudPortalActive()) screen_off = false;
+#endif
 
         // ★ 車機螢幕狀態 = HUD 待機：raw76 bit64（car.displayOn）==0 ＝ 車機螢幕自己
         //   熄咗 ⇒ HUD 跟住待機。三重閘：封包 fresh（殘值唔算）＋泊車＋冇門開 ——
@@ -1684,7 +1857,7 @@ void TaskDisplay(void *pvParameters) {
         //   只做 OFF 方向：bit64==1 唔准叫醒 —— 否則車機任何一次亮屏都壓過證據③
         //   （指紋凍結熄屏），AMOLED 燒屏窗口重開。
         bool raw76_disp_fresh = (car.lastUpdateMs != 0) &&
-                                (hud_elapsed_ms(car.lastUpdateMs, now_ms) < HUD_LINK_IDLE_OFF_MS);
+                                (hud_elapsed_ms(car.lastUpdateMs, now_ms) < hudCfgLinkIdleOffMs());
         if (raw76_disp_fresh && park_idle && !door_open_live && !car.displayOn) screen_off = true;
 
         // §95 哨兵閃動期間唔准熄屏：閃動狀態機喺 `NaviUI::update()` 內行，熄屏又會
@@ -1757,21 +1930,26 @@ void TaskDisplay(void *pvParameters) {
             //   另一回事：0x51 係 8-bit，開機寫 0xFF、init 都寫 0xFF，254 只係軟件留底）。
             //   ⚠ 已知取捨：如果車機主題設做**恆深色**（唔跟日夜），白天都會被當夜間
             //   ⇒ 朝早唔再 +56／200。呢條要靠 `dm=`／`su=` 實車取證先定得落（§5.18）。
+            //   §124：75／56／200 同夜間時間窗一律食 NVS 設定（HudConfig）。
+            const int cfg_bright_day   = (int)hudCfg().bright_day;
+            const int cfg_bright_night = (int)hudCfg().bright_night;
+            const int cfg_day_boost    = (int)hudCfg().bright_day_boost;
             bool is_night = night_mode ||
-                            (car.timestamp > 0 && (car.hour >= HUD_NIGHT_HOUR_START
-                                                   || car.hour < HUD_NIGHT_HOUR_END));
+                            (car.timestamp > 0 && (car.hour >= hudCfg().night_start_hour
+                                                   || car.hour < hudCfg().night_end_hour));
             if (raw76_disp_fresh && car.displayOn) {
                 int sync_bright = (int)car.displayBrightness * 2;
                 if (night_mode) {
-                    if (sync_bright < HUD_BRIGHT_NIGHT) sync_bright = HUD_BRIGHT_NIGHT;
+                    if (sync_bright < cfg_bright_night) sync_bright = cfg_bright_night;
                 } else {
-                    sync_bright += HUD_BRIGHT_DAY_BOOST;   // 早上外加亮
-                    if (sync_bright < HUD_BRIGHT_DAY) sync_bright = HUD_BRIGHT_DAY;
+                    sync_bright += cfg_day_boost;   // 早上外加亮
+                    if (sync_bright < cfg_bright_day) sync_bright = cfg_bright_day;
                 }
                 if (sync_bright > 254) sync_bright = 254;
                 targetBrightness = (uint8_t)sync_bright;
             } else {
-                targetBrightness = is_night ? HUD_BRIGHT_NIGHT : HUD_BRIGHT_DAY;
+                targetBrightness = is_night ? (uint8_t)cfg_bright_night
+                                            : (uint8_t)cfg_bright_day;
             }
             car.screenBrightness = targetBrightness;
         }
@@ -2251,8 +2429,11 @@ void TaskDisplay(void *pvParameters) {
         //     ⇒ 50 ms 檔會把「閃三下」变成「抖三下」，用家無法判讀。
         //   · §105 用家定案「充電時 P 檔保持 60 fps」：彗星帶掃描照行車檔心跳
         //     （直寫推送繞過整屏重組，見 NaviUI.h；未入電／完成＝靜弧 ⇒ 照落 33 ms 檔）。
+        //   · §120v2 告別彩框連續掃描：fill 邊緣每 tick 推进 ~1°，而告別期 park_idle
+        //     恆真、亮度又非 0 ⇒ 冇豁免就跌入 P 檔 50 ms 檔（每步 ~11°，正係用家
+        //     鬧「好卡」嘅元兇之一）⇒ 照送行車檔 16 ms。
         const bool anim_must_be_smooth = hudSeamProbeActive() || naviui_sentry_flash_active() ||
-                                         naviui_charge_ring_animating();
+                                         naviui_charge_ring_animating() || hudFarewellActive();
         if (anim_must_be_smooth || !park_idle) {
             tick_ms = HUD_TICK_DRIVE_MS;       apply_ms = HUD_APPLY_DRIVE_MS;
         } else if (targetBrightness == 0) {
@@ -2348,6 +2529,13 @@ void setup() {
     //   令「讀取發射器 MAC」之前嘅取證順序喺實車匯出檔都睇到（排查黑屏用：
     //   有呢行＝面板初始化跑到；冇＝死喺 NVS/SPIFFS 之前）。
     Serial.println("[Display] panel lit before NVS/FS (boot-visible guarantee).");
+
+    // 1.8 §124 用家設定（NVS `hudcfg`）
+    //     必須喺 initNVS() 之後、**任何使用點之前**：亮度／熄屏閘喺 TaskDisplay、
+    //     充電環幾何喺 NaviUI::init（LUT 一次砌好）、光毯節拍喺第一幀——三者都喺
+    //     本行之後先跑到，所以喺呢度讀一次即全部生效。讀唔到＝逐項預設（等於
+    //     §124 改動前嘅寫死值），行為同旧映像一致。
+    hudConfigLoad();
 
     // 讀取原廠儲存的發射器 MAC (globalConfig -> wchAddress)
     // ⚠ 預設值統一引用 TeslaSerial.h 的 TITA_TX_DEFAULT_MAC（單一真相，唔准兩處寫死）
@@ -2577,13 +2765,14 @@ void setup() {
     //        佢每輪只做有界嘅 drain/解析，阻塞 BLE 呼叫行 Blocked 唔食 CPU。
     //      · TaskDisplay 放 **Core 1**（原廠 core0）——Core 0 讓俾 nimble_host
     //        （pri21 钉死），BLE 掃描／連線／notify 唔再 preempt 62.5Hz 幀距。
+    TaskHandle_t h_rx = nullptr, h_disp = nullptr;
     BaseType_t r1 = xTaskCreatePinnedToCore(
         taskReadSerial,
         "taskReadSerial",
         6144, // 充裕堆疊：高頻封包解析與 NimBLE 呼叫
         NULL,
         5,    // §115：1→5，壓過 TaskDisplay（4）⇒ 餵食點唔會俾渲染突發餓死
-        NULL,
+        &h_rx,
         1 // Core 1
     );
     Serial.printf("[System] taskReadSerial created: %s\n", (r1 == pdPASS) ? "OK" : "FAIL");
@@ -2594,32 +2783,50 @@ void setup() {
         8192,
         NULL,
         4,
-        NULL,
+        &h_disp,
         1 // §115：Core 0→1，Core 0 專留 NimBLE 棧
     );
     Serial.printf("[System] TaskDisplay created: %s\n", (r2 == pdPASS) ? "OK" : "FAIL");
     // §98 開機即印「任務地圖」：卡屏取證嘅對照基準，唔使等到 [FREEZE] 先知邊個搶邊個。
     //   nimble_host 由 NimBLE 建檔（source-cited，見 hudBleHostInfo 上面嗰段）。
-    //   §115 口徑：display=core1/pri4、rx=core1/pri5、nimble_host=core0/pri21 ⇒
+    //   ⚠ §115 修正：呢度嘅 display/rx 一定要由**真任務 handle** 攞
+    //     （uxTaskPriorityGet＋vTaskGetInfo.xCoreID）。舊版用 hudBleHostInfo 的
+    //     `self`＝呼叫者＝setup() 嘅 loopTask（core1/pri1），印出嚟好似調度冇生效。
+    //     [FREEZE] 嗰邊嘅 self 先至真係 TaskDisplay 本人（佢喺渲染任務內呼叫）。
+    //   §115 定案口徑：display=core1/pri4、rx=core1/pri5、nimble_host=core0/pri21 ⇒
     //   BLE 棧同渲染唔再同核；core1 內部由 rx(5) > display(4) 保證餵食點優先。
     //   呢條亦係 lean 映像嘅判詞：`led_link=0 debug_ui=0` 之下 [FREEZE] 若消失，
     //   就證明了用家嘅假設（除錯面太多）；若仍然出現，嫌疑人就係渲染本身。
     {
         uint8_t nh_prio = 0, self_prio = 0;
         int8_t  nh_core = -2, self_core = -2;
-        hudBleHostInfo(&nh_prio, &nh_core, &self_prio, &self_core);
+        hudBleHostInfo(&nh_prio, &nh_core, &self_prio, &self_core);  // 只用 nh_* 兩欄
+        int8_t disp_core = -2; unsigned disp_pri = 0;
+        int8_t rx_core = -2;   unsigned rx_pri = 0;
+        // ⚠ 呢個 Arduino framework 嘅 prebuilt libfreertos.a 冇 export
+        //   vTaskGetInfo／uxTaskGetSystemState，亦冇開 CONFIG_FREERTOS_VTASKLIST_
+        //   INCLUDE_COREID（TaskStatus_t 冇 xCoreID）⇒ core 無法由 handle 讀返。
+        //   兩-task 都係 xTaskCreatePinnedToCore(...,1) 創建（钉核任務 scheduler
+        //   唔會遷移）⇒ core 用創建常量；priority 由真 handle uxTaskPriorityGet
+        //   即讀（保留 §115「一定要真任務 handle」嘅修正本意）。
+        (void)disp_core; (void)rx_core;
+        disp_core = 1; rx_core = 1;
+        if (h_disp) disp_pri = (unsigned)uxTaskPriorityGet(h_disp);
+        if (h_rx)   rx_pri   = (unsigned)uxTaskPriorityGet(h_rx);
 #ifdef ENABLE_LED_LINK
         const int led_link = 1;
 #else
         const int led_link = 0;
 #endif
-        Serial.printf("[BOOT] task map: display core%d pri%u | rx core1 pri5 | "
+        Serial.printf("[BOOT] task map: display core%d pri%u | rx core%d pri%u | "
                       "nimble_host core%d pri%u | debug_ui=%d led_link=%d\n",
-                      (int)self_core, (unsigned)self_prio, (int)nh_core, (unsigned)nh_prio,
+                      (int)disp_core, disp_pri, (int)rx_core, rx_pri,
+                      (int)nh_core, (unsigned)nh_prio,
                       HUD_DEBUG_UI, led_link);
-        flightLogPrintf("[BOOT] task map: display core%d pri%u | rx core1 pri5 | "
+        flightLogPrintf("[BOOT] task map: display core%d pri%u | rx core%d pri%u | "
                         "nimble_host core%d pri%u | debug_ui=%d led_link=%d",
-                        (int)self_core, (unsigned)self_prio, (int)nh_core, (unsigned)nh_prio,
+                        (int)disp_core, disp_pri, (int)rx_core, rx_pri,
+                        (int)nh_core, (unsigned)nh_prio,
                         HUD_DEBUG_UI, led_link);
     }
 

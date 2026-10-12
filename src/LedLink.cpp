@@ -233,8 +233,31 @@ static bool     s_addrFromScan = false;
 static uint8_t  s_connectFails = 0;
 static bool     s_driveGate = false;
 static bool     s_notifySubscribed = false;
+// 最近一次**實際送出去**嘅幀（keepalive 重發用）。黑色 keepalive 會把
+//   write-only-on-change 嘅靜態燈效喺 5 s 內抹走 ⇒ 必須重發上一格色。
+static uint8_t  s_lastFrame[led::MAX_FRAME + 1] = {0};
+static uint8_t  s_lastFrameLen = 0;
 
-static void ledSetState(LedState st) { s_state = st; s_stateMs = millis(); }
+static const char* ledStateName(LedState st) {
+    switch (st) {
+    case LED_OFF:       return "OFF";
+    case LED_IDLE:      return "IDLE";
+    case LED_SCANNING:  return "SCANNING";
+    case LED_CONNECTING:return "CONNECTING";
+    case LED_READY:     return "READY";
+    case LED_BACKOFF:   return "BACKOFF";
+    case LED_REST:      return "REST";
+    }
+    return "?";
+}
+
+static void ledSetState(LedState st) {
+    if (st != s_state) {
+        Serial.printf("[LED] 狀態 %s → %s\n", ledStateName(s_state), ledStateName(st));
+    }
+    s_state = st;
+    s_stateMs = millis();
+}
 
 // ---- 掃描候選判定 -------------------------------------------------------------
 
@@ -314,6 +337,10 @@ static void ledDrainRing() {
         uint8_t len = s_ring[s_ringTail][0];
         if (s_writeChr->writeValue(&s_ring[s_ringTail][1], len, false)) {
             s_txCount++;
+            if (len <= led::MAX_FRAME) {
+                memcpy(s_lastFrame, &s_ring[s_ringTail][1], len);
+                s_lastFrameLen = (uint8_t)len;
+            }
         } else {
             s_txDropped++;
         }
@@ -415,9 +442,13 @@ static void ledClientTick() {
             s_notifyChr = nullptr;
             s_notifySubscribed = false;
         }
-        s_client = NimBLEDevice::createClient(s_targetAddr);
-        if (!s_client) { ledSetState(LED_BACKOFF); break; }
         Serial.printf("[LED] 連線燈帶 %s...\n", s_targetAddrStr.c_str());
+        s_client = NimBLEDevice::createClient(s_targetAddr);
+        if (!s_client) {
+            Serial.println("[LED] createClient 失敗（NimBLE 未就绪／內部 RAM 唔夠）");
+            ledSetState(LED_BACKOFF);
+            break;
+        }
         if (!s_client->connect(2500)) {
             if (s_client->isConnected()) s_client->disconnect();
             NimBLEDevice::deleteClient(s_client);
@@ -425,8 +456,12 @@ static void ledClientTick() {
             s_writeChr = nullptr;
             s_notifyChr = nullptr;
             s_notifySubscribed = false;
-            if (!s_addrFromScan && ++s_connectFails >= 4) {
-                Serial.println("[LED] 直連連續 4 次失敗 → 清除 NVS MAC，改回掃描");
+            // NVS 嘅 MAC 當「提示」唔當「事實」：連唔著就快啲返轉頭按名掃描。
+            //   注意：失敗原因唔係 MAC 過期——燈帶用 public 位址（2026-10-12 NimBLE 掃描實測
+            //   IOTBTCD0 = 08:65:f0:20:8c:d0，固定唔變）；真正原因係 BLE 點對點，Mac 同 ESP
+            //   搶邊個連到。節流 30 s＋退避 5..60 s 令舊版 4 次先自癒 ⇒ 枱架 3 分鐘出唔到掃描。
+            if (!s_addrFromScan && ++s_connectFails >= 2) {
+                Serial.println("[LED] 直連連續失敗 → 清除 NVS MAC，改回掃描");
                 s_targetAddrStr.clear();
                 s_connectFails = 0;
                 Preferences prefs;
@@ -466,13 +501,12 @@ static void ledClientTick() {
             ledSetState(LED_BACKOFF);
             break;
         }
-        // Keepalive：定期發一條靜態黑（避免設備進入休眠）
+        // Keepalive：重發**上一格實際送出去嘅命令**（唔 send 黑色）。
+        //   舊實作每 5 s 送 3B A1 h=s=v=0（靜態黑），而 ledLinkMapSignals() 係
+        //   write-only-on-change ⇒ 任何靜態燈效撐唔過 5 s 就被抹黑（枱架 2026-10-12 目視前查實）。
         if (now - s_lastPingMs >= LED_PING_INTERVAL_MS) {
             s_lastPingMs = now;
-            // 發一條黑色（hue=0, sat=0, val=0）做 keepalive
-            uint8_t buf[led::MAX_FRAME];
-            size_t n = led::encodeStaticHsv(buf, sizeof(buf), s_seq++, 0, 0, 0, 0x32);
-            if (n) ledLinkSend(buf, n);
+            if (s_lastFrameLen) ledLinkSend(s_lastFrame, s_lastFrameLen);
         }
         break;
 

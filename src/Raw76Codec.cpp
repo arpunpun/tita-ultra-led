@@ -8,7 +8,8 @@
 // ★ 盲點破解（2026-10-10 實車 Log 分析）：
 //   sentryModeState (3u@104): 0=關閉/行車中、1=哨兵武裝待命 (Armed/Standby)
 //   simpleLockStatus (2u@107): 1=駐車上鎖 (Parked & Locked)、2=行車自動落鎖 (Drive Locked)
-//   vehicleHeading (9u@114): 羅盤方位角，單位度 (°)，值域 0~359（0=正北，90=正東）
+//   vehicleHeading (9u@114): 羅盤方位角，單位度 (°)，值域 0~359（0=正北；§117⑦ 實車
+//     取證係**逆時針**：90=正西 ⇒ 渲染層角度取負做水平鏡像）
 #define RAW76_FIELDS(X) \
 X(protocolVer, 0, 3, false) \
 X(messageType, 3, 2, false) \
@@ -191,7 +192,7 @@ bool raw76Extract(const uint8_t* frame, size_t len, Raw76Snapshot& snap) {
     snap.pedalMap          = uint8_t(vdfGet(frame, F_pedalMap));
     snap.hornSwitchPressed = vdfGet(frame, F_hornSwitchPressed) != 0;
     snap.uiSpeed           = uint16_t(vdfGet(frame, F_uiSpeed));
-    // ★ 羅盤方位：vehicleHeading 9u@114，0~359°（0=正北，90=正東）。——
+    // ★ 羅盤方位：vehicleHeading 9u@114，0~359°（0=正北；§117⑦ 實車證逆時針，90=正西）。
     snap.vehicleHeading    = uint16_t(vdfGet(frame, F_vehicleHeading));
     // §95 哨兵狀態：3u@104（0=關閉／行車中、1=武裝待命；2+ 語義未證 ⇒ 只准入取證行）。
     snap.sentryModeState   = uint8_t(vdfGet(frame, F_sentryModeState));
@@ -247,6 +248,13 @@ bool raw76Extract(const uint8_t* frame, size_t len, Raw76Snapshot& snap) {
     snap.chargeStatus      = uint8_t(vdfGet(frame, F_chargeStatus));
     snap.chargeHoursRemaining = uint16_t(vdfGet(frame, F_chargeHoursRemaining));
     snap.tpmsLocation      = uint8_t(vdfGet(frame, F_TPMSLocation));
+    // §124 方向盤控制鍵原值（swcLeftButton 3u@272／swcleftScroll 2u@275／
+    //   swcRightButton 3u@280／swcRightScroll 283）：位已喺 X-macro 表解到，
+    //   呢度只係首次攞入 snapshot ⇒ 供 [RAW76] 取證＋config 觸發偵測食。
+    snap.swcLeftButton     = uint8_t(vdfGet(frame, F_swcLeftButton));
+    snap.swcLeftScroll     = uint8_t(vdfGet(frame, F_swcleftScroll));
+    snap.swcRightButton    = uint8_t(vdfGet(frame, F_swcRightButton));
+    snap.swcRightScroll    = uint8_t(vdfGet(frame, F_swcRightScroll));
     snap.tpmsPressureRaw   = uint8_t(vdfGet(frame, F_tpmsPressure));
     snap.tpmsSoftWarning   = vdfGet(frame, F_tpmsSoftWarning) != 0;
     snap.tpmsHardWarning   = vdfGet(frame, F_tpmsHardWarning) != 0;
@@ -390,6 +398,13 @@ void raw76ApplyTo(TeslaCarStatus& car, const Raw76Snapshot& s) {
     car.steeringAngle = (s.steeringAngle01 >= 0)
         ? int16_t((s.steeringAngle01 + 5) / 10)
         : int16_t(-((-s.steeringAngle01 + 5) / 10));
+
+    // —— §124 方向盤控制鍵原值直通（碼值語義未實車定案 ⇒ 只俾取證行＋config 觸發
+    //    偵測食；偵測側用「非零＝有動作」＋可配置碼，唔准渲染層其他地方食）。——
+    car.swcLeftButton  = s.swcLeftButton;
+    car.swcLeftScroll  = s.swcLeftScroll;
+    car.swcRightButton = s.swcRightButton;
+    car.swcRightScroll = s.swcRightScroll;
 
     // —— 駕駛模式：`UI_pedalMap` 值比較 0 CHILL/1 SPORT/2 PERFORMANCE（3 clamp CHILL）——
     car.driveMode = (s.pedalMap <= 2) ? s.pedalMap : 0;

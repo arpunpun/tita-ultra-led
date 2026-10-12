@@ -27,8 +27,17 @@
 //        (378..422) 之間嘅 18px 真空槽（角 r≈183 ≤215），唔撞任何帶。
 //        能耗條係小程序嘅招牌元素，「顯示做完」必需佢。
 //
-//  ⚠ 呢兩組旗標都唔影響任何訊號解碼／數據層：p[] 照解、FlightLog 照記，
+//  ⚠ 呢啲旗標都唔影響任何訊號解碼／數據層：p[] 照解、FlightLog 照記，
 //    走嘅只係「渲染」同「調試通道」。
+//
+//  HUD_WIFI_CONFIG（§124）
+//      1（預設）：手機連 HUD 熱點改配置＋經 WiFi 推 bin（OTA）。
+//      0          ：`HudPortal` 成段唔編譯 ⇒ 冇 WiFi／WebServer／Update 依賴，
+//                 方向盤長按唔會進入 config mode（配置仍由 NVS 讀，讀到預設值）。
+//      ⚠ 1 唔係「常開熱點」：AP／WebServer 只喺 config mode（方向盤右鍵向左長按
+//        ≥5 秒、P 檔靜止）先至存在，而且进入前會 `NimBLEDevice::deinit()` 停 BLE
+//        ——內部 SRAM 得返 ~36 KB（main.cpp taskReadSerial 上方註解），兩條無線棧
+//        同時養唔起。存完配置／OTA 成功即重啟，BLE 隨重啟返還。
 // ============================================================================
 #ifndef TITA_HUD_FEATURES_H
 #define TITA_HUD_FEATURES_H
@@ -39,6 +48,10 @@
 
 #ifndef HUD_AUX_BADGES
 #define HUD_AUX_BADGES 0      // 關閉：能耗條＋驅動模式徽章（用家要求刪除）
+#endif
+
+#ifndef HUD_WIFI_CONFIG
+#define HUD_WIFI_CONFIG 1     // §124：熱點 config＋WiFi OTA（僅 config mode 存活）
 #endif
 
 #endif  // TITA_HUD_FEATURES_H

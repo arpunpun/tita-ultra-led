@@ -7,6 +7,7 @@
 //   睇到嘅 HUD_DEBUG_UI 永遠係 0，調試欄位會**看似存在但从未編譯入映像**。
 //   HudFeatures.h 檔頭亦寫明同类陷阱：一條忘記帶 -D 嘅新 env 就會令成輪測試假綠／全紅。
 #include "HudFeatures.h"
+#include "HudConfig.h"   // §124：充電環幾何／分級／光毯節拍嘅預設喺 HudConfig.cpp，呢度只係取值口徑
 
 // ==============================================================================
 // 轉向指示燈局部髒矩形常數規格 (72x280 局部繪圖盒，消除 442x442 全屏重繪撕裂)
@@ -52,14 +53,19 @@
 //   食同一個 CHARGE_RING_W，所以「充電環」同「充電動畫」一定同步幼 2px，唔會分化。
 //   （§109①／② 兩項係 §102 嗰批口頭清單嘅尾數：§102–§108 個號已被素材修復／
 //    充電環重做／推送模式／光毯用晒 ⇒ 呢度先至記 §109，唔係新需求。）
-#define CHARGE_RING_W        6    // 環線寬；MAIN 軌跡＋canvas 環帶同寬（18→16→14→10→8→6：§110③ 用家再幼 2px）
-#define CHARGE_RING_R_IN    226   // 墨跡內緣 = R_OUT − W（232−6=226，跟 CHARGE_RING_W=6）
+// §124：以下四項（環寬／外緣／彗星帶長度／分級閾）由 `#define` 升做 NVS 設定，
+//   預設值逐項括號標明；數值來源＋範圍单一真相喺 HudConfig.cpp。
+//   ⚠ 只喺**開機**套用：LUT（s_ring_px）喺 NaviUI::init 按當時幾何一次砌好，
+//     行中改寬會搞到筆畫帶同 LUT 不一致（§109 嗰類切口）。config 頁 save→重啟。
+//   ⚠ ring_w 上限 7：LUT 條目嘅徑向欄 cls 只有 4 bit，且弧遮蔽表 s_ring_occ 得 7 槽。
+#define CHARGE_RING_W        (hudCfg().ring_w)              // 預設 6（18→16→14→10→8→6）
+#define CHARGE_RING_R_IN     ((int)hudCfg().ring_r_out - (int)hudCfg().ring_w)  // 內緣 = R_OUT − W（預設 226）
 #define CHARGE_RING_ROT     270   // 0% 起點 = 12 點鐘（順時針掃到 SOC%）
-#define CHARGE_RING_R_OUT   232   // 墨跡外緣（= 屏半徑）
+#define CHARGE_RING_R_OUT   ((int)hudCfg().ring_r_out)      // 墨跡外緣（預設 232 = 屏半徑）
 // 充電環分色（§92①）：`soc > GREEN_ABOVE` 綠／`soc > RED_ABOVE` 橙／否則紅。
 // ⚠ 用家原文「>50 綠／21-49 橙／0-20 紅」冇交代 50 ⇒ 依上述式 50 歸**橙**（保守）。
-#define CHARGE_RING_SOC_GREEN_ABOVE 50
-#define CHARGE_RING_SOC_RED_ABOVE   20
+#define CHARGE_RING_SOC_GREEN_ABOVE (hudCfg().soc_green_above)   // 預設 50
+#define CHARGE_RING_SOC_RED_ABOVE   (hudCfg().soc_red_above)     // 預設 20
 // §110② 用家指令：未點亮軌跡唔再恆定暗綠，食同一 tier 嘅暗色版（見
 //   `charge_ring_track_color`）⇒ 漸變終點同色相，橙/紅 tier 唔再撚入暗綠。
 // 充電環動態（§106 用家重定義，取代 §105 嘅「180° 帶＋540° 掃＋空環 GAP」）＝
@@ -77,25 +83,37 @@
 //   LVGL 整屏重組，屆時 canvas 由 s_ring_buf 重新 blit ⇒ 內容恆一致。
 //   ⚠ 頂層外環帶弧（ARC_BAND 232：車門／BSM／轉向／煞車環）任何一粒可見 ⇒
 //     該幀退回 canvas 弄污路徑：提示弧永遠贏過充電環，唔准遮（用家紅線）。
-#define CHARGE_RING_TAIL_DEG   40   // §110④ 彗星帶長度（度）：頭全分級色 → 40° 後全軌跡（原 20° 用家話太短）
-#define CHARGE_RING_SWEEP_MS   3000 // 頭掃一圈基準時長（0 kW）；§111② 實際週期 = 基準/(1+kW/10)，4× 封頂（≥30 kW ⇒ 750 ms）
+#define CHARGE_RING_TAIL_DEG   (hudCfg().ring_tail_deg)   // §110④ 彗星帶長度（度）：預設 40（原 20° 用家話太短）
+#define CHARGE_RING_SWEEP_MS   hudCfgRingSweepMs()        // 頭掃一圈基準時長（0 kW，預設 3000）；§111② 實際週期 = 基準/(1+kW/10)，4× 封頂（≥30 kW ⇒ 750 ms）
 // （§103–§105 嘅 90°/180° 帶、FILL/HOLD/FADE 三段、540° 掃法同 GAP 全部淘汰；旧注見 git。）
 
 // ============================================================================
 // P 檔版面 ＋ 背景車身圖
 // ----------------------------------------------------------------------------
-// §113 · P 檔背景車身圖換側視 neon Model Y（assets/neon_car_v2.png）：
-//   去棋盤格底＋影子＋圓幕 mask 後以 465×465 畫布焗，tools/png_to_lvgl565.py
-//   無損 crop ⇒ 數組 **374×138**（crop 起點 x=46, y=166），.rodata 103,224 B
-//   （舊 447×455 = 406,770 B，省 ~300 KB）。擺位 = 畫布 (0,0)＋crop 起點。
+// §113→§115 · P 檔背景車身圖＝側視 neon Model Y（assets/neon_car_v3.png，
+//   原 2048×1152 黑底 16:9 ⇒ 縮 465×262 原樣焗 TRUE_COLOR，綠光地面帶屬畫面一部分）。
+//   車身墨帶喺畫布 y76..239 ⇒ 擺 (0,90) 還原返 §113 時嘅車身視覺位（166..304）。
+//   .rodata = 243,660 B（舊 374×138 版 103,224 B；由 465×262 無純黑邊可削）。
 // · 版面中軸（充電＝P 檔共用介面）：
 //   時鐘（ms_28）→ SOC＋%（uni_80＋ms_28）→ 車身 → 續航（ms_48）→ 狀態（ms_16）
 // ----------------------------------------------------------------------------
-#define BG_CAR_X            46   // §113 crop 起點（畫布 465×465 → 數組 374×138）
-#define BG_CAR_Y            166
-// §114 溫度膠囊（藍=車內／橙=車外）：72×26 @ CENTER(∓40,−160)
-#define TEMP_PILL_W         72
+#define BG_CAR_X            0    // §115 16:9 畫布 465×262 滿闊，唔使橫向補償
+#define BG_CAR_Y            90
+// §114 溫度膠囊（藍=車內／橙=車外）：88×26（§125 用家「溫度顯示加長」：72→88，
+//   icon→text 縫 5→21 px；中心距 96 保持舊 8 px 中縫 ⇒ 槽位 x 隨之外扩 8 px/邊）
+// §116④c 槽位口徑（用家確認）：
+//   · P 檔 → TEMP_PILL_Y_P：**常駐**（泊車／充電中都顯示）。真空槽實量：車身圖
+//     §115 畫布 y90..351 嘅**墨跡**只到 304（車身＋地面光帶），下面到續航行
+//     ms48 墨跡頂 346 之間係純黑 ⇒ 膠囊 y312..338，兩邊各 ~8px 縫；
+//     同時修掉 §114 bug（舊閘只喺「充電中」收膠囊，P 未充電時佢哋坐 y60..86
+//     直接壓住時鐘 ms28 墨跡 44..77）。
+//   · D／R 檔 → TEMP_PILL_Y_TOP：維持頂槽（y60..86），但 D 檔 AP 頂帶
+//     （466×140 @TOP_MID）active 時收埋（§116④d）。
+#define TEMP_PILL_W         88    // §125（舊 72）：加長膠囊，圖標＋數碼之間留 ~21 px 縫
 #define TEMP_PILL_H         26
+#define TEMP_PILL_X_OFF     48    // §125（舊 ∓40）：W=88 先至保持中縫 8 px（左 141..229／右 237..325）
+#define TEMP_PILL_Y_TOP     (-160)  // @CENTER 偏移：盒 60..85
+#define TEMP_PILL_Y_P       92      // @CENTER 偏移：盒 312..337
 #define CHG_Y_CLOCK         44    // 時鐘行（ms_28），同 SOC 帶留縫
 #define CHG_Y_SOC           92
 #define CHG_Y_RANGE         346   // §92②：336→346（落 10px；ms_48 墨跡 346..398）

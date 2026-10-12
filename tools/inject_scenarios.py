@@ -14,7 +14,7 @@
   成幀欄位移位一格 ⇒ 工具＋映像要同一批。`--selfcheck` 嘅 ⑥ 信封閘會點名
   源碼／ENVELOPE 有冇漂移。
 """
-import sys, os, time, threading, random
+import sys, os, time, threading, random, itertools
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -363,6 +363,36 @@ def _heading_sweep_seq(sec=36.0):
         yield base(gear=4, uiSpeed=40, vehicleHeading=int(el * 10.0) % 360)
 
 
+def _traffic_light_seq(sec=30.0):
+    """交通燈圈 §118「成個圈同時閃」驗證場景（5 s 一輪，紅→綠轉換發生 6 次）。
+
+    每輪節拍：
+      0.0–1.5 s  紅燈泊定（speed=0 ⇒ 目標尺寸 419 全開）
+      1.5–3.5 s  轉綠＋即刻起步（speed 0→20、距離 50 m ⇒ 目標由 419 跌返 ~259）
+                 ⇒ 1.2 s 閃爍窗口同「尺寸縮細」重疊：舊版跟隨器喺閃爍期照樣每
+                 60 ms 寫 set_size，用家見到「边缘郁緊＋閃、唔係同時閃」；
+                 §118 凍結後应该是**成個圈定大細、纯粹黄/绿闪**。
+      3.5–4.5 s  綠燈行車（閃完先開始連續收細）
+      4.5–5.0 s  返紅燈（為下一輪紅→綠做準備）
+    """
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < sec:
+        el = (time.monotonic() - t0) % 5.0
+        if el < 1.5:
+            yield base(gear=4, uiSpeed=0,
+                       tcControlLightState=1, tcControlDistance=50)
+        elif el < 3.5:
+            k = (el - 1.5) / 2.0
+            yield base(gear=4, uiSpeed=int(20 * k),
+                       tcControlLightState=2, tcControlDistance=50)
+        elif el < 4.5:
+            yield base(gear=4, uiSpeed=20,
+                       tcControlLightState=2, tcControlDistance=50)
+        else:
+            yield base(gear=4, uiSpeed=0,
+                       tcControlLightState=1, tcControlDistance=50)
+
+
 SCENARIOS = {
     # ---- 光毯流暢度：±360 平滑掃，120°/s，視覺应無一格一格
     #   ⚠ speed 必須 ≤15：D 檔 show_fsd 閘門係 `speed <= 15`（src/NaviUI.cpp），
@@ -393,6 +423,8 @@ SCENARIOS = {
     "gear_P_charge":   lambda: iter([base(gear=1, uiSpeed=0, chargeStatus=2,
                                           uSOE=62, smoothBattCurrent=-300,
                                           chargeHoursRemaining=95)] * 200),
+    # ---- §122 充電×車門弧像素共存取證（20 s 五段，判詞見 _charge_door_seq docstring）
+    "charge_door":     lambda: _charge_door_seq(),
     # ---- 圓幕版面重疊回歸（P＋四輪胎壓＋時間／續航＋能量條）
     "p_full":          lambda: _p_layout_seq(),
     "p_charge_full":   lambda: _p_layout_seq(charge=True),
@@ -411,6 +443,8 @@ SCENARIOS = {
     "bsm_levels":      lambda: _bsm_seq(),
     # ---- 羅盤方位指示器（§92/§100⑥ D 檔顯示）：0→360° 勻速掃 36 s
     "heading_sweep":   lambda: _heading_sweep_seq(),
+    # ---- 交通燈圈（§118）：紅→綠起步重疊閃爍窗口，驗「成個圈同時閃」
+    "traffic_light":   lambda: _traffic_light_seq(),
     # ---- AP：官方 DAS 兩條列舉分級
     #   扶手提醒（藍 500ms 閃圈）＝ handsOn 3 REQD_VISUAL／4 CHIME_1
     "ap_attention":    lambda: iter([base(gear=4, uiSpeed=60, autopilotState=3,
@@ -517,6 +551,30 @@ def _alert_seq():
         end = time.monotonic() + 2.5
         while time.monotonic() < end:
             yield base(**c)
+
+
+def _charge_door_seq(sec=20.0):
+    """§122 取證：充電中逐個開門 ⇒ 充電環**唔准**退回 canvas 弄污路徑。
+    判詞：串口 [RGBOX] 推送計數要繼續 ~30 筆/s（舊行為：開門嗰刻退回
+    canvas ⇒ 整屏重組 ~116 ms ⇒ 推送 Rate 塌到 ~2/s 且視覺「環跳 14°」）。
+      0–4 s   冇門（基準直寫速率）
+      4–8 s   FL 開（10點半方向）
+      8–12 s  FL+FR 開（左右兩段遮蔽）
+      12–16 s trunk 開（6 點鐘＝§106e [RGBTM] 探針窗口，fb_stale 要照樣 0）
+      16–20 s 全收（遮蔽表清空，環還原全環直寫）
+    """
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < sec:
+        el = time.monotonic() - t0
+        kw = dict(gear=1, uiSpeed=0, chargeStatus=2, uSOE=62,
+                  smoothBattCurrent=-300, chargeHoursRemaining=95)
+        if 4.0 <= el < 8.0:
+            kw["doorStatusFL"] = 1
+        elif 8.0 <= el < 12.0:
+            kw["doorStatusFL"] = kw["doorStatusFR"] = 1
+        elif 12.0 <= el < 16.0:
+            kw["doorStatusTrunk"] = 1
+        yield base(**kw)
 
 
 def _stress_seq():
@@ -762,7 +820,10 @@ def main():
         time.sleep(1.0)
         print("[inject] RESET=1 ⇒ 已脈衝 RTS（DTR 已放低），boot 行會入 log")
 
-    gen = SCENARIOS[name]()
+    # 枱架取證：LED 燈帶清除過期 NVS MAC 要「連續 4 次連線失敗」，每次俾 30 s 節流閘住
+    #   ⇒ 單個 20 s 場景永遠唔夠一個週期。LOOP=n 把同一場景接連重跑 n 次（唔改場景本身）。
+    loop = max(1, int(os.environ.get("LOOP", "1")))
+    gen = itertools.chain.from_iterable(SCENARIOS[name]() for _ in range(loop))
     tx = 0
     t_next = time.monotonic()
     print(f"[inject] scenario={name} port={port} @10Hz")

@@ -1,6 +1,6 @@
 # TITA Ultra HUD — 目前所有已實現效果規格（按檔位）
 
-> 俾其他 AI／協作者嘅**單一事实源**。所有數值直接抄自工作區代碼（commit `6ffb825` ＋未 commit 嘅 §111③ `src/NaviUI.cpp` diff），唔係設計意向稿。
+> 俾其他 AI／協作者嘅**單一事实源**。所有數值直接抄自工作區代碼（commit `d6756fd` ＋未 commit 嘅 §115／§116 工作區 diff），唔係設計意向稿。
 > ⚠ **註解會講大話，代碼先係真相**。本檔已剔除只喺註釋/README 出現、實際冇渲染路徑嘅效果（集中喺 §9「死碼清單」）。
 > 行參照格式：`檔:行`，全部相對 repo 根目錄。
 
@@ -21,27 +21,27 @@
 
 ```
 lv_scr_act:
-  1  s_bg_layer          466×466 circle  全屏底色（R 紅／N 灰）        :1988
-  2  s_bg_car_img        466×466 neon car 底圖（淨 P 檔 show）        :2001
-  3  s_aeb_layer         466×466 紅漸變（喺所有文字之下＝背景變紅）    :2010
-  4  s_pedal_layer       466×233 @BOTTOM_MID 功率漸變帶               :2029
-  5  s_traffic_light_circle                                             :2046
-  6  s_ap_warning_box    466×140 @TOP_MID（§115② 單盒垂直漸變）        :2060
-  7  ┌─ s_rim_layer（466×466 容器，:2246）—— 下面 8..14 全部 reparent 入面，
-     │   ⇒ 永遠蓋喺光毯之上（§101⑥），提示弧贏過充電環（用家紅線）
-  8  s_r_border_flash    466×466 circle border                        :2127
-  9  s_light_arc         大燈弧 225–315°, w3, #C7C7CC                  :2141
- 10  s_brake_ring        466×466 circle border (255,59,48) w6          :2145
- 11  s_brake_light_arc   煞車燈弧 45–135°, w3, (255,59,48)             :2158
- 12  s_arc_ap            464×464 AP U 弧 135→405°（270°，底部開口）      :2166
- 13  s_bsm_arc_l/r + s_bsm_band_l/r                                    :2184,2190
- 14  s_turn_l_box / s_turn_r_box  72×280 @y93                           :2205
- 15 └─
- 16  s_drive_layer       466×466 容器：光毯 canvas／s_speed_box／P 面板／R 面板 :2229
- 17  TPMS ×4 膠囊、temp/limit label、（effort bar＝已關）                :2279
- 18  車門弧 ×6（最後建立 ⇒ screen 子物件之中最高 z，蓋住 rim_layer）      :2735
+  1  s_bg_layer          466×466 circle  全屏底色（R 紅／N 灰）        :2008
+  2  s_bg_car_img        465×262 neon car 底圖 @(0,90)（淨 P 檔 show）  :2022
+  3  s_aeb_layer         466×466 紅漸變（喺所有文字之下＝背景變紅）    :2031
+  4  s_pedal_layer       466×233 @BOTTOM_MID 功率漸變帶               :2050
+  5  s_traffic_light_circle                                             :2067
+  6  s_ap_warning_box    466×140 @TOP_MID（§115② 單盒垂直漸變）        :2084
+  7  rim 元件原建立次序：s_r_border_flash :2143 → s_light_arc :2157 → s_brake_ring :2161
+     → s_brake_light_arc :2174 → s_arc_ap :2186 → s_bsm_arc_l/r :2204 → s_bsm_band_l/r :2221
+     → s_turn_l/r_box :2225
+  8  s_drive_layer       466×466 容器：光毯 canvas／s_speed_box／P 面板／R 面板 :2249
+  9  s_rim_layer         466×466 容器（:2266）—— 下面 10 全部 reparent 入面，
+     ⇒ 永遠蓋喺光毯之上（§101⑥），提示弧贏過充電環（用家紅線）
+ 10  §116① rim[] reparent 陣列順序 = **由底到頂**（:2279-2285）：
+         s_r_border_flash → s_arc_ap → s_light_arc → s_brake_ring → s_brake_light_arc
+         → s_bsm_arc_l/r → s_bsm_band_l/r → s_turn_l/r_box
+     ⇒ AP U 弧由「蓋住車燈／煞車」降到煞車環之下；配合 `s_arc_ap` 盒 464→**458**
+       （外緣 r 229），屏緣 230..233 由車燈弧／煞車環獨佔 ⇒ 結構上唔會再俾 AP 遮。
+ 11  TPMS ×4 膠囊（:2300-2340）、溫度膠囊 ×2（:2362-2397，直接 screen 子物件 ⇒ 喺 drive 層之上）
+ 12  車門弧 ×6（最後建立 ⇒ screen 子物件之中最高 z，蓋住 rim_layer）  :2811-2826
 lv_layer_top:
- 19  s_heading_box（車頭三角）、s_sentry_flash、s_gear_box（檔位徽章）   :2414,2425,2694
+ 13  s_heading_box（車頭三角 :2484）、s_sentry_flash（:2494）、s_gear_box（檔位徽章 :2770）
 ```
 
 ### 0.2 通用語義（好容易擭錯，先睺呢度）
@@ -52,6 +52,48 @@ lv_layer_top:
 * **推送治理紅線（§106h 實證）**：所有直接推送 **X 必須鎖 0..465 全寬**，只准裁 Y；partial-X ＋ 0x3C 分塊 ⇒ CO5300 column counter 行內折返 ⇒ 弧中間出現純黑凹口。`src/main.cpp:502-504,538-540`
 * **用家紅線**：任何弧/畫素唔准出 466×466 屏外，出界 ⇒ 屏邊 1px 黑線。
 * **寫入紀律**：所有 style 寫入係 read-compare-write（`navi_set_arc_color` / `navi_set_text_color` / `navi_label_set_text`，`NaviUI.cpp:56-141`）；全屏物件每次寫＝一次整屏重组。
+
+### 0.3 §116 六項微調（本次改動，全部零性能成本）
+
+| 項 | 改咗乜 | 源碼 |
+|---|---|---|
+| ① | `s_arc_ap` 盒 464→**458**（外緣 r 229）＋ rim[] z 序重排 ⇒ 車燈弧／煞車環永遠唔俾 AP 弧遮 | `NaviUI.cpp:2186`, `:2273-2285` |
+| ② | 車頭朝向三角 `#FF3030` → **`#00E5FF` 科技冰藍**、`border_width=0` | `NaviUI.cpp:571-578` |
+| ③ | 檔位徽章切檔後頭 **2000 ms** 照舊彈出＋底框，之後 `bg_opa=TRANSP`／`border=0`／`@BOTTOM_MID(0,−14)`（退底、落 30 px 騰出光毯起手位） | `NaviUI.cpp:4805-4813` |
+| ④a | `CHARGE STOPPED` 狀態行改 **`#FF9500` 琥珀**（進行中／完成照舊 `#00E676` 綠），經讀回比較閘門 | `NaviUI.cpp:4496-4506` |
+| ④b | 未插槍（`!isChargingNow && chargeStatusCode==0`）⇒ 收起 **64×64 閃電圖標**，改用「數字＋%」（§121）嘅墨跡寬重新置中 | `NaviUI.cpp:4255-4262` |
+| ④c | 溫度膠囊喺 **P 檔常駐**（泊車＋充電中都顯示），槽位 **@CENTER(∓40, +92) ⇒ y 312..337**（車身墨帶 304 之下、續航行墨跡 346 之上嘅純黑真空帶）；D／R 照舊頂槽 y 60..86 | `NaviUI.h:103-108`, `NaviUI.cpp:3537-3601` |
+| ④d | D 檔 AP 頂帶 active 時**收溫度膠囊**（唔同警示帶搶上面空間）；AP 判據上移 hoist，唔讀物件旗標（會慢一幀） | `NaviUI.cpp:3479-3492`, `:3552-3554` |
+| ⑤ | D 檔**靜態暗灰「km/h」單位錨**：`s_kmh_label` 由死物件改成 ms18 `#68707C` @CENTER(0,+112)，可見閘 `gear=='D' && !isHold && s_fsd_opa==0` | `NaviUI.cpp:2468-2478`, `:4685-4691` |
+| ⑥ | TPMS 由 P/R/N 入 **D 檔首 5000 ms** 四角膠囊全Show（資料 valid 時），之後回復「淨故障先顯示」 | `NaviUI.cpp:3922-3934`, `:3969-3971` |
+
+### 0.4 §117 實車五項回饋（本次改動；兩項係回退 §116）
+
+| 項 | 改咗乜 | 源碼 |
+|---|---|---|
+| ①② | **光毯「撕裂」＋「背景唔係半透明」同一根因**：§108 漏洞 B 將 RGB pre-multiply 落純黑＋強制 alpha=255 ⇒ 連最淡底帶都係實色黑像素，blit 時完全唔透背景圖，邊界睇落似食穿路面（§99 已證「一幀一筆」構造上冇拼接撕裂，故撕裂唔係刷新層面）。`fsd_cv_px` 改返 **straight alpha** 儲存＋LVGL software blend，§107 8×8 抖動保留壓色階；段重疊混合改 straight src-over（outA = a + da·(1−a)，主機端數值測試：40+40→74、80 上疊 235→241） | `NaviUI.cpp:1500-1536` |
+| ③ | 轉向弧**恢復跟硬件閃**（回退 §101⑤）：可見判據 `turnLevel != 0` → `car.isTurn*`（淨亮拍 ==2，同車身 100% 同相位）；琥珀→綠 400 ms 會話計時唔變 | `NaviUI.cpp:3851-3879` |
+| ④ | **D 檔一律收起溫度膠囊**（回退 §116④d  AP 帶閘——D 檔恆收後佢已無意義）；P 常駐、R／N 頂槽唔變 | `NaviUI.cpp:3542-3556` |
+| ⑤ | **檔位徽章恢復常駐外框**（回退 §116③）：刪「2 秒後退底＋落 y−14」塊，恆 bg_opa 80／border 1／@BOTTOM_MID(0,−44)；150 ms 彈出動畫保留 | `NaviUI.cpp:4792-4816` |
+| ⑥ | **BSM L1 改回橙 `255,165,0`**（撤 §100 鮮黃 `255,230,0`）：弧 init／runtime 寫色、漸變帶 cb 三個點同步；L2／hazard 紅唔變 | `NaviUI.cpp:1260-1262,2199-2201,3825-3840` |
+| ⑦ | **羅盤三角左右反轉修正**：實車「左變右右變左」⇒ raw76 `vehicleHeading` 係**逆時針**（90=西）；位置＋三角頂點角度一律取負（水平鏡像） | `NaviUI.cpp:593,652` |
+
+### 0.5 §118–§122＋§124–§125 交通燈閃爍凍結＋全元素一致性審計收尾＋告別動畫連續掃描＋綠燈減亮＋光毯 ±3° 閘＋BSM 弧加長＋溫度膠囊加長
+
+| 項 | 改咗乜 | 源碼 |
+|---|---|---|
+| §118 | **交通燈圈「成個圈同時閃」**：紅→綠 1200 ms 閃爍窗口內凍結 §94⑧ 尺寸跟隨器（唔步進、唔寫 set_size；舊版閃爍期照樣每 60 ms 縮尺寸，幾何縮細＋opa 閃重疊＝用家睇到「唔係同時閃」）。閃完續接連續收細、跟隨器狀態冇清。拍長抽 `TL_FLASH_PERIOD_MS=600` 單一常量（凍結窗=閃爍窗=×2）；新增注入場景 `traffic_light`（紅→綠起步同閃爍窗口重疊，5 s 一輪）；web sim `overlay.ts` 同步 | `NaviUI.cpp:3378-3418` |
+| §119① | **R 檔速度 font 寫入補讀回閘**：`lv_obj_set_style_text_font` → `navi_set_text_font`（舊版倒車期間每幀 refresh_style＋layout dirty，係紅線①「寫只變更」最明確嘅破口；同段 letter_space 早有閘、唯 font 漏網） | `NaviUI.cpp:4590-4594` |
+| §119② | **heading `move_foreground` 收做入 D 邊沿一次**（舊版 D 檔每幀改 child order；docs §5.13 一直宣稱邊沿制） | `NaviUI.cpp:4638-4644` |
+| §119③ | **溫度膠囊補 `LV_DITHER_ORDERED`**：§107b 教過 dither 係 per-object style、默認 NONE——§114 新加嘅 72px 橫漸變當時漏設（現行四個套用點：aeb／pedal／ap 頂帶／膠囊） | `NaviUI.cpp:2380-2383` |
+| §119④ | **heading 定位改經 `navi_set_pos`**（讀回 x/y 先寫；撤走繞過 helper 嘅裸 set_pos＋無條件 invalidate） | `NaviUI.cpp:654-658` |
+| §119⑤ | **`s_arc_ap` 納入 `ring_band_arc_visible()`**：佢唔入 `s_band_box_pool`（直接 lv_arc_create）⇒「提示贏過充電環」紅線嘅漏網物件；458 框最寬檔帶 [215,229] 同充電環 [226,232] 重疊 226..229，行車期靠 gear 閘迴避，但開機自檢／淡出路徑唔食 gear 閘。判據照 pool 口徑（HIDDEN＋MAIN arc_opa 兩個都食），culprit=-3 | `NaviUI.cpp:1912-1922` |
+| §119⑥ | init/drift 收支：交通燈圈 init `(255,0,0)`→`(255,30,30)` 抄 runtime 紅；R 盒 init 「0.5」/「METERS」→「0」/「km/h」；`src/lv_conf.h` 抖動註釋刪 ERR_DIFF 殘留教學、改列 ORDERED 四點＋§108 禁令 | `NaviUI.cpp:2079,2753,2760`, `src/lv_conf.h:12-26` |
+| §120v2 | **告別動畫 v2＝連續掃描**（用家：v1「24 段×15° 逐段啪」好卡 ⇒「吾用 24 段嘅方法～參考充電動畫」）：① 填滿邊緣由 `sweep_end=270°+el×360°/5000` 逐 tick 推進（16 ms ⇒ ~1.15°/幀），**5000 ms 填滿即熄屏**；24 段改 **72 片×5° 純色相分片**，每片加可變 `live_end`，每幺淨髒「頭片」細框、其餘零寫入；空切片早退（LVGL start==end＝整圈陷阱）。② `hudFarewellActive()` 加入 `anim_must_be_smooth` 16 ms 豁免（告別期 park_idle 恆真，唔加就 50 ms 檔每步 ~11°）。③ 圖片 1 秒 `img_opa` 16 級漸入保留。枱架：掃描段 `n=48–63/s`（v1 5–7）、`t_max` ≤4.8 ms。熄屏判定／一次性／取消語義一字冇改 | `main.cpp:334-372,1330-1560,2386-2396` |
+| §121 | **交通燈綠燈減亮**（用家「綠燈嘅顏色暗少少」）：`(30,255,80)` → `(22,184,58)`＝`#16B83A`（一次性 ×0.72，§109② `PW_COL_*` 同款手法）；抽成 `TL_COL_GREEN` 常量，常態綠＋紅→綠閃爍第二下共用；web sim `overlay.ts` 同步 | `NaviUI.cpp:1043-1044,3590-3593` |
+| §122 | **光毯顯示閘 ±5°→±3°＋退場 3 秒延遲**（用家「±5 邊沿閃來閃去～消失要 delay；3度唔係5度；3秒唔係5秒」）：① `show_fsd` D 檔舵角閘 `>5` → `>3`；② 新增 `FSD_EXIT_HOLD_MS=3000`：**只有**「D 檔＋speed ≤25＋令 show 翻 false 嘅唯一原因係舵角退返 ±3°」先食 3 秒倒數（窗口內再跨出 ±3° ⇒ 取消倒數無縫續命）；速度跨 25／轉檔離開 D／R ⇒ 即硬切唔拖；③ web sim `fsd.ts` 同步（`FSD_SHOW_DEADBAND_DEG=3`＋同款 pending 狀態機） | `NaviUI.cpp:4162-4189` |
+| §124 | **BSM 弧加長（左右各端 +15°）**（用家「加長BSM顯示長度～因為會比方向燈擋住。左側右邊」）：BSM 同方向燈弧同半徑 233、同 r-band ⇒ 方向燈（L 145..215／R 325..395，w13）閃住時整段蓋住 BSM。改建立角：L `130..230`→`115..245`、R `310..410`→`295..425`（end>360 照舊 LVGL wrap）⇒ 方向燈閃住時每邊仍剩 ~30° 可見；框由 `arc_band_calc_box` 按最寬 32px 自算，runtime 寬度/顏色/顯隱邏輯一字冇改；web sim `rims.ts` 同步 | `NaviUI.cpp:2354-2361` |
+| §125 | **溫度膠囊加長 72→88 px**（用家「溫度顯示加長」，AskUserQuestion 揀「每粒膠囊變闊」）：`TEMP_PILL_W` 72→88、新增 `TEMP_PILL_X_OFF` 48（舊 ∓40 寫死喺 init＋runtime 兩處）⇒ 中心距 96 保持中縫 8 px，左粒 141..229／右粒 237..325；圖標（fan 20／sun 18）＋「22°C」（ms16 ~37 px）之間縫 ~4→~20 px。副作用：頂槽左／右緣開始壓 FL/FR 胎壓膠囊角 ~18 px，但 y 只重疊 81..85 五行圓角外緣。槽位 y／色帶／write-only-on-change 語義冇改；web sim `drive.ts` 同步 | `NaviUI.h:105-110`, `NaviUI.cpp:2517-2560,3736-3742` |
 
 ---
 
@@ -64,7 +106,7 @@ lv_layer_top:
 | **P 充電中** | **16 ms**（§106 用家指令取消 33 ms 檔） | 150 ms | `isChargingNow` 或 `chargeStatusCode 1..5` | `main.cpp:370-371,2246-2250` |
 | 熄屏 | 100 ms | 1000 ms | `targetBrightness==0` | `main.cpp:372-373` |
 
-* **豁免（AnimationMustRunFast）**：seam 探針 active／哨兵閃動 active／**充電環彗星帶掃緊** ⇒ 強制 16/50 檔，唔准降頻。`main.cpp:2233-2241`
+* **豁免（AnimationMustRunFast）**：seam 探針 active／哨兵閃動 active／**充電環彗星帶掃緊**／**§120v2 告別彩框掃緊**（`hudFarewellActive()`；告別期 park_idle 恆真，冇豁免就跌入 50 ms 檔）⇒ 強制 16/50 檔，唔准降頻。`main.cpp:2386-2396`
 * 事件欄位（檔位、HOLD、link、turn L/R、BSM、corner radar、AP、6 門、errorCode、telemStale、speeding）**永遠 bypass 節流**；speed/radar/steering/SOC 先受 apply_ms 限制。`main.cpp:1468-1502`
 
 ### 1.1 推送模式（`~RG=0..3`，baked 預設 = **3**）
@@ -82,8 +124,8 @@ lv_layer_top:
 
 ## 2. 【P 檔】充電版面
 
-**進入條件**：`gear=='P'` 且 `isChargingNow || chargeStatusCode∈[1..5]` ⇒ `s_p_charging_box`；从未 link 過 ⇒ `s_p_loading_box`。`NaviUI.cpp:357-359,4037-4051`
-**檔位徽章**：P 檔**全程隱藏**（充電版面就係 P 嘅介面）。`NaviUI.cpp:4542`
+**進入條件**：`gear=='P'` 且 `isChargingNow || chargeStatusCode∈[1..5]` ⇒ `s_p_charging_box`；从未 link 過 ⇒ `s_p_loading_box`。`NaviUI.cpp:368,4205-4222`
+**檔位徽章**：P 檔**全程隱藏**（充電版面就係 P 嘅介面）。`NaviUI.cpp:4745-4750`
 
 ### 2.1 充電環（本專案最反覆迭代嘅效果）
 
@@ -110,15 +152,15 @@ lv_layer_top:
 
 `NaviUI.cpp:266-279`、`NaviUI.h:55-82`。§110② track 跟 tier ⇒ 橙/紅 tier 嘅尾唔再撚入暗綠变燭色。
 
-**性能/優先閂**：任何頂層帶弧（車門/BSM/轉向/煞車環）或 AP 頂帶**有一粒可見 ⇒ 本幀退回 canvas 弄污路徑**（提示弧永遠贏過充電環）。直寫 bbox 每邊外擴 2 px 抹平梳齒。`NaviUI.cpp:1877-1896,4109-4251`
+**性能/優先閂（§122 弧遮蔽表）**：外環帶弧（車門/BSM/轉向/大燈/煞車底弧）可見 ⇒ **唔再一票退回 canvas**——`ring_occ_rebuild()` 每幀將各弧墨跡帶 `[ARC_BAND_R−w, 233]` 換算入 `s_ring_occ[360]`（LUT 徑向欄 cls `(int)r−226`），充電環直寫喺遮蔽角度**逐像素让位**（repaint／composite／探針三處同食 `cls < occ`），其餘角度照舊 60 fps 直寫 ⇒ 用家「充電加開門就卡」嘅 116 ms 整屏重組路徑根除；提示弧永遠贏過充電環（用家紅線，語意不變）。**硬閘保留退回 canvas**：半透明弧（opa<COVER，如煞車環 110/190 檔）、`s_ap_warning_box`、`s_arc_ap`（§119 雙判據）。±1° 裕量食 lv_draw_arc AA 羽化。枱架證（`charge_door` 場景）：開門段 `[RGBOX]` 推送 ~54 筆/s 唔塌、`dh` 恒 5–8°、trunk 段 `[RGBTM]` `buf_stale==fb_stale`（40° 尾未出探針窗口時同步非零屬正常）。直寫 bbox 每邊外擴 2 px 抹平梳齒。`NaviUI.cpp:1877-1990,4109-4251`
 
 ### 2.2 P 檔文字列（中軸，全部寫先過 compare）
 
 | 行 | y | 內容／字體／色 |
 |---|---|---|
 | 時鐘 | `CHG_Y_CLOCK 44` | `HH:MM`，montserrat_28，白，幾何置中 |
-| SOC Hero | `CHG_Y_SOC 92` | 數字 `lv_font_uni_80` **恆白**；`%` ms28；**64×64 閃電圖標**貼右（icon_pad_x 13、icon_gap 2，按墨跡寬置中） |
-| 車身底圖 | @ (46,166) | `lv_bg_neon_car` 374×138（§113 側視 neon Model Y，去底＋圓幕 mask＋無損 crop） |
+| SOC Hero | `CHG_Y_SOC 92` | 數字 `lv_font_uni_80` **恆白**；**§121：64×64 閃電圖標喺數字前面**（icon_pad_x 13、icon_gap 2），右尾「%」`montserrat_28` 細字（pct_gap 2、基線對齊：uni80 59−1 vs ms28 30−5）；成組按墨跡寬置中 |
+| 車身底圖 | @ (0,90) | `lv_bg_neon_car` 465×262（§115 側視 neon Model Y 16:9 黑底原樣焗，車身墨帶 y166..304） |
 | 續航 | `CHG_Y_RANGE 346` | 數字 montserrat_**48** 白 ＋「km」ms28 白，gap 6 px，組合置中 |
 | 狀態行 | `CHG_Y_STATUS 402` | ms16、letter-space 2、**`#00E676` 綠**；`""`／`CHARGE COMPLETE`／`CHARGE STOPPED`／`2H50M LEFT` |
 
@@ -137,13 +179,13 @@ lv_layer_top:
 
 ## 3. 【R 檔】倒車
 
-⚠ **前置事实**：raw76 全 608 bit **冇泊車測距欄位** ⇒ `car.radarValid` **恆 false**、`radarDistanceM` 恆 2.5、`cornerRadarLeft/Right` **冇寫入點**。所以 R 檔「雷達距離系」效果而家全部行喺「無資料」分支。`src/TeslaSerial.h:259-266`
+⚠ **前置事实**：raw76 全 608 bit **冇泊車測距欄位** ⇒ `car.radarValid` **恆 false**、`radarDistanceM` 恆 2.5、`cornerRadarLeft/Right` **冇寫入點**。§115③④ 已把**視覺**改接有訊號嘅欄位（倒車車速／舵角），雷達路徑保留俾日後硬件商補數。`src/TeslaSerial.h:259-266`
 
 | 效果 | 而家實際表現（無資料時） | 有資料時嘅規格 |
 |---|---|---|
 | 全屏紅底 `s_bg_layer` | `d=2.5 ⇒ k=0` ⇒ 恆 `(80,0,0)`、`LV_OPA_60(153)` | `k=(2.5−clamp(d,0.2,2.5))/2.3`；r=`80+150k`(→230)、b=`12k`(→12)；opa=`153+102k`(→COVER)。量化：r `&~0x1F`(32 級)、b `&~0x07`(8 級)、opa `&~0x1F`；微調最快 **200 ms** 一次（換檔即時）。`NaviUI.cpp:2979-2991,3046-3093` |
-| **邊框急閃** `s_r_border_flash` | **從唔亮**（要 `radarValid`） | `d ≤ 2.0 m` 先 active；`period = 120 + ((d−0.2)/1.8)^1.3 · 950` ms，**floor 240 ms**（d=0.2⇒240 ms、d=2.0⇒~1070 ms），50% duty；on＝border w4 `LV_OPA_COVER`、off＝w2 `LV_OPA_20`，色 `#FF1E38` |
-| 角落障礙箭嘴 ◀ ▶ | **從唔亮**（無寫入點） | montserrat_22 `#FF9500`，@LEFT_MID(25,0)／RIGHT_MID(−25,0) |
+| **邊框慢閃** `s_r_border_flash` | §115③：**倒車車速 ≥ 6 km/h ⇒ 慢閃**（無雷達 ⇒ d 恆 2.5 ⇒ period≈**1426 ms**，50% duty）；<6 km/h 熄＋跟蹤器歸 −1（重入即時重寫樣式） | 雷達有數且 `d ≤ 2.0 m` 照觸發，`period = 120 + ((d−0.2)/1.8)^1.3 · 950` ms，**floor 240 ms**（d=0.2⇒240 ms、d=2.0⇒~1070 ms），越近越快；on＝border w4 `LV_OPA_COVER`、off＝w2 `LV_OPA_20`，色 `#FF1E38` |
+| 角落障礙箭嘴 ◀ ▶ | §115④：**食舵角**——`\|θ\|>90°` 入、`<75°` 出（遲滯）；θ>0 ⇒ 光毯朝 +x ⇒ ▶（同 `updateFsdGeometry` 同向）。cur 狀態直接讀物件 HIDDEN flag ⇒ P/D/N 每幀隱藏自然入帳 | montserrat_22 `#FF9500`，@LEFT_MID(25,0)／RIGHT_MID(−25,0)；日後角雷達有數可再並閘 |
 | R 檔主數字 | **車速**（用 speed，唔係雷達米數） | `uni_280` 2 位／`uni_270`＋letter-space −10、x−12 3 位，@CENTER(0,−7) 白；「km/h」ms18 letter-space 2、`(200,210,220)` @CENTER(0,+112) |
 | 光毯 | R 檔**恆顯示**，紅色系（見 §5.2） | 方向翻轉：segment 0 永遠係近端 |
 | 檔位徽章 | 可見 | bg `#320A0F`、border `#FF1E38`、字 `#FF6478`，bg_opa `LV_OPA_80` |
@@ -169,13 +211,13 @@ lv_layer_top:
 | 滾動插值 | `s_speed_roll.init(max=200, step_delay=24 ms, step=1)`；**|Δ| > 6 ⇒ 直接 jumpTo**（逐位跳會每次 40–130 ms 重繪大數字） |
 | **Tile 快路徑** | 淨 D 檔、speed 10–99、`s_fsd_opa==0`、非 HOLD ⇒ 用 `uni_280` 嘅 4bpp glyph mask 喺 PSRAM 拼條，16 格 LUT `lv_color_mix(white,black,n·17)`，當 chroma-key TRUE_COLOR img 上屏。任何前提唔啱 ⇒ 落返 label 慢路 |
 | HOLD | 顯示「HOLD」`uni_105` @CENTER(0,−5)，進入時 roll resync |
-| 單位 | 永不顯示 MPH；`s_kmh_label` 恆空（結構性廢件） |
+| 單位 | 永不顯示 MPH；`s_kmh_label` = D 檔靜態暗灰「km/h」單位錨（§116⑤，ms18 `#68707C` @CENTER(0,+112)，可見閘 `gear=='D' && !isHold && s_fsd_opa==0`） |
 
 `NaviUI.cpp:369-551,4422-4512`
 
 ### 5.2 FSD 光毯（carpet）
 
-**顯示閘**：`gear=='R'` 恆 show；`gear=='D' && speed ≤ 25 km/h && |steeringAngle| > 5°`。P/N 永不。`NaviUI.cpp:3821-3833`
+**顯示閘**：`gear=='R'` 恆 show；`gear=='D' && speed ≤ 25 km/h && |steeringAngle| > 3°`（**§122 用家「3度唔係5度」：±5°→±3°**）。**§122 退場延遲**：D 檔 ≤25 且光毯顯示緊，若 show 翻 false 嘅唯一原因係舵角退返 ±3° ⇒ 唔即刻收，俾 `FSD_EXIT_HOLD_MS 3000`（3 秒，唔係 5 秒）；窗口內再跨出 ±3° ⇒ 取消倒數無縫續命；速度跨 25／離開 D／R ⇒ 照舊即時硬切。P/N 永不。`NaviUI.cpp:4162-4189`
 
 **幾何**：`halfW = 80`（總寬 **160 px**，66→80 加寬）；`maxHeadingRad = 55°`（40→55，實車話彎度唔夠）；`K = (angle/360)·55°`，angle clamp **±360°**（實測 lock-to-lock −355…+356）；`FSD_SAMPLES = 20` ⇒ 21 個取樣點，等曲率弧 `dx=(1−cos Kt)/K·466`、`dy=sin Kt/K·466`。
 **淡入淡出**：`s_fsd_opa` 每 60 ms 步 **+85**（≈3 步 ≈180 ms 到 255）；**淡出＝即時归 0**（§108 特意取消 fade，因為任何非零 opa 會逐幀弄污光毯、擋死速度 tile 快路徑）。
@@ -192,8 +234,8 @@ lv_layer_top:
 * 遠端一律 = 近端 × **`FSD_FAR_PCT = 50`%**；線性 `seg_opa(near,far,i)=near−(near−far)·i/19`。
 * 標尺位置 sample index `{3,7,11,15,18}`（R 檔反转）；**D 色阶** `#00E5FF #38BDF8 #00B4FF #0090FF #0066CC`；**R 色阶** `#FF1E38 #EF4444 #F59E0B #FBBF24 #38BDF8`。
 * 箭嘴：tip 沿切線往回 **14 px**，翼長 `back 42 px`、張角 `spread 30 px`；由遠端往回搵 idx=20→3，要求 3 點全部 `r ≤ 226 px`（233 屏半徑 − 7 px 筆畫/AA 餘裕）。
-* **像素寫入**：`fsd_cv_px` 將 RGB **pre-multiply 落純黑底**＋alpha 恆 255 ⇒ LVGL 行 fast-copy 唔行 software blend（消色階＋慳 CPU，§108 漏洞 B）；**8×8 Bayer 有序抖動**（值 = LVGL 矩陣 − 32 ⇒ ∈[−32,+31]），索引 `(y&7)<<3|(x&7)`。
-* **節流**：`FSD_MIN_UPDATE_MS_BASE = 45 ms`（~22 fps，舊 150）、`MAX 1200`、`BACKOFF_GAP 300`；Update 幀距 ≥300 ms ⇒ cad ×2（>500 ⇒ ×4）封頂 1200，32 幀平靜 ⇒ ÷2；角度噪音閘 `FSD_ANGLE_DEADBAND_DEG = 1.5°`（舊 3°）；角度插值 `step = |Δ|≤4° 直接 snap，else max(3°, |Δ|/3)`；速度數字將郁＋幀距 ≥120 ms ⇒ 光毯幾何**讓一幀**。
+* **像素寫入**：`fsd_cv_px` 存 **straight alpha**（§117①② 撤銷 §108「pre-multiply 落純黑＋alpha 恆 255」——佢令半透明底帶變實色黑洞，實車睇落＝背景唔透＋光毯「撕裂」食穿背景圖）；blit 由 LVGL software blend 承接，色階由 **8×8 Bayer 有序抖動**（值 = LVGL 矩陣 − 32 ⇒ ∈[−32,+31]，索引 `(y&7)<<3|(x&7)`）壓住；段重疊走 straight-alpha src-over（outA = a + da·(1−a)）。**§123A**：底帶 20 塊凸四邊形改 `fsd_cv_poly_wo` **純寫入 scanline 快路**（構造上 da 恆 0 ⇒ 唔使讀 PSRAM；每幀預建 64 相位 dither LUT `dither_lut[((y&7)<<3)|(x&7)]`，逐像素查表免逐像素算）；src-over 慢路（邊線/標尺/箭嘴）`/255` 改 `fsd_div255`、`/outA` 改 `recip4096` 定點乘（誤差 <1 LSB，淹唔喺 ±31 抖動窗入面）。
+* **節流**：`FSD_MIN_UPDATE_MS_BASE = 45 ms`（~22 fps，舊 150）、`MAX 1200`、`BACKOFF_GAP 300`；Update 幀距 ≥300 ms ⇒ cad ×2（>500 ⇒ ×4）封頂 1200，**§123C：連續 8 幀（舊 32）平靜 ⇒ ÷2 回落**；角度噪音閘 `FSD_ANGLE_DEADBAND_DEG = 1.5°`（舊 3°，唔准調低）；角度插值 **§123B：`|Δ|≤6°` 直接 snap，`6–25°` 推進 `0.6|Δ|`，`>25°` 推進 `0.8|Δ|`**（舊 `≤4° snap / max(3°, |Δ|/3)`；baseline fps≈5.7 下 60° 大舵收斂 5–7 幀 → 2–3 幀）；速度數字將郁＋幀距 ≥120 ms ⇒ 光毯幾何**讓一幀**（最長讓 1 幀），**§123D：`|Δ|>15°`（快速打舵中）豁免讓幀**——泊位減速時數字每幀都郁，舊寫法「畫一幀讓一幀」會將光毯 fps 直接砍半。
 
 `NaviUI.cpp:646-692,1051-1217,1276-1437,1457-1521,1585-1677,3821-4020`
 
@@ -201,9 +243,8 @@ lv_layer_top:
 
 * 局部盒 **72×280 @ y93**（L x=0／R x=394）——消除 442×442 全屏重繪。弧中心 (233,233)、**radius 233**（筆畫帶 220..233，外緣黐屏）、**width 13**、唔 round。
 * 左弧 **145°→215°**、右弧 **325°→395°**。外框黑底弧已刪（§100①）。
-* **唔閃**（§101⑤）：`turnLevel != 0` 即恆亮（raw76：0 OFF／1 暗拍／2 亮拍）。
-* **琥珀→綠**：新會話邊沿（0→非0）先 **`TURN_AMBER_MS = 400 ms` 琥珀 `#FF9500`**，窗口過完轉**綠 `#00FF66` 恆亮**到熄。計時用**會話邊沿**唔係閃爍邊沿 ⇒ 雙閃下唔會每拍重計。
-* **雙閃（hazard）**：`isHazardActive` 時改用 `isTurnLeft/Right`（淨亮拍）判可見＝跟硬件節奏閃；琥珀窗口照樣會話制。
+* **閃動＝跟硬件相位**（§117③，取代 §101⑤「恆亮唔閃」）：單邊／雙閃一律 `isTurnLeft/Right`（淨亮拍，raw76 indicator==2）判可見 ⇒ 同車身方向燈 100% 同節奏（≈1.43 Hz）。
+* **琥珀→綠**：新會話邊沿（`turnLevel` 0→非0，含暗拍）先 **`TURN_AMBER_MS = 400 ms` 琥珀 `#FF9500`**，窗口過完轉**綠 `#00FF66`**。計時用**會話邊沿**唔係閃爍邊沿 ⇒ 閃爍下唔會每拍重計。
 
 ### 5.4 車門弧（6 區＋前備箱／後備箱）
 
@@ -224,8 +265,8 @@ lv_layer_top:
 
 | 層 | L1 | L2／hazard 併發 |
 |---|---|---|
-| 邊弧（L 130–230°／R 310–410°） | **鮮黃 `#FFE600`（255,230,0）、w 12** | **紅 `#FF1E38`、w 32** |
-| 漸變帶 72×280 | **6 條豎帶 × 12 px**，由屏邊向內遞淡 `v·(6−i)/6`；黃 | 紅 |
+| 邊弧（§124 加長：L **115–245°**／R **295–425°**，舊 130–230／310–410；方向燈 145..215／325..395 同徑遮擋 ⇒ 每端 +15°） | **橙 `#FFA500`（255,165,0，§117⑥ 撤 §100 鮮黃）、w 12** | **紅 `#FF1E38`、w 32** |
+| 漸變帶 72×280 | **6 條豎帶 × 12 px**，由屏邊向內遞淡 `v·(6−i)/6`；橙 | 紅 |
 
 * 驅動值：hazard（同側打燈＋盲點）⇒ 弧跟硬件閃、帶 `v=255` 亮拍／`80` 暗拍，lvl 2；純盲點 ⇒ 帶 `v=205`(L2)／`120`(L1)。
 * 重繪閘：`|Δv| ≥ 25`（且同零/非零類）或 lvl 變。閃爍性能下限 note：half-cycle 500 ms。
@@ -279,8 +320,9 @@ lv_layer_top:
 
 * 閘：`gear D && speed ≤ 25 && distance < 254 && state∈{1,2}`（raw76 `tcControlLightState/Distance`）。
 * **尺寸 = 距離反比**：0 m ⇒ **419 px**（90% 屏）、≥100 m ⇒ **100 px**，線性 `100+319·(100−d)/100`；跟隨器限速 **`TL_GROW_PX_PER_S = 150 px/s`**（100→419 ≈ **2.1 s**），寫入最快 60 ms 一次，鉗 100..419。車速 0 ⇒ 直接跳 419。
-* 色：紅 `#FF1E1E` `LV_OPA_60`（暗拍 20）；黃 `#FFDC00` `LV_OPA_90/30`；綠 `#1EFF50` `LV_OPA_90/30`。
+* 色：紅 `#FF1E1E` `LV_OPA_60`（暗拍 20）；黃 `#FFDC00` `LV_OPA_90/30`；綠 **`#16B83A`**（§121 用家「暗少少」＝原 `#1EFF50` ×0.72，`TL_COL_GREEN` 常量；常態＋閃爍第二下同色）`LV_OPA_90/30`。
 * **紅→綠邊沿 ⇒ 闪 2 下**：600 ms 一拍（300 on + 300 off），**第 1 下黃、第 2 下綠**，共 1200 ms。
+* **§118 閃爍凍結**：1200 ms 閃爍窗口（`s_tl_flash_count>0 && now−start < 1200`）內**尺寸跟隨器唔步進、唔寫 set_size** ⇒ 成個圈定大細純粹黃/綠閃；窗口過咗先續接連續收細（跟隨器狀態冇清）。舊版喺閃爍期照樣每 60 ms 縮尺寸（變綠起步 ⇒ 目標由 419 跌返距離值），幾何縮細＋opa 閃重疊 ⇒ 用家見「成個圈唔係同時閃」。驗證場景 `inject_scenarios.py traffic_light`（5 s 一輪、紅→綠起步同閃爍窗口重疊，30 s 內觸發 6 次）。web sim 鏡像 `overlay.ts`（`TL_FLASH_PERIOD_MS`）。
 
 ### 5.12 TPMS 四角膠囊
 
@@ -288,15 +330,15 @@ lv_layer_top:
 * 換算：Bar = raw·0.025；**PSI = round(Bar × 14.503774)**。有效閘 `tpmsReceived && v>0.0 && v≤5.0`；無資料 ⇒ **膠囊隱藏，永不顯示佔位符**。
 * 閾值：**低 < 2.5 Bar（≈36 PSI）** 或 warning flag ⇒ band1；**高 > 3.2 Bar（≈46 PSI）** ⇒ band2。
 * 樣式：band1 bg `(120,8,16)`／border `#FF1E38`／白字；band2 border `#FF9500`／字 `#FFBE5A`；normal bg `(12,14,18)`／border `(58,64,74)`。
-* **低壓呼吸**：4 輪共用 500 ms 拍 `(now/500)%2`，bg_opa **215 ↔ 70**（正常恆 180）。高壓＝琥珀恆亮唔閃。**淨 D 檔、且淨故障時先可見**。
+* **低壓兩段硬閃**（§119 正字：舊稱「呼吸」易同已取消嘅充電環呼吸混淆——佢係 500 ms 拍**兩級跳**唔係漸變）：4 輪共用 `(now/500)%2`，bg_opa **215 ↔ 70**（正常恆 180）。高壓＝琥珀恆亮唔閃。**淨 D 檔、且淨故障時先可見**。
 
 ### 5.13 車頭朝向三角（導航用）
 
-`lv_layer_top`，盒 40×40，位置 = 中心 (233,233) 半徑 **213** 上 `cx=233+213·sin(h)`、`cy=233−213·cos(h)`；三角高 **20 px**、底 **16 px**、兩翼 ±120°；色 `#FF3030`。heading：0=N、90=E，只喺 `vehicleHeading` 變先更新；每次入 D ⇒ `move_foreground`。
+`lv_layer_top`，盒 40×40，位置 = 中心 (233,233) 半徑 **213** 上 `cx=233−213·sin(h)`、`cy=233−213·cos(h)`（§117⑦：實車證 raw76 heading 係**逆時針**（90=西），角度取負做水平鏡像，舊「90=東右」口徑反轉）；三角高 **20 px**、底 **16 px**、兩翼 ±120°；色 §116② 冰藍 `#00E5FF`。只喺 `vehicleHeading` 變先更新；每次入 D ⇒ `move_foreground`。
 
-### 5.14 溫度 label
+### 5.14 溫度膠囊（§114 藍/橙雙粒）
 
-`{in}°|{out}°` ms16 `#8A939E` @CENTER(0,−160)，兩邊獨立 Valid 閘，充電版面隱藏。
+車內粒**藍漸變** `#2A6EA6→#0E2E45`（邊框 `#8CC6F0`、風扇圖標）、車外粒**橙漸變** `#4A2A08→#B96A16`（邊框 `#F0B267`、太陽圖標），膠囊 **88×26（§125 加長，舊 72）**；數字色帶照 §112（>25 柔和紅 `#E85C5C`／18..25 白／<18 冰藍 `#6FB6FF`）。槽位：**P 檔常駐** @CENTER(**∓48**,+92)（y 312..337）；**R／N 頂槽** y 60..86；**D 檔一律隱藏**（§117④，取代 §116④d「AP 頂帶 active 先收」——用家：行車中無意義）。write-only-on-change：整數 °C 冇變 ⇒ 零寫入；成組顯隱記於 `s_temp_grp_hidden`。`NaviUI.cpp:2352-2392,3545-3608`
 **限速牌**：`ms16 @CENTER(0,−158)`，超_speed 閃 `250 ms 紅 #FF3038 ↔ 白` 嘅碼保留但**硬 disabled（`lim=-1`）** ⇒ 而家唔會上屏。
 
 ---
@@ -307,7 +349,7 @@ lv_layer_top:
 |---|---|---|
 | **檔位徽章彈跳** | 每次切檔 **150 ms**：0–75 ms `transform_zoom 256→320`、75–150 ms `320→256`；盒 48×44、radius 12、border 1、@BOTTOM_MID(0,−44)，字 ms22。色：D `#00E676`/bg `#052814`；R `#FF6478`/bg `#320A0F`/border `#FF1E38`；N `#FFB432`/bg `#281905`/border `#FF9500`；P（死碼，徽章隱藏）`#40A0FF`/bg `#0A193C`/border `#0070FF`；全部 `bg_opa LV_OPA_80` | `NaviUI.cpp:2694-2705,4550-4596` |
 | **哨兵全屏閃** | `lv_layer_top` 466×466 circle `#FF1E38`；**160 ms 亮 + 140 ms 熄 ×3 ＝ 900 ms**；亮 `LV_OPA_80(204)`／熄 `LV_OPA_10(26)`；只喺相位翻轉寫（≤8 次整屏推送）；active 期間豁免降頻＋阻熄屏 | **淨 `~SENT` 台架**；`sentryModeState`(3u@bit104) 已解碼但**渲染閘 deliberately 未接**（實測只證得 0=關閉/行車、1=武裝待命；「被觸發」係邊一格未實證） |
-| **落車告別圖 §96** | 熄屏「決定」（4 證據＋`displayOn`）一字冇改，只將 `0x51=0`＋`0x28` **延後 `HUD_FAREWELL_MS 5000`**；top layer 擺純黑 466×466 `LV_OPA_COVER`（即刻慳電＋掩蓋凍幀）＋ `lv_bg_farewell` **365×446** RGB565（325,580 B flash）@ **(50,9)**；一次「亮→熄」只 show 一次；任何喚醒證據即時 `hudFarewellStop()`；行車中結構上睇唔到 | `main.cpp:327-349,1304-1399,1710-1716`；`~BYE` 枱架預覽 |
+| **落車告別圖 §96→§120v2** | 熄屏「決定」（4 證據＋`displayOn`）一字冇改，只將 `0x51=0`＋`0x28` **延後 `HUD_FAREWELL_MS 5000`**；top layer 擺純黑 466×466 `LV_OPA_COVER`（即刻慳電＋掩蓋凍幀）＋ `lv_bg_farewell` **430×325** RGB565（279,500 B flash，§118 換圖：neon 側視車身，近黑地板壓純黑）@ **(18,78)**；**§120v2 動畫（用家：「24 段好卡～參考充電動畫」⇒ 改連續掃）**：① **彩色外框＝連續掃描**——`sweep_end = 270° + el×360°/5000 ms`（四捨五入），16 ms tick 每幀 ~1.15°（r232 上 ~4.7 px 步），**5000 ms 填滿＝倒數到期即熄屏**；色相由 **72 片×5°** 切片分擔（HSV 0→255 循環一圈，5° 色阶肉眼冇格），每片「只佔自身外接矩形」嘅自繪 box＋DRAW_MAIN `lv_draw_arc(start..live_end)`（`create_arc_helper` 同款）：每幺只淨得「頭片」`live_end` 變 ⇒ 只髒佢嘅細框，其餘 71 片零寫入；**空切片（live_end≤start）必須早退**（LVGL 8 把 start==end 當整圈畫）；外緣 r=232、筆畫帶 [224,232]（同充電環 R_OUT 黐邊）；② **中間圖片 1 秒漸入**：`img_opa` TRANSP→COVER 分 16 級（~62 ms/級、寫只變更）；③ **節拍豁免**：告別期 park_idle 恆真 ⇒ `hudFarewellActive()` 加入 `anim_must_be_smooth`，冇佢就跌入 P 檔 50 ms 檔（每步 ~11°＝v1 鬧卡元兇之一）。枱架證：掃描中段 `n=48–63 推送/s`（v1 得 5–7）、`px_max` 17k–36k、`t_max` ≤4.8 ms。一次「亮→熄」只 show 一次；任何喚醒證據即時 `hudFarewellStop()`；行車中結構上睇唔到 | `main.cpp:334-372,1330-1560,2386-2396`；`~BYE` 枱架預覽 |
 | **日夜亮度** | 夜間判據＝大燈 ON **或** lightSwitch ∈{ON,PARKING} **或** 車機深色主題（`isDarkMode`, bit66）；`0x51 = displayBrightness(0–127, bit67)×2`，夜間 floor **75**、日間 ×2 **+56** floor **200**，cap **254**；`HUD_BRIGHT_DAY 200 / NIGHT 75 / DAY_BOOST 56`；夜間時窗 19..06（車機唔在時先 fallback） | `main.cpp:310-325,1718-1763` |
 | **熄屏 4 證據** | ev1 link 靜默 ≥**8 s** ＋ P＋0；ev2 零封包 ≥**180 s**；ev3 內容指紋凍結 ≥**120 s** ＋ P idle；ev4「全門關」邊沿後 ≥**45 s** 無重開；＋ raw76 `displayOn==0`（單向，=1 永不喚醒）。**行車中永不熄屏**（硬紅線）；任何門開＋新封包＝硬喚醒 | `main.cpp:297-325,1560-1696` |
 | **喚醒次序 §97** | off→on 邊沿：先壓住 `0x29`，invalidate 整屏，等**真·新幀入咗 GRAM** 先 `0x29`（否則見到瞓前凍幀）；逾時 `HUD_WAKE_FRAME_MAX_MS 500` 照熄燈補救（log `wake=NNNt`） | `main.cpp:362-364,1779-1818` |
@@ -362,8 +404,8 @@ lv_layer_top:
 
 | 項 | 狀態 |
 |---|---|
-| R 檔泊車測距（`radarValid`／`radarDistanceM`） | **raw76 全 608 bit 無載體 ⇒ 恆 false/2.5**。紅底強度、邊框急閃全部行「無資料」分支；需發射器硬體商改韌體攔 CAN `PARK_status2` 寫入 `_reserved15` |
-| `cornerRadarLeft/Right`（R 檔 ◀ ▶） | **冇寫入點** ⇒ 永不顯示 |
+| R 檔泊車測距（`radarValid`／`radarDistanceM`） | **raw76 全 608 bit 無載體 ⇒ 恆 false/2.5**。紅底強度照行「無資料」分支；邊框閃 §115③ 已改由**倒車車速**觸發（雷達 `d≤2.0m` 路徑保留俾日後補數）；需發射器硬體商改韌體攔 CAN `PARK_status2` 寫入 `_reserved15` |
+| `cornerRadarLeft/Right`（R 檔 ◀ ▶） | **唔再消費**：欄位仍無寫入點；◀ ▶ label 喺 §115④ 改由 `steeringAngle` 驅動（>90° 入／75° 出） |
 | `ambientLightColor`（燈帶氛圍色） | 恆 `0xFFFF`，`ApplyTo` 永不寫 ⇒ 實際恆白 |
 | 哨兵閃動觸發閘 | 視覺就緒，`sentryModeState` 已解碼但**未接渲染**（語義未實證） |
 | `laneDepWarning`（車道偏離） | 已解碼，**冇渲染器** |
