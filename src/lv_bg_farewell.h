@@ -14,8 +14,8 @@ extern "C" {
 
 LV_IMG_DECLARE(lv_bg_farewell);
 
-/* 無損 crop：數組覆蓋「縮後畫布」x=116..480, y=130..575 ⇒ 若畫布本身要擺喺
-   螢幕 (dx,dy)，則 lv_obj_set_pos(obj, dx+116, dy+130)（尺寸 365x446，325580 bytes flash）。 */
+/* 無損 crop：數組覆蓋「縮後畫布」x=0..429, y=105..429 ⇒ 若畫布本身要擺喺
+   螢幕 (dx,dy)，則 lv_obj_set_pos(obj, dx+0, dy+105)（尺寸 430x325，279500 bytes flash）。 */
 #endif /* LV_BG_FAREWELL */
 
 #ifdef __cplusplus
