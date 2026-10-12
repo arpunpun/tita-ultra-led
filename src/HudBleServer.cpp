@@ -6,6 +6,9 @@
 #ifdef ENABLE_LED_LINK
 #include "LedLink.h"
 #endif
+#if HUD_NAV_ANCS
+#include "NaviANCS.h"
+#endif
 
 // FlightLog：Serial 輸出同時鏡射到 flash（見 FlightLog.h）
 #if FLIGHTLOG_ENABLE
@@ -71,5 +74,11 @@ void hudBleServerBegin() {
     // LED 燈帶 client（TL$）：必須在 NimBLEDevice::init() 之後；tick 掛 taskReadSerial。
     // 協定細節見 src/LedLink.h。
     ledLinkBegin();
+#endif
+
+#if HUD_NAV_ANCS
+    // ANCS client（iPhone 導航通知）：同樣要在 init() 之後，tick 掛 taskReadSerial。
+    // 骨幹（init／setMTU／安全性參數）一律由本函式持有，NaviANCS 唔准自己再 init。
+    naviAncsBegin();
 #endif
 }

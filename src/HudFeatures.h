@@ -38,6 +38,15 @@
 //        ≥5 秒、P 檔靜止）先至存在，而且进入前會 `NimBLEDevice::deinit()` 停 BLE
 //        ——內部 SRAM 得返 ~36 KB（main.cpp taskReadSerial 上方註解），兩條無線棧
 //        同時養唔起。存完配置／OTA 成功即重啟，BLE 隨重啟返還。
+//
+//  HUD_NAV_ANCS（iPhone ANCS 導航接收；只取證、唔渲染）
+//      0（預設）：`NaviANCS.cpp` 成段唔編譯 ⇒ 零符號零體積，日常映像一個 bit 冇改。
+//      1          ：HUD 做 BLE central 掃＋連 iPhone，訂閱 ANCS，解析後只落日誌。
+//      ⚠ 而家只喺 `env:esp32-s3-devkitc-1-navi` 開。要落日常 env 的先決條件係攞到
+//        iPhone 端到端證據（state=READY ＋ NOTIF 有高德文案）＋30 分鐘雙角色壓測
+//        ——舊版（§71(d) 刪除）就係死喺呢格從未閉環。
+//      ⚠ scan/connect 掛 taskReadSerial 且 connect() 阻塞 ⇒ 必須食行車閘＋讓路，
+//        否則釘住車況餵食點＝畫面凍喺最後一幀（NaviANCS.cpp 檔頭有完整原因）。
 // ============================================================================
 #ifndef TITA_HUD_FEATURES_H
 #define TITA_HUD_FEATURES_H
@@ -52,6 +61,10 @@
 
 #ifndef HUD_WIFI_CONFIG
 #define HUD_WIFI_CONFIG 1     // §124：熱點 config＋WiFi OTA（僅 config mode 存活）
+#endif
+
+#ifndef HUD_NAV_ANCS
+#define HUD_NAV_ANCS 0        // 出廠預設關；只有 navi env 用 -D 開
 #endif
 
 #endif  // TITA_HUD_FEATURES_H

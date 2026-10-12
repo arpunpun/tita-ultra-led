@@ -50,6 +50,9 @@
 #include "HudConfig.h"    // §124 用家設定（NVS）＋ config 頁資料源
 #include "HudPortal.h"    // §124 熱點 config＋OTA（HUD_WIFI_CONFIG=0 時成段唔編譯）
 #include "FlightLog.h"
+#if HUD_NAV_ANCS
+#include "NaviANCS.h"      // iPhone ANCS 導航接收（Phase A：只取證日誌，唔渲染）
+#endif
 #include "lv_bg_farewell.h"   // §96② 落車告別圖素材（§101③ 365×446 RGB565，crop 起點見此 .h）
 // 版本／建置編號：讀取映像內 app_desc.version（格式 `<version>+b<build>`，
 // 由建置程序寫入固定偏移 0x30）。見下方 setup() 的開機橫幅。
@@ -1080,6 +1083,31 @@ void taskReadSerial(void *pvParameters) {
         }
 #else
         const uint32_t t_led_us = 0;
+#endif
+
+#if HUD_NAV_ANCS
+        // ANCS（iPhone 導航通知）：同燈帶一樣掛本任務，唔開新任務（內部 RAM 只剩
+        //   ~36 KB）。⚠ 同樣嘅痛點：佢嘅 scan/connect 喺本任務內係**阻塞**呼叫 ⇒
+        //   行車／倒車／有車況流期間把发起權閂咗，只准泊定先郁 radio。
+        //   判準自己算（唔借 `led_drive_busy`：嗰個住喺 ENABLE_LED_LINK 區塊內）。
+        //   ⚠ 第二條閘：config mode 已 `NimBLEDevice::deinit()` ⇒ 唔准 tick。
+        uint32_t t_nav_us = 0;
+        const bool nav_enabled =
+#if HUD_WIFI_CONFIG
+            !hudPortalActive() &&
+#endif
+            true;
+        if (nav_enabled) {
+            const bool nav_drive_busy = currentStatus.isLinked &&
+                (currentStatus.gear == 'R' || currentStatus.gear == 'D' ||
+                 currentStatus.speed > 0);
+            naviAncsSetDriveGate(nav_drive_busy);
+            const uint32_t t_nav0 = micros();
+            naviAncsTick();
+            t_nav_us = micros() - t_nav0;
+        }
+#else
+        const uint32_t t_nav_us = 0;
 #endif
 
         // ---- §98 [RXSTALL]：Core 1 有任何一步超過 HUD_RXSTALL_MS ⇒ 印一行 -------------
