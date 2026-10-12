@@ -1576,6 +1576,179 @@ static void hudFarewellTick(uint32_t now_ms) {
     }
 }
 
+// ============================================================================
+// §124 config mode 圓屏畫面：QR（連熱點）＋ SSID ＋ PIN ＋ 網址＋狀態／OTA 進度
+// ----------------------------------------------------------------------------
+// 跨核紀律：呢度只**讀** HudPortal 嘅 getter（portal task 喺 Core1 pri3 寫），
+//   改 LVGL 物件一律喺 TaskDisplay 渲染迴圈內（同告別圖／探針同一個模式）。
+// 版面（466 圓幕，y 越大半弦越闊 ⇒ 全部釘喺中下半部）：
+//   QR 176² @ (145,58)；SSID 265；PIN 297；網址 322；狀態 348；OTA 372。
+//   ⚠ 圓幕約束：y=58 半弦 = √(232²−175²) ≈ 150 ⇒ QR 寬 176（±88）留 62 px 餘量。
+// 字體：本專案冇 CJK 點陣字體 ⇒ 屏上字全部 ASCII（狀態行由呢度自己拼，
+//   唔准直接把 HudPortal 嘅中文 `s_msg` 落 label，否則食到「冇字形＝空白」）。
+// 寫只變更：每格先同上次比對，冇變就零 LVGL 寫入（唔使每 tick 弄污一圈）。
+// ============================================================================
+#if HUD_WIFI_CONFIG
+#define CFG_SCR_QR_SIZE   176
+#define CFG_SCR_QR_X      ((SCREEN_WIDTH - CFG_SCR_QR_SIZE) / 2)   // 145
+#define CFG_SCR_QR_Y      58
+
+static lv_obj_t* s_cfg_dim  = nullptr;   // 實黑底：盖住行車 UI（config mode 唔准透光）
+static lv_obj_t* s_cfg_qr   = nullptr;
+static lv_obj_t* s_cfg_ssid = nullptr;
+static lv_obj_t* s_cfg_pin  = nullptr;
+static lv_obj_t* s_cfg_url  = nullptr;
+static lv_obj_t* s_cfg_stat = nullptr;
+static lv_obj_t* s_cfg_ota  = nullptr;
+static lv_obj_t* s_cfg_hold = nullptr;   // 未入 mode：長按倒數
+static char s_cfg_qr_last[96]   = {0};   // 上次編入 QR 嘅內容（唔同先 lv_qrcode_update）
+static char s_cfg_ssid_last[96] = {0};
+static char s_cfg_pin_last[96]  = {0};
+static char s_cfg_url_last[96]  = {0};
+static char s_cfg_stat_last[96] = {0};
+static char s_cfg_ota_last[96]  = {0};
+static char s_cfg_hold_last[96] = {0};
+
+static lv_obj_t* cfgScrLabelCreate(lv_coord_t y, const lv_font_t* font, lv_color_t col)
+{
+    lv_obj_t* lb = lv_label_create(lv_layer_top());
+    lv_label_set_text(lb, " ");
+    lv_obj_set_style_text_font(lb, font, 0);
+    lv_obj_set_style_text_color(lb, col, 0);
+    lv_obj_set_width(lb, SCREEN_WIDTH);
+    lv_obj_set_style_text_align(lb, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_pos(lb, 0, y);
+    lv_obj_clear_flag(lb, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    return lb;
+}
+
+// 只在文字真係改變時寫入（同 §112 「write-only-on-change」同一口径）。
+//   ⚠ 一定要帶 capacity：前值緩衝大細由呼叫端講，函式自己唔可以寫死 96，
+//     否則細緩衝（OTA 嗰啲）會被 snprintf 越界寫爆。
+static void cfgScrSetText(char* prev, size_t cap, lv_obj_t* lb, const char* txt)
+{
+    if (!lb || cap == 0) return;
+    if (strncmp(prev, txt, cap - 1) == 0) return;
+    snprintf(prev, cap, "%s", txt);
+    lv_label_set_text(lb, txt);
+}
+
+static void cfgScrDestroy(void)
+{
+    if (s_cfg_qr)   { lv_obj_del(s_cfg_qr);   s_cfg_qr = nullptr; }
+    if (s_cfg_ssid) { lv_obj_del(s_cfg_ssid); s_cfg_ssid = nullptr; }
+    if (s_cfg_pin)  { lv_obj_del(s_cfg_pin);  s_cfg_pin = nullptr; }
+    if (s_cfg_url)  { lv_obj_del(s_cfg_url);  s_cfg_url = nullptr; }
+    if (s_cfg_stat) { lv_obj_del(s_cfg_stat); s_cfg_stat = nullptr; }
+    if (s_cfg_ota)  { lv_obj_del(s_cfg_ota);  s_cfg_ota = nullptr; }
+    if (s_cfg_dim)  { lv_obj_del(s_cfg_dim);  s_cfg_dim = nullptr; }
+    s_cfg_qr_last[0] = s_cfg_ssid_last[0] = s_cfg_pin_last[0] = '\0';
+    s_cfg_url_last[0] = s_cfg_stat_last[0] = s_cfg_ota_last[0] = '\0';
+}
+
+static void cfgScrCreate(void)
+{
+    s_cfg_dim = lv_obj_create(lv_layer_top());
+    lv_obj_set_size(s_cfg_dim, SCREEN_WIDTH, SCREEN_HEIGHT);
+    lv_obj_set_pos(s_cfg_dim, 0, 0);
+    lv_obj_set_style_radius(s_cfg_dim, 0, 0);
+    lv_obj_set_style_bg_color(s_cfg_dim, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s_cfg_dim, LV_OPA_COVER, 0);   // 實黑：config mode 唔准透光
+    lv_obj_set_style_border_width(s_cfg_dim, 0, 0);
+    lv_obj_set_style_pad_all(s_cfg_dim, 0, 0);
+    lv_obj_clear_flag(s_cfg_dim, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+
+    s_cfg_qr = lv_qrcode_create(lv_layer_top(), CFG_SCR_QR_SIZE,
+                                lv_color_black(), lv_color_white());
+    lv_obj_set_pos(s_cfg_qr, CFG_SCR_QR_X, CFG_SCR_QR_Y);
+
+    s_cfg_ssid = cfgScrLabelCreate(265, &lv_font_montserrat_22, lv_color_white());
+    s_cfg_pin  = cfgScrLabelCreate(297, &lv_font_montserrat_28, lv_color_hex(0xFFD466));
+    s_cfg_url  = cfgScrLabelCreate(330, &lv_font_montserrat_16, lv_color_hex(0x8A939E));
+    s_cfg_stat = cfgScrLabelCreate(354, &lv_font_montserrat_16, lv_color_hex(0x6FE3A8));
+    s_cfg_ota  = cfgScrLabelCreate(380, &lv_font_montserrat_22, lv_color_hex(0x6FB6FF));
+}
+
+static void hudConfigScreenTick(uint32_t now_ms)
+{
+    const bool active = hudPortalActive();
+    const uint16_t hold_p = hudPortalHoldPermille();
+
+    // ① 長按倒數（未入 mode）：一行白字講「仲按幾耐」，用家先知道要hold住。
+    if (!active) {
+        if (hold_p > 0) {
+            if (!s_cfg_hold) {
+                s_cfg_hold = cfgScrLabelCreate(196, &lv_font_montserrat_28, lv_color_white());
+                s_cfg_hold_last[0] = '\0';
+            }
+            char t[48];
+            const uint32_t need_ms = (uint32_t)hudCfg().trig_hold_s * 1000u;
+            const uint32_t left_ms = (hold_p >= 1000u) ? 0u
+                                   : (uint32_t)(((1000u - (uint32_t)hold_p) * need_ms) / 1000u);
+            snprintf(t, sizeof(t), "CONFIG  %.1fs", (float)left_ms / 1000.0f);
+            cfgScrSetText(s_cfg_hold_last, sizeof(s_cfg_hold_last), s_cfg_hold, t);
+        } else if (s_cfg_hold) {
+            lv_obj_del(s_cfg_hold);
+            s_cfg_hold = nullptr;
+            s_cfg_hold_last[0] = '\0';
+        }
+    } else if (s_cfg_hold) {
+        lv_obj_del(s_cfg_hold);      // 入 mode 即刻收倒數，交俾下面成組畫面
+        s_cfg_hold = nullptr;
+        s_cfg_hold_last[0] = '\0';
+    }
+
+    // ② 已入 mode：起／更新 QR 畫面。
+    //    ⚠ softAP 啟動失敗時 portal 會自己收返 s_active=false ⇒ 呢度跟住清屏，
+    //      唔會留一張「睇到 QR 但连唔到」嘅假畫面。
+    if (!active) {
+        if (s_cfg_dim) cfgScrDestroy();
+        return;
+    }
+    if (!s_cfg_dim) cfgScrCreate();
+
+    // QR 內容：標準 WIFI 解析格式（`WIFI:T:<auth>;S:<ssid>;P:<pin>;H:<hidden>;`）
+    //   ⇒ iOS／Android 原生掃描器掃完直接彈「加入此網絡」，手動填都唔使人填。
+    //   內容只由 SSID＋PIN 驅動（PIN 每次進入隨機），所以「有冇變」即「PIN 有冇換」，
+    //   唔使再拆字串比較。
+    char qr[96];
+    snprintf(qr, sizeof(qr), "WIFI:T:WPA;S:%s;P:%s;H:false;;",
+             hudPortalSsid(), hudPortalPin());
+    if (strncmp(s_cfg_qr_last, qr, sizeof(s_cfg_qr_last) - 1) != 0) {
+        snprintf(s_cfg_qr_last, sizeof(s_cfg_qr_last), "%s", qr);
+        lv_qrcode_update(s_cfg_qr, qr, (uint32_t)strlen(qr));
+    }
+
+    char t[96];
+    snprintf(t, sizeof(t), "%s", hudPortalSsid());
+    cfgScrSetText(s_cfg_ssid_last, sizeof(s_cfg_ssid_last), s_cfg_ssid, t);
+    snprintf(t, sizeof(t), "PIN %s", hudPortalPin());
+    cfgScrSetText(s_cfg_pin_last, sizeof(s_cfg_pin_last), s_cfg_pin, t);
+    snprintf(t, sizeof(t), "http://192.168.4.1");
+    cfgScrSetText(s_cfg_url_last, sizeof(s_cfg_url_last), s_cfg_url, t);   // 網址恆定，只寫一次
+
+    // 狀態行：連線數＋倒數（ASCII；5 分鐘冇 HTTP 就自動返行車模式）。
+    const uint32_t left_s = hudPortalRemainingMs() / 1000u;
+    snprintf(t, sizeof(t), "%u phone  %u:%02u left",
+             (unsigned)hudPortalStationCount(), (unsigned)(left_s / 60u),
+             (unsigned)(left_s % 60u));
+    cfgScrSetText(s_cfg_stat_last, sizeof(s_cfg_stat_last), s_cfg_stat, t);
+
+    // OTA 行：只有真係進行中先佔版面（未開始／完結 ⇒ 空白，寫只變更）。
+    char ota[48];
+    if (hudPortalOtaRunning()) {
+        const uint32_t total = hudPortalOtaTotal();
+        const uint32_t done  = hudPortalOtaWritten();
+        const uint32_t pct = total ? (done * 100u / total) : 0u;
+        snprintf(ota, sizeof(ota), "OTA %u%%", (unsigned)pct);
+    } else {
+        ota[0] = '\0';
+    }
+    cfgScrSetText(s_cfg_ota_last, sizeof(s_cfg_ota_last), s_cfg_ota, ota);
+    (void)now_ms;   // 狀態由 getter 自己計時，呢度唔使再取樣
+}
+#endif  // HUD_WIFI_CONFIG
+
 // §115：螢幕渲染任務 TaskDisplay (Stack 8192, Pri 4) — 由原廠 Core 0 移入 **Core 1**，
 //   Core 0 專留 nimble_host（pri21），BLE 掃描/連線唔再 preempt 62.5Hz 渲染幀距。
 #if HUD_INV_VERIFY
@@ -1798,14 +1971,29 @@ void TaskDisplay(void *pvParameters) {
                               (hud_elapsed_ms(car.lastUpdateMs, now_ms) < hudCfgLinkIdleOffMs());
         static bool s_door_open_seen = false;      // 開住門 ⇒ 未算落車
         static uint32_t s_egress_closed_ms = 0;    // 「門全部關咗」嘅時刻；0＝未構成落車事件
+        // §126③：落車錨點要食「行前證」——本次關門之前必須見過一段「非 P 或 speed>0」
+        //   （行過車／掇過檔），先至有「落車」語義。舊寫法把「上車關門」嘅開→關邊沿
+        //   同樣記做落車 ⇒ 用家稟報「P 檔未落車就自動關屏」：上車坐低、關門、45 s 冇
+        //   郁（DisplayKey 冇踩煞欄，輕踩腳煞都不算內容變更）⇒ ④誤判成立。
+        //   口徑：行前證**唔係**喺開門嗰刻清（否则「行車→泊→開門落車」呢個正字流程
+        //   會俾自己嘅車門邊沿拆撐），而係喺錨點成立嗰刻**消耗**——每個「關門邊沿」
+        //   最多食一次行前證。因此：行車→泊 P→開門→關門（落車）錨點成立✓；之後
+        //   「再上車坐住不動」嘅第二個開→關邊沿冇行前證可用 ⇒ 唔會誤判落車✓。
+        //   方向：只准「延後熄屏」；「上車未行過就直接落車」由 ③指紋凍結 120 s／
+        //   ②180 s 無封包／bit64 車機熄 兜底 ⇒ AMOLED 烙印窗口冇重開。
+        static bool s_egress_drive_seen = false;   // 見過行駛段 ⇒ 下一個關門邊沿有落車語義
         if (any_door_open) {
             s_door_open_seen = true;
             s_egress_closed_ms = 0;
         } else if (s_door_open_seen) {
             s_door_open_seen = false;
-            s_egress_closed_ms = now_ms;           // 落車邊沿
+            if (s_egress_drive_seen) s_egress_closed_ms = now_ms;  // 落車邊沿（須行前證）
+            s_egress_drive_seen = false;           // §126③ 行前證一次關門邊沿消耗一次
         }
-        if (!park_idle) s_egress_closed_ms = 0;    // 郁車／非 P ⇒ 錨點作廢，要重新開門先再成立
+        if (!park_idle) {
+            s_egress_closed_ms = 0;                // 郁車／非 P ⇒ 錨點作廢，要重新開門先再成立
+            s_egress_drive_seen = true;            // §126③ 記低「行過車」
+        }
         bool data_quiet = (car.dataChangedMs != 0) &&
                           (hud_elapsed_ms(car.dataChangedMs, now_ms) >= hudCfgEgressOffMs());
         bool egress_off = park_idle && !any_door_open && (s_egress_closed_ms != 0) &&
@@ -1859,6 +2047,15 @@ void TaskDisplay(void *pvParameters) {
         bool raw76_disp_fresh = (car.lastUpdateMs != 0) &&
                                 (hud_elapsed_ms(car.lastUpdateMs, now_ms) < hudCfgLinkIdleOffMs());
         if (raw76_disp_fresh && park_idle && !door_open_live && !car.displayOn) screen_off = true;
+
+        // ★ §126② 踩腳煞 = 人在場嘅正向證據（硬性豁免，獨立一行，口徑同探針／哨兵／portal）：
+        //   `driverBrake`（raw76 bit159，已證「僅實體踩落先為 1」）喺封包 fresh 時成立 ⇒
+        //   唔准熄屏，亦壓過 bit64 強制熄（未踩落車機先熄、跟手一踩 ⇒ 人要嘅係 HUD 即刻返）。
+        //   舊政策嘅結構洞：人在車上嘅三大動作（掇檔／開門／踩煞）入面，**踩煞完全唔算數**
+        //   ——佢唔喺 DisplayKey（唔渲染）、唔喺任何豁免 ⇒ 「坐低輕踩腳煞試屏」反而俾 ③④
+        //   判得更似「人唔喺車」。fresh 閘同 `door_open_live` 同一理由：斷流殘值「最後一幀
+        //   剛好踩住煞」唔准撐通宵長亮（AMOLED 烙印窗口）。方向：只准「延後熄屏／提前喚醒」。
+        if (raw76_disp_fresh && car.driverBrake) screen_off = false;
 
         // §95 哨兵閃動期間唔准熄屏：閃動狀態機喺 `NaviUI::update()` 內行，熄屏又會
         //   把 update() 停咗 ⇒ 兩者撞埋就係「請求咗但螢幕冇嘢」。口徑同撕裂探針：
@@ -2102,9 +2299,20 @@ void TaskDisplay(void *pvParameters) {
         hudPhase("update");
         const uint32_t t_policy_us = micros() - t_iter0_us;
         const uint32_t t_upd0 = micros();
+#if HUD_WIFI_CONFIG
+        // §124：config mode 期間唔跑正式 UI（畫面由下面嘅 QR 畫面全權承載）。
+        //   唔係「唔捨得 CPU」咁簡單：NaviUI 嘅充電環有 canvas **直寫像素＋局部推送**
+        //   嘅旁路（§106），繞過 LVGL 物件層 ⇒ 留低佢就可能會喺 dim 上面擦出一舊舊
+        //   舊像素。呢度同時好处：封包已靜，渲染嘅都係 freeze 內容。
+        const bool cfg_mode = hudPortalActive();
+        if (!farewell_now && targetBrightness != 0 && !cfg_mode) {
+            g_NaviUI.update(car);
+        }
+#else
         if (!farewell_now && targetBrightness != 0) {
             g_NaviUI.update(car);
         }
+#endif
         const uint32_t t_upd_us = micros() - t_upd0;
 
         // 撕裂光學探針：喺渲染之前改物件 ⇒ 同一輪 lv_timer_handler 就推出螢幕
@@ -2113,6 +2321,11 @@ void TaskDisplay(void *pvParameters) {
         // §96：告別圖嘅起／删／「5 秒完結」都喺渲染之前處理
         //   ⇒ 完結嗰輪就交返整屏俾正式 UI，下一輪先至真係落熄屏指令。
         hudFarewellTick(now_ms);
+
+#if HUD_WIFI_CONFIG
+        // §124：QR／PIN／倒數／OTA 進度同样「改物件 ⇒ 同一輪就推出螢幕」
+        hudConfigScreenTick(now_ms);
+#endif
 
         uint32_t t_refr0 = micros();
         hudPhase("refr");

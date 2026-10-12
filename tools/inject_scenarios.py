@@ -469,6 +469,8 @@ SCENARIOS = {
                                           lightingState=4, highBeamStatus=1,
                                           frontFogStatus=1, displayBrightness=40)] * 200),
     "brake":           lambda: _brake_seq(),
+    # ---- §126 人在場／落車語義三段判詞（上車坐住唔熄／正字落車會熄／踩煞救援）
+    "presence":        lambda: _presence_seq(),
     # ---- alert 膠囊是否存在（item 1 回歸：應無任何文字警告膠囊）
     "alert_checks":    lambda: _alert_seq(),
     # ---- 全指示燈/門/充電一齊 push（stress）
@@ -526,6 +528,35 @@ def _brake_seq():
     end = time.monotonic() + 3
     while time.monotonic() < end:
         yield base(gear=4, uiSpeed=0, driverBrakeApply=1, brakeLightStatus=3)
+
+
+def _presence_seq():
+    """§126「P 檔未落車就自動關屏」三段判詞場景（~190 s，跑前 `seconds` 給 ≥200）。
+    舊映像（§126 前）vs 新映像嘅**行為差分**，全部喺 [DISP] 行（`why=`／`wake=`）睇到：
+
+      s1 上車段：driver 門 開2s→關，之後 55 s 完全靜（P＋速0＋指紋唔郁）。
+         舊：關門邊沿即刻記做落車 ⇒ +45 s `why=ev4_egress` 熄屏 ❌（就係用家回報）
+         新：冇「行前證」⇒ 成段必須一直亮 ✅
+      s2 行駛段：D 30 km/h 6 s → 返 P 靜 5 s（立行前證＋清錨點）。
+      s3 落車段（正字）：門 開2s→關 之後靜 55 s ⇒ 舊同新都要 ~+45 s 熄
+         （告別圖 5 s → 熄，`why=ev4_egress`）——證 §126③ 冇誤殺正常流程 ✅
+      s4 熄後踩煞救援：熄咗之後 inject driverBrakeApply=1 8 s ⇒ 新映像**即刻醒返**
+         （②硬性豁免＋①指紋刷新；舊映像 foot-on-brake 醒唔返 ev4 倒數照跑 ❌）；
+         放煞再靜 50 s ⇒ 應該**再次熄屏**（人確實唔喺車，AMOLED 保護冇被削弱）✅
+    """
+    def hold(sec, **kw):
+        end = time.monotonic() + sec
+        while time.monotonic() < end:
+            yield base(**kw)
+    yield from hold(5,  gear=1, uiSpeed=0)                       # s0 落定
+    yield from hold(2,  gear=1, uiSpeed=0, doorStatusFL=1)       # s1 上車開門
+    yield from hold(55, gear=1, uiSpeed=0)                       #    關門坐住唔郁（舊版呢度 45 s 就熄 ❌）
+    yield from hold(6,  gear=4, uiSpeed=30)                      # s2 行駛段（行前證）
+    yield from hold(5,  gear=1, uiSpeed=0)                       #    泊返 P
+    yield from hold(2,  gear=1, uiSpeed=0, doorStatusFL=1)       # s3 落車開門
+    yield from hold(55, gear=1, uiSpeed=0)                       #    關門 ⇒ ~45 s 時應該熄（兩版都要熄）
+    yield from hold(8,  gear=1, uiSpeed=0, driverBrakeApply=1, brakeLightStatus=2)  # s4 踩煞救援
+    yield from hold(50, gear=1, uiSpeed=0)                       #    放煞 ⇒ 45 s 後應該再熄
 
 
 def _alert_seq():

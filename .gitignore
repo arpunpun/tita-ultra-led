@@ -6,3 +6,5 @@ __pycache__/
 node_modules/
 dist/
 .vite/
+# §124 模擬器「想套落板嘅一組值」（真相喺板 NVS；呢檔係枱架暫存）
+tools/hud_config.json

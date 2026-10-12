@@ -17,6 +17,23 @@
 | 動畫機制 | **完全冇 `lv_anim`／`lv_timer`** —— 全部時間行為用 `millis()/lv_tick` 手動積分喺 `NaviUI::update()` 度做 | `src/NaviUI.cpp:183-186` |
 | 外部燈帶 | Zengge IOTBT BLE 燈帶，140 LED，**唔分區** | `src/LedLink.cpp` |
 
+### 0b. §124：本檔以下數值已由 `#define` 升做 **NVS 可調**（預設＝本檔數字）
+
+> 點解要登記喺度：呢檔係「規格事實源」，而 §124 之後規格可以俾用家經 WiFi 熱點改 ⇒ 「本檔嘅數」由**恒定值**變成**出廠預設值**。
+> 表只列映射，唔抄範圍／預設以外嘅嘢：**單一真相係 `src/HudConfig.cpp` 嘅 `kCfgFields[]`**（NVS namespace `hudcfg`，`ver=1`）。
+> ⚠ 生效時機＝**開機**（環 LUT／遮蔽表喺 `NaviUI::init` 一次砌好）⇒ 網頁 save 即排 2 s 重啟；枱架可用 `~CFGSET=<key>=<值>` 逐項落板＋`~RST`，板印 `[CFG] src=…` 行做對帳。
+
+| 本檔數值（預設） | cfg key（範圍） | 使用點 |
+|---|---|---|
+| 白天亮度 200／夜間下限 75／早上加亮 56／夜間窗 19..6 | `br_day`／`br_night`／`br_boost`／`night_from`、`night_to`（0..255、0..23） | `main.cpp` 亮度政策段（§91①／§93 判據冇改，只將常數換成 `hudCfg()`） |
+| 熄屏四條門檻 8 s／180 s／120 s／45 s | `off_idle`／`off_nopkt`／`off_frozen`／`off_egress`（秒；helper 換 ms） | `main.cpp` 證據①–④ 閘 |
+| 車況套用節流 50 ms | `telem_ms`（16..500） | `main.cpp` telem _apply |
+| 光毯節拍 45／封頂 1200／舵角噪音閘 1.5° | `fsd_base`／`fsd_max`／`fsd_dead`（後者單位 0.1°，15＝1.5°） | `NaviUI.cpp` §108／§123 節拍段（§123「唔准調低 deadband」紅線改由範圍守：min 0 ⇒ 用家要自己負責） |
+| 充電環寬 6／外緣 232／彗星帶 40°／掃一圈基準 3000 ms | `ring_w`（2..7）／`ring_r`（200..232）／`ring_tail`（5..180）／`ring_sweep`（500..20000） | `NaviUI.cpp` 環 LUT＋canvas 彗星帶（**同一個旋钮**同控軌跡＋筆畫帶 ⇒ 唔會兩套幾何） |
+| SOC 分級 綠>50／紅≤20 | `soc_green`／`soc_red`（交叉校驗：紅必須低於綠，唔就紅退回 20 或 green−1） | `NaviUI.cpp` 環色＋充電 Hero |
+| LED 燈帶效果 開 | `led_on`（0/1） | `main.cpp` 燈帶閘（config mode 期間另外硬閘熄，唔使改設定） |
+| （新）config mode 觸發源／碼／長按秒數 | `trig_src`（0 右滾輪／1 右鍵／2 左鍵／3 危險燈）／`trig_code`（255＝任一非零）／`trig_hold`（1..30 s） | `HudPortal.cpp` `hudPortalTriggerTick()`＋圓屏 `hudConfigScreenTick()` QR＋PIN＋倒數 |
+
 ### 0.1 圖層 z-order（由底上頂，`NaviUI::init()` 建立次序）
 
 ```

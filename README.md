@@ -238,7 +238,38 @@ Build＋flash：三條 env `pio run` 全部 SUCCESS、冇新增 warning。defaul
 
 Build：三條 env `pio run` 全部 SUCCESS、零新增 warning；`firmware.bin` 2,227,904 B（12:36 內含 §123 全部改動）。⚠ **改後枱架未跑**：端口被併發 session 佔用，多次 flash 失敗（最後一次寫入中途斷，板可能半寫狀態）⇒ **接返枱架時第一件事係完整重刷四段 bin**（bootloader@0x0／partitions@0x8000／app0@0xe000／firmware@0x10000，唔准净刷 firmware），再等 ~22 s 單次開 serial 跑 `inject_scenarios.py r_stress` 收 `[FSD86]`／`[FLUSH_STAT]`／`[UI]` 對照基線。
 
+## 1t. §126 批次（2026-10-12：「P 檔未落車就自動關屏」——熄屏政策補「人在場」正向證據）
+
+| # | 用家回報 | 根因（構造洞，唔係數值錯） | 修法 |
+|---|---|---|---|
+| ①② | 「有一個問題P檔時我未落車就會自動關屏」 | 熄屏證據④（`egress_off`）把「門 開→關」邊沿一律記做**落車**——上車關門同落車關門結構上同一個邊沿，冇分得出嚟；坐低之後 45 s 內容指紋冇變 ⇒ ④成立。註解話「人坐喺車入面郁嘢④即刻唔成立」靠的是 DisplayKey 欄位變動，但**腳煞唔喺 DisplayKey**（佢唔渲染任何嘢）亦唔喺任何豁免 ⇒ 人喺車上嘅三大動作（掇檔／開門／踩煞）入面踩煞完全唔算數 | **①踩煞入指紋**：`DisplayKey.brake = car.driverBrake`（`Raw76Codec.cpp`）⇒ 踩／放腳煞都刷新 `dataChangedMs`，③④即刻唔成立。**②踩煞硬性豁免**：`raw76_disp_fresh && car.driverBrake ⇒ screen_off=false`（`main.cpp`，獨立一行、排喺 bit64 強制熄**之後** ⇒ 車機熄緊屏人踩落亦即刻返）；口徑同探針／哨兵／portal，`screen_off` 形狀冇改 |
+| ③ | 同上（「坐低郁嘢」以外嘅場景：坐低**唔郁**照誤熄） | 落車錨點冇「行前證」：純上車（本輪從冇行駛段）嘅關門邊沿都起動 45 s 倒數 | 錨點只喺「上次關門之後見過非 P 或 speed>0」先成立（`s_egress_drive_seen`，**喺關門邊沿消耗**、唔喺開門清——否則「行車→泊→開門落車」正字流程會俾自己嘅車門邊沿拆撐）。上車坐住唔郁 ⇒ 第二個開→關邊沿冇行前證可用 ⇒ ④唔成立；「上車未行過就直接落車」由 ③120 s／②180 s／bit64 兜底 ⇒ AMOLED 烙印窗口冇重開。⚠ 方向全程只准「延後熄屏／提前喚醒」——`hud_elapsed_ms` 同「殘值唔准入決策」紀律照守 |
+| ④ | （我自查）「坐住扣安全帶」係覆盖面最大嘅人在場訊號，但 bit264-268 語義未證（空位 vs 坐住未扣分唔分到？） | 未證訊號唔准入決策（`isSunUp` 口徑）| `[RAW76]` 加 `belt=%02X`（seatbeltBits 5 格 bitmask，1 Hz 取證）⇒ 實車收「空位／坐住扣／坐住唔扣」三種狀態各一輪先定案；證實後先可做第三條硬性喚醒 |
+| 順手 | §123A 嘅 `fsd_recip4096` 延遲建表落 `.bss`＝DRAM 512 B | lean env DRAM 本已吃緊（HEAD 單建已 overflow 4120 B——屬 §124 嗰邊，唔搶修）| 表改編譯期 const 入 flash（DROM）；純查表讀經 cache 同速 ⇒ §123/§126 對 DRAM 淨增量歸零 |
+
+⚠ **未烧未枱架**：寫呢段嗰陣 `TeslaSerial.cpp` 正被另一 session 重組中（`teslaHandleCommandChar` 改到一半、`name` 唔喺 scope ⇒ 三 env 全部 compile 唔到）；等佢收手後先 build＋烧＋跑 `~CFG`/實車判詞。實車判詞：①上車關門坐住 60 s ⇒ 屏必須照亮（舊版 45 s 就熄）②行車→泊 P→落車關門 ⇒ 照樣 ~45 s 熄＋告別圖③坐住輕踩腳煞 ⇒ 熄咗都要即刻返④`belt=` 三段語義收數。
+
+## 1u. §124 批次（2026-10-12：手機連 HUD 熱點改配置＋WiFi OTA＋方向盤長按落 QR；燒錄／OTA 唔清配置）
+
+> ⚠ 編號對賬：本批同 §123／§126 屬併發 session，`src/main.cpp`、`src/TeslaSerial.cpp` 行號以而家嘅樹為準；`git log` 入面 `c21459b`（§124 checkpoint）係另一 session 代commit，未含本節嘅 `~CFGSET`／模擬器配置頁兩塊。
+
+| 用家原話 | 落地（單一事實源喺邊） | 關鍵取捨／證據 |
+|---|---|---|
+| 「手機連 tita hud 的 wifi 可以做到 config」 | `src/HudPortal.{h,cpp}`：config mode 起 `WIFI_MODE_AP`＋`softAP(ssid,pin)`＋`DNSServer(*:53)`＋`WebServer(:80)`，`onNotFound` 302 落 `http://192.168.4.1/` ⇒ **連上熱點即自動彈出**（iOS/Android captive 探测都食呢條）；網頁欄位由 `kCfgFields` 直接吐 JSON（`/api/config`），唔再抄一份表单 | 獨佔：進入前先 `bleDebugInvalidate()→teslaSetRadioPaused(true)→NimBLEDevice::deinit(true)`（順序係紅線）⇒ 內部 SRAM 先養得起 WiFi 棧（`[CFG] portal up: internal_free=… psram_free=…`）。出口只有 `esp_restart()`（重啟後 BLE 先確認返到）⇒ 存完配置／OTA 成功＝排 2 s 重啟，即用家要的「保存後自動重啟」 |
+| 「揾下有咩可以放入 config中」 | 23 項全部落 `HudConfig`（NVS namespace `hudcfg`，`ver=1` 版本閘）：日夜亮度 3＋夜間時間窗 2＋四條熄屏門檻 4＋渲染節拍 3（telem/fsd base/fsd max/fsd dead）＋充電環幾何動態 4（寬／外緣半徑／彗星帶度／掃一圈基準）＋SOC 分級 2＋LED 開關 1＋觸發源 3。使用點由 `#define` 改食 `hudCfg()`（`main.cpp`、`NaviUI.cpp`） | 預設值**逐項等於改動前嘅 `#define`**（回歸紅線）；`hudConfigClamp()` 除逐項 min/max 之外做交叉校驗 `soc_red < soc_green`（唔就紅閾退回 20／green−1，保住「橙」嗰段）。生效時機＝**開機**（環 LUT／遮蔽表喺 `NaviUI::init` 一次砌好，行中改會切口 ⇒ 唔做 live 重配） |
+| 「加埋可以 OTA 經 wifi 更新 bin」 | 網頁 `/api/ota_begin\|chunk\|end`：bin 逐塊 base64＋urlencoded 上送，板邊 `mbedtls_base64_decode` 落 `s_chunk[1024]` 再 `Update.write`，`Update.end` 先切換 app 槽 | 前置係**分區表改雙 app**（`partitions.csv`：nvs 64KB／otadata／app0 3.5MB@0x20000／app1 3.5MB@0x3A0000／spiffs）——舊 `huge_app.csv` 得一条 app 槽，結構上 `Update` 一定失敗。點解要切块＋base64：Arduino WebServer 收 body 行 `String(plainBuf)`（C 字串語義）⇒ 二進位 0x00 即截断。⚠ 未實測推 bin：768 B/塊 ⇒ 2.6 MB 映像係 ~3.5 MB HTTP，分鐘級，要快就要加大 `kPortalOtaChunkBytes` |
+| 「燒錄不影響配置config」 | 配置喺 NVS 分區（0x9000），USB 燒錄／OTA 只寫 app 槽 ⇒ 換 bin 照保留（同 `diag` 命名空間崩潰計數跨重燒生存係同一條實證路徑） | ⚠ **一次性例外**：本批改分區表（nvs 20KB→64KB）會清 NVS 一次 ⇒ 發射器 `wchAddress`／`ledlink` MAC 要重新配對；手動 esptool 流程嘅 app 偏移由 `0x10000` 改 **`0x20000`（或 0x3A0000）**，`pio run -t upload` 自動處理。之後先係「換 bin 唔郁配置」 |
+| 「在 python simulater中加入配置config保存功能」 | `tools/hud_simulator.py` 新 tab「§124 配置 / WiFi config」：欄位表**由 `src/HudConfig.cpp` 即時解析**（`load_cfg_fields()`，同位表 `load_fields()` 同一理由：唔准第二份真相）；按鈕＝回預設／載入 JSON／儲存 JSON／鉗位（鏡像 `hudConfigClamp`）／複製 `[CFG]` 文本／套用變更落板／全部重送／`~RST`／`~CFG`；`tools/hud_config.json` 存「想套落板嘅一組值」（已入 `.gitignore`，真相仍喺板） | 對帳唔靠記憶：Sender 收板返嚟嘅每一行 `[CFG]`（增量水位 `_cfg_seen`，抄 `_led_log_poll` 模式），本地用同一格式砌預測行（`cfg_line()`）再逐 token diff ⇒ 狀態列直接講「板 == 本地」定「差 N 項」；JSON 缺任一 key（配置表升版）即視為唔齊 ⇒ 回預設，唔准舊鍵套新語義 |
+| 「車嘅訊號如長按某一button會觸發顯示 wifi 連 qrcode」 | 數據層：raw76 位表已有 `X(swcLeftButton,272,3)`／`X(swcleftScroll,275,2)`／`X(swcRightButton,280,3)`／`X(swcRightScroll,283,2)` ⇒ `raw76ApplyTo` 抄落 `TeslaCarStatus`（4 格，`[RAW76]` 1 Hz 加 `swcL=/swcR=` 取證）。偵測層：`hudPortalTriggerTick()` 食 `trig_source`／`trig_code`／`trig_hold_s`，累计時長達標先 `hudPortalRequest("swc_hold")` | 三條閘：①**P 檔＋速 0**（行車中斷唔到車況鏈）②`code==255`＝該欄任一非零 ③**危險燈＋255 直接停用**（泊車開住雙閃會 5 秒後自動入 mode ⇒ 誤觸，要填明確碼）。码值語義未證 ⇒ 只當「取證＋可長按嘅欄」，唔當功能語義。圓屏畫面：`lv_qrcode`（`lv_conf.h` 開 `LV_USE_QRCODE 1`，1-bit indexed canvas＝size²/8 落 PSRAM）＋`WIFI:T:WPA;S:…;P:…;H:false;;` 掃完即連，PIN 同 SSID 同時用 montserrat 文字上屏（無 CJK 字型 ⇒ 圓屏文字恆 ASCII），長按期間頂部顯示 `CONFIG %.1fs` 倒數（`hudPortalHoldPermille()` 餵） |
+| 枱架入口（冇手機都得） | `~CFG`（即刻請求入 mode，跳過 SWC 證據）、`~SWC=<l>/<ls>/<r>/<rs>`（偽造方向盤鍵）、**新增 `~CFGSET=<key>=<值>`**（逐項落 NVS＋印 `[CFG] src=serial`）、**新增 `~RST`**（`esp_restart`，配置生效路徑）；`s_cmdBuf` 24→32（`~CFGSET=ring_sweep=20000` 連 `~` 已 24 字，舊尺寸會**靜截尾**） | 呢四條全喺 `#if HUD_DEBUG_UI` 內＋`#if HUD_WIFI_CONFIG` 閘；命令名經 `toupper` ⇒ `~CFGSET` 嘅 key 會落返小寫先搵 `kCfgFields`。`if-chain` 收口砌法：`#endif` 必須貼喺 `} else {unknown}` 前面（多一支 `}` ⇒ 三 env 全部 compile 唔到，已踩過） |
+
+⚠ **DRAM 取證（本次新账）**：`~` 之外嘅成本主要係 WiFi 棧靜態面。default／mf env link 得返（RAM 79.4%＝260,336/327,680；Flash 73.0%＝2,680,605/3,670,016），**lean env（多帶 `-DFLIGHTLOG_ENABLE=1`）`dram0_0_seg` overflow 4,320 B**（HEAD 單建 4,120 B，§126 已把 `fsd_recip4096` 挪入 flash 還 512 B）⇒ 故 lean 加 `-DHUD_WIFI_CONFIG=0`（量得 RAM 76.9%＝251,912、Flash 60.4%，SUCCESS）。語義交代：lean 係「渲染卡唔卡」嘅 A/B 對照組、從來未上車 ⇒ 唔帶熱點／OTA／長按入 mode（NVS 照讀預設值）；出货／台架 env（default）照帶 §124。
+
+⚠ **未烧未枱架（判詞清單，接返板先做）**：①`~CFG` 後圓屏 QR 掃得入唔入＋PIN/SSID 可唔可讀②手機連熱點係咪真係自動彈 config（iOS 私人地址／Android 私人 DNS 各自行為要實測）③網頁改 3 項 save ⇒ 2 s 重啟 ⇒ 開機 `[CFG] src=nvs` 對住新值④`~CFGSET` 落板同 `[CFG] src=serial` 逐字對帳（模擬器狀態列要變「板 == 本地」）⑤`~SWC=0/0/1/0`＋長按 `trig_hold_s` 秒 ⇒ `[CFG] trig hold start` → `=== config mode ===`（中途放開要見 `trig aborted`）⑥OTA 推一次真 `firmware.bin` ⇒ 驗槽切換＋**配置唔受影響**（重啟後 `[CFG] src=nvs` 數值冇郁）⑦實車收 SWC 四格碼（邊個鍵＝邊個值）先決定預設觸發源，而家嘅「右控制鍵」屬未證。
+
 ## 1t. §121–§122 批次（2026-10-12：充電 Hero「⚡98%」細號 %／充電×開門卡顿——弧遮蔽表根除 116 ms canvas 退回）
+
+
 
 > ⚠ 編號對賬：本批開工時誤標過 §117（同另一 session 已 commit 嘅 §117①–⑦ 撞號），全部標記已改 §121；§122 為新批。§123（光毯四項優化）屬另一 session，同樹併發，行號以而家嘅樹為準。
 

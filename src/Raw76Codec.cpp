@@ -585,6 +585,8 @@ void raw76ApplyTo(TeslaCarStatus& car, const Raw76Snapshot& s) {
         float tpmsFL, tpmsFR, tpmsRL, tpmsRR;
         uint16_t pwrPx; bool regen, spd; uint8_t lim; int8_t tIn, tOut;
         uint8_t lights;
+        bool brake;   // §126①：踩煞唔渲染任何嘢，但佢係「人郁咗」嘅硬事實——入指紋先至
+                      //   令「人坐喺車入面郁嘢 ⇒ ③④即刻唔成立」句註解對腳煞都成立
     };
     DisplayKey k;
     k.speed = car.speed;            k.gear = car.gear;          k.hold = car.isHold;
@@ -606,6 +608,7 @@ void raw76ApplyTo(TeslaCarStatus& car, const Raw76Snapshot& s) {
     k.tOut = int8_t(car.outsideTempC * 2.0f);
     k.lights = uint8_t((car.isHeadlightOn ? 1u : 0u) | (car.isLowBeam ? 2u : 0u) |
                        (car.isHighBeam ? 4u : 0u) | (car.isFogLight ? 8u : 0u));
+    k.brake = car.driverBrake;                     // §126①
     static DisplayKey s_prevKey;
     static bool s_prevValid = false;
     if (!s_prevValid ||
@@ -623,7 +626,8 @@ void raw76ApplyTo(TeslaCarStatus& car, const Raw76Snapshot& s) {
         k.pwrPx != s_prevKey.pwrPx || k.regen != s_prevKey.regen ||
         k.spd != s_prevKey.spd || k.lim != s_prevKey.lim ||
         k.tIn != s_prevKey.tIn || k.tOut != s_prevKey.tOut ||
-        k.lights != s_prevKey.lights) {
+        k.lights != s_prevKey.lights ||
+        k.brake != s_prevKey.brake) {             // §126①：踩／放腳煞都算內容變更
         car.dataChangedMs = millis();
         s_prevKey = k;
         s_prevValid = true;

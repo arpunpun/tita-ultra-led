@@ -3,8 +3,11 @@
 #include "HudFeatures.h"   // HUD_DEBUG_UI 決定 `~` 指令通道有冇編譯入產品
 #include "NaviUI.h"        // ~SEAM 撕裂光學探針（實作喺 main.cpp，喺渲染迴圈度行）
 #include "HudPortal.h"     // §124 ~CFG／~SWC：枱架直接入 config mode＋偽造方向盤鍵
+#include "HudConfig.h"     // §124 ~CFGSET：按 NVS key 改單項設定（模擬器唔使靠手機）
+#include <esp_system.h>    // §124 ~RST：配置只喺開機套用 ⇒ 枱架要一條重啟路
 #include <time.h>
 #include <ctype.h>         // toupper()：除錯指令大小寫不拘
+#include <string.h>        // §124 ~CFGSET：strchr／key 比對
 #include <NimBLEDevice.h>
 #include "FlightLog.h"
 #include "Raw76Codec.h"   // V1.70 原生 notify（76-byte raw76）VDF 解碼器
@@ -272,7 +275,9 @@ static bool teslaHandleCommandChar(uint8_t c) {
     (void)c;
     return false;
 #else
-    static char s_cmdBuf[24];
+    // §124：24 → 32。`~CFGSET=ring_sweep=20000`（最長 key 10 + 4 位值）連 '~' 已 24 字，
+    //   舊尺寸會**靜截尾** ⇒ 值變一半、key 唔識，難查。多 8 byte 靜態 RAM 換掉呢類坑。
+    static char s_cmdBuf[32];
     static uint8_t s_cmdLen = 0;
     if (s_cmdLen == 0 && c == '~') {
         s_cmdBuf[s_cmdLen++] = (char)c;
@@ -415,12 +420,57 @@ static bool teslaHandleCommandChar(uint8_t c) {
                     Serial.printf("[TeslaSerial] cmd: ~SWC → L=%u/%u R=%u/%u（僅本輪注入，raw76 幀到即覆蓋）\n",
                                   (unsigned)a, (unsigned)b, (unsigned)c, (unsigned)d);
                 }
+            } else if (strncmp(name, "CFGSET=", 7) == 0) {
+                // §124 枱架改**單項**設定：~CFGSET=<key>=<值>（key 大細唔敏感，值十進）。
+                //   做咩要：配置嘅生效時機係**開機**（HudConfig.h 紅線：充電環 LUT／
+                //   遮蔽表喺 NaviUI::init 一次砌好，行中改會切口），而网页 save 又一定要
+                //   手機 ⇒ 冇呢條路就驗證唔到「改值 → [CFG] 對帳 → 重啟生效」。
+                //   ⚠ 命令名經 toupper 過 ⇒ key 要落返小寫先至搵到 kCfgFields。
+                const char* kv = name + 7;
+                const char* eq = strchr(kv, '=');
+                const CfgField* f = nullptr;
+                char key[16];
+                if (eq && eq > kv) {
+                    const size_t n = (size_t)(eq - kv);
+                    if (n < sizeof(key)) {
+                        for (size_t i = 0; i < n; i++) {
+                            key[i] = (char)tolower((unsigned char)kv[i]);
+                        }
+                        key[n] = '\0';
+                        f = hudConfigFind(key);
+                    }
+                }
+                char* e = nullptr;
+                const unsigned long v = eq ? strtoul(eq + 1, &e, 10) : 0;
+                const bool val_ok = eq && e && *e == '\0' && e != eq + 1;
+                if (!f || !val_ok) {
+                    Serial.printf("[TeslaSerial] cmd: 格式 ~CFGSET=<key>=<值> "
+                                  "（key 例 br_day/off_frozen/ring_w，值十進）\n");
+                } else {
+                    hudCfgSetFieldValue(*f, (uint16_t)v);
+                    // 鉗位＝同網頁 save 同一條路（逐項 min/max ＋ soc 交叉校驗）
+                    const int fixed = hudConfigClamp(hudConfigMutable());
+                    const bool ok = hudConfigSave();
+                    Serial.printf("[TeslaSerial] cmd: ~CFGSET %s=%lu 鉗位=%d NVS=%s "
+                                  "⇒ 重啟先生效（~RST）\n",
+                                  f->key, v, fixed, ok ? "ok" : "FAILED");
+                    hudConfigLog("serial");   // 模擬器逐字對帳用
+                }
+            } else if (strcmp(name, "RST") == 0) {
+                // §124 枱架重啟路徑：改完設定要重开机先見到效果；USB 拔插之外呢條先至能
+                //   同 ~CFGSET 排住用。esp_restart 前印一行 ⇒ 開機 [CFG] src=nvs 先有對照。
+                Serial.println("[TeslaSerial] cmd: ~RST → esp_restart（配置生效路徑）");
+                esp_restart();
+// §126 順手接：上面 RST 分支體結束嘅 `}` 唔喺呢度——成條 if-chain 由下面
+// `} else {unknown}` 收口，#endif 必須貼喺佢前面（先至同時攞到 =1 接鏈／=0 跳鏈）。
+// 併發 session 18:51 重組時多留咗一支 `}` ⇒ 三 env 全部 compile 唔到，呢度移除。
 #endif  // HUD_WIFI_CONFIG
             } else {
                 Serial.printf("[TeslaSerial] cmd: unknown '~%.16s' "
                               "(known: ~R, ~D, ~L, ~C, ~F[=GO], "
                               "~SEAM[=<秒>|=OFF], ~RG=<0|1|2|3>, ~SL=<0|1>, ~SLF=<h>,<a>,<d>[,<dcs>], "
-                              "~SENT, ~BYE, ~CFG, ~SWC=<l>/<ls>/<r>/<rs>)\n", name);
+                              "~SENT, ~BYE, ~CFG, ~SWC=<l>/<ls>/<r>/<rs>, "
+                              "~CFGSET=<key>=<值>, ~RST)\n", name);
             }
             s_cmdLen = 0;
             return true;
@@ -567,15 +617,18 @@ void TeslaSerial::ingestRaw76(const uint8_t* data, size_t len) {
         s_lastLogMs = millis();
         // 1 Hz 取證行：已證欄摘要 ＋ 未定案欄（power/current/voltage 只准 log 唔准入渲染）
         //   欄名契約：亮度用 dp=／br=，溫度用 tmp=（tempIdx/temperatureRaw），
-        //   steer= 係 raw76 舵角原值（0.1°/tic）畀實車對帳 ⇒ 33 個格式符對 33 個參數。
+        //   steer= 係 raw76 舵角原值（0.1°/tic）畀實車對帳 ⇒ 34 個格式符對 34 個參數（§126④ +belt）。
         //   §95：sentry= 係哨兵狀態原值（3u@bit104）——用家要收實車 log 先分得到
         //   「武裝待命」同「被觸發」兩格語義，故只准取證、唔准入渲染。
         //   §124：swcL=/swcR= 係方向盤控制鍵四格原值（左鍵/左滾／右鍵/右滾），用家要喺
         //   實車揸住「向右滾、向左滾、按下」三種動作各收一輪，先定到 config 觸發嗰格碼。
+        //   §126④：belt= 係安全帶 5 格 bitmask（bit0=駕駛…unbuckled 口徑，raw76 bit264-268）
+        //   ——語義未經實車證實（空位 vs 坐住未扣能不能分，呢格先答到）⇒ 只准取證、
+        //   唔准入任何決策；證實「扣咗帶＝有人」後先可以做第三條硬性喚醒（比腳煞覆盖面大）。
         flightLogPrintf("[RAW76] ts=%u gear=%u spd=%u u=%d hold=%d P=%u/%u kWraw "
                         "V=%u I=%d soc=%u rng=%u ap=%u ho=%u chg=%u hz=%u "
                         "L=%u R=%u bL=%u bR=%u dr=%02X light=%u/%u/%u dp=%d br=%u steer=%d tmp=%u/%u sentry=%u "
-                        "swcL=%u/%u swcR=%u/%u\n",
+                        "swcL=%u/%u swcR=%u/%u belt=%02X\n",
                         (unsigned)s_snap.timeStamp,
                         (unsigned)s_snap.gear, (unsigned)s_snap.uiSpeed,
                         (int)s_snap.distanceUnits, (int)s_snap.vehicleHoldTelltaleOn,
@@ -593,7 +646,8 @@ void TeslaSerial::ingestRaw76(const uint8_t* data, size_t len) {
                         (unsigned)s_snap.tempIdx, (unsigned)s_snap.temperatureRaw,
                         (unsigned)s_snap.sentryModeState,
                         (unsigned)s_snap.swcLeftButton, (unsigned)s_snap.swcLeftScroll,
-                        (unsigned)s_snap.swcRightButton, (unsigned)s_snap.swcRightScroll);
+                        (unsigned)s_snap.swcRightButton, (unsigned)s_snap.swcRightScroll,
+                        (unsigned)s_snap.seatbeltBits);
     }
 }
 

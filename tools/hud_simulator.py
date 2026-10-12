@@ -39,6 +39,7 @@ HUD 離車調試介面 — 唔使落車，喺桌面直接模擬 76-byte raw76 �
 import re
 import sys
 import time
+import json
 import threading
 from pathlib import Path
 
@@ -101,6 +102,111 @@ def unpack_frame(frame: bytes, name: str) -> int:
         b = bit + k
         v |= (frame[b >> 3] >> (b & 7) & 1) << k
     return v
+
+# ============================================================================
+# §124 用家配置（NVS）鏡像：欄位定義由 src/HudConfig.cpp 嘅 kCfgFields 即時解析
+# ----------------------------------------------------------------------------
+# 點解要解析而唔抄一份：HudConfig.cpp 係板入面**唯一真相**（NVS key／範圍／預設／
+#   類型／選項清單全喺一張表）。呢度抄一份就係第二個真相 ⇒ 加一個設定項就要兩處改，
+#   正正係本專案一貫反對嘅漂移形態（同上面 `load_fields()` 解析位表同一.reason）。
+# 儲存：`tools/hud_config.json`（人手改嘅「想套落到板」值）。板入面嘅生效值由板自己
+#   印 `[CFG] src=...` 行 ⇒ 呢度有 read-back 面板逐格對帳，唔係靠記憶。
+# 鉗位規則鏡像 `hudConfigClamp()`：逐項 min/max ＋「soc_red < soc_green」交叉校驗
+#   （唔係就 red 調到 green−1），保 simulate／實際行爲一致。
+# ============================================================================
+CFG_SRC = Path(__file__).resolve().parent.parent / "src" / "HudConfig.cpp"
+CFG_JSON = Path(__file__).resolve().parent / "hud_config.json"
+
+def load_cfg_fields(path: Path):
+    txt = path.read_text(encoding="utf-8", errors="replace")
+    # 選項陣列：static const char* const kXxxOpts[] = { "a", "b", nullptr };
+    opts_map = {}
+    for m in re.finditer(r'static const char\* const\s+(\w+)\[\]\s*=\s*\{(.*?)\};', txt, re.S):
+        opts_map[m.group(1)] = re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(2))
+    rows = []
+    pat = re.compile(
+        r'\{\s*"(\w+)"\s*,\s*"([^"]*)"\s*,\s*"([^"]*)"\s*,'   # key, label, unit
+        r'\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,'                # min, max, default
+        r'\s*CFG_KIND_(\w+)\s*,\s*offsetof\(HudConfig\s*,\s*(\w+)\)\s*,'
+        r'\s*(\w+)\s*\}',                                      # opts symbol / nullptr
+        re.S)
+    for m in pat.finditer(txt):
+        key, label, unit, lo, hi, dflt, kind, _member, opts = m.groups()
+        rows.append({
+            "key": key, "label": label, "unit": unit,
+            "min": int(lo), "max": int(hi), "default": int(dflt),
+            "kind": kind.lower(),                       # int / bool / enum
+            "opts": opts_map.get(opts, []),
+        })
+    if not rows:
+        sys.exit(f"由 {path} 攞唔到 kCfgFields 表 — 請確認格式有冇改")
+    return {r["key"]: r for r in rows}, rows
+
+CFG_FIELDS, CFG_ROWS = load_cfg_fields(CFG_SRC)
+
+def cfg_defaults() -> dict:
+    return {r["key"]: r["default"] for r in CFG_ROWS}
+
+def cfg_clamp(vals: dict) -> int:
+    """鏡像固件 hudConfigClamp()：逐項鉗 min/max ＋分級閾交叉校驗。回被改寫項數。"""
+    fixed = 0
+    for r in CFG_ROWS:
+        v = int(vals.get(r["key"], r["default"]))
+        v = max(r["min"], min(r["max"], v))
+        if v != vals.get(r["key"]):
+            fixed += 1
+        vals[r["key"]] = v
+    green = vals.get("soc_green", CFG_FIELDS["soc_green"]["default"])
+    red = vals.get("soc_red", CFG_FIELDS["soc_red"]["default"])
+    if red >= green:
+        # 鏡像固件：留返「橙」呢一段 ⇒ green>21 時紅閾退回 20，否則 green−1
+        vals["soc_red"] = 20 if green > 21 else max(0, green - 1)
+        fixed += 1
+    return fixed
+
+def cfg_line(vals: dict) -> str:
+    """砌出固件 `hudConfigLog()` 同一格式嘅一行（用嚟同板印嘅 [CFG] 逐字對帳）。
+    欄序一改就要同步改呢度 ⇒ 呢度係**取證工具**，唔係第二份配置真相。"""
+    g = lambda k: int(vals.get(k, CFG_FIELDS[k]["default"]))
+    return ("[CFG] src=local br=%d/%d/%d night=%d..%d off=%d/%d/%d/%d "
+            "telem=%d fsd=%d..%d dead=%d ring=%d r=%d tail=%d sweep=%d "
+            "soc=%d/%d led=%d trig=%d/%d/%ds") % (
+        g("br_day"), g("br_night"), g("br_boost"),
+        g("night_from"), g("night_to"),
+        g("off_idle"), g("off_nopkt"), g("off_frozen"), g("off_egress"),
+        g("telem_ms"), g("fsd_base"), g("fsd_max"), g("fsd_dead"),
+        g("ring_w"), g("ring_r"), g("ring_tail"), g("ring_sweep"),
+        g("soc_green"), g("soc_red"), g("led_on"),
+        g("trig_src"), g("trig_code"), g("trig_hold"))
+
+def cfg_save_json(vals: dict):
+    CFG_JSON.write_text(json.dumps({"_note": "TITA HUD 配置鏡像（生效值喺板 NVS，"
+                                             "呢檔係「想套落去嘅一組值」）",
+                                    "values": vals},
+                                   ensure_ascii=False, indent=2),
+                        encoding="utf-8")
+
+def cfg_load_json() -> dict:
+    """讀返 JSON；冇檔／欄位對唔上（表升版）⇒ 回預設，唔准靜默用舊鍵。"""
+    if not CFG_JSON.exists():
+        return None
+    try:
+        data = json.loads(CFG_JSON.read_text(encoding="utf-8"))
+        vals = data.get("values", {})
+    except (ValueError, OSError):
+        return None
+    if any(k not in vals for k in CFG_FIELDS):
+        return None
+    return {k: int(vals[k]) for k in CFG_FIELDS}
+
+# config mode 觸發來源（順序必須同 HudConfig.cpp kTrigSourceOpts 一致；
+#   第 3 項（危險燈）喺固件有「code=255 即停用」安全閘，見 hudPortalTriggerTick）。
+TRIG_SOURCES = [
+    ("swcRightScroll", "右滾輪"),
+    ("swcRightButton", "右控制鍵"),
+    ("swcLeftButton",  "左控制鍵"),
+    ("hazardLightRequest", "危險燈原因碼"),
+]
 
 # ============================================================================
 # Zengge IOTBT 燈帶協定（純編碼器，鏡像 src/LedLink.cpp namespace led）
@@ -399,6 +505,11 @@ class Sender(threading.Thread):
         self.led_lines = []          # [LED] log lines (capped)
         self.led_max_lines = 200
         self.led_total = 0           # 累計行數（單調）⇒ GUI 增量刷新靠佢對數
+        # §124：板上 `[CFG]` 行（開機 src=nvs／預設、save 後嘅 clamped 行）全部收埋，
+        #   俾「配置」tab 逐格對帳——配置嘅生效值只信板自己講嘅數。
+        self.cfg_lines = []
+        self.cfg_max_lines = 60
+        self.cfg_total = 0
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
 
@@ -430,6 +541,13 @@ class Sender(threading.Thread):
                     self.led_total += 1
                     if len(self.led_lines) > self.led_max_lines:
                         self.led_lines = self.led_lines[-self.led_max_lines:]
+                elif "[CFG]" in text:
+                    # §124 配置取證行：只收 `[CFG]`（src=／save／clamped／config mode 事件）
+                    ts = time.strftime("%H:%M:%S")
+                    self.cfg_lines.append(f"[{ts}] {text}")
+                    self.cfg_total += 1
+                    if len(self.cfg_lines) > self.cfg_max_lines:
+                        self.cfg_lines = self.cfg_lines[-self.cfg_max_lines:]
 
     def set_ramp(self, field, to_val, dur=0.5):
         """本幀起對 field 做 dur 秒線性斜坡到 to_val（未連接就唔好 call）。"""
@@ -505,6 +623,9 @@ class App:
         self.tpms_vars = []     # [(IntVar/BooleanVar, wheel_idx, kind)]
         self._refreshers = []   # preset 之後重畫 label
         self._led_seen = 0      # 已入 Text widget 嘅 led_total 水位
+        # §124 配置頁：[CFG] 增量水位＋「上次套用落板嘅一組值」（diff 用）
+        self._cfg_seen = 0
+        self._cfg_applied = None
 
         top = ttk.Frame(root); top.pack(fill="x", padx=8, pady=6)
         ttk.Label(top, text="串口:").pack(side="left")
@@ -566,6 +687,8 @@ class App:
         apf = ttk.Frame(nb); nb.add(apf, text="AP / 警示燈效")
         misc = ttk.Frame(nb); nb.add(misc, text="充電 / 其他")
         ledtab = ttk.Frame(nb); nb.add(ledtab, text="LED 燈帶")
+        cfgtab = ttk.Frame(nb); nb.add(cfgtab, text="§124 配置 / WiFi config")
+        self.build_config_tab(cfgtab)
 
         # ================================================== 行車 / 顯示
         gf = ttk.Frame(drive); gf.pack(anchor="w", pady=2)
@@ -1120,6 +1243,361 @@ class App:
         self.conn_btn.configure(text="Disconnect")
         self.stat_lbl.configure(text=f"注入中 @ {port}")
         self.poll_stat(self.sender)   # root.after 自排程；唔好另開線程碰 Tk（非線程安全）
+
+    # ==================================================================
+    # §124 配置（config）頁
+    # ------------------------------------------------------------------
+    # 點解要呢一頁：配置嘅**真相喺板入面嘅 NVS**，燒錄／OTA 唔會清；要改就經
+    #   手機熱點網頁。枱架冇手機 ⇒ 固件留咗 `~CFGSET=<key>=<值>`（逐項）＋`~RST`
+    #   （配置只喺開機套用），呢頁就係围绕嗰兩條指令做「編輯 → 落板 → 重啟 →
+    #   讀返 [CFG] 逐字對帳」呢個閉環。
+    # 欄位定義唔抄第二份：全部由 `src/HudConfig.cpp` 嘅 kCfgFields 即時解析
+    #   （CFG_ROWS）⇒ 固件加一個設定項，呢頁自動多一行，唔會漏改模擬器。
+    # ==================================================================
+    def build_config_tab(self, tab):
+        ttk.Label(tab, justify="left", text=(
+            "§124 用家配置｜生效值喺板 NVS(namespace hudcfg)，OTA／重新燒錄唔會清\n"
+            "  生效時機＝開機（充電環 LUT／遮蔽表喺 NaviUI::init 一次砌好，行中改會切口）⇒ 改完送 ~RST 或拔插\n"
+            "  「儲存 JSON」＝存 tools/hud_config.json（想套落板嘅一組值）；「套用落板」＝逐項送 ~CFGSET=<key>=<值>"
+        )).pack(anchor="w", pady=(2, 6))
+
+        # ---- 操作列（兩行，全部唔需要手機）----
+        r1 = ttk.Frame(tab); r1.pack(fill="x", padx=4)
+        ttk.Button(r1, text="回預設", width=12,
+                   command=self._cfg_reset_defaults).pack(side="left", padx=2)
+        ttk.Button(r1, text="載入 JSON", width=12,
+                   command=self._cfg_load).pack(side="left", padx=2)
+        ttk.Button(r1, text="儲存 JSON", width=12,
+                   command=self._cfg_save).pack(side="left", padx=2)
+        ttk.Button(r1, text="複製 [CFG] 文本", width=16,
+                   command=self._cfg_copy_line).pack(side="left", padx=2)
+        ttk.Button(r1, text="鉗位（同固件 clamp）", width=18,
+                   command=self._cfg_clamp_here).pack(side="left", padx=2)
+        r2 = ttk.Frame(tab); r2.pack(fill="x", padx=4, pady=2)
+        ttk.Button(r2, text="套用變更落板 ~CFGSET", width=22,
+                   command=self._cfg_apply_to_board).pack(side="left", padx=2)
+        ttk.Button(r2, text="全部重送落板", width=14,
+                   command=lambda: self._cfg_apply_to_board(all_fields=True)).pack(side="left", padx=2)
+        ttk.Button(r2, text="重啟 ~RST", width=12,
+                   command=lambda: self.send_text_cmd("~RST")).pack(side="left", padx=2)
+        ttk.Button(r2, text="開熱點 ~CFG", width=14,
+                   command=lambda: self.send_text_cmd("~CFG")).pack(side="left", padx=2)
+        self.cfg_pred_lbl = ttk.Label(tab, text="(未產生)", font=("Menlo", 10),
+                                      foreground="#333")
+        self.cfg_pred_lbl.pack(anchor="w", padx=4)
+
+        # ---- 欄位編輯器：雨欄排版，逐行由 CFG_ROWS 生成 ----
+        grid = ttk.Frame(tab); grid.pack(fill="x", padx=4, pady=(4, 2))
+        self.cfg_vars = {}          # key -> IntVar/BooleanVar（同 self.vars 分開：唔入 raw76 幀）
+        self.cfg_combo = {}         # enum key -> Combobox（寫值時要同步顯示）
+        rows = list(CFG_ROWS)
+        half = (len(rows) + 1) // 2
+        for chunk in (rows[:half], rows[half:]):
+            col = ttk.Frame(grid); col.pack(side="left", fill="x", expand=True, padx=6)
+            for r in chunk:
+                self._cfg_field(col, r)
+
+        # ---- config mode 觸發模擬（真 raw76 欄，唔靠 ~SWC 偽造）----
+        ttk.Label(tab, text="—— 觸發來源注入（方向盤鍵＝raw76 bit272/275/280/283；危險燈用「燈光」tab 嘅雙閃欄）——"
+                ).pack(anchor="w", pady=(8, 0))
+        trig = ttk.Frame(tab); trig.pack(fill="x", padx=4)
+        self.spin(trig, "左控制鍵 swcLeftButton", "swcLeftButton", 0, 7)
+        self.spin(trig, "左滾輪 swcleftScroll（位表名細寫 l）", "swcleftScroll", 0, 3)
+        self.spin(trig, "右控制鍵 swcRightButton", "swcRightButton", 0, 7)
+        self.spin(trig, "右滾輪 swcRightScroll", "swcRightScroll", 0, 3)
+        holdrow = ttk.Frame(tab); holdrow.pack(fill="x", padx=4, pady=2)
+        ttk.Label(holdrow, text="長按模擬（按住＝送到板；板嘅偵測閘＝P 檔＋速 0）:").pack(side="left")
+        hold_btn = ttk.Button(holdrow, text="按住觸發源", width=14)
+        hold_btn.pack(side="left", padx=3)
+        hold_btn.bind("<ButtonPress>", self._cfg_hold_press)
+        hold_btn.bind("<ButtonRelease>", self._cfg_hold_release)
+        ttk.Button(holdrow, text="自動長按（hold+2 秒後放）", width=26,
+                   command=self._cfg_hold_auto).pack(side="left", padx=3)
+        self.cfg_hold_lbl = ttk.Label(holdrow, text="", foreground="#06c")
+        self.cfg_hold_lbl.pack(side="left", padx=6)
+        self._cfg_hold_job = None
+
+        # ---- 板回讀 [CFG] 對帳 ----
+        ttk.Label(tab, text="—— 板回讀 [CFG]（逐字對帳：差項即「未落板／固件另有家钳位」）——"
+                ).pack(anchor="w", pady=(8, 0))
+        cf = ttk.Frame(tab); cf.pack(fill="both", expand=True, padx=4)
+        self.cfg_log = tk.Text(cf, height=8, font=("Menlo", 10), state="disabled",
+                               bg="#101820", fg="#d8e0e8", insertbackground="white")
+        self.cfg_log.pack(fill="both", expand=True)
+        crow = ttk.Frame(cf); crow.pack(fill="x", pady=2)
+        ttk.Button(crow, text="清除", width=8,
+                   command=self._cfg_clear_log).pack(side="left")
+        self.cfg_status_lbl = ttk.Label(crow, text="未連接串口", foreground="#888")
+        self.cfg_status_lbl.pack(side="left", padx=8)
+        self._cfg_on_change()      # 開頁即擺預測行（唔使等第一次拖控件）
+        self._cfg_log_poll()
+
+    # ---------------- 配置欄控件 ----------------
+    def _cfg_field(self, parent, r):
+        f = ttk.Frame(parent); f.pack(fill="x", pady=0)
+        text = r["label"] + (f"（{r['unit']}）" if r["unit"] else "")
+        ttk.Label(f, text=text, width=18, anchor="w").pack(side="left")
+        if r["kind"] == "bool":
+            v = tk.BooleanVar(value=bool(r["default"]))
+            self.cfg_vars[r["key"]] = v
+            ttk.Checkbutton(f, text="開", variable=v,
+                            command=self._cfg_on_change).pack(side="left")
+        elif r["kind"] == "enum" and r["opts"]:
+            v = tk.IntVar(value=r["default"])
+            self.cfg_vars[r["key"]] = v
+            cb = ttk.Combobox(f, values=r["opts"], width=15, state="readonly")
+            self.cfg_combo[r["key"]] = cb
+            cb.current(max(0, min(r["default"], len(r["opts"]) - 1)))
+            cb.bind("<<ComboboxSelected>>",
+                    lambda _e, k=r["key"], box=cb: self._cfg_enum_pick(k, box))
+            cb.pack(side="left")
+        else:
+            v = tk.IntVar(value=r["default"])
+            self.cfg_vars[r["key"]] = v
+            ttk.Spinbox(f, from_=r["min"], to=r["max"], textvariable=v, width=7,
+                        command=self._cfg_on_change).pack(side="left")
+            ttk.Label(f, text=f"{r['min']}..{r['max']}", width=9,
+                      foreground="#777").pack(side="left")
+        # Spinbox 打字／滾輪都唔會觸發 command ⇒ 綁 KeyRelease 先至會即時重畫預測行
+        #   （同 §111 嗰類「面板睇住一個數、實際送另一個」嘅滯後坑）。
+        for w in f.winfo_children():
+            if isinstance(w, ttk.Spinbox):
+                w.bind("<KeyRelease>", lambda _e: self._cfg_on_change())
+
+    def _cfg_enum_pick(self, key, box):
+        self.cfg_vars[key].set(box.current())
+        self._cfg_on_change()
+
+    def _cfg_read(self) -> dict:
+        """控件 → {key: int}；读唔到（TclError／空字）⇒ 用預設，唔准抛殺 GUI。"""
+        vals = {}
+        for r in CFG_ROWS:
+            v = self.cfg_vars.get(r["key"])
+            try:
+                raw = v.get()
+            except (tk.TclError, ValueError, AttributeError):
+                raw = r["default"]
+            vals[r["key"]] = 1 if raw is True else (0 if raw is False else int(raw))
+        cfg_clamp(vals)          # 顯示即生效值：同板一樣鉗住，唔准兩套數
+        return vals
+
+    def _cfg_write(self, vals: dict):
+        for r in CFG_ROWS:
+            v = self.cfg_vars.get(r["key"])
+            if v is None:
+                continue
+            val = int(vals.get(r["key"], r["default"]))
+            if r["kind"] == "bool":
+                v.set(bool(val))
+            else:
+                v.set(val)
+            cb = self.cfg_combo.get(r["key"])
+            if cb is not None:
+                cb.current(max(0, min(val, len(r["opts"]) - 1)))
+        self._cfg_on_change()
+
+    def _cfg_on_change(self):
+        try:
+            self.cfg_pred_lbl.configure(text=cfg_line(self._cfg_read()))
+        except (tk.TclError, AttributeError):
+            pass   # 建頁期間（widget 未就緒）允許靜默
+
+    # ---------------- 配置頁動作 ----------------
+    def _cfg_reset_defaults(self):
+        self._cfg_write(cfg_defaults())
+        self.stat_lbl.configure(text="編輯器已回預設（未落板；未改 JSON）")
+
+    def _cfg_load(self):
+        vals = cfg_load_json()
+        if vals is None:
+            self._cfg_write(cfg_defaults())
+            self.stat_lbl.configure(
+                text=f"{CFG_JSON.name} 冇／欄位唔齊（配置表升過版）⇒ 編輯器已擺預設")
+            return
+        self._cfg_write(vals)
+        self.stat_lbl.configure(text=f"已載入 {CFG_JSON.name}（{len(vals)} 項）")
+
+    def _cfg_save(self):
+        vals = self._cfg_read()
+        try:
+            cfg_save_json(vals)
+            self.stat_lbl.configure(text=f"已儲存 {CFG_JSON.name}")
+        except OSError as e:
+            self.stat_lbl.configure(text=f"儲存失敗: {e}")
+
+    def _cfg_clamp_here(self):
+        vals = self._cfg_read()
+        self._cfg_write(vals)
+        self.stat_lbl.configure(text="已按固件規則鉗位（soc_red < soc_green 之类）")
+
+    def _cfg_copy_line(self):
+        line = cfg_line(self._cfg_read())
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(line)
+            self.stat_lbl.configure(text="已複製 [CFG] 文本（同板印嘅逐字對帳）")
+        except tk.TclError as e:
+            self.stat_lbl.configure(text=f"複製失敗: {e}")
+
+    def _cfg_apply_to_board(self, all_fields=False):
+        """逐項送 `~CFGSET=<key>=<值>`，之後要送 ~RST 先生效（板印 [CFG] src=serial 對帳）。
+
+        ⚠ 一条命令一項：固件 `s_cmdBuf` 唔係為成組而設，拼一排 key 會撞截尾。
+        """
+        if not self.sender:
+            self.stat_lbl.configure(text="先 Connect 串口（~CFGSET 要落到板）")
+            return
+        vals = self._cfg_read()
+        if all_fields:
+            dirty = [(r["key"], vals[r["key"]]) for r in CFG_ROWS]
+        else:
+            base = self._cfg_applied if isinstance(self._cfg_applied, dict) else cfg_defaults()
+            dirty = [(k, vals[k]) for k in vals if base.get(k) != vals[k]]
+        if not dirty:
+            self.stat_lbl.configure(text="冇變更可送（編輯器值 == 上次套用值）")
+            return
+        sent = []
+        for k, v in dirty:
+            cmd = f"~CFGSET={k}={v}"
+            if len(cmd) > 31:          # 固件 s_cmdBuf[32]：超長會被截尾 ⇒ 寧願喺呢邊報
+                self.stat_lbl.configure(text=f"{cmd} 超過固件命令欄 31 字 ⇒ 冇送出")
+                return
+            self.send_text_cmd(cmd)
+            sent.append(f"{k}={v}")
+        self._cfg_applied = dict(vals)
+        self.stat_lbl.configure(
+            text=f"已送 {len(sent)} 項 ~CFGSET（{', '.join(sent[:4])}{'…' if len(sent) > 4 else ''}）"
+                 f"⇒ 再送 ~RST 先生效")
+
+    # ---------------- 長按觸發模擬 ----------------
+    def _cfg_trig_spec(self):
+        """(raw76 欄名, 要送到嘅值)；來源 index 越界 ⇒ 退回右滾輪。"""
+        try:
+            idx = int(self.cfg_vars["trig_src"].get())
+        except (tk.TclError, ValueError, KeyError):
+            idx = 0
+        idx = max(0, min(len(TRIG_SOURCES) - 1, idx))
+        key = TRIG_SOURCES[idx][0]
+        try:
+            code = int(self.cfg_vars["trig_code"].get())
+        except (tk.TclError, ValueError, KeyError):
+            code = 255
+        if code == 255:
+            # 255＝「該欄任一非零值」（固件口徑）⇒ 模擬就送 1，除非 1 超出欄寬
+            code = 1
+        bit, width, _s = FIELDS[key]
+        del bit
+        hi = (1 << width) - 1
+        return key, min(code, hi), hi
+
+    def _cfg_hold_press(self, _event=None):
+        key, value, hi = self._cfg_trig_spec()
+        spec = self.vars.get(key)
+        if spec is None:
+            self.cfg_hold_lbl.configure(text=f"來源 {key} 控件未登記 ⇒ 唔送到")
+            return
+        try:
+            code = int(self.cfg_vars["trig_code"].get())
+        except (tk.TclError, ValueError, KeyError):
+            code = 255
+        if key == "hazardLightRequest" and code == 255:
+            # 鏡像固件閘（hudPortalTriggerTick）：危險燈＋「任一非零碼」＝泊車開雙閃會誤觸
+            #   ⇒ 固件直接停用呢組配。模擬器照樣唔送，先講明白，唔好扮「按住咗但冇反應」。
+            self.cfg_hold_lbl.configure(text="停用組合：危險燈＋匹配碼 255 ⇒ 固件唔會觸發，請填明確碼",
+                                        foreground="#c00")
+            return
+        spec[0].set(value)
+        self.push()
+        self.cfg_hold_lbl.configure(text=f"按住中：{key}={value}（上限 {hi}）",
+                                    foreground="#06c")
+
+    def _cfg_hold_release(self, _event=None):
+        if self._cfg_hold_job is not None:
+            try:
+                self.root.after_cancel(self._cfg_hold_job)
+            except (tk.TclError, ValueError):
+                pass
+            self._cfg_hold_job = None
+        key, _value, _hi = self._cfg_trig_spec()
+        spec = self.vars.get(key)
+        if spec is not None:
+            spec[0].set(0)
+            self.push()
+        self.cfg_hold_lbl.configure(text=f"已放開：{key}=0")
+
+    def _cfg_hold_auto(self):
+        """自動長按 trig_hold+2 秒 ⇒ 板應該印 `[CFG] config mode ===`（唔使人手凑秒）。"""
+        self._cfg_hold_press()
+        try:
+            hold = int(self.cfg_vars["trig_hold"].get())
+        except (tk.TclError, ValueError, KeyError):
+            hold = 5
+        self._cfg_hold_job = self.root.after((hold + 2) * 1000, self._cfg_hold_release)
+
+    # ---------------- 板回讀輪詢 ----------------
+    def _cfg_clear_log(self):
+        self.cfg_log.configure(state="normal")
+        self.cfg_log.delete("1.0", "end")
+        self.cfg_log.configure(state="disabled")
+        if self.sender:
+            self.sender.cfg_lines.clear()
+            self._cfg_seen = self.sender.cfg_total
+
+    @staticmethod
+    def _cfg_tokens(line: str):
+        """[CFG] 行拆成 'k=v' 序（略過 src=：佢本來就唔同）。"""
+        return [t for t in line.split() if "=" in t and not t.startswith("src=")]
+
+    def _cfg_diff(self, board_line: str, local_line: str):
+        b, l = self._cfg_tokens(board_line), self._cfg_tokens(local_line)
+        if len(b) != len(l):
+            return [f"欄數唔同（板 {len(b)}／本地 {len(l)}）⇒ 固件 [CFG] 格式或 kCfgFields 有改"]
+        return [f"{x} ≠ {y}" for x, y in zip(b, l) if x != y]
+
+    def _cfg_log_poll(self):
+        """增量刷新 [CFG] log＋同本地預測行對帳（抄 _led_log_poll 嘅「唔無條件重畫」模式）。"""
+        s = self.sender
+        if s is None:
+            try:
+                self.cfg_status_lbl.configure(text="未連接串口", foreground="#888")
+            except tk.TclError:
+                return
+            self.root.after(500, self._cfg_log_poll)
+            return
+        lines = s.cfg_lines
+        total = s.cfg_total
+        if total != self._cfg_seen:
+            new = total - self._cfg_seen
+            self.cfg_log.configure(state="normal")
+            if 0 < new <= len(lines):
+                self.cfg_log.insert("end", "\n".join(lines[-new:]) + "\n")
+            else:
+                self.cfg_log.delete("1.0", "end")
+                self.cfg_log.insert("end", "\n".join(lines) + "\n")
+            shown = int(self.cfg_log.index("end-1c").split(".")[0]) - 1
+            if shown > 100:
+                self.cfg_log.delete("1.0", f"{shown - 70 + 1}.0")
+            self.cfg_log.see("end")
+            self.cfg_log.configure(state="disabled")
+            self._cfg_seen = total
+        board = ""
+        for entry in reversed(lines):
+            i = entry.find("[CFG] src=")
+            if i >= 0:
+                board = entry[i:]
+                break
+        if not board:
+            self.cfg_status_lbl.configure(text="板未印 [CFG] src=…（開機先有一行）",
+                                          foreground="#888")
+        else:
+            local = cfg_line(self._cfg_read())
+            diffs = self._cfg_diff(board, local)
+            if diffs:
+                self.cfg_status_lbl.configure(
+                    text=f"差 {len(diffs)} 項: " + " / ".join(diffs[:5]), foreground="#c00")
+            else:
+                self.cfg_status_lbl.configure(text="板 == 本地（配置已對帳）", foreground="#0a0")
+        self.root.after(500, self._cfg_log_poll)
 
     def poll_stat(self, bound=None):
         """統計行更新。⚠ 必須行喺 Tk 主線程：之前用背景線程直接 configure/讀

@@ -91,6 +91,14 @@ void hudCfgSetFieldValue(const CfgField& f, uint16_t v) {
     *reinterpret_cast<uint16_t*>(base + f.offset) = v;
 }
 
+const CfgField* hudConfigFind(const char* key) {
+    if (!key || !*key) return nullptr;
+    for (size_t i = 0; i < kCfgFieldCount; i++) {
+        if (strcmp(kCfgFields[i].key, key) == 0) return &kCfgFields[i];
+    }
+    return nullptr;
+}
+
 // ---- 單位換算：NVS 存秒，使用點食毫秒（表已鉗住上限 3600 s ⇒ 唔會溢位）----
 uint32_t hudCfgLinkIdleOffMs()     { return (uint32_t)s_cfg.link_idle_off_s * 1000u; }
 uint32_t hudCfgNoPktForceOffMs()   { return (uint32_t)s_cfg.no_pkt_force_off_s * 1000u; }

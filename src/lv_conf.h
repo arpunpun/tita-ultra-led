@@ -136,6 +136,12 @@
 #define LV_USE_LINE 1
 // 充電漸變環改用 canvas 直寫像素（12 段弧逐 tick 全 bbox raster 會卡屏）
 #define LV_USE_CANVAS 1
+/* §124 config mode 圓屏 WiFi 二維碼：lv_qrcode（內建 qrcodegen，Version 中纠错）。
+ *   畫布 buffer 用 LV_IMG_CF_INDEXED_1BIT ＝ size²/8 ⇒ 200² 只要 5 KB，而且
+ *   LV_MEM_CUSTOM 指向 PSRAM（lv_mem_psram.h）⇒ 唔食內部 SRAM。
+ *   ⚠ 佢嘅 constructor 讀**檔內 global** `size_param`（create 時赋值）⇒ 尺寸一定
+ *     喺 lv_qrcode_create() 參數度改，唔好指望之後 set_size。 */
+#define LV_USE_QRCODE 1
 
 /* ==============================================================================
  * LVGL 系統時鐘與刷新頻率（時鐘必须走 esp_timer，唔可以依赖 lv_tick_inc）

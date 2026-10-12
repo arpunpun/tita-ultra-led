@@ -94,6 +94,10 @@ extern const size_t kCfgFieldCount;
 uint16_t hudCfgFieldValue(const CfgField& f);
 void     hudCfgSetFieldValue(const CfgField& f, uint16_t v);
 
+// 按 NVS key 搵欄位定義（唔識 ⇒ nullptr）。網頁直接行 kCfgFields 全表，
+// 呢個入口係留給 `~CFGSET=key=val`（USB/BLE 枱架改單項）用。
+const CfgField* hudConfigFind(const char* key);
+
 // ---- 單位換算 helper（NVS 存「秒」，使用點食「毫秒」；散落 `*1000u` 就係漂移源）----
 uint32_t hudCfgLinkIdleOffMs();
 uint32_t hudCfgNoPktForceOffMs();
