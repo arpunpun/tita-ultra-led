@@ -1,0 +1,545 @@
+// FSD 光毯（D/R 檔低速轉向引導）—— 逐行對應 src/NaviUI.cpp：
+//   觸發閘／淡入淡出／節拍退避／插值 L3820-4015、updateFsdGeometry L1276-1437、
+//   fsd_carpet_draw_cb L1051-1197（canvas-buffer 變體 L1611-1671 圖元口徑一致）。
+//   defer 啟發式用嘅 s_speed_roll 以 NaviRoll.cpp L24-95 本地等價重現。
+// 用家紅線：所有幾何／色值／opa／時序照抄源碼（每處標行號）；
+//   所有時間由 s.now 推算；模組頂層變數只係「韌體 static 等價物」。
+import type { PanelModel } from "../raw76/apply";
+import type { SimCtx } from "./viewctx";
+
+// ======================== 常量（照抄 src/NaviUI.cpp，行號喺右邊） ========================
+const FSD_SAMPLES = 20; // L646 #define FSD_SAMPLES 20
+// —— 觸發閘（L3831-3832）——
+const FSD_GEAR_SPEED_GATE_KMH = 25; // L3831-3832 D 檔 ≤25 km/h 先顯示（R 檔常駐）
+const FSD_SHOW_DEADBAND_DEG = 3; // §122 用家「3度唔係5度」：|舵角|>3° 先顯示（原 §94⑤ ±5°）
+const FSD_EXIT_HOLD_MS = 3000; // §122 用家「±3 邊沿閃來閃去」：舵角退返 ±3° 內 ⇒ 延遲 3 秒先收
+// —— 淡入淡出（L3838-3866；淡出即刻歸零 L3854-3858，淡入 60 ms/步 +85）——
+const FSD_OPA_FULL = 255; // L3838 fsd_target = show_fsd ? 255 : 0
+const FSD_FADE_STEP_OPA = 85; // L3862/3864 每步 ±85（0→85→170→255 恰 3 步）
+const FSD_FADE_STEP_MS = 60; // L3859 淡入步距（牆鐘 ms）
+// —— 幾何更新節拍（L3887-3941）——
+const FSD_ANGLE_DEADBAND_DEG = 1.5; // L3887 噪音閘：|Δ|<1.5° 當抖動唔重算
+const FSD_MIN_UPDATE_MS_BASE = 45; // L689 節拍基數
+const FSD_MIN_UPDATE_MS_MAX = 1200; // L690 退避封頂
+const FSD_BACKOFF_GAP_MS = 300; // L691 幀距 ≥300 ⇒ 退避
+const FSD_BACKOFF_GAP_X4_MS = 500; // L3929 幀距 >500 ⇒ 一次退兩級（×4，否則 ×2）
+const FSD_CALM_FRAMES = 8; // §123C L4267 連續 8 幀平穩先 ÷2 還原（舊 32：泊車斷續舵要 ~6 s 先落返一級）
+const FSD_DEFER_GAP_MS = 120; // L3982 數字郁＋上一幀塞死（幀距 ≥120）⇒ 幾何讓一幀
+const FSD_DEFER_RUNS_MAX = 1; // L3982 s_fsd_defer_runs < 1（最長讓一幀，防活鎖）
+const FSD_DEFER_EXEMPT_DEG = 15.0; // §123D 大舵角豁免：|Δ|>15°（正快速打舵）唔讓幀
+const FSD_STEP_SNAP_DEG = 6.0; // §123B |Δ|≤6° 直接 snap（舊 4°）
+const FSD_STEP_MID_DEG = 25.0; // §123B 中舵分段門檻
+const FSD_STEP_GAIN_MID = 0.6; // §123B 6–25° 推進 60%（舊 |Δ|/3）
+const FSD_STEP_GAIN_HIGH = 0.8; // §123B >25° 推進 80% ⇒ 任何幅度急轉 2–3 幀到位
+// —— updateFsdGeometry（L1276-1437）——
+const FSD_X_CENTER = 233.0; // L1284
+const FSD_Y_BOTTOM = 466.0; // L1285
+const FSD_Y_TOP = 0.0; // L1286 上下完全貼邊
+const FSD_HEIGHT = 466.0; // L1287 全屏高度
+const FSD_HALF_W = 80.0; // L1288 毯寬 160
+const FSD_STEER_CLAMP_DEG = 360.0; // L1281-1282 舵角 clamp ±360
+const FSD_MAX_HEADING_DEG = 55.0; // L1290 滿舵最大彎度 55°
+const FSD_PI = 3.14159265; // L1290 源碼字面量（唔用 Math.PI，照抄）
+const FSD_K_STRAIGHT_EPS = 0.001; // L1297 |K|<0.001 當直行
+const FSD_ARROW_MIN_IDX = 3; // L1347 圓幕回溯最遠到 idx=3
+const FSD_ARROW_ULEN_EPS = 0.5; // L1351 兩點重合 ⇒ 退回行車軸向
+const FSD_ARROW_TIP_INSET = 14.0; // L1359 頂點沿切線內縮（免俾 y=0 切點削走）
+const FSD_ARROW_BACK = 42.0; // L1364 翼長
+const FSD_ARROW_SPREAD = 30.0; // L1365 張角
+const FSD_ARROW_R_LIMIT = 226.0; // L1376 三點全 ≤226（面板 233 − 線寬/圓帽/AA 7px 餘裕）
+// —— fsd_carpet_draw_cb（L1051-1197）——
+const FSD_FAR_PCT = 50; // L1076 遠端 opa = 近端 ×50%
+const FSD_CARPET_OPA_D = 80; // L1077 毯身近端峰值（D）
+const FSD_CARPET_OPA_R = 110; // L1077 毯身近端峰值（R 比 D 濃）
+const FSD_EDGE_W = 3; // L1116 兩側霓虹邊線寬
+const FSD_EDGE_OPA_NEAR = 235; // L1122 邊線近端 opa（遠端 ×50% ⇒ 117）
+const FSD_CROSS_OPA_NEAR = 240; // L1168 標尺近端 opa（遠端 ×50% ⇒ 120）
+const FSD_ARROW_W = 6; // L1188 箭嘴線寬
+const FSD_ARROW_OPA = 200; // L1193 箭嘴 opa（經 scale_opa 跟淡入淡出）
+
+// —— 色值（lv_color_make 照抄；行號喺右邊）——
+const CARPET_D = "rgb(0,210,255)"; // L1079-1080 (0x00,0xD2,0xFF)
+const CARPET_R = "rgb(255,30,56)"; // L1079 (255,30,56)
+const EDGE_D = "rgb(0,255,255)"; // L1119 (0x00,0xFF,0xFF)
+const EDGE_R = "rgb(255,59,48)"; // L1119 (255,59,48)
+const ARROW_D = "rgb(127,232,255)"; // L1191-1192 (0x7F,0xE8,0xFF)
+const ARROW_R = "rgb(255,92,84)"; // L1191 (255,92,84)
+// L1145-1151 R 檔 5 道標尺色（近→遠）
+const CROSS_R = [
+  "rgb(255,30,56)", // L1146
+  "rgb(239,68,68)", // L1147
+  "rgb(245,158,11)", // L1148
+  "rgb(251,191,36)", // L1149
+  "rgb(56,189,248)", // L1150
+];
+// L1152-1158 D 檔 5 道標尺色（近→遠）
+const CROSS_D = [
+  "rgb(0,229,255)", // L1153 (0x00,0xE5,0xFF)
+  "rgb(56,189,248)", // L1154 (0x38,0xBD,0xF8)
+  "rgb(0,180,255)", // L1155 (0x00,0xB4,0xFF)
+  "rgb(0,144,255)", // L1156 (0x00,0x90,0xFF)
+  "rgb(0,102,204)", // L1157 (0x00,0x66,0xCC)
+];
+// L1328-1329 標尺取樣索引（R 檔倒轉：段序 i=0 恆近端）
+const CROSS_IDX_D = [3, 7, 11, 15, 18]; // L1328
+const CROSS_IDX_R = [18, 15, 11, 7, 3]; // L1329
+
+// ======================== 跨幀狀態（韌體 static 等價物） ========================
+let sFsdOpa = 0; // s_fsd_opa（L677）：0..255 淡入淡出積分
+
+/** §116⑤ 外部閘門讀點：D 檔「km/h」單位錨要食「光毯唔喺屏」（NaviUI.cpp L4685-4690
+ *  用 s_fsd_opa == 0）。render.ts 先 renderFsd（內部積分 opa）後 renderDrive ⇒
+ *  呢度攞到嘅係本幀值，同韌體 update() 內嘅先后次序一致。 */
+export function fsdOpa(): number {
+  return sFsdOpa;
+}
+let sFsdFadeTs = 0; // s_fsd_fade_ts（L3845）
+let sLastShowFsd = false; // s_last_show_fsd（L3823）
+let sFsdExitPending = false; // §122 s_fsd_exit_pending：±3° 退場 3 秒倒數緊
+let sFsdExitT0 = 0; // §122 s_fsd_exit_t0：倒數起點
+let sLastFsdR = false; // s_last_fsd_r（L3824）
+let sLastFsdAngle = 9999; // s_last_fsd_angle（L3825；儲存係診斷口徑，唔影響繪製）
+let sFsdIsR = false; // s_fsd_is_r（L654）
+let sFsdMinUpdateMs = FSD_MIN_UPDATE_MS_BASE; // s_fsd_min_update_ms（L692）
+let sFsdLastUpdMs = 0; // s_fsd_last_upd_ms（L668 檔層；0 = 尚未重算過）
+let sFsdFramePrevMs = 0; // s_fsd_frame_prev_ms（L3900）
+let sFsdCalmFrames = 0; // s_fsd_calm_frames（L3901）
+let sFsdDeferRuns = 0; // s_fsd_defer_runs（L3902）
+let sFsdAnimAngle = 0.0; // s_fsd_anim_angle（L3959）幾何跟插值角，唔跟量化級距
+let sFsdAnimValid = false; // s_fsd_anim_valid（L3960）
+
+interface FsdPt {
+  x: number;
+  y: number;
+}
+// s_fsd_pts_c/l/r（L647-649）、s_fsd_cross_pts（L650）、s_fsd_arrow（L656-657）
+const fsdPtsC: FsdPt[] = Array.from({ length: FSD_SAMPLES + 1 }, () => ({ x: 0, y: 0 }));
+const fsdPtsL: FsdPt[] = Array.from({ length: FSD_SAMPLES + 1 }, () => ({ x: 0, y: 0 }));
+const fsdPtsR: FsdPt[] = Array.from({ length: FSD_SAMPLES + 1 }, () => ({ x: 0, y: 0 }));
+const fsdCross: [FsdPt, FsdPt][] = Array.from({ length: 5 }, () => [
+  { x: 0, y: 0 },
+  { x: 0, y: 0 },
+]);
+let fsdArrow: [FsdPt, FsdPt, FsdPt] = [
+  { x: 0, y: 0 },
+  { x: 0, y: 0 },
+  { x: 0, y: 0 },
+];
+let fsdArrowValid = false; // s_fsd_arrow_valid（L656）
+
+// ---- s_speed_roll 本地等價物（defer 啟發式 L3978-3980 要讀 shown()）----
+// 語義逐行照 NaviRoll.cpp L24-95；初始化參數 init(200,24,1) = NaviUI.cpp L4393。
+// 靜態儲存物件喺 C++ 會零初始化（NaviRoll.cpp 構造前 shown=0/resync=false）⇒ 照跟。
+const fsdRoll = {
+  max: 200, // m_max（NaviRoll.cpp L25；200>0 ⇒ 用 200）
+  delayMs: 24, // m_delay_ms（L26）
+  step: 1, // m_step（L27）
+  shown: 0, // m_shown（靜態零初始化）
+  lastMs: 0, // m_last_ms（靜態零初始化）
+  resync: false, // m_resync（靜態零初始化；init() 先置 true）
+  inited: false, // s_speed_roll_init（NaviUI.cpp L4392）
+};
+let sRollWasHold = false; // s_was_hold（L4375）
+let sRollGearSeenD = false; // s_last_gear_in_speed_box（L4374）只喺 D 分支寫 'D'
+// ⇒ gear_just_switched 實際淨係「第一趟入 D」先 true（L4376-4377 照抄呢個口徑）。
+
+/** NaviRoll::update（NaviRoll.cpp L39-95）：固定步進＋固定時距，一次補足步數唔漂拍。 */
+function fsdRollUpdate(target: number, now: number): void {
+  const r = fsdRoll;
+  if (target < 0 || target > r.max) {
+    // L44-52 離群值守衛：直接對齊＋下次都直接對齊（唔畀毒化）
+    r.shown = target; // L46
+    r.lastMs = now; // L50
+    r.resync = true; // L51
+    return;
+  }
+  if (r.resync) {
+    // L56-64 對齊幀：首次／離群後／呼叫端 resync()
+    r.resync = false; // L57
+    r.lastMs = now; // L59
+    r.shown = target; // L61
+    return;
+  }
+  if (r.shown === target) return; // L70 已收斂
+  if (now - r.lastMs < r.delayMs) return; // L73 節流：未到時距
+  const gap = Math.abs(r.shown - target); // L80
+  let steps = Math.floor((now - r.lastMs) / r.delayMs); // L81
+  if (steps > gap) steps = gap; // L82 唔補過頭
+  r.lastMs += steps * r.delayMs; // L83 += 而唔係 =，先唔會漂拍
+  r.shown = r.shown < target
+    ? Math.min(r.shown + r.step * steps, target) // L86-88 朝目標，唔越過
+    : Math.max(r.shown - r.step * steps, target); // L90-92
+}
+
+/** NaviRoll::jumpTo（NaviRoll.cpp L32-37）。 */
+function fsdRollJumpTo(v: number): void {
+  fsdRoll.shown = v; // L33
+  fsdRoll.resync = true; // L36 已對齊，唔再多滾
+}
+
+/**
+ * 韌體 update() 入面 D/N 檔視圖段（L4352 起／N 支 L4493）行喺 FSD 段之後 ——
+ * 所以本幀 defer 檢查讀到嘅係「上一拍」嘅 shown()（renderFsd 內先檢查、後維護）。
+ */
+function maintainSpeedRoll(m: PanelModel, now: number): void {
+  if (m.gear === "D") {
+    if (!fsdRoll.inited) {
+      // L4392-4394：init(200,24,1)；構造常量已照上方設定，呢度只打 init 旗
+      fsdRoll.inited = true;
+    }
+    const gearJustSwitched = !sRollGearSeenD; // L4376（static 只寫 'D' ⇒ 實際只第一趟 true）
+    sRollGearSeenD = true; // L4377
+    if (m.isHold) {
+      sRollWasHold = true; // L4391
+      fsdRoll.resync = true; // L4392
+    } else {
+      const eff = m.speed; // L4397 effective_speed = car.speed（內部恆 km/h）
+      if (sRollWasHold || gearJustSwitched) {
+        sRollWasHold = false; // L4397
+        fsdRollJumpTo(eff); // L4398
+      } else if (Math.abs(eff - fsdRoll.shown) > 6) {
+        fsdRollJumpTo(eff); // L4399-4402 差 >6 直跳（持續加速唔使逐格滾）
+      } else {
+        fsdRollUpdate(eff, now); // L4404 ±6 以內先滾
+      }
+    }
+  } else if (m.gear === "N") {
+    fsdRoll.resync = true; // L4493 N 檔顯示 "N" ⇒ 返 D 直接對齊，唔從舊時速滾過嚟
+  }
+  // R/P：韌體冇掂 s_speed_roll（R 用 s_r_dist_label 直出）⇒ 唔郁
+}
+
+// ======================== updateFsdGeometry（L1276-1437） ========================
+/** C roundf/lroundf 等價：half away from zero（Math.round 係 half up，負半值會差 1px）。 */
+function roundAway(x: number): number {
+  return x < 0 ? -Math.round(-x) : Math.round(x);
+}
+
+/** 幾何重算（韌體只在 L3984 條件成立時先叫；點位照抄，存入模組頂層陣列）。 */
+function updateFsdGeometry(steeringAngleDeg: number, isR: boolean): void {
+  let angle = steeringAngleDeg; // L1280
+  if (angle < -FSD_STEER_CLAMP_DEG) angle = -FSD_STEER_CLAMP_DEG; // L1281
+  if (angle > FSD_STEER_CLAMP_DEG) angle = FSD_STEER_CLAMP_DEG; // L1282
+
+  const maxHeadingRad = (FSD_MAX_HEADING_DEG * FSD_PI) / 180.0; // L1290
+  const K = (angle / 360.0) * maxHeadingRad; // L1291 滿舵 = 最大彎（分母跟 clamp）
+
+  for (let i = 0; i <= FSD_SAMPLES; i++) {
+    // L1293-1325
+    const t = i / FSD_SAMPLES; // L1294
+    let cx: number;
+    let cy: number;
+    let nx: number;
+    let ny: number;
+    if (Math.abs(K) < FSD_K_STRAIGHT_EPS) {
+      // L1297-1301 直行：貼中行車軸
+      cx = FSD_X_CENTER; // L1298
+      cy = isR ? FSD_Y_TOP + t * FSD_HEIGHT : FSD_Y_BOTTOM - t * FSD_HEIGHT; // L1299
+      nx = -1.0; // L1300
+      ny = 0.0; // L1301
+    } else {
+      // L1302-1317 圓弧軌跡：dx/dy 係弧長參數化（t = 弧長比例）
+      const dx = ((1.0 - Math.cos(K * t)) / K) * FSD_HEIGHT; // L1303
+      const dy = (Math.sin(K * t) / K) * FSD_HEIGHT; // L1304
+      cx = FSD_X_CENTER + dx; // L1305
+      cy = isR ? FSD_Y_TOP + dy : FSD_Y_BOTTOM - dy; // L1306（R 檔由頂向下）
+      const tx = Math.sin(K * t); // L1308
+      const ty = isR ? Math.cos(K * t) : -Math.cos(K * t); // L1309
+      if (isR) {
+        nx = -ty; // L1311
+        ny = tx; // L1312
+      } else {
+        nx = ty; // L1314
+        ny = -tx; // L1315
+      }
+    }
+    fsdPtsC[i].x = roundAway(cx); // L1319
+    fsdPtsC[i].y = roundAway(cy); // L1320
+    fsdPtsL[i].x = roundAway(cx + FSD_HALF_W * nx); // L1321
+    fsdPtsL[i].y = roundAway(cy + FSD_HALF_W * ny); // L1322
+    fsdPtsR[i].x = roundAway(cx - FSD_HALF_W * nx); // L1323
+    fsdPtsR[i].y = roundAway(cy - FSD_HALF_W * ny); // L1324
+  }
+
+  // 5 道橫向距離標尺（L1327-1335）
+  const cIdx = isR ? CROSS_IDX_R : CROSS_IDX_D; // L1330
+  for (let k = 0; k < 5; k++) {
+    const idx = cIdx[k]; // L1332
+    fsdCross[k][0].x = fsdPtsL[idx].x; // L1333（lv_point_t 值複製）
+    fsdCross[k][0].y = fsdPtsL[idx].y;
+    fsdCross[k][1].x = fsdPtsR[idx].x; // L1334
+    fsdCross[k][1].y = fsdPtsR[idx].y;
+  }
+
+  // 尾部方向箭嘴（L1346-1382）：由遠端逐步回溯，三點全返入 r≤226 先算數
+  fsdArrowValid = false; // L1346
+  for (let idx = FSD_SAMPLES; idx >= FSD_ARROW_MIN_IDX; idx--) {
+    // L1347
+    let ux = fsdPtsC[idx].x - fsdPtsC[idx - 1].x; // L1348
+    let uy = fsdPtsC[idx].y - fsdPtsC[idx - 1].y; // L1349
+    let ulen = Math.sqrt(ux * ux + uy * uy); // L1350
+    if (ulen < FSD_ARROW_ULEN_EPS) {
+      // L1351-1355 兩點重合 ⇒ 退回行車軸向
+      ux = 0.0; // L1352
+      uy = isR ? 1.0 : -1.0; // L1353
+      ulen = 1.0; // L1354
+    }
+    ux /= ulen; // L1356
+    uy /= ulen; // u = 行車方向（由近端指向外）
+    const vx = -uy; // L1357
+    const vy = ux; // v = 橫向
+    const tipx = fsdPtsC[idx].x - ux * FSD_ARROW_TIP_INSET; // L1359
+    const tipy = fsdPtsC[idx].y - uy * FSD_ARROW_TIP_INSET; // L1360
+    const cand: [FsdPt, FsdPt, FsdPt] = [
+      { x: roundAway(tipx), y: roundAway(tipy) }, // L1362（lroundf）
+      {
+        x: roundAway(tipx - ux * FSD_ARROW_BACK + vx * FSD_ARROW_SPREAD), // L1367
+        y: roundAway(tipy - uy * FSD_ARROW_BACK + vy * FSD_ARROW_SPREAD), // L1368
+      },
+      {
+        x: roundAway(tipx - ux * FSD_ARROW_BACK - vx * FSD_ARROW_SPREAD), // L1370
+        y: roundAway(tipy - uy * FSD_ARROW_BACK - vy * FSD_ARROW_SPREAD), // L1371
+      },
+    ];
+    let fits = true; // L1372
+    for (let p = 0; p < 3; p++) {
+      const ddx = cand[p].x - 233.0; // L1374
+      const ddy = cand[p].y - 233.0; // L1375
+      if (Math.sqrt(ddx * ddx + ddy * ddy) > FSD_ARROW_R_LIMIT) {
+        fits = false; // L1376
+        break;
+      }
+    }
+    if (!fits) continue; // L1378 出圈 ⇒ 再退一格
+    fsdArrow = cand; // L1379
+    fsdArrowValid = true; // L1380
+    break; // L1381
+  }
+}
+
+// ======================== fsd_carpet_draw_cb（L1051-1197） ========================
+/** LVGL opa 等比縮放（L1063-1067）：(base×s_fsd_opa + 127) / 255（整數除法向下）。 */
+function scaleOpa(base: number, fsdOpa: number): number {
+  return Math.min(255, Math.floor((base * fsdOpa + 127) / 255));
+}
+
+/** 段間線性遞淡（L1124-1126）：near − ⌊(near−far)×i / 19⌋（uint32 整數運算照抄）。 */
+function segOpa(near: number, far: number, i: number): number {
+  return near - Math.floor(((near - far) * i) / (FSD_SAMPLES - 1));
+}
+
+/** 主繪製：quad 底帶 → 兩側邊線 →（中心線唔畫，L1138-1142）→ 5 道標尺 → 尾端箭嘴。 */
+function drawFsdCarpet(ctx: CanvasRenderingContext2D): void {
+  if (sFsdOpa === 0) return; // L1054 全域淡入淡出閘門：opa 0 直接唔畫
+  const isR = sFsdIsR;
+  const opaNear = isR ? FSD_CARPET_OPA_R : FSD_CARPET_OPA_D; // L1077
+  const opaFar = Math.floor((opaNear * FSD_FAR_PCT) / 100); // L1078（=近端×50%）
+  const carpetCol = isR ? CARPET_R : CARPET_D; // L1079-1080
+  const edgeFar = Math.floor((FSD_EDGE_OPA_NEAR * FSD_FAR_PCT) / 100); // L1123（=117）
+  const crossFar = Math.floor((FSD_CROSS_OPA_NEAR * FSD_FAR_PCT) / 100); // L1168（=120）
+
+  // 1. 半透明多邊形光毯（L1097-1107）：20 個逐段凸梯形，每段獨立 opa。
+  //    canvas 支援非凸，但每段 opa 由 i 線性插值 ⇒ 照逐段 fill 先做到同款遞淡。
+  ctx.fillStyle = carpetCol;
+  for (let i = 0; i < FSD_SAMPLES; i++) {
+    const base =
+      opaNear - Math.floor(((opaNear - opaFar) * i) / (FSD_SAMPLES - 1)); // L1104-1105
+    ctx.globalAlpha = scaleOpa(base, sFsdOpa) / 255;
+    ctx.beginPath();
+    ctx.moveTo(fsdPtsL[i].x, fsdPtsL[i].y); // quad[0]
+    ctx.lineTo(fsdPtsR[i].x, fsdPtsR[i].y); // quad[1]
+    ctx.lineTo(fsdPtsR[i + 1].x, fsdPtsR[i + 1].y); // quad[2]
+    ctx.lineTo(fsdPtsL[i + 1].x, fsdPtsL[i + 1].y); // quad[3]
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // 2. 兩側霓虹外邊緣線（L1128-1132）：寬 3、圓端帽、逐段跟同一條遞淡曲線
+  ctx.strokeStyle = isR ? EDGE_R : EDGE_D; // L1119
+  ctx.lineWidth = FSD_EDGE_W; // L1116
+  ctx.lineCap = "round"; // L1117-1118
+  ctx.lineJoin = "round";
+  for (let i = 0; i < FSD_SAMPLES; i++) {
+    ctx.globalAlpha = scaleOpa(segOpa(FSD_EDGE_OPA_NEAR, edgeFar, i), sFsdOpa) / 255;
+    ctx.beginPath();
+    ctx.moveTo(fsdPtsL[i].x, fsdPtsL[i].y);
+    ctx.lineTo(fsdPtsL[i + 1].x, fsdPtsL[i + 1].y);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(fsdPtsR[i].x, fsdPtsR[i].y);
+    ctx.lineTo(fsdPtsR[i + 1].x, fsdPtsR[i + 1].y);
+    ctx.stroke();
+  }
+
+  // 3. 中心引導線：唔畫（L1138-1142 明文明言冇 lv_draw_line 呼叫）
+
+  // 4. 5 道橫向距離標尺（L1164-1171）：寬 2（k<3）否則 1、圓端帽、跟行車方向遞淡
+  ctx.lineCap = "round"; // L1161-1162
+  for (let k = 0; k < 5; k++) {
+    ctx.lineWidth = k < 3 ? 2 : 1; // L1165
+    ctx.strokeStyle = isR ? CROSS_R[k] : CROSS_D[k]; // L1166
+    const idx = Math.floor((k * (FSD_SAMPLES - 1)) / 4); // L1169（uint 整除：0/4/9/14/19）
+    ctx.globalAlpha =
+      scaleOpa(segOpa(FSD_CROSS_OPA_NEAR, crossFar, idx), sFsdOpa) / 255; // L1168
+    ctx.beginPath();
+    ctx.moveTo(fsdCross[k][0].x, fsdCross[k][0].y);
+    ctx.lineTo(fsdCross[k][1].x, fsdCross[k][1].y);
+    ctx.stroke();
+  }
+
+  // 5. 尾端 V 形箭嘴（L1185-1196）：寬 6、圓端帽、單層加大（錨點幾何已喺上面預算）
+  if (fsdArrowValid) {
+    // L1185
+    ctx.strokeStyle = isR ? ARROW_R : ARROW_D; // L1191-1192
+    ctx.lineWidth = FSD_ARROW_W; // L1188
+    ctx.lineCap = "round"; // L1189-1190
+    ctx.globalAlpha = scaleOpa(FSD_ARROW_OPA, sFsdOpa) / 255; // L1193
+    ctx.beginPath();
+    ctx.moveTo(fsdArrow[1].x, fsdArrow[1].y);
+    ctx.lineTo(fsdArrow[0].x, fsdArrow[0].y); // 左翼→頂
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(fsdArrow[2].x, fsdArrow[2].y);
+    ctx.lineTo(fsdArrow[0].x, fsdArrow[0].y); // 右翼→頂
+    ctx.stroke();
+  }
+  ctx.globalAlpha = 1; // 還原，免影響後續齒輪徽章等圖層
+}
+
+// ======================== 主入口（L3820-4015 嘅 canvas 版） ========================
+export function renderFsd(ctx: CanvasRenderingContext2D, s: SimCtx): void {
+  const m = s.model;
+  const now = s.now;
+
+  // —— 觸發閘（邊緣檢測照源碼；§122 ±3° 顯示閘＋退場 3 秒延遲）——
+  const rawAngle = Math.trunc(m.steeringDeg); // (int)car.steeringAngle（steeringDeg 已係 1°/tic 整數）
+  const fsdShowRaw =
+    m.gear === "R" || // R 檔常駐
+    (m.gear === "D" && // D 檔 ≤25 km/h ＋ |舵角|>3°
+      m.speed <= FSD_GEAR_SPEED_GATE_KMH &&
+      Math.abs(rawAngle) > FSD_SHOW_DEADBAND_DEG);
+  let showFsd: boolean;
+  if (fsdShowRaw) {
+    showFsd = true;
+    sFsdExitPending = false; // 又郁返出 ±3° ⇒ 取消倒數
+  } else if (
+    m.gear === "D" &&
+    m.speed <= FSD_GEAR_SPEED_GATE_KMH &&
+    (sFsdOpa !== 0 || sLastShowFsd)
+  ) {
+    // 唯一令 show_raw 翻 false 嘅係舵角退返 ±3°（且而家仲顯示緊／上次幀顯示緊）
+    if (!sFsdExitPending) {
+      sFsdExitPending = true;
+      sFsdExitT0 = now;
+    }
+    showFsd = now - sFsdExitT0 < FSD_EXIT_HOLD_MS;
+    if (!showFsd) sFsdExitPending = false; // 倒數完結 ⇒ 真・退場
+  } else {
+    showFsd = false;
+    sFsdExitPending = false; // 轉檔／加速跨 25 ⇒ 即刻收，唔好拖
+  }
+
+  // —— P2 淡入淡出（L3838-3866；淡出即刻歸零 L3854-3858）——
+  const fsdTarget = showFsd ? FSD_OPA_FULL : 0; // L3838
+  if (fsdTarget === 0) {
+    // L3854-3858：淡出改為即刻歸零（光毯係薄霧，硬切乾淨）
+    if (sFsdOpa !== 0) {
+      sFsdOpa = 0; // L3856
+      sFsdFadeTs = now; // L3857
+    }
+  } else if (sFsdOpa !== fsdTarget && now - sFsdFadeTs >= FSD_FADE_STEP_MS) {
+    // L3859 淡入：60 ms/步
+    sFsdFadeTs = now; // L3860
+    if (sFsdOpa < fsdTarget) {
+      sFsdOpa = Math.min(sFsdOpa + FSD_FADE_STEP_OPA, fsdTarget); // L3861-3862
+    } else {
+      // L3863-3864：target 只係 255 ⇒ 實際去唔到呢支（死分支，照抄保真）
+      sFsdOpa =
+        sFsdOpa < FSD_FADE_STEP_OPA || sFsdOpa - FSD_FADE_STEP_OPA < fsdTarget
+          ? fsdTarget
+          : sFsdOpa - FSD_FADE_STEP_OPA;
+    }
+  }
+
+  if (showFsd) {
+    // L3868
+    const curR = m.gear === "R"; // L3869
+    // —— 自適應節拍（L3900-3941）——
+    const gapMs = now - sFsdFramePrevMs; // L3904
+    const freshEntry = sFsdFramePrevMs === 0 || !sLastShowFsd; // L3905
+    sFsdFramePrevMs = now; // L3906
+    if (freshEntry) {
+      // L3907-3913 新進入：退避狀態清返基數（唔帶落今段）
+      sFsdMinUpdateMs = FSD_MIN_UPDATE_MS_BASE; // L3911
+      sFsdCalmFrames = 0; // L3912
+      sFsdDeferRuns = 0; // L3913
+    } else if (gapMs >= FSD_BACKOFF_GAP_MS) {
+      // L3914-3932 渲染鏈塞死 ⇒ 退避（>500 一次退兩級）
+      if (sFsdMinUpdateMs < FSD_MIN_UPDATE_MS_MAX) {
+        // L3928
+        sFsdMinUpdateMs *= gapMs > FSD_BACKOFF_GAP_X4_MS ? 4 : 2; // L3929
+        if (sFsdMinUpdateMs > FSD_MIN_UPDATE_MS_MAX) sFsdMinUpdateMs = FSD_MIN_UPDATE_MS_MAX; // L3930
+      }
+      sFsdCalmFrames = 0; // L3932
+    } else {
+      sFsdCalmFrames += 1; // L3933 ++
+      if (sFsdCalmFrames >= FSD_CALM_FRAMES) {
+        // L3933
+        sFsdCalmFrames = 0; // L3938
+        if (sFsdMinUpdateMs > FSD_MIN_UPDATE_MS_BASE) {
+          sFsdMinUpdateMs = Math.floor(sFsdMinUpdateMs / 2); // L3939 ÷2 還原
+        }
+      }
+    }
+    const minUpdateMs = sFsdMinUpdateMs; // L3941
+    // —— 插值角（L3959-3999）——
+    if (!sFsdAnimValid || freshEntry) {
+      sFsdAnimAngle = rawAngle; // L3962 新進入直接對齊，由零開始追
+      sFsdAnimValid = true; // L3963
+    }
+    const delta = rawAngle - sFsdAnimAngle; // L3965
+    const angleMoved = Math.abs(delta) >= FSD_ANGLE_DEADBAND_DEG; // L3966
+    const rateOk = now - sFsdLastUpdMs >= minUpdateMs; // L3967
+    const effSpeed = m.unitIsMph ? Math.round(m.speed * 0.621371) : m.speed; // L3978（(int)roundf；正數 ⇒ Math.round 同款）
+    const digitWillMove =
+      m.gear === "D" && !m.isHold && effSpeed !== fsdRoll.shown; // L3979-3980
+    const deferFsd =
+      !freshEntry && // L3981
+      digitWillMove &&
+      gapMs >= FSD_DEFER_GAP_MS && // L3982
+      sFsdDeferRuns < FSD_DEFER_RUNS_MAX && // L3982
+      Math.abs(delta) <= FSD_DEFER_EXEMPT_DEG; // §123D 大舵角豁免讓幀
+    if (deferFsd) sFsdDeferRuns += 1;
+    else sFsdDeferRuns = 0; // L3983
+    if (
+      !sLastShowFsd || // L3984 第一帧（进入沿）必重算
+      curR !== sLastFsdR || // L3984 R/D 切換必重算
+      (angleMoved && rateOk && !deferFsd) // L3984 真郁＋夠鐘＋唔使讓
+    ) {
+      sLastFsdR = curR; // L3985
+      const absD = Math.abs(delta); // L3988
+      // §123B 非線性增益：≤6° snap；6–25° ×0.6；>25° ×0.8（舊 max(3,|Δ|/3)）
+      const step =
+        absD <= FSD_STEP_SNAP_DEG
+          ? absD
+          : absD <= FSD_STEP_MID_DEG
+            ? absD * FSD_STEP_GAIN_MID
+            : absD * FSD_STEP_GAIN_HIGH;
+      sFsdAnimAngle += delta >= 0.0 ? step : -step; // L3991
+      sLastFsdAngle = roundAway(sFsdAnimAngle); // L3992-3994（量化後角度；診斷口徑）
+      sFsdIsR = curR; // L3995
+      sFsdLastUpdMs = now; // L3996
+      updateFsdGeometry(sFsdAnimAngle, sFsdIsR); // L3997 幾何跟插值角
+    }
+    sLastShowFsd = true; // L4000
+    // L4001-4002 navi_show(s_fsd_carpet)：canvas 版冇隱藏旗標要做
+  } else {
+    sLastShowFsd = false; // L4004
+  }
+  // L4007-4015 invalidate／髒矩形聯集：純韌體效能邏輯，canvas 逐幀全畫 ⇒ 唔使做
+
+  // —— 車速滾輪維護（韌體 D/N 視圖段行喺 FSD 段之後 ⇒ 本幀 defer 讀上一拍狀態）——
+  maintainSpeedRoll(m, now);
+
+  drawFsdCarpet(ctx); // fsd_carpet_draw_cb（L1051-1197）
+}

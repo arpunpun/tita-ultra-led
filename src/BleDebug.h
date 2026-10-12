@@ -47,5 +47,12 @@ void bleDebugNotify(const char* text);
 /** 目前是否有客戶端訂閱通知特徵。 */
 bool bleDebugSubscribed();
 
+/** §124 config mode 獨佔閂：`NimBLEDevice::deinit()` **之前**必Call。
+ *  deinit 會 delete 成個 GATT server（包含本模組持有嘅 `s_notify` 指標），
+ *  之後任何 `bleDebugNotify()` 都係用已釋放物件 ⇒ 隨機當機。本函式把指標
+ *  與訂閱狀態清返 nullptr，令 notify／read 全部自動變唔做（使用點本来就判 nullptr）。
+ *  ⚠ 順序：bleDebugInvalidate() → NimBLEDevice::deinit(true)。 */
+void bleDebugInvalidate();
+
 /** 統計：累計收到的位元組數／因緩衝滿而丟棄的位元組數。 */
 void bleDebugStats(uint32_t* rxBytes, uint32_t* rxDropped);

@@ -225,6 +225,33 @@ Build＋flash：三條 env `pio run` 全部 SUCCESS、冇新增 warning。defaul
 
 ⚠ 呢批**未實車**：兩條目視判詞（環有冇真係幼 2px、功率／回收帶係咪「夠暗但仍然睇到」）要你喺屏前面先計數。加暗係我用 ×0.72 代用家估嘅「暗少少」，嫌多嫌少改一個數就搞掂（`NaviUI.cpp:996-997`）。
 
+## 1s. §123 批次（2026-10-12：光毯「唔跟手」四項優化——渲染寫入快路／插值增益／退避回落／讓幀豁免）
+
+| # | 用家要求／背景 | 做法（代碼） | 取證 |
+|---|---|---|---|
+| A | 「`fsd_canvas_render` 單幀 ~245 ms 地板，要砍」 | **基線先修正咗歸因**：枱架 `[FSD86]` 實測成幀 ms/cb=32（底帶 quad=27 係最大單項），245 ms 係**整条 LVGL 全屏重繪＋651KB canvas software-alpha blend＋QSPI flush**——全部喺紅線內（`full_refresh=1`＋`HUD_MERGED_FLUSH=1`＋`TRUE_COLOR_ALPHA` 唔准郁）。所以 A 嘅實場係削 32 ms 入面嘅 15–20 ms：①底帶 20 塊凸四邊形改 `fsd_cv_poly_wo`（`NaviUI.cpp:1628`）**純寫入 scanline**——三條結構前提（memset(0) 先清、凸多邊形像素覆盖 ⊂ 頂點 AABB、底帶係第一層圖元 ⇒ da 恆 0）寫死喺註解，任何一條被改呢條快路必須廢；②每幀預建 64 相位 Bayer LUT（`fsd_dither_lut`，`1518`）取代逐像素算抖動；③src-over 慢路 `/255` 改 `fsd_div255`（`1530`，x≤65792 恆等）、`/outA` 改 `recip4096` 定點乘（`1534`，`(num*inv+2048)>>12`，誤差 <1 LSB 淹唔喺 ±31 抖動窗） | ⚠ 改後 A/B **未收**：枱架端口 `/dev/cu.usbmodem1101` 被另一 session 嘅 flash／capture 循環佔用（多次 esptool 重疊、「multiple access on port」、寫入中途 `chip stopped responding`）。基線已收：fps≈5.6–5.7、p=202–205、ms/cb=32、quad=27 |
+| B | 「`step=max(3°,|Δ|/3)` 令大舵要 5–7 幀先跟到」 | 插值改非線性增益：`|Δ|≤6°` snap、`6–25°` 推進 `0.6|Δ|`、`>25°` 推進 `0.8|Δ|`（`NaviUI.cpp:4337`）。baseline 5.7 fps 下 60° 大舵收斂 5–7 幀（≈1.0–1.2 s）→ 2–3 幀（≈0.35–0.5 s）——**呢條先係主感知改動**，因為 fps 天花板封喺紅線內，跟手度只能喺收敛速度攞返嚟 | 同上，待枱架 |
+| C | 「BACKOFF_GAP=300 喺 ~245 ms 地板下會唔會過觸發；32 幀先 ÷2 太慢」 | 評估結論：**300 唔准降**——佢必須大過光毯幾何幀自身地板成本，否則重現 §歷史 cad 釘死 600/1200；基線 c=45 全程冇退避（枱架唔觸發，風險主要喺實車扫描/CDC 風暴）。真正改嘅係**恢復側**：calm 32→8 幀（`4267`），泊位間歇打舵時 cad 回落由 ~6 s 縮到 ~1.6 s | 同上，待枱架 |
+| D | 「泊位減速時數字每幀都郁 ⇒ 讓一幀把光毯 fps 砍半」 | `defer_fsd` 加 `fabsf(fsd_delta) <= 15.0f` 豁免（`4326`）：快速打舵中（|Δ|>15°）唔再「畫一幀讓一幀」。defer 本來只喺 D 檔成立（`digit_will_move` 要 `gear=='D'`），R 檔倒車受讓幀嘅係 D 檔低速泊位段 | 同上，待枱架 |
+
+雙端同步已完成：`tools/hud_web/lib/hud/sim/fsd.ts`（tsc clean）、`docs/effects-by-gear.md` §5.2、`tools/hud_web/docs/naviui-spec-behavior.md` §3.22。紅線 5 條一個冇碰（`full_refresh`／`TRUE_COLOR_ALPHA`＋8×8 Bayer／tile 快路徑互斥／deadband 1.5°／`ctr=` 恆 0＋`s_fsd_pts_c[]` 保留）。
+
+Build：三條 env `pio run` 全部 SUCCESS、零新增 warning；`firmware.bin` 2,227,904 B（12:36 內含 §123 全部改動）。⚠ **改後枱架未跑**：端口被併發 session 佔用，多次 flash 失敗（最後一次寫入中途斷，板可能半寫狀態）⇒ **接返枱架時第一件事係完整重刷四段 bin**（bootloader@0x0／partitions@0x8000／app0@0xe000／firmware@0x10000，唔准净刷 firmware），再等 ~22 s 單次開 serial 跑 `inject_scenarios.py r_stress` 收 `[FSD86]`／`[FLUSH_STAT]`／`[UI]` 對照基線。
+
+## 1t. §121–§122 批次（2026-10-12：充電 Hero「⚡98%」細號 %／充電×開門卡顿——弧遮蔽表根除 116 ms canvas 退回）
+
+> ⚠ 編號對賬：本批開工時誤標過 §117（同另一 session 已 commit 嘅 §117①–⑦ 撞號），全部標記已改 §121；§122 為新批。§123（光毯四項優化）屬另一 session，同樹併發，行號以而家嘅樹為準。
+
+| 項 | 用家原話／問題 | 落地 |
+|---|---|---|
+| ① §121 | 「電量百分比改為先顯示閃電icon 98%；加回%，%比電量百分比數字小」 | SOC Hero = **⚡＋數字＋%（細字）**：64×64 閃電圖標喺數字前面（icon_gap 2）、右尾「%」`montserrat_28`（pct_gap 2、基線對齊 = line_height−base_line：uni_80 59−1 vs ms_28 30−5）；成組按**墨跡寬**置中（`lv_txt_get_width` 係 advance，末字要用 glyph dsc 計 ink_right）。⚡圖標左擺錨點要食墨跡**右緣**：`x_num − icon_gap − (icon_w − icon_pad_x)`（=−51，唔係右擺口徑嘅 −13）——第一版寫錯致「⚡同數字重疊」（用家即場捉包）。未插槍收起圖標、成組重新置中。web sim `charge.ts` 同步。`NaviUI.cpp:4241-4275`、`NaviUI.h` s_charge_pct_label |
+| ② §122 | 「充電加開門，充電動畫就會開始卡」 | 根因喺源碼自己寫明：舊閂 `direct_now = … && !ring_band_arc_visible()` ⇒ **任何外環弧一粒可见就一票退回 canvas 弄污路徑**（整屏重組 ~116 ms ⇒ 推送塌到 ~2/s、視覺「環跳 14°」）。治法＝**弧遮蔽表**：LUT 每粒像素編入徑向欄 `cls=(int)r−226`（bits28..31），`ring_occ_rebuild()` 每幀將實色帶弧墨跡 `[ARC_BAND_R−w, 233]` 換算 `s_ring_occ[360]`＝每度最小被遮 cls（阈值 `ceil((233−w)−226−0.5)`、±1° 裕量食 lv_draw_arc AA 羽化），repaint／`naviui_ring_composite_rows`／§106e 探針三處統一 `cls < occ` 先寫 fb ⇒ **弧逐像素照贏、環其餘角度 60 fps 直寫**（提示弧贏過充電環嘅用家紅線語意冇變，由「整環讓位」收窄做「重疊像素讓位」）。**硬閘保留退回 canvas**：半透明弧（opa<COVER，煞車環 110/190 檔）、`s_ap_warning_box`、`s_arc_ap`（§119 雙判據 HIDDEN＋opa>TRANSP）。`NaviUI.cpp:1940-1990,333,266,4390` |
+| ③ §122 枱架證 | — | 新場景 `inject_scenarios.py charge_door`（20 s：冇門→FL→FL+FR→trunk→全收，P 檔入電 62%）。跑後板端回傳：**`[RGBOX]` 1078 筆 ≈ 54/s 開門段完全唔塌**（判詞舊行為 ~2/s）；`dh` 恒 5–8°＝彗星每 tick 連續推進冇跳格；`[RGBTM]` 全部 `buf_stale==fb_stale`（三筆 72/429/239 出現喺 head 216°–234°＝40° 尾未出探針窗口嘅**正常同步行**，真漏推送會 fb>buf；head 975/243.75° 起尾出窗 ⇒ 恒 0）；大面積推送全場得 3 筆（首幀＋開門嗰兩下一次性 bbox 膨脹，唔係逐幀）；0 Guru／abort／FREEZE。web sim 暫判唔使改（`render.ts` P 檔先 charge 後 rims ⇒ 弧天然蓋環） |
+| ④ 枱架事故登記 | — | 本批燒錄一度極難：實況＝**多 session 同時搶 `/dev/cu.usbmodem1101`**（12:51–12:56 目擊另外兩個 session 嘅 esptool/pio 並行），compressed stub 寫入喺 1–39% 隨機斷 link。端口完全空嘅時候 `--no-compress` 一次過 0→100% verified（已記落 memory：`reference-esp32s3-usb-flash`）。**§123 節尾「板可能半寫」嘅交代已清**：四段 bin 已完整重刷＋hash verified，而家板上就係 12:36 內含 §123 全改動嘅 `firmware.bin`；port 已由 101 改枚舉做 **1101**（`inject_scenarios.py` 第二個位置參數可指定）。⚠ 併發燒錄風險仍未解除——各 session 接板前請先 `pgrep -fl "esptool|pio run"` |
+
+---
+
+
 
 
 - **中央**：巨型時速（D 檔）／ R 檔車速＋km/h（P／R／N／D 主字 uni_270 等大；§91③ **充電版面例外**——時鐘＋背景車身要佔上下兩帶，SOC 收做 uni_105，見 §1h③。§87⑥ R 檔「REV」膠囊已刪）
@@ -362,6 +389,15 @@ ms/cb=<光毯單次成本> quad/edge/ctr/rul/arr=<五組圖元 ms>；§90 刪咗
 6. **§85⑨ LED 燈帶**：`IOTBTCD0` 已定做掃描前綴 `IOTBTCD`，但燈帶實際支援嘅效果
    編號／亮度曲線未逐條實測；「光暗跟車機」用咗 `displayBrightness×2`（0..254）線性
    映射，如需更符合肉眼感受嘅 gamma 要實測調。
+   ⚠ **2026-10-12 枱架狀態（阻塞中，唔好再改配色路徑）**：固件鏈路已到 `READY`（扫描→
+   連接→訂閱 FF02），keepalive 重發黑色嘅 bug 已修（改重發上一格實際命令）。但
+   **命令層全部成功、像素層全部唔對**：`3B A1`／`E1 03` 都有 ack、report 嘅 HSV 字段會跟
+   命令變，用家目視却從未見過任何靜態色，只有空間重複嘅 `藍綠綠藍…`／`黑白紅…` pattern；
+   而 `3B 24` 係「即刻全黑」⇒ 輸出通路無斷。最高機率假設係**控制器輸出時序 ↔ 燈珠 IC
+   唔匹配**（SM16703P 兩線 DATA+CLK vs WS2812E/UC1903B 單線），呢個固件層修唔到。
+   **一錘定音測試**：用廠商手機 App 設純色 —— App 都出唔到 ⇒ 硬件問題（換帶或改用 ESP32
+   RMT 直推燈珠）；App 出到 ⇒ 我哋命令集缺「stop effect／切輸出模式」，要抓 App 流量 diff。
+   詳情同完整證據鏈見 `docs/ZENGGE_IOTBT_PROTOCOL.md` §12。
 7. **§86「其他方案」＝部分刷新（等你批准先至敢動手）**：§86③ 直接量咗光毯自身繪製
    成本得 `ms/cb=24–37`，即係話 85–120 ms 嘅幀距基本上全部係 `full_refresh=1` 一筆
    434 KB 全屏推送嘅**底價**，削段數／削 round cap 最多慳得到 ~20 ms。剩下唯一嘅大
@@ -452,7 +488,7 @@ ms/cb=<光毯單次成本> quad/edge/ctr/rul/arr=<五組圖元 ms>；§90 刪咗
     係綠色軌跡，同紅／橙進度並置。要佢跟分級染色（例如同色 25% 亮度）都要你拍。
     另：框粗細 14（18→16→14）係我照「幼少少」推嘅檔位，實測嫌細／嫌粗直接講數，`CHARGE_RING_W`
     一個常數搞掂（canvas 帶內緣 `CHARGE_RING_R_IN` 自動跟）。
-18. **§93 日夜判據有兩條未证实嘅前提（要實車 log，唔准憑感覺改數）**：
+18. **§93 日夜判據有兩條未證實嘅前提（要實車 log，唔准憑感覺改數）**：
     (a) **車機主題係咪跟日夜自動切**：`night_mode = lights_lit ‖ isDarkMode` 假設「深色主題＝夜間」。
     如果你 manually 設做**恆深色**（好多人咁揀，因為夜眼舒唔舒服），白天都會被當夜間 ⇒ §91① 嘅
     `+56`／托底 200 再唔會出，朝早反而變暗。收口方法：朝早行車 10 分鐘，睇 `[DISP] … dm=` 係 0 定 1

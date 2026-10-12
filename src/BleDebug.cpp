@@ -126,6 +126,14 @@ void bleDebugNotify(const char* text) {
 
 bool bleDebugSubscribed() { return s_subscribed != 0; }
 
+// §124：見 BleDebug.h 註解——一定要喺 NimBLEDevice::deinit() 之前清，
+//   否則 s_notify 變 dangling pointer，而 notify 使用點（diag 行、[Tesla] 行）
+//   喺 config mode 照跑，就會喺完全唔相關嘅渲染路徑上當機。
+void bleDebugInvalidate() {
+    s_notify = nullptr;
+    s_subscribed = 0;
+}
+
 void bleDebugStats(uint32_t* rxBytes, uint32_t* rxDropped) {
     if (rxBytes)   *rxBytes = s_rxBytes;
     if (rxDropped) *rxDropped = s_rxDropped;

@@ -16,8 +16,10 @@
  * ⚠ §107b 實證修正：呢兩條 define 只係**編譯期**把 dither 碼鏈入映像；LVGL 8.3 喺
  *   畫嘅時候讀**逐物件 style 屬性** bg_dither_mode（預設 LV_DITHER_NONE，
  *   lv_obj_draw.c:74 → lv_draw_sw_rect.c:177）⇒ 冇調 lv_obj_set_style_bg_dither_mode()
- *   嘅物件照樣冇抖動（「35」橫紋嘅真正成因）。現行套用：s_aeb_layer／s_pedal_layer
- *   設 LV_DITHER_ERR_DIFF（見 NaviUI.cpp 建立處）。
+ *   嘅物件照樣冇抖動（「35」橫紋嘅真正成因）。現行套用：s_aeb_layer／s_pedal_layer／
+ *   s_ap_warning_box／溫度膠囊（§119 補）全部顯式設 LV_DITHER_ORDERED——
+ *   ⚠ §108 禁令：唔准再用 ERR_DIFF（佢會動態分配 error buffer，堆水緊時**靜默
+ *   fallback 到 NONE**，帶狀返嚟都冇 warning），ORDERED 用固定 Bayer 矩陣、零分配。
  * 機制：dither 開啟後 LVGL 由「每行一個純色」改成**逐行重填整行 map**（466 寬、
  *   按 (x,y) 索引）⇒ 行內都有細噪點，唔再整行同一 565 值。
  * 成本（台架 [MEM] 實測 LV_MEM 用 16%，max_used≈16.6KB／160KB）：

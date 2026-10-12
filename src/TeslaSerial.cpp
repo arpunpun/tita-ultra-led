@@ -2,6 +2,7 @@
 #include "BleDebug.h"      // 無線注入通道（BLE 可寫特徵）與結果行回傳
 #include "HudFeatures.h"   // HUD_DEBUG_UI 決定 `~` 指令通道有冇編譯入產品
 #include "NaviUI.h"        // ~SEAM 撕裂光學探針（實作喺 main.cpp，喺渲染迴圈度行）
+#include "HudPortal.h"     // §124 ~CFG／~SWC：枱架直接入 config mode＋偽造方向盤鍵
 #include <time.h>
 #include <ctype.h>         // toupper()：除錯指令大小寫不拘
 #include <NimBLEDevice.h>
@@ -14,6 +15,13 @@
 #endif
 
 TeslaSerial g_TeslaSerial;
+
+// §124 config mode 獨佔閘（宣告＋語義見 TeslaSerial.h）。
+//   volatile：寫入者可以係 taskReadSerial 以外嘅任務（portal task 重啟前／
+//   TaskDisplay 進入點），讀取者係 taskReadSerial。
+static volatile bool s_radioPaused = false;
+void teslaSetRadioPaused(bool paused) { s_radioPaused = paused; }
+bool teslaRadioPaused() { return s_radioPaused; }
 
 static TeslaCarStatus s_car;
 
@@ -377,11 +385,42 @@ static bool teslaHandleCommandChar(uint8_t c) {
                 //   熄屏判定一行冇改；5 秒之後政策照原樣接管（該熄就熄、該亮就亮）。
                 hudFarewellPreview();
                 Serial.println("[TeslaSerial] cmd: ~BYE → 告別圖 5 秒預覽（唔改熄屏判定）");
+#if HUD_WIFI_CONFIG
+            } else if (strcmp(name, "CFG") == 0) {
+                // §124 枱架入口：即刻請求入 config mode（跳過方向盤長按偵測，
+                //   所以實車未證到 SWC 碼之前照樣可以驗熱點／網頁／OTA／QR 成條路）。
+                //   ⚠ 呢度**唔复查** P 檔＋速 0：指令係人手喺 USB/BLE 打落去嘅明確意圖，
+                //   行車中亂打會斷車況鏈 ⇒ 用家責任；正常行車入口請用方向盤長按。
+                hudPortalRequest("cmd ~CFG");
+                Serial.println("[TeslaSerial] cmd: ~CFG → config mode 已請求（下一輪 taskReadSerial 進入）");
+            } else if (strncmp(name, "SWC=", 4) == 0) {
+                // §124 偽造方向盤鍵：~SWC=<左鍵>/<左滾>/<右鍵>/<右滾>（十進，0..7）
+                //   ⇒ 枱架用嚟驗「長按 N 秒進入 config」偵測，唔使改代碼。
+                //   呢四格正常由 raw76ApplyTo 寫；注入之後冇真幀先會保留（幀到就覆蓋，符合預期）。
+                unsigned long a = 0, b = 0, c = 0, d = 0;
+                const char* p = name + 4;
+                char* e = nullptr;
+                a = strtoul(p, &e, 10);
+                bool ok = (e && *e == '/');
+                if (ok) { p = e + 1; b = strtoul(p, &e, 10); ok = (e && *e == '/'); }
+                if (ok) { p = e + 1; c = strtoul(p, &e, 10); ok = (e && *e == '/'); }
+                if (ok) { p = e + 1; d = strtoul(p, &e, 10); ok = (e && !*e); }
+                if (!ok || a > 7u || b > 3u || c > 7u || d > 3u) {
+                    Serial.println("[TeslaSerial] cmd: 格式 ~SWC=<0..7>/<0..3>/<0..7>/<0..3> 例 ~SWC=0/0/1/0");
+                } else {
+                    s_car.swcLeftButton  = (uint8_t)a;
+                    s_car.swcLeftScroll  = (uint8_t)b;
+                    s_car.swcRightButton = (uint8_t)c;
+                    s_car.swcRightScroll = (uint8_t)d;
+                    Serial.printf("[TeslaSerial] cmd: ~SWC → L=%u/%u R=%u/%u（僅本輪注入，raw76 幀到即覆蓋）\n",
+                                  (unsigned)a, (unsigned)b, (unsigned)c, (unsigned)d);
+                }
+#endif  // HUD_WIFI_CONFIG
             } else {
                 Serial.printf("[TeslaSerial] cmd: unknown '~%.16s' "
                               "(known: ~R, ~D, ~L, ~C, ~F[=GO], "
                               "~SEAM[=<秒>|=OFF], ~RG=<0|1|2|3>, ~SL=<0|1>, ~SLF=<h>,<a>,<d>[,<dcs>], "
-                              "~SENT, ~BYE)\n", name);
+                              "~SENT, ~BYE, ~CFG, ~SWC=<l>/<ls>/<r>/<rs>)\n", name);
             }
             s_cmdLen = 0;
             return true;
@@ -528,12 +567,15 @@ void TeslaSerial::ingestRaw76(const uint8_t* data, size_t len) {
         s_lastLogMs = millis();
         // 1 Hz 取證行：已證欄摘要 ＋ 未定案欄（power/current/voltage 只准 log 唔准入渲染）
         //   欄名契約：亮度用 dp=／br=，溫度用 tmp=（tempIdx/temperatureRaw），
-        //   steer= 係 raw76 舵角原值（0.1°/tic）畀實車對帳 ⇒ 29 個格式符對 29 個參數。
+        //   steer= 係 raw76 舵角原值（0.1°/tic）畀實車對帳 ⇒ 33 個格式符對 33 個參數。
         //   §95：sentry= 係哨兵狀態原值（3u@bit104）——用家要收實車 log 先分得到
         //   「武裝待命」同「被觸發」兩格語義，故只准取證、唔准入渲染。
+        //   §124：swcL=/swcR= 係方向盤控制鍵四格原值（左鍵/左滾／右鍵/右滾），用家要喺
+        //   實車揸住「向右滾、向左滾、按下」三種動作各收一輪，先定到 config 觸發嗰格碼。
         flightLogPrintf("[RAW76] ts=%u gear=%u spd=%u u=%d hold=%d P=%u/%u kWraw "
                         "V=%u I=%d soc=%u rng=%u ap=%u ho=%u chg=%u hz=%u "
-                        "L=%u R=%u bL=%u bR=%u dr=%02X light=%u/%u/%u dp=%d br=%u steer=%d tmp=%u/%u sentry=%u\n",
+                        "L=%u R=%u bL=%u bR=%u dr=%02X light=%u/%u/%u dp=%d br=%u steer=%d tmp=%u/%u sentry=%u "
+                        "swcL=%u/%u swcR=%u/%u\n",
                         (unsigned)s_snap.timeStamp,
                         (unsigned)s_snap.gear, (unsigned)s_snap.uiSpeed,
                         (int)s_snap.distanceUnits, (int)s_snap.vehicleHoldTelltaleOn,
@@ -549,7 +591,9 @@ void TeslaSerial::ingestRaw76(const uint8_t* data, size_t len) {
                         (unsigned)s_snap.displayOn, (unsigned)s_snap.displayBrightness,
                         (int)s_snap.steeringAngle01,
                         (unsigned)s_snap.tempIdx, (unsigned)s_snap.temperatureRaw,
-                        (unsigned)s_snap.sentryModeState);
+                        (unsigned)s_snap.sentryModeState,
+                        (unsigned)s_snap.swcLeftButton, (unsigned)s_snap.swcLeftScroll,
+                        (unsigned)s_snap.swcRightButton, (unsigned)s_snap.swcRightScroll);
     }
 }
 
@@ -563,7 +607,7 @@ void TeslaSerial::emitTeslaDiagLine(const char* basis, uint8_t rawGear, uint8_t 
     static bool s_last_hold = false;
     static uint8_t s_last_doors = 0xFF;
     // ：BSM 級別原值（raw76 2-bit：0 無／1 L1／2 L2／3 SNA）落取證欄。
-    //  渲染層「L1＝鮮黃／L2·打燈＝紅」係純函數，`blindSpotLevel*` 唔喺 log 出現就
+    //  渲染層「L1＝橙／L2·打燈＝紅」係純函數，`blindSpotLevel*` 唔喺 log 出現就
     //  永遠分唔到「訊號冇到」定「到咗但上色錯」（§93④ 嗰課：觸發條件係證據一部分）。
     static uint8_t s_last_bsm = 0xFF;
     const uint8_t bsm_key = (uint8_t)(((s_car.blindSpotLevelLeft & 3u) << 4) |
@@ -614,6 +658,9 @@ void TeslaSerial::update() {
         processStreamByte((uint8_t)Serial.read());
     }
     // ② BLE 調試特徵：host task 只入 StreamBuffer，呢度排空走同一路由
+    //   §124：config mode 期間 BLE 已 deinit ⇒ 呢段同下面成條重連引擎一齊閂。
+    //   USB CDC（①）照跑 ⇒ 枱架喺 config mode 仍然可以注入 raw76 幀／`~` 指令。
+    if (s_radioPaused) return;
     {
         uint8_t tmp[64];
         size_t n;
@@ -700,6 +747,7 @@ void TeslaSerial::addScanDiag(const char* name, const char* mac, int16_t rssi, b
 // 唯一車況鏈路。掃描：active，interval 100 ms／window 50 ms，時長 3 s；
 // 同一輪起掃最快相隔 **2 秒**（見上面重連引擎），兼顧連線成功率與渲染效能。
 void TeslaSerial::startNimBleFallbackScan() {
+    if (s_radioPaused) return;          // §124：config mode 唔碰 BLE 棧
     if (s_nimbleClientConnected || s_nimbleClientConnecting) return;
 
     uint32_t now = millis();

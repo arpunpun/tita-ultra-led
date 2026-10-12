@@ -56,7 +56,7 @@
 | 29 | locatedAtWork | 110 | 1u | — | 在公司位置 |
 | 30 | locatedAtFavorite | 111 | 1u | — | 在收藏位置 |
 | 31 | hvacReqKeepClimateOn | 112 | 2u | — | HVAC 保持氣候（含義未明） |
-| 32 | vehicleHeading | 114 | 9u | — | 車頭朝向（角度／方位？單位未標） |
+| 32 | vehicleHeading | 114 | 9u | ° | 車頭羅盤方位 0~359（0=正北；§117⑦ 實車證**逆時針**，90=正西） |
 | 33 | _reserved3 | 123 | 5u | — | 保留 |
 | 34 | uiSpeed | 128 | 9u | — | 車速 0–510；**511 = SNA**（無資料） |
 | 35 | steeringAngle | 137 | 14u | — | 舵角：raw − 8192 ⇒ **0.1°/tic**，直行 = 0（offset −819.2） |
@@ -271,7 +271,7 @@ SoC:        % = uSOE（7-bit，唯一權威，1–100）
 | `tcControlLightState` / `tcControlDistance` | 3u / 8u，功能描述欠奉 |
 | `trackModeState` (bit 101) | 2u，Track Mode 狀態值未列 |
 | `hvacReqKeepClimateOn` (bit 112) | 2u，具體含義未明 |
-| `vehicleHeading` (bit 114) | 9u，係角度定係羅盤方位？單位？ |
+| `vehicleHeading` (bit 114) | ~~9u，係角度定係羅盤方位？單位？~~ **已答（§117⑦ 實車）**：羅盤方位、單位度、**逆時針**（90=西）；渲染層角度取負 |
 
 ### 建議跟進
 

@@ -73,6 +73,10 @@ struct Raw76Snapshot {
     bool     isHeatingBattery = false;
     // TPMS mux（每幀一輪）
     uint8_t  tpmsLocation = 0, tpmsPressureRaw = 0;     // ×0.025 bar；≥200 视为无效 ⇒ 沿用上一值
+    // 方向盤控制鍵原值（§124；3u/2u 位見 Raw76Codec.cpp X-macro）。
+    //   ⚠ 碼值語義未實車證實（1＝按？2＝滾左？）⇒ 只准取證＋當「非零＝有動作」用。
+    uint8_t  swcLeftButton = 0, swcLeftScroll = 0;
+    uint8_t  swcRightButton = 0, swcRightScroll = 0;
     bool     tpmsSoftWarning = false, tpmsHardWarning = false; // bit↔級別次序未定案 ⇒ 只 log
     uint16_t brakeTemp = 0;
     uint8_t  tempIdx = 0; uint16_t temperatureRaw = 0;

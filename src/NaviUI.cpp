@@ -177,7 +177,7 @@ static lv_obj_t* s_speed_box = nullptr;
 static lv_obj_t* s_speed_label = nullptr;
 static lv_obj_t* s_kmh_label = nullptr;
 
-// 羅盤方位指示（D 檔專屬）：紅色小三角指向車頭朝向（vehicleHeading 0=北、90=東）
+// 羅盤方位指示（D 檔專屬）：冰藍小三角指向車頭朝向（vehicleHeading 0=北；§117⑦ 實車證逆時針，90=西）
 static lv_obj_t* s_heading_triangle = nullptr;
 static lv_obj_t* s_heading_box = nullptr;
 static uint16_t  s_heading_last = 0xFFFF;  // 上次方位角（0xFFFF = 未寫過）
@@ -201,7 +201,8 @@ static lv_obj_t* s_p_loading_sub = nullptr;
 static lv_obj_t* s_p_charging_box = nullptr;
 static lv_obj_t* s_arc_charging = nullptr;
 static lv_obj_t* s_charge_val_label = nullptr;
-static lv_obj_t* s_charge_lightning = nullptr;  // 閃電圖標（64x64 RGB565+A8，墨跡喺 x 15..48）
+static lv_obj_t* s_charge_lightning = nullptr;  // 閃電圖標（64x64 RGB565+A8，§102 實量墨跡 x=13..50）
+static lv_obj_t* s_charge_pct_label = nullptr;  // §121「%」細字（montserrat_28，數字右；恆跟成組置中）
 static lv_obj_t* s_charge_spec_label = nullptr;
 static lv_obj_t* s_charge_range_lbl = nullptr;
 static lv_obj_t* s_charge_km_lbl = nullptr;    // 「KM」細字（montserrat_28）
@@ -218,11 +219,19 @@ static uint32_t  s_ring_push_n = 0, s_ring_push_rows_max = 0;
 // 漸變動態充電環＝lv_canvas 直寫（12 段弧版本每 tick 令 12×466×466 bbox 失效、
 //   再逐弧全 bbox raster ⇒ 卡屏，故淘汰）。PSRAM RGB565 buffer +
 //   TRUE_COLOR_CHROMA_KEYED（key=純黑，見 lv_conf.h）⇒ 帶以外全部透明；
-//   s_ring_px = 帶像素預列 (deg<<18|idx)，重繪只掃 ~2.5 萬帶像素。
+//   s_ring_px = 帶像素預列 (§122 起 bits28..31=徑向欄 cls、bits18..27=deg(0..359)、
+//   bits0..17=idx)，重繪只掃 ~2.5 萬帶像素。
 static lv_obj_t* s_charge_ring_cv = nullptr;
 static uint16_t* s_ring_buf = nullptr;      // 466×466 RGB565（PSRAM）
-static uint32_t* s_ring_px = nullptr;       // 帶像素 LUT：bits18..=deg(0..359)，bits0..17=idx
+static uint32_t* s_ring_px = nullptr;       // 帶像素 LUT（格式見上）
 static uint32_t  s_ring_px_n = 0;
+// §122 弧遮蔽表：s_ring_occ[deg] = 最小被遮徑向欄（cls 0..6）；7 ⇒ 該度冇弧食到。
+//   直寫路徑（repaint fb／composite_rows）遇到 `cls >= s_ring_occ[deg]` 嘅像素
+//   **唔准寫**——車門／BSM／轉向等實色外環弧正覆喺上面，環一寫就會扯走提示
+//   （用家紅線「提示贏」）。舊 §105 做法係「任何弧可見 ⇒ 成條環退回 canvas
+//   弄污路徑」，但 canvas 路徑每次整屏重組 ~116 ms ⇒ 充電中開門即睇到卡。
+//   遮蔽表令兩者共存：弧啲角度環讓位、其餘角度照舊 60 fps 直寫。
+static uint8_t   s_ring_occ[360];
 #if HUD_DEBUG_UI   // §106 臨時探針：本幀首 6 個改變像素嘅 (x,y)（commit 前刪）
 static uint16_t s_rg_probe[12];
 static uint32_t s_rg_probe_n = 0;
@@ -254,10 +263,13 @@ bool naviui_ring_composite_rows(uint16_t* buf, int y_first, int y_last) {
     //   移動閾值就夠，唔使逐像素除法。
     uint32_t row = 0, next_row = 466u;
     for (uint32_t k = 0; k < s_ring_px_n; k++) {
-        const uint32_t idx = s_ring_px[k] & 0x3FFFFu;
+        const uint32_t p = s_ring_px[k];
+        const uint32_t idx = p & 0x3FFFFu;
         while (idx >= next_row) { next_row += 466u; row++; }
         if (row < (uint32_t)y_first) continue;
         if (row > (uint32_t)y_last) break;
+        // §122：弧遮蔽位唔準複寫——LVGL 呢幀帶住嘅就係實色弧像素，環一蓋就扯走提示。
+        if (((p >> 28) & 0xFu) >= s_ring_occ[(p >> 18) & 0x3FFu]) continue;
         buf[(size_t)(row - (uint32_t)y_first) * 466u + (idx - row * 466u)] =
             s_ring_buf[idx];
     }
@@ -319,7 +331,8 @@ static void charge_ring_repaint(int soc_pct, bool comet, uint16_t head_q4,
 #endif
     for (uint32_t k = 0; k < s_ring_px_n; k++) {
         const uint32_t p = s_ring_px[k];
-        const uint32_t deg_q4 = (p >> 18) * 4u;
+        const uint32_t deg = (p >> 18) & 0x3FFu;          // §122：bits28..31 係 cls，一定要 mask
+        const uint32_t deg_q4 = deg * 4u;
         const uint32_t idx = (p & 0x3FFFFu);
         uint16_t out;
         if (comet) {
@@ -335,7 +348,9 @@ static void charge_ring_repaint(int soc_pct, bool comet, uint16_t head_q4,
             out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
         }
         s_ring_buf[idx] = out;
-        if (fb && fb[idx] != out) {
+        // §122：實色弧遮蔽緊呢粒像素 ⇒ s_ring_buf 照寫（canvas 降級路徑要全環真相），
+        //   但 fb 鏡像＋bbox 一律唔准郁，否則直寫推送會扯走車門／BSM 提示。
+        if (fb && ((p >> 28) & 0xFu) < s_ring_occ[deg] && fb[idx] != out) {
             fb[idx] = out;
             const int x = (int)(idx % 466u);
             const int y = (int)(idx / 466u);
@@ -561,7 +576,7 @@ static void speed_tiles_render(int shown)
 }
 
 // 羅盤方位三角形指示器繪製回調
-// 繪製一個指向車輛朝向的三角形（紅色，帶白色邊框）
+// 繪製一個指向車輛朝向的三角形（§116② 冰藍，無邊框）
 static void heading_triangle_draw_cb(lv_event_t* e)
 {
     lv_obj_t* obj = lv_event_get_target(e);
@@ -570,7 +585,10 @@ static void heading_triangle_draw_cb(lv_event_t* e)
 
     lv_draw_rect_dsc_t tri_dsc;
     lv_draw_rect_dsc_init(&tri_dsc);
-    tri_dsc.bg_color = lv_color_make(0xFF, 0x30, 0x30);  // 紅色
+    // §116②：舊 #FF3030 同 BSM／AEB／車門紅弧／煞車環五種紅搶同一語義，
+    //  用家「唔係警示，唔准睇成撞車提示」⇒ 改科技冰藍（同 AP 藍環 00A8FF 同系
+    //  但更亮，保證細三角喺圓幕邊緣仍睇得清）。
+    tri_dsc.bg_color = lv_color_make(0x00, 0xE5, 0xFF);
     tri_dsc.bg_opa = LV_OPA_COVER;
     tri_dsc.border_width = 0;
 
@@ -584,9 +602,10 @@ static void heading_triangle_draw_cb(lv_event_t* e)
     lv_coord_t obj_cy = obj_area.y1 + lv_obj_get_height(obj) / 2;
 
     // 計算三角形頂點（指向 heading 方向）
-    // heading: 0=北（上）、90=東（右）、180=南（下）、270=西（左）
-    // 螢幕座標系：y 向下，順時針為正
-    float angle_rad = (float)heading * 3.14159265f / 180.0f;
+    // §117⑦ 實車取證：舊口徑（0=上、90=右）左右反轉 ⇒ raw76 vehicleHeading 係
+    //  **逆時針**（90=西／左）。鏡像做法：角度取負（sin(−h)=−sin h、cos(−h)=cos h）
+    //  ⇒ 只翻 x、y 唔郁，頂點同兩翼一次過跟。
+    float angle_rad = -(float)heading * 3.14159265f / 180.0f;
 
     // 三角形尺寸：高度 20px，底邊 16px
     const float tri_h = 20.0f;
@@ -628,8 +647,8 @@ static void speed_tiles_release(void)
     lv_obj_invalidate(s_speed_label);
 }
 
-// 羅盤方位紅色小三角指示器（D 檔專屬）
-// 使用簡單紅色方塊代替三角形，測試位置更新是否正常工作
+// 羅盤方位小三角指示器（D 檔專屬，§116② 冰藍）
+// 歷史註記：早期用「方塊代替三角形」做位置驗證，而家畫嘅係真三角形（見 draw cb）。
 static void heading_update_position(lv_obj_t* obj, uint16_t heading)
 {
     // 儲存 heading 值到 user_data，俾 draw callback 讀取
@@ -643,13 +662,14 @@ static void heading_update_position(lv_obj_t* obj, uint16_t heading)
     const lv_coord_t radius = 213;  // 三角形中心貼螢幕邊緣
     const lv_coord_t obj_size = 40;
     
-    float angle_rad = (float)heading * 3.14159265f / 180.0f;
+    float angle_rad = -(float)heading * 3.14159265f / 180.0f;  // §117⑦ 逆時針口徑（同 draw cb 同步）
     lv_coord_t cx = screen_cx + (lv_coord_t)(radius * sinf(angle_rad));
     lv_coord_t cy = screen_cy - (lv_coord_t)(radius * cosf(angle_rad));
 
-    lv_obj_set_pos(obj, cx - obj_size / 2, cy - obj_size / 2);
-    // ★ 強制失效刷新，確保位置變更立即顯示
-    lv_obj_invalidate(obj);
+    // §119：改經 navi_set_pos（讀回 x/y 先寫）。呼叫端已喺 heading 邊沿先入呢度，
+    //  而 lv_obj_set_pos 本身會 invalidate 新舊位置 ⇒ 舊版「set_pos＋無條件再
+    //  invalidate」嘅強制多寫一筆可以撤走（繞過 helper 嘅口徑不一致亦就此收斂）。
+    navi_set_pos(obj, cx - obj_size / 2, cy - obj_size / 2);
 }
 
 // FSD 3D 立體引導軌跡系統 (半透明梯形光毯 + 兩側霓虹光軌 + 5道橫向距離標尺)
@@ -696,10 +716,15 @@ static lv_area_t s_fsd_geom_bbwin = {0, 0, -1, -1};
 //  （~245 ms），否則「畫緊光毯」會被誤判成渲染鏈塞死、cad 釘死 600/1200；
 //  即係話退避照舊要真·塞死先觸發。
 //  ⚠ 呢個拆分只解決「跟手度」；R 檔嘅**卡**要靠舵角噪音閘（停等零重繪）。
-static const uint32_t FSD_MIN_UPDATE_MS_BASE = 45;
-static const uint32_t FSD_MIN_UPDATE_MS_MAX  = 1200;
+//  §124：BASE／MAX 升做 NVS 設定（預設 45／1200，使用點照經本檔名引用）；
+//  FSD_BACKOFF_GAP_MS **刻意唔收進 config**——300 係「光毯幾何幀地板成本（~245 ms）」
+//  嘅量測結論，門檻一低於地板成本就會重現「cad 釘死 600/1200」呢個循環（§108）。
+#define FSD_MIN_UPDATE_MS_BASE hudCfgFsdMinUpdateMs()   // 預設 45
+#define FSD_MIN_UPDATE_MS_MAX  hudCfgFsdMaxUpdateMs()   // 預設 1200
 static const uint32_t FSD_BACKOFF_GAP_MS     = 300;
-static uint32_t s_fsd_min_update_ms = FSD_MIN_UPDATE_MS_BASE;
+// 初值 0 即：第一帧 update() 行 `fsd_fresh_entry` 分支 ⇒ 立刻由 BASE（已讀 NVS）覆寫。
+//   唔准喺度抄一次 45：兩處寫同一個數就係 §108 話嘅「改一處忘一處」漂移源。
+static uint32_t s_fsd_min_update_ms = 0;
 
 #if HUD_DEBUG_UI
 // 車速「資料到 → 畫面跳數」延遲計數器
@@ -1020,6 +1045,8 @@ static lv_obj_t* s_pedal_layer = nullptr;
 //   init 同 runtime 共用呢兩個常量 ⇒ 唔准兩處各寫一份數（會漂）。
 static const lv_color_t PW_COL_OUTPUT = lv_color_make(184, 107, 7);
 static const lv_color_t PW_COL_REGEN  = lv_color_make(4, 151, 86);
+// §121 用家「綠燈嘅顏色暗少少」⇒ 原 (30,255,80) 一次性 ×0.72（§109② 同款手法）
+static const lv_color_t TL_COL_GREEN  = lv_color_make(22, 184, 58);
 
 // §95 哨兵告警：全屏閃動三次（視覺已就緒；**觸發閘未接**，見 NaviUI.h 嗰段）
 //  466×466 覆蓋層，喺 lv_layer_top ⇒ 任何版面（D／R／P 充電／熄屏前告別圖）都蓋得住。
@@ -1253,9 +1280,9 @@ static void bsm_band_draw_cb(lv_event_t * e) {
     lv_draw_rect_dsc_init(&dsc);
     dsc.border_width = 0;
     dsc.shadow_width = 0;
-    // 級別 1 = 鮮黃，級別 2 = 紅色
+    // 級別 1 = 橙（§117⑥），級別 2 = 紅色
     dsc.bg_color = (lvl >= 2) ? lv_color_make(255, 30, 56)
-                              : lv_color_make(255, 230, 0);
+                              : lv_color_make(255, 165, 0);
 
     for (int i = 0; i < BANDS; i++) {
         // i=0 永遠係「最貼屏緣」嗰條：opa 最濃；向內逐條衰減 ⇒ 漸變由外到內
@@ -1493,47 +1520,73 @@ static inline uint16_t rgb888_dither565(uint8_t r, uint8_t g, uint8_t b, int x, 
                        (dither_clamp8((int)b + f) >> 3));
 }
 
+// §123A：色不變、只有 (x,y) 相位變嘅圖元（底帶）⇒ 64 個相位嘅 RGB565 預先算一次，
+//   內層像素迴圈改查表，逐粒加減/clamp/位拼全消。輸出同 rgb888_dither565 逐位相同。
+static inline void fsd_dither_lut(uint8_t r, uint8_t g, uint8_t b, uint16_t lut[64]) {
+    for (int i = 0; i < 64; i++) {
+        const int8_t f = kDither8x8[i];
+        lut[i] = (uint16_t)(((dither_clamp8((int)r + f) >> 3) << 11) |
+                            ((dither_clamp8((int)g + f) >> 2) << 5)  |
+                             (dither_clamp8((int)b + f) >> 3));
+    }
+}
+
+// §123A：src-over 入面兩條「變數除」改定點乘（/255 常數除 gcc 自己會轉乘移位）：
+//   · div255：x ≤ 65792 時等同一整數四捨五入除 255（最壞 ±1 LSB，抖動窗口 ±31 吞冇）
+//   · recip4096[v]=round(4096/v)，out=num/outA ⇒ (num*inv+2048)>>12（誤差 <1 LSB）
+static inline uint32_t fsd_div255(uint32_t x) {
+    const uint32_t y = x + 1u;
+    return (y + (y >> 8)) >> 8;
+}
+static inline const uint16_t* fsd_recip4096(void) {
+    static uint16_t t[256];
+    static bool ready = false;
+    if (!ready) {
+        for (uint32_t v = 1; v < 256u; v++) t[v] = (uint16_t)((4096u + v / 2u) / v);
+        ready = true;
+    }
+    return t;
+}
+
 static inline void fsd_cv_px(int x, int y, uint8_t r, uint8_t g, uint8_t b, uint16_t a) {
     if (a == 0 || x < 0 || x > 465 || y < 0 || y > 465) return;
+    if (a > 255) a = 255;
 
-    // §108 漏洞 B：Pre-multiply alpha 落黑色背景（光毯底下係純黑 0x0000）
-    // 點解：LVGL lv_draw_sw_blend 做 alpha blend 時直接整數截斷、無 dither ⇒ 色階斷層。
-    // 解法：喺呢度預乘黑色背景，alpha 設 255 ⇒ LVGL 跳過 alpha blend、直接 fast-copy
-    // 已抖動嘅像素。消滅色階＋慳 CPU（唔使再逐像素 software blend）。
-    const uint16_t premul_r = ((uint32_t)r * a + 127u) / 255u;
-    const uint16_t premul_g = ((uint32_t)g * a + 127u) / 255u;
-    const uint16_t premul_b = ((uint32_t)b * a + 127u) / 255u;
-
+    // §117①②：還返真 alpha（straight alpha）。§108 把顏色 pre-multiply 落純黑＋
+    //   強制 alpha=255 ⇒ 成條光毯連最淡嘅底帶都係「實色黑像素」，blit 時完全唔透出
+    //   背景圖——實車所見「背景唔係半透明」＋「撕裂」（半透明區變黑洞食穿背景，
+    //   邊界睇落像整塊撕走）。LVGL software blend 嘅截斷色階由 §107 抖動繼續壓住。
     uint8_t* p = s_fsd_cbuf + ((size_t)y * 466u + (size_t)x) * 3u;
     const uint16_t da = p[2];
     if (da == 0) {                       // 目的透明 ⇒ 直接落色（fast path，絕大部分像素）
-        const uint16_t c565 = rgb888_dither565((uint8_t)premul_r, (uint8_t)premul_g, (uint8_t)premul_b, x, y);
+        const uint16_t c565 = rgb888_dither565(r, g, b, x, y);
         p[0] = (uint8_t)(c565 & 0xFFu);
         p[1] = (uint8_t)(c565 >> 8);
-        p[2] = 255;  // §108：強制 alpha=255 ⇒ LVGL 跳過 software blend
+        p[2] = (uint8_t)a;
         s_fsd_paint_px++;
         return;
     }
-    // src-over with pre-multiplied alpha：dest 已經係 pre-multiplied，所以直接用
-    //   outC = srcC + destC * (1 - srcA)
-    const uint16_t ia = (uint16_t)(255u - a);
+    // 兩段重疊先會行到呢度：straight-alpha src-over
+    //   outA = a + da·(1−a)；outC = (srcC·a + dstC·da·(1−a)) / outA
+    // §123A：/255 用 fsd_div255、/outA 用 recip4096 定點乘取代硬除法（見上註解）
+    const uint32_t ia   = 255u - a;
+    const uint32_t wda  = fsd_div255((uint32_t)da * ia);       // da·(1−a)/255
+    const uint32_t outA = a + wda;
     const uint16_t dc565 = (uint16_t)(p[0] | (p[1] << 8));
-    const uint16_t dr = (dc565 >> 11) & 0x1Fu, dg = (dc565 >> 5) & 0x3Fu, db = dc565 & 0x1Fu;
-    // dest 已經 pre-multiplied，所以 dr/dg/db 要還原返真色先可以混合
-    const uint32_t dest_r = (da > 0) ? ((uint32_t)dr * 255u * 31u / (da * 255u + 15u)) : 0;
-    const uint32_t dest_g = (da > 0) ? ((uint32_t)dg * 255u * 63u / (da * 255u + 31u)) : 0;
-    const uint32_t dest_b = (da > 0) ? ((uint32_t)db * 255u * 31u / (da * 255u + 15u)) : 0;
-    // outC = srcC * srcA + destC * destA * (1 - srcA)
-    const uint32_t out_r = premul_r + (dest_r * da * ia + 32512u) / 65025u;
-    const uint32_t out_g = premul_g + (dest_g * da * ia + 32512u) / 65025u;
-    const uint32_t out_b = premul_b + (dest_b * da * ia + 32512u) / 65025u;
+    const uint32_t dr = ((dc565 >> 11) * 255u + 15u) / 31u;
+    const uint32_t dg = ((((dc565 >> 5) & 0x3Fu) * 255u + 31u) / 63u);
+    const uint32_t db = ((dc565 & 0x1Fu) * 255u + 15u) / 31u;
+    const uint32_t inv = fsd_recip4096()[outA > 255u ? 255u : outA];
+    const uint32_t out_r = (((uint32_t)r * a + dr * wda + (outA >> 1)) * inv + 2048u) >> 12;
+    const uint32_t out_g = (((uint32_t)g * a + dg * wda + (outA >> 1)) * inv + 2048u) >> 12;
+    const uint32_t out_b = (((uint32_t)b * a + db * wda + (outA >> 1)) * inv + 2048u) >> 12;
     // §107：混色路徑照抖（段界主要出現喺呢度——兩段重疊先會行到 src-over）
     const uint16_t c565 = rgb888_dither565(dither_clamp8((int)out_r),
                                            dither_clamp8((int)out_g),
                                            dither_clamp8((int)out_b), x, y);
     p[0] = (uint8_t)(c565 & 0xFFu);
     p[1] = (uint8_t)(c565 >> 8);
-    p[2] = 255;  // §108：強制 alpha=255 ⇒ LVGL 跳過 software blend
+    p[2] = (uint8_t)outA;
     s_fsd_paint_px++;
 }
 
@@ -1568,6 +1621,56 @@ static void fsd_cv_poly(const lv_point_t pts[4], lv_color_t col, uint16_t a) {
         const int x0 = (int)ceilf(xa - 0.5f);
         const int x1 = (int)floorf(xb - 0.5f);
         for (int x = x0; x <= x1; x++) fsd_cv_px(x, y, r8, g8, b8, a);
+    }
+}
+
+// §123A：底帶專屬「純寫入」scanline（唔讀 PSRAM、唔做逐粒 RGB 運算）。
+//   baseline 實數：ms/cb=32 入面底帶 quad=27ms——每粒像素都要先讀 3 -byte PSRAM 像素攞 da，
+//   先至行到 da==0 快路；而底帶嘅 da==0 其實係**構造保證**，讀咗等於白讀：
+//   ① 重畫前已對 `dirty_prev ∪ geom_bb` memset(0)；
+//   ② 底帶頂點全部計入 geom_bb 外接矩形（凸多邊形像素覆蓋 ⊂ 頂點矩形 ⊂ clear 區）；
+//   ③ 底帶係第一層圖元，同層段與段共邊用半開區間唔重疊。
+//   ⇒ 前提任何一條被改（例如 clear 區收細、底帶改疊喺其他層上面），呢條快路必須廢。
+//   內層只剩查表＋連續位址寫，一行寫完先累加一次 clip 計數。
+static void fsd_cv_poly_wo(const lv_point_t pts[4], const uint16_t lut[64], uint8_t a) {
+    if (a == 0) return;
+    int16_t ymin = pts[0].y, ymax = pts[0].y;
+    for (int k = 1; k < 4; k++) {
+        if (pts[k].y < ymin) ymin = pts[k].y;
+        if (pts[k].y > ymax) ymax = pts[k].y;
+    }
+    if (ymin < 0)   ymin = 0;
+    if (ymax > 465) ymax = 465;
+    if (ymax < ymin) return;
+    for (int y = ymin; y <= ymax; y++) {
+        const float yc = (float)y + 0.5f;
+        float xa = 1e9f, xb = -1e9f;
+        for (int e = 0; e < 4; e++) {
+            const lv_point_t& p = pts[e];
+            const lv_point_t& q = pts[(e + 1) & 3];
+            if ((p.y < yc && q.y >= yc) || (q.y < yc && p.y >= yc)) {
+                const float t = (yc - (float)p.y) / ((float)q.y - (float)p.y);
+                const float x = (float)p.x + t * ((float)q.x - (float)p.x);
+                if (x < xa) xa = x;
+                if (x > xb) xb = x;
+            }
+        }
+        if (xa > xb) continue;
+        int x0 = (int)ceilf(xa - 0.5f);
+        int x1 = (int)floorf(xb - 0.5f);
+        if (x0 < 0)   x0 = 0;
+        if (x1 > 465) x1 = 465;
+        if (x1 < x0) continue;
+        uint8_t* row = s_fsd_cbuf + ((size_t)y * 466u + (size_t)x0) * 3u;
+        const unsigned yphase = ((unsigned)y & 7u) << 3;
+        for (int x = x0; x <= x1; x++) {
+            const uint16_t c = lut[yphase | ((unsigned)x & 7u)];
+            row[0] = (uint8_t)(c & 0xFFu);
+            row[1] = (uint8_t)(c >> 8);
+            row[2] = a;
+            row += 3;
+        }
+        s_fsd_paint_px += (uint32_t)(x1 - x0 + 1);
     }
 }
 
@@ -1638,11 +1741,18 @@ static void fsd_canvas_render(void) {
         return (lv_opa_t)(near_v - (uint32_t)(near_v - far_v) * (uint32_t)i / (uint32_t)(FSD_SAMPLES - 1));
     };
 
+    // §123A：底帶色喺成幀內恆定（只有逐段 opa 變）⇒ 64 相位 dither LUT 每幀算一次
+    const uint16_t carpet_r8 = (uint8_t)((carpet_col.ch.red * 255u + 15u) / 31u);
+    const uint16_t carpet_g8 = (uint8_t)((carpet_col.ch.green * 255u + 31u) / 63u);
+    const uint16_t carpet_b8 = (uint8_t)((carpet_col.ch.blue * 255u + 15u) / 31u);
+    uint16_t carpet_lut[64];
+    fsd_dither_lut((uint8_t)carpet_r8, (uint8_t)carpet_g8, (uint8_t)carpet_b8, carpet_lut);
+
     for (int i = 0; i < FSD_SAMPLES; i++) {           // 1. 底帶：20 個逐段凸梯形
         const lv_point_t quad[4] = { s_fsd_pts_l[i], s_fsd_pts_r[i],
                                      s_fsd_pts_r[i + 1], s_fsd_pts_l[i + 1] };
-        fsd_cv_poly(quad, carpet_col,
-                    scale_opa(seg_opa(opa_near, opa_far, i)));
+        fsd_cv_poly_wo(quad, carpet_lut,
+                       (uint8_t)scale_opa(seg_opa(opa_near, opa_far, i)));
     }
 #if HUD_DEBUG_UI
     t86_a = micros() - t86_t0;
@@ -1908,7 +2018,60 @@ static bool ring_band_arc_visible(int* culprit_out = nullptr) {
         if (culprit_out) *culprit_out = -2;
         return true;
     }
+    // §119：s_arc_ap 係直接 lv_arc_create、唔入 s_band_box_pool ⇒ 舊掃描嘅漏網物件。
+    //  458 框（§116①）最寬 ring_width 14 時帶 [215,229]，同充電環 [226,232] 仍重疊
+    //  226..229；行車期靠 gear 閘（AP=D／充電=P）結構性迴避，但開機自檢／淡出
+    //  （apply_indicator ①路徑）唔食 gear 閘 ⇒ P 檔 boot 期可以真重疊。
+    //  判據照 pool 口徑：HIDDEN＋MAIN arc_opa 兩個都要食。
+    if (s_arc_ap && !lv_obj_has_flag(s_arc_ap, LV_OBJ_FLAG_HIDDEN)
+        && lv_obj_get_style_arc_opa(s_arc_ap, LV_PART_MAIN) > LV_OPA_TRANSP) {
+        if (culprit_out) *culprit_out = -3;
+        return true;
+    }
     if (culprit_out) *culprit_out = -1;
+    return false;
+}
+
+// §122：重建弧遮蔽表 s_ring_occ，並回報「硬閘」——回 true ⇒ 呢幀仍要退回
+//   canvas 弄污路徑（語意同舊 §105 閘一致）。回 false ⇒ 直寫可繼續：
+//   pool 入面**實色**（opa=COVER）嘅帶弧只遮蔽自身角度×徑向範圍嘅環像素，
+//   其餘角度照舊 60 fps 直寫 ⇒「充電中開門唔再卡」。
+//   硬閘保留給冇法逐像素讓位嘅物件：
+//     · 半透明弧（煞車環 §分級 k_opa 110/190——環喺佢下面要透出嚟，唔係纯粹遮蔽）
+//     · AP 頂帶盒（466×140 矩形，唔係環帶几何）
+//     · s_arc_ap（§119 漏網物件，boot 自檢期同環帶重疊 226..229）
+//   角度映射：LVGL 弧 0°=3 點鐘、順時針 ⇒ 環 deg（12 點鐘=0 順時針）= (lv+90)%360。
+//   徑向：呢專案 lv_draw_arc 墨跡帶 = [ARC_BAND_R−w, ARC_BAND_R]（L1824 口徑）；
+//   像素中心 r ≈ R_IN+cls+0.5 ⇒ 遮蔽阈值 cls ≥ ceil((R−w) − R_IN − 0.5)。
+// ⚠ 只准喺充電直寫評估點逐幀呼叫（8630 px 都係逐幀扫，360 表重建唔使 5 µs 級）。
+static bool ring_occ_rebuild() {
+    for (int i = 0; i < 360; i++) s_ring_occ[i] = 7u;
+    for (uint32_t i = 0; i < s_band_box_n; i++) {
+        lv_obj_t* b = s_band_box_pool[i];
+        if (!b || lv_obj_has_flag(b, LV_OBJ_FLAG_HIDDEN)) continue;
+        const lv_opa_t opa = lv_obj_get_style_arc_opa(b, LV_PART_MAIN);
+        if (opa <= LV_OPA_TRANSP) continue;
+        if (opa < LV_OPA_COVER) return true;   // 半透明 ⇒ 硬閘（照舊弄污路徑）
+        const lv_coord_t w = lv_obj_get_style_arc_width(b, LV_PART_MAIN);
+        int thr = (int)ceilf((float)(ARC_BAND_R - w) - (float)CHARGE_RING_R_IN - 0.5f);
+        if (thr < 0) thr = 0;
+        if (thr > 7) thr = 7;                  // 弧冇食到環帶 ⇒ 呢條唔記遮蔽
+        const arc_band_t* g = &s_arc_bands[i];
+        int sweep = (int)g->end - (int)g->start;   // LVGL wrap 口徑（310..410 照單向掃）
+        if (sweep < 0) sweep += 360;
+        if (sweep > 358) sweep = 358;
+        int d0 = ((int)g->start + 90) % 360;
+        if (d0 < 0) d0 += 360;
+        for (int s = -1; s <= sweep + 1; s++) {     // ±1° 裕量：食住 lv_draw_arc AA 羽化
+            int d = d0 + s;
+            d %= 360; if (d < 0) d += 360;
+            if ((uint8_t)thr < s_ring_occ[d]) s_ring_occ[d] = (uint8_t)thr;
+        }
+    }
+    if (s_ap_warning_box && !lv_obj_has_flag(s_ap_warning_box, LV_OBJ_FLAG_HIDDEN))
+        return true;
+    if (s_arc_ap && !lv_obj_has_flag(s_arc_ap, LV_OBJ_FLAG_HIDDEN)
+        && lv_obj_get_style_arc_opa(s_arc_ap, LV_PART_MAIN) > LV_OPA_TRANSP) return true;
     return false;
 }
 
@@ -2009,9 +2172,9 @@ void NaviUI::init() {
     lv_obj_set_style_radius(s_bg_layer, LV_RADIUS_CIRCLE, 0);
     lv_obj_center(s_bg_layer);
 
-    // ／：P 檔背景車身圖——§113 側視 neon Model Y（assets/neon_car_v2.png 去底＋
-    //  圓幕 mask 後焗，無損 crop 374×138），擺 (BG_CAR_X,BG_CAR_Y)=(46,166) 還原
-    //  465 畫布原位。建立位置喺 s_bg_layer 之後、s_aeb_layer 之前 ⇒ z 序永遠
+    // ／：P 檔背景車身圖——§115 側視 neon Model Y 16:9（assets/neon_car_v3.png，
+    //  2048×1152 黑底縮 465×262 原樣焗 TRUE_COLOR），擺 (BG_CAR_X,BG_CAR_Y)=(0,90)
+    //  還原車身視覺位。建立位置喺 s_bg_layer 之後、s_aeb_layer 之前 ⇒ z 序永遠
     //  喺所有數字／圖形／AEB 紅底之下。
     // 466×466 物件，一次失效＝一次全幀推送（HUD_FULL_REFRESH=1）⇒ 只准喺**檔位
     //  切換**嗰下 show/hide（見更新段 s_bg_car_on），唔准逐幀寫座標或透明度。
@@ -2065,7 +2228,7 @@ void NaviUI::init() {
     make_clean_box(s_traffic_light_circle);
     lv_obj_set_style_radius(s_traffic_light_circle, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_border_width(s_traffic_light_circle, 0, 0);
-    lv_obj_set_style_bg_color(s_traffic_light_circle, lv_color_make(255, 0, 0), 0);  // 初始紅色
+    lv_obj_set_style_bg_color(s_traffic_light_circle, lv_color_make(255, 30, 30), 0);  // 初始紅色＝runtime 紅燈同值（§119 收斂 init/drift）
     lv_obj_set_style_bg_opa(s_traffic_light_circle, LV_OPA_50, 0);  // 半透明
     lv_obj_center(s_traffic_light_circle);
     lv_obj_add_flag(s_traffic_light_circle, LV_OBJ_FLAG_HIDDEN);
@@ -2172,11 +2335,15 @@ void NaviUI::init() {
         lv_obj_clear_flag(s_brake_light_arc, LV_OBJ_FLAG_HIDDEN);
     }
 
-    // 1. AP 藍環 (270度，頂部封閉，底部開放，貼屏最外緣，無圓角)
+    // 1. AP 藍環 (270度，頂部封閉，底部開放，無圓角)
     // §106：466 框 ⇒ LVGL 弧外緣繪喺 y=−1（整數中心 232 + r 233）**出屏被裁**，
     //   弧頂留 1px 黑切口。464 框：中心 (233,233)、外緣 232 ⇒ 完全入屏。
+    // §116① 464→458：外緣 232 同車燈弧（create_arc_helper ⇒ r=233／w=3 ⇒ 帶
+    //   [230,233]）重疊，AP 環喺 rim 層壓住車燈弧 ⇒ 開 AP 就睇唔到車燈。458 框
+    //   中心仍 (233,233)、外緣 229 ⇒ 最寬 ring_width 14 時帶 [215,229]，
+    //   **230..233 永久係車燈專用道**（AP 同車燈結構上再唔會互遮）。
     s_arc_ap = lv_arc_create(lv_scr_act());
-    lv_obj_set_size(s_arc_ap, 464, 464);
+    lv_obj_set_size(s_arc_ap, 458, 458);
     lv_arc_set_angles(s_arc_ap, 135, 405);
     lv_arc_set_bg_angles(s_arc_ap, 135, 405);
     lv_obj_set_style_arc_width(s_arc_ap, 8, LV_PART_MAIN);
@@ -2190,12 +2357,13 @@ void NaviUI::init() {
     lv_obj_center(s_arc_ap);
 
     // 2. 盲區警報 BSM 左右加大實心區域（級別 1 = 黃色、級別 2 = 紅色，貼屏最外緣，平角無圓角）
-    //  修復 7：局部自繪框。左 = 绝对 130..230；右舊碼係 rotation 310 ＋ 0..100
-    //   ⇒ 绝对 310..410（LVGL 自己 wrap end）。框按**最寬 32px** 建立（105×357 /
-    //   104×357）；級別 1 會把 arc_width 寫成 12，墨跡帶 [221,233] 完全喺框內。
-    s_bsm_arc_l = create_arc_helper(130, 230, 32, lv_color_make(255, 230, 0));
+    //  修復 7：局部自繪框。§124 用家「加長BSM顯示長度～因為會比方向燈擋住」：方向燈弧
+    //   （L 145..215／R 325..395，同半徑 233、寬 13）會蓋住 BSM 同段 ⇒ 左右各端 +15°
+    //   ⇒ 左 115..245、右 295..425（end>360 由 LVGL wrap，舊 310..410 已實證）；
+    //   方向燈閃住時每邊仍剩 ~30° 可見。框按**最寬 32px** 由 arc_band_calc_box 自算。
+    s_bsm_arc_l = create_arc_helper(115, 245, 32, lv_color_make(255, 165, 0));
 
-    s_bsm_arc_r = create_arc_helper(310, 410, 32, lv_color_make(255, 230, 0));
+    s_bsm_arc_r = create_arc_helper(295, 425, 32, lv_color_make(255, 165, 0));
 
     // ：紅色漸變帶（疊喺 BSM 弧內側，72×280 細面積自繪物件）。
     //  位置同轉向盒同款幾何（TURN_BOX_*），確保喺圓幕可見區內。
@@ -2263,9 +2431,14 @@ void NaviUI::init() {
     lv_obj_center(s_rim_layer);
 
     {
+        // §116① rim 層 z 序重排（陣列順序 = 由底到頂）：
+        //   s_arc_ap 由「蓋住車燈／煞車」降到煞車環之下、車燈弧由佢上邊搬走——
+        //   配合 AP 弧內縮（464→458 ⇒ 外緣 229），230..233 由車燈弧獨佔；
+        //   煞車環（帶 [227,233]）照舊贏過 AP 弧（重疊 3px 屬刻意：煞車優先級
+        //   高於 AP，用家 LED 規格同款排序 AEB>brake>…>AP）。
         lv_obj_t* const rim[] = {
-            s_r_border_flash, s_light_arc, s_brake_ring, s_brake_light_arc,
-            s_arc_ap, s_bsm_arc_l, s_bsm_arc_r, s_bsm_band_l, s_bsm_band_r,
+            s_r_border_flash, s_arc_ap, s_light_arc, s_brake_ring, s_brake_light_arc,
+            s_bsm_arc_l, s_bsm_arc_r, s_bsm_band_l, s_bsm_band_r,
             s_turn_l_box, s_turn_r_box,
         };
         for (unsigned i = 0; i < sizeof(rim) / sizeof(rim[0]); i++) {
@@ -2343,8 +2516,10 @@ void NaviUI::init() {
     // §114 車內外溫度膠囊（參考圖雙色 pill）：藍＝車內（風扇＋「22°C」）喺左、
     //   橙＝車外（太陽＋「28°C」）喺右。圖標 CHROMA_KEYED（黑=透明）直接貼漸變底；
     //   膠囊內數字仍食 §112 temp_band_color 色帶（>25 紅／<18 冰藍／否則白）。
-    //   幾何：72×26 @ CENTER(∓40,−160) ⇒ x 157..309、y 60..86——同 FL/FR 胎壓膠囊
-    //   （y 81..109、x 77..159/307..389）只喺圓角外緣重疊 ≤2px，視覺無感。
+    //   幾何（§125 加長 72→88、中心 ∓40→∓48）：88×26 @ CENTER(∓48,−160)
+    //   ⇒ x 左 141..229／右 237..325、y 60..86——中縫照舊 8 px；左緣開始壓住
+    //   FL/FR 胎壓膠囊（x 77..159/307..389，y 81..109）~18 px，但 y 只重疊
+    //   81..85 五行、又係圓角外緣，視覺輕微。P 槽（y312..337）純黑真空帶照常食。
     //   盒避開 AP 方向盤圖標；限速牌停用中，佢重開时要連同本行一併搬
     {
         auto make_temp_pill = [](lv_obj_t** lbl_out, const void* icon_src,
@@ -2357,6 +2532,10 @@ void NaviUI::init() {
             lv_obj_set_style_bg_color(pill, bg1, 0);
             lv_obj_set_style_bg_grad_color(pill, bg2, 0);
             lv_obj_set_style_bg_grad_dir(pill, LV_GRAD_DIR_HOR, 0);
+            // §119（§107b 教過：LV_DITHER_GRADIENT 只係編譯開關，dither 係 per-object
+            //  樣板、默認 NONE）：72px 橫漸變無呢行就有帶狀風險；aeb/pedal/ap 都有，
+            //  §114 新加的膠囊當時漏咗。ORDERED＝固定 Bayer 矩陣、零動態分配。
+            lv_obj_set_style_bg_dither_mode(pill, LV_DITHER_ORDERED, 0);
             lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, 0);
             lv_obj_set_style_border_color(pill, bdr, 0);
             lv_obj_set_style_border_width(pill, 2, 0);
@@ -2369,18 +2548,18 @@ void NaviUI::init() {
             lv_obj_set_style_text_color(*lbl_out, lv_color_white(), 0);
             lv_label_set_text(*lbl_out, "");
             lv_obj_align(*lbl_out, LV_ALIGN_RIGHT_MID, -6, 0);
-            lv_obj_align(pill, LV_ALIGN_CENTER, x_off, -160);
+            lv_obj_align(pill, LV_ALIGN_CENTER, x_off, TEMP_PILL_Y_TOP);
             lv_obj_add_flag(pill, LV_OBJ_FLAG_HIDDEN);
             return pill;
         };
         s_temp_pill_in = make_temp_pill(
             &s_temp_lbl_in, &lv_ic_fan,
             lv_color_make(0x2A, 0x6E, 0xA6), lv_color_make(0x0E, 0x2E, 0x45),
-            lv_color_make(0x8C, 0xC6, 0xF0), -40);
+            lv_color_make(0x8C, 0xC6, 0xF0), -TEMP_PILL_X_OFF);
         s_temp_pill_out = make_temp_pill(
             &s_temp_lbl_out, &lv_ic_sun,
             lv_color_make(0x4A, 0x2A, 0x08), lv_color_make(0xB9, 0x6A, 0x16),
-            lv_color_make(0xF0, 0xB2, 0x67), 40);
+            lv_color_make(0xF0, 0xB2, 0x67), TEMP_PILL_X_OFF);
     }
 
     // 車燈狀態指示圖標：pack 口徑 C==4 近光、y==1 遠光、T==1 前霧燈。
@@ -2453,8 +2632,16 @@ void NaviUI::init() {
     lv_label_set_text(s_speed_label, "85");
     lv_obj_align(s_speed_label, LV_ALIGN_CENTER, 0, -7);  // 車速再上移 10px（3→−7）
 
+    // §116⑤ 用家指令：呢個標籤由「MPH 停用 ⇒ 恆隱藏」嘅死物件改造成 D 檔**靜態
+    //   單位錨**——字串恆定「km/h」，所以車速逐幀變化永遠同佢無關係（唔會跟住重繪）；
+    //   可見性只由「D 檔 ∧ 非 HOLD ∧ 光毯唔喺屏」三個閘切換（見 updateDriveLayer D 段）。
+    //   幾何：s_speed_box 係 466×466 置中 ⇒ CENTER 偏移即螢幕座標，y 233+112=345
+    //   （ms18 墨跡 ≈345..363），喺主速數（uni_280，底 ≈330）之下、檔位徽章之上。
     s_kmh_label = lv_label_create(s_speed_box);
-    lv_label_set_text(s_kmh_label, "");
+    lv_obj_set_style_text_font(s_kmh_label, &lv_font_montserrat_18, 0);
+    lv_obj_set_style_text_color(s_kmh_label, lv_color_make(0x68, 0x70, 0x7C), 0);
+    lv_label_set_text(s_kmh_label, "km/h");
+    lv_obj_align(s_kmh_label, LV_ALIGN_CENTER, 0, 112);
     lv_obj_add_flag(s_kmh_label, LV_OBJ_FLAG_HIDDEN);
 
     // ================= D 檔：羅盤方位三角形指示器（根據 heading 移動到螢幕邊緣）=================
@@ -2621,10 +2808,15 @@ void NaviUI::init() {
                 if (a >= 360.0f) a -= 360.0f;
                 const uint32_t deg = (uint32_t)a;
                 if (deg >= 360u) continue;
-                s_ring_px[k++] = (deg << 18) | (uint32_t)(y * 466 + x);
+                // §122：bits28..31 加徑向欄 cls = (int)r − R_IN（0..6，6 欄 × 1px），
+                //   俺 repaint／composite 逐像素 O(1) 查弧遮蔽表，唔使開方。
+                uint32_t cls = (uint32_t)r - (uint32_t)CHARGE_RING_R_IN;
+                if (cls > 6u) cls = 6u;   // r 恰好 === R_OUT（理論唔會，鉗位防越界）
+                s_ring_px[k++] = (cls << 28) | (deg << 18) | (uint32_t)(y * 466 + x);
             }
         }
         s_ring_px_n = k;
+        for (int i = 0; i < 360; i++) s_ring_occ[i] = 7u;   // §122 初始＝全冇遮蔽
         // §109① 取證：環帶幾何一行落檔 ⇒ 用家唔使目測 2px 有冇生效。`px`＝LUT 条目
         //   數（正比於帶面積）：W 10→8 ⇒ r∈(222,232] 變 (232−8,232]=(224,232]，
         //   逐像素重算（同上面兩個循環同款數學）實得 **14324 → 11456**（−20.2%）。
@@ -2655,10 +2847,17 @@ void NaviUI::init() {
     lv_obj_set_style_text_color(s_charge_val_label, lv_color_white(), 0);
     lv_label_set_text(s_charge_val_label, "");
 
-    // 數字右側閃電圖標（64x64 ARGB8888）。
+    // 閃電圖標（64x64 ARGB8888）。§121：版面改「在前、數字、%喺尾」。
     s_charge_lightning = lv_img_create(s_p_charging_box);
     lv_img_set_src(s_charge_lightning, &lv_icon_lightning_64);
     lv_obj_set_size(s_charge_lightning, 64, 64);
+
+    // §121 用家指令：加回「%」，比 uni_80 數字細 ⇒ 獨立 montserrat_28 標籤。
+    //   文字恆「%」（寫一次）、恆白（同 §110① 口徑）；顯隱跟 s_p_charging_box 成組。
+    s_charge_pct_label = lv_label_create(s_p_charging_box);
+    lv_obj_set_style_text_font(s_charge_pct_label, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_color(s_charge_pct_label, lv_color_white(), 0);
+    lv_label_set_text(s_charge_pct_label, "%");
 
     // 狀態字：擺喺**底部**（頂帶畀時鐘）。
     //   文字只准來自 `charge_label_75h` 已證取值＋剩餘時間 ⇒ COMPLETE／STOPPED／
@@ -2711,14 +2910,14 @@ void NaviUI::init() {
     // R 檔車速同 D 檔統一：預設 uni_280（2 位數），3 位數時動態切換 uni_270
     lv_obj_set_style_text_font(s_r_dist_label, &lv_font_uni_280, 0);
     lv_obj_set_style_text_color(s_r_dist_label, lv_color_white(), 0);
-    lv_label_set_text(s_r_dist_label, "0.5");
+    lv_label_set_text(s_r_dist_label, "0");   // §119⑥：init 抄 runtime 口徑（舊「0.5」係 METERS 時代遺留）
     lv_obj_align(s_r_dist_label, LV_ALIGN_CENTER, 0, -7);    // 與更新段同框
 
     s_r_unit_label = lv_label_create(s_r_reverse_box);
     lv_obj_set_style_text_font(s_r_unit_label, &lv_font_montserrat_18, 0);
     lv_obj_set_style_text_letter_space(s_r_unit_label, 2, 0);
     lv_obj_set_style_text_color(s_r_unit_label, lv_color_make(200, 210, 220), 0);
-    lv_label_set_text(s_r_unit_label, "METERS");
+    lv_label_set_text(s_r_unit_label, "km/h");  // §119⑥：init＝runtime 值（舊「METERS」係早期 R 版設計殘留）
     // 量實：主字 @CENTER(0,-7)、label h=197 ⇒ 墨底緣約 y 324；
     //  本單位 @CENTER(0,112)、montserrat_18 lh≈24 ⇒ y 333..357 ⇒ 留約 9 行空、唔疊字。
     lv_obj_align(s_r_unit_label, LV_ALIGN_CENTER, 0, 112);
@@ -3018,6 +3217,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
     // 效能與防撕裂核心：僅在背景狀態實質改變時才設定樣式，嚴禁每幀重複呼叫造成 466x466 全屏持續失效！
     static uint8_t s_last_bg_type = 255;
     static uint8_t s_last_bg_r = 0, s_last_bg_b = 0, s_last_bg_opa = 0;
+    static int8_t s_last_border_flash_on = -1;  // §115③：由 R 分支提出來，兩條隱藏路徑都要歸 -1
     bool flash_toggled = false;                  // R3：本 pass 有冇發生全屏翻色（合併錨點）
     uint8_t effort_state = 0; // 0 無回饋 / 1 加速 / 2 回收（僅驅動 466×16 能耗條）
     uint16_t effort_est_w = 0;  // 功率死區時用速度差分推估嘅條寬（0=用真功率）
@@ -3038,7 +3238,13 @@ void NaviUI::update(const TeslaCarStatus& car) {
         cur_b = (uint8_t)(12.0f * k);
         cur_opa = LV_OPA_60 + (uint8_t)((LV_OPA_COVER - LV_OPA_60) * k);
 
-        if (car.radarValid && car.radarDistanceM <= 2.0f) {
+        // §115③ 觸發解封：raw76 冇泊車測距欄 ⇒ radarValid 恆 false，舊閘係死碼。
+        //   新觸發＝倒車車速 ≥ 6 km/h 慢閃（雷達路徑保留：日後 radarValid 有數
+        //   且 ≤2.0 m 照食距離 Ramp）。無雷達資料 ⇒ d 恆 2.5 ⇒ period≈1426 ms
+        //   （約 1.4 s 一閃＝慢閃）；有測距時越近越快，floor 240 ms 紅線不變。
+        const bool border_near   = car.radarValid && car.radarDistanceM <= 2.0f;
+        const bool border_moving = car.speed >= 6;
+        if (border_near || border_moving) {
             navi_show(s_r_border_flash);
             uint32_t period_ms = 120 + (uint32_t)(powf(fmaxf(0.0f, (d - 0.2f) / 1.8f), 1.3f) * 950.0f);
             // 這個圓框是 **466x466 的物件**，每次閃爍都是全螢幕失效一次
@@ -3047,11 +3253,10 @@ void NaviUI::update(const TeslaCarStatus& car) {
             //  仍是明顯的急閃（每秒最多 4 次），全屏重繪負載直接減半。
             if (period_ms < 240) period_ms = 240;
             bool flash_on = ((now % period_ms) < (period_ms / 2));
-            static int8_t s_last_flash_on = -1;
-            if ((int8_t)flash_on != s_last_flash_on) {
+            if ((int8_t)flash_on != s_last_border_flash_on) {
                 g_navi_fullinv[NAVI_FULLINV_FLASH]++;   // 466x466 邊框翻色＝整屏失效
                 flash_toggled = true;                   // R3：本 pass 出現全屏錨點
-                s_last_flash_on = flash_on;
+                s_last_border_flash_on = flash_on;
                 if (flash_on) {
                     lv_obj_set_style_border_opa(s_r_border_flash, LV_OPA_COVER, 0);
                     lv_obj_set_style_border_width(s_r_border_flash, 4, 0);
@@ -3062,9 +3267,11 @@ void NaviUI::update(const TeslaCarStatus& car) {
             }
         } else {
             lv_obj_add_flag(s_r_border_flash, LV_OBJ_FLAG_HIDDEN);
+            s_last_border_flash_on = -1;   // §115③：重新展示前強制重寫一次，防帶住舊樣式
         }
     } else {
         lv_obj_add_flag(s_r_border_flash, LV_OBJ_FLAG_HIDDEN);
+        s_last_border_flash_on = -1;
         if (car.gear == 'N') {
             current_bg_type = 1;
             cur_opa = LV_OPA_70;
@@ -3323,6 +3530,15 @@ void NaviUI::update(const TeslaCarStatus& car) {
                 target_size = uint16_t(100.0f + 319.0f * k);
             }
 
+            // §118 閃爍凍結（用家：「轉燈號時成個圈唔係同時閃」）：舊版喺紅→綠
+            //  1200 ms 閃爍窗口內，§94⑧ 跟隨器照樣每 60 ms 寫 set_size（變綠嗰刻
+            //  通常正開始加速，speed>0 ⇒ 目標由 419 跌返距離值、圈以 150 px/s 縮）
+            //  ⇒ 邊緣逐幀郁＋opa 閃疊埋一齊，視覺錯位。凍結期只容許顏色／透明度
+            //  寫入 ⇒ 成個圈同時閃；閃完跟隨器狀態未清，自然續接連續收細。
+            const uint32_t TL_FLASH_PERIOD_MS = 600u;   // 一下閃爍 = 300ms 亮 + 300ms 暗
+            const bool tl_flash_active = (s_tl_flash_count > 0 &&
+                (uint32_t)(now - s_tl_flash_start_ms) < TL_FLASH_PERIOD_MS * 2u);
+
             // §94⑧ 平滑跟隨：`trafficLightDistance` 係**整數公尺**，舊版直接把佢換算成
             //  直徑 ⇒ 每跨 1 m 就跳 ~3.2px（用家形容「一格一格咁變大，感覺好卡」）。
             //  呢度加一個限速跟隨器：以 ≤TL_GROW_PX_PER_S 嘅速度連續逼近目標，
@@ -3335,7 +3551,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
             s_tl_prev_ms = now;
             if (s_tl_size_cur <= 0.0f) {
                 s_tl_size_cur = float(target_size);          // 進場/換檔：狀態改變即刻對齊
-            } else {
+            } else if (!tl_flash_active) {                   // §118：閃爍窗口內唔步進
                 const float max_step = TL_GROW_PX_PER_S * (tl_dt / 1000.0f);
                 float d = float(target_size) - s_tl_size_cur;
                 if (d >  max_step) d =  max_step;
@@ -3355,12 +3571,11 @@ void NaviUI::update(const TeslaCarStatus& car) {
             bool flash_is_yellow = false;
             if (s_tl_flash_count > 0) {
                 uint32_t elapsed = now - s_tl_flash_start_ms;
-                uint32_t flash_period = 600;  // 每次閃爍 600ms
-                uint32_t total_flash_time = flash_period * 2;  // 兩次閃爍
-                
+                const uint32_t total_flash_time = TL_FLASH_PERIOD_MS * 2u;  // 兩次閃爍
+
                 if (elapsed < total_flash_time) {
-                    uint32_t which = elapsed / flash_period;  // 0=第一下（黃）, 1=第二下（綠）
-                    uint32_t phase = elapsed % flash_period;
+                    uint32_t which = elapsed / TL_FLASH_PERIOD_MS;  // 0=第一下（黃）, 1=第二下（綠）
+                    uint32_t phase = elapsed % TL_FLASH_PERIOD_MS;
                     flash_visible = (phase < 300);  // 前 300ms 亮，後 300ms 暗
                     flash_is_yellow = (which == 0);
                 } else {
@@ -3381,8 +3596,8 @@ void NaviUI::update(const TeslaCarStatus& car) {
                 target_color = lv_color_make(255, 220, 0);
                 target_opa = flash_visible ? LV_OPA_90 : LV_OPA_30;
             } else {
-                // 綠燈（鮮豔綠色，高透明度）
-                target_color = lv_color_make(30, 255, 80);
+                // 綠燈（§121 用家「暗少少」⇒ TL_COL_GREEN 常量；常態＋閃爍第二下同一份數）
+                target_color = TL_COL_GREEN;
                 target_opa = flash_visible ? LV_OPA_90 : LV_OPA_30;
             }
             
@@ -3448,6 +3663,21 @@ void NaviUI::update(const TeslaCarStatus& car) {
         }
     }
 
+    // ---- AP 分級判據（§116④d：由下面「AP 圓框／頂帶」段上移至此）-------------
+    //  分派口徑（DBC 官方列舉，raw76 兩條欄已直通）：
+    //   car.apHandsOnCode = DAS_autopilotHandsOnState
+    //    3 REQD_VISUAL／4 CHIME_1 ⇒ 扶手／方向盤請求（藍閃圓框）
+    //    5 CHIME_2／6 REQD_SLOWING ⇒ 最後警告（琥珀閃）
+    //   car.apStateCode = DAS_autopilotState
+    //    8 ABORTING ⇒ 退出中（琥珀）／14 FAULT ⇒ 立即接管（紅＋紅頂帶）
+    //  點解要上移：溫度膠囊（下面段）需要「頂帶係咪 active」呢個條件，而頂帶渲染
+    //  喺本函式**後面** ⇒ 讀 s_ap_warning_box 嘅 HIDDEN 旗標會慢一幀，判據先算先係正解。
+    const bool ap_attention_need = (car.apHandsOnCode >= 3 && car.apHandsOnCode <= 4)
+                                   || (car.apMainState >= 3 && car.apMainState <= 5);
+    const bool ap_quit_soon = (car.apHandsOnCode >= 5) || (car.apStateCode == 8)
+                              || (car.apMainState == 6);
+    const bool ap_take_over = (car.apStateCode == 14) || (car.apMainState == 7);
+
     // =================  限速牌＋超速閃爍＋車內外溫度 =================
     // 小程序同款行為：有限速牌先顯示數字；超速（speed>=limit && speed>=60）紅白 250ms 交替閃。
     //  write-only-on-change：數值無變且閃爍相位未翻 → 零 LVGL 寫入（呢個尺寸 label
@@ -3492,25 +3722,46 @@ void NaviUI::update(const TeslaCarStatus& car) {
         }
 
         // §114 溫度膠囊：藍(車內)／橙(車外)兩粒，數字仍食 §112 temp_band_color 色帶；
-        //   write-only-on-change：整數 °C 無變 → 零寫入。充電時頂帶閘收晒成組。
+        //   write-only-on-change：整數 °C 無變 → 零寫入。
+        //   §116④c/④d 口徑嘅後續（§117④ 用家實車指令）：
+        //   · P 檔**常駐**——泊車同充電中都顯示，槽位改 y312..338（車身圖墨跡底 304
+        //     同續航行墨跡頂 346 之間嘅純黑真空帶）。
+        //   · **D 檔一律唔顯示**（舊 §117 前只喺 AP 頂帶 active 時收，用家：行車中
+        //     成日見到溫度冇意義）。R／N 檔照舊留頂槽 y60..85。
+        //   槽位切換只喺 P↔非P 邊沿寫一次（每粒一次 align）；收放仍由 s_temp_grp_hidden
+        //   成組記錄，個別顯隱只喺成組可見時先郁（保留 §112 write-only-on-change 語意）。
         int8_t tin  = car.insideTempValid  ? (int8_t)lroundf(car.insideTempC)  : INT8_MIN;
         int8_t tout = car.outsideTempValid ? (int8_t)lroundf(car.outsideTempC) : INT8_MIN;
         bool out_ok = (tout != INT8_MIN);
         bool in_ok  = (tin  != INT8_MIN);
-        bool want_hidden = !(out_ok || in_ok) || charge_ui_topband_off;
+        const bool use_p_slot = (car.gear == 'P');
+        bool want_hidden = !(out_ok || in_ok) || (car.gear == 'D');
+        // 槽位判定讀「實際 y」而唔係靜態旗標：熄屏／UI 重建會重建頂槽膠囊，
+        //  旗標會留低「已喺 P 槽」令新物件永遠唔落槽（同 §116③ 檔位徽章同一防線）。
+        const lv_coord_t want_pill_y =
+            233 + (use_p_slot ? TEMP_PILL_Y_P : TEMP_PILL_Y_TOP) - TEMP_PILL_H / 2;
+        if (lv_obj_get_y(s_temp_pill_in) != want_pill_y) {
+            lv_obj_align(s_temp_pill_in,  LV_ALIGN_CENTER, -TEMP_PILL_X_OFF,
+                         use_p_slot ? TEMP_PILL_Y_P : TEMP_PILL_Y_TOP);
+            lv_obj_align(s_temp_pill_out, LV_ALIGN_CENTER,  TEMP_PILL_X_OFF,
+                         use_p_slot ? TEMP_PILL_Y_P : TEMP_PILL_Y_TOP);
+        }
         if (tin != s_temp_in_last || tout != s_temp_out_last) {
             s_temp_in_last = tin;
             s_temp_out_last = tout;
             char buf[12];
+            // ⚠ 「\xb0C」係陷阱：hex escape 貪食 ⇒ 解析成 0xB0C 越界（clang 直接報錯、
+            //   xtensa-gcc 只 warning 並截低字节 0x0C），畫面睇落「24」冇度數。
+            //   正寫法：字面量串接把 escape 斷開（§116④ 修 §114 殘留缺陷）。
             if (in_ok) {
-                snprintf(buf, sizeof(buf), "%d\xb0C", (int)tin);
+                snprintf(buf, sizeof(buf), "%d\xb0" "C", (int)tin);
                 navi_label_set_text(s_temp_lbl_in, buf);
                 lv_color_t want = temp_band_color(tin);
                 if (lv_color_to32(lv_obj_get_style_text_color(s_temp_lbl_in, 0)) != lv_color_to32(want))
                     lv_obj_set_style_text_color(s_temp_lbl_in, want, 0);
             }
             if (out_ok) {
-                snprintf(buf, sizeof(buf), "%d\xb0C", (int)tout);
+                snprintf(buf, sizeof(buf), "%d\xb0" "C", (int)tout);
                 navi_label_set_text(s_temp_lbl_out, buf);
                 lv_color_t want = temp_band_color(tout);
                 if (lv_color_to32(lv_obj_get_style_text_color(s_temp_lbl_out, 0)) != lv_color_to32(want))
@@ -3696,11 +3947,9 @@ void NaviUI::update(const TeslaCarStatus& car) {
     // 效能（紅線：466×466 弧禁止**逐幀**動畫）：閃動只在相位反相時經
     //  apply_indicator 寫 HIDDEN 旗標 ⇒ 最快 250ms 半週期＝每秒 4 次整屏失效，
     //  僅喺接管情境出現；500ms 情境同 BSM/胎壓收口節奏一致。
-    const bool ap_attention_need = (car.apHandsOnCode >= 3 && car.apHandsOnCode <= 4)
-                                   || (car.apMainState >= 3 && car.apMainState <= 5);
-    const bool ap_quit_soon = (car.apHandsOnCode >= 5) || (car.apStateCode == 8)
-                              || (car.apMainState == 6);
-    const bool ap_take_over = (car.apStateCode == 14) || (car.apMainState == 7);
+    // ⚠ 三條 AP 判據（ap_attention_need／ap_quit_soon／ap_take_over）已上移去
+    //   「限速牌＋車內外溫度」段之前（§116④d：溫度膠囊要食「頂帶係咪active」，
+    //   而頂帶渲染喺本段之後 ⇒ 唔准讀物件旗標，一律先算判據）。
     {
         lv_color_t ap_col;
         uint32_t flash_period = 0;        // 0＝唔閃（常亮）
@@ -3737,8 +3986,8 @@ void NaviUI::update(const TeslaCarStatus& car) {
     //  ⇒ 警示節奏以 500ms 半週期為下限。
     // 之後本行不再需要独立假時鐘（hazard 直接食 car.isTurn* 硬件相位）。
 
-    //  ① 分級上色——L1（遠／弱）**鮮黃 255,230,0**、L2 或「打燈＋盲區」亮紅 255,30,56
-    // （上一版 L1 係橙色 255,165,0，用家要求改返鮮黃）；② 弧本體照規則只喺級別變更時寫
+    //  ① 分級上色——L1（遠／弱）**橙 255,165,0**（§117⑥ 用家改回，撤 §100 鮮黃）、L2 或「打燈＋盲區」亮紅 255,30,56
+    // （§100 曾要求鮮黃 255,230,0，實車後改返橙）；② 弧本體照規則只喺級別變更時寫
     // arc_width、只喺色變更時寫色（466×466 弧逐幀寫＝ 當機根因）；③「漸變」由
     // bsm_band_draw_cb 嘅 6 條帶外濃內淡負責（72×280 細面積，navi_set_bsm_band 有 ≥25 死區）。
     const uint8_t bsm_lvl_l = car.blindSpotLeft  ? (car.blindSpotLevelLeft  <= 2 ? car.blindSpotLevelLeft  : 2) : 0;
@@ -3757,9 +4006,9 @@ void NaviUI::update(const TeslaCarStatus& car) {
 
     // 左側盲區：打燈＋盲區 ⇒ 與該側硬件轉向同相位閃；純盲區 ⇒ 恆亮跟級別
     {
-        // 級別 1 = 鮮黃，級別 2 / hazard = 紅色
+        // 級別 1 = 橙（§117⑥），級別 2 / hazard = 紅色
         const lv_color_t col_l = (bsm_hazard_l || bsm_lvl_l >= 2) ? lv_color_make(255, 30, 56)
-                                                                   : lv_color_make(255, 230, 0);
+                                                                   : lv_color_make(255, 165, 0);
         navi_set_arc_color(s_bsm_arc_l, col_l);
         apply_indicator(s_bsm_arc_l, bsm_hazard_l ? car.isTurnLeft : car.blindSpotLeft);
         uint8_t band_l = 0;
@@ -3769,10 +4018,10 @@ void NaviUI::update(const TeslaCarStatus& car) {
         navi_set_bsm_band(true, band_l, band_l_lvl);
     }
 
-    // 右側盲區：同左側（L1 鮮黃／L2·hazard 紅）
+    // 右側盲區：同左側（L1 橙／L2·hazard 紅）
     {
         const lv_color_t col_r = (bsm_hazard_r || bsm_lvl_r >= 2) ? lv_color_make(255, 30, 56)
-                                                                   : lv_color_make(255, 230, 0);
+                                                                   : lv_color_make(255, 165, 0);
         navi_set_arc_color(s_bsm_arc_r, col_r);
         apply_indicator(s_bsm_arc_r, bsm_hazard_r ? car.isTurnRight : car.blindSpotRight);
         uint8_t band_r = 0;
@@ -3783,16 +4032,13 @@ void NaviUI::update(const TeslaCarStatus& car) {
     }
 
     // 左右轉向弧（黑框底已刪，見 turn_*_draw_cb）——
-    // §101⑤「取消轉燈閃動～但保留先轉黃色再轉綠色」：
-    //  · 單邊打燈 ⇒ 常亮唔再跟閃爍相位：判據由 `car.isTurn*`（亮階段）改成
-    //    `car.turnLevel*  != 0`（raw76 indicator 0 OFF／1 暗階段／2 亮階段 ⇒ 非 0 即「打緊燈」，
-    //    同 BSM 連動用嘅係同一個口徑，見 TeslaSerial.h:209 嗰條 ⚠）。
-    //  · 新会话（推桿嗰一刻）先琥珀 TURN_AMBER_MS，再轉綠常亮到收燈；琥珀窗口用
-    //    「會話邊沿」計時，唔係閃爍邊沿 ⇒ 閃爍唔會將琥珀重設。
-    //  · 雙閃（hazard）語意本身就係「要人睇到」，照舊跟硬件亮滅相位閃，唔一齊改。
+    // §117③ 用家實車指令：恢復跟訊號閃動（取代 §101⑤「常亮唔閃」）：
+    //  · 單邊／雙閃一律食 `car.isTurn*`＝raw76 indicator==2（硬件亮階段）
+    //    ⇒ 同車身原廠方向燈 100% 同相位（≈1.43 Hz 明滅），唔加軟體假時鐘。
+    //  · 琥珀→綠嘅會話計時照舊用 turnLevel != 0（含暗階段），閃爍唔會重設琥珀窗口。
     {
-        bool turn_l_active = in_self_test || (car.isHazardActive ? car.isTurnLeft : (car.turnLevelLeft != 0));
-        bool turn_r_active = in_self_test || (car.isHazardActive ? car.isTurnRight : (car.turnLevelRight != 0));
+        bool turn_l_active = in_self_test || car.isTurnLeft;
+        bool turn_r_active = in_self_test || car.isTurnRight;
         apply_indicator(s_turn_l_box, turn_l_active);
         apply_indicator(s_turn_r_box, turn_r_active);
 
@@ -3854,6 +4100,19 @@ void NaviUI::update(const TeslaCarStatus& car) {
         //  副作用登記：倒車（R）時四角唔再有胎壓——同 R 檔主視覺「車速＋光毯＋雷達紅框」
         // 嘅注意力分配一致，如果實車想 R 檔都睇胎壓，就要喺 .10 嗰條底部帶再讓位。
         const bool tpms_gear_ok = (car.gear == 'D');
+        // §116⑥ 用家指令：入 D 檔頭 5000 ms 係「自檢窗口」——四角膠囊全部上屏
+        //  （仍要該輪有實測值，`valid` 已含 !in_self_test／tpmsReceived／量程閘），
+        //  窗口過咗即回復「只報異常（過低／過高）」。邊沿計時：非 D→D 先重起，
+        //  喺 D 檔長期行駛唔會循環重放。
+        static char s_tpms_gear_last = '\0';
+        static uint32_t s_tpms_d_enter_ms = 0;
+        if (car.gear != s_tpms_gear_last) {
+            s_tpms_gear_last = car.gear;
+            if (car.gear == 'D') s_tpms_d_enter_ms = now;
+        }
+        const bool tpms_self_check =
+            tpms_gear_ok && s_tpms_d_enter_ms != 0 &&
+            (uint32_t)(now - s_tpms_d_enter_ms) < 5000u;
         for (int i = 0; i < 4; i++) {
             lv_obj_t* cap = s_tpms_cap[i];
             const float v = car.tpms[i];
@@ -3886,8 +4145,10 @@ void NaviUI::update(const TeslaCarStatus& car) {
                 lv_obj_set_style_bg_opa(cap, blink == 0 ? 215
                                        : blink == 1 ? 70 : 180, 0);
             }
-            // 胎壓膠囊只在**有問題**（過低／過高）先顯示；正常氣壓唔再喺四角掛膠囊。
-            if (valid && tpms_gear_ok && (tpms_low[i] || tpms_high[i])) navi_show(cap);
+            // 胎壓膠囊：正常氣壓平常唔掛四角，只喺**有問題**（過低／過高）先顯示；
+            //  §116⑥ 入 D 檔 5 秒自檢窗口例外（四粒全顯，有實測值先上屏）。
+            if (valid && tpms_gear_ok &&
+                (tpms_self_check || tpms_low[i] || tpms_high[i])) navi_show(cap);
             else lv_obj_add_flag(cap, LV_OBJ_FLAG_HIDDEN);
         }
     }
@@ -3909,10 +4170,30 @@ void NaviUI::update(const TeslaCarStatus& car) {
     // D 檔顯示閘門 15→25 km/h（§94⑤）—— 光毯定位係「泊車／慢速轉向引導」，
     //  用家要求 25 km/h 以下都要有引導線；超過 25 先收（重繪預算照舊由
     //  ±85／幀嘅淡入淡出＋3° 死區＋150 ms 節流守住）。
-    //  ±10°→±5° 死區（§94⑤）：細舵角都要見到引導；直線行駛（|舵角|≤5°）仍然唔顯示，
-    //  避免無意義重繪。兩條數都得落 [FSD86] 先判得到實車負載（cb= 每幀重繪次數）。
-    bool show_fsd = (car.gear == 'R') || 
-                    (car.gear == 'D' && car.speed <= 25 && abs((int)car.steeringAngle) > 5);
+    //  ±10°→±5° 死區（§94⑤）；**§122 用家「3 度唔係 5 度」⇒ ±5°→±3°**：細舵角都要見到引導；
+    //  直線行駛（|舵角|≤3°）仍然唔顯示，避免無意義重繪。兩條數都得落 [FSD86] 先判得到實車負載（cb= 每幀重繪次數）。
+    //  §122 用家「±5 邊沿光毯閃來閃去 ⇒ 消失 delay 3 秒」：舵角退返 ±3° 內唔即刻收，
+    //  俾 3000 ms 窗口；窗口內再跨出 ±3° ⇒ 取消倒數、光毯無縫續命。只有「D 檔＋速度
+    //  仍 ≤25」先食呢個 delay——速度跨過 25／檔位離開 D／R（raw 條件本身冇「舵角退返」
+    //  嘅含糊性）照舊即時硬切，唔好拖住一個行車中唔應該出現嘅光毯。
+    bool fsd_show_raw = (car.gear == 'R') ||
+                        (car.gear == 'D' && car.speed <= 25 && abs((int)car.steeringAngle) > 3);
+    static const uint32_t FSD_EXIT_HOLD_MS = 3000u;  // §122：±3° 退場延遲（用家：3 秒，唔係 5 秒）
+    static bool s_fsd_exit_pending = false;          // 延遲倒數緊
+    static uint32_t s_fsd_exit_t0 = 0;
+    bool show_fsd;
+    if (fsd_show_raw) {
+        show_fsd = true;
+        s_fsd_exit_pending = false;                  // 又郁返出 ±3° ⇒ 取消倒數
+    } else if (car.gear == 'D' && car.speed <= 25 && (s_fsd_opa != 0 || s_last_show_fsd)) {
+        // 唯一令 show_raw 翻 false 嘅係舵角退返 ±3°（且而家仲顯示緊／上次幀顯示緊）
+        if (!s_fsd_exit_pending) { s_fsd_exit_pending = true; s_fsd_exit_t0 = now; }
+        show_fsd = ((uint32_t)(now - s_fsd_exit_t0) < FSD_EXIT_HOLD_MS);
+        if (!show_fsd) s_fsd_exit_pending = false;   // 倒數完結 ⇒ 真・退場
+    } else {
+        show_fsd = false;
+        s_fsd_exit_pending = false;                  // 轉檔／加速跨 25 ⇒ 即刻收，唔好拖
+    }
 
     // P2:淡入淡出 — 每幀步進 ±85（約 3 幀即達滿； perf：原 ±17/幀 ×15 幀
     //  在光毯條帶單次重繪 67–128ms 的實測下 = 每次跨越 25km/h 連續卡頓 ~1.5s）。
@@ -3967,7 +4248,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
         //  ⇒ 每秒一次 126 ms 重繪 ⇒ fps 中位 1.0 ⇒ 使用者見到嘅「欄」狀撕裂。
         //  量化另有第二重收益：單步位移細（聯集條帶狲 ⇒ flush 面積約半）。
         // 與 教訓相容：s_last_fsd_angle 而家儲存**量化後**角度（sentinel 9999 保留）。
-        const float FSD_ANGLE_DEADBAND_DEG = 1.5f;  // §108 Step 3：3°→1.5° 噪音閘（解鎖 22 fps 後跟手度提升）
+        const float FSD_ANGLE_DEADBAND_DEG = (float)hudCfg().fsd_deadband_cdeg * 0.1f;  // §108 Step 3：3°→1.5° 噪音閘（解鎖 22 fps 後跟手度提升）；§124：0.1°/tic 食 NVS `fsd_dead`，預設 15 ⇒ 1.5°
         // perf：100ms→300ms——光毯條帶一次重繪實測 50–130ms（面板頻寬上限），
         //  10Hz 舵角重繪會把整個顯示任務塞滿（等速 D 檔 fps 掉到 0.5）。
         //  3Hz 對引導線視覺仍連續。
@@ -4013,9 +4294,14 @@ void NaviUI::update(const TeslaCarStatus& car) {
                 if (s_fsd_min_update_ms > FSD_MIN_UPDATE_MS_MAX) s_fsd_min_update_ms = FSD_MIN_UPDATE_MS_MAX;
             }
             s_fsd_calm_frames = 0;
-        } else if (++s_fsd_calm_frames >= 32) {
+        } else if (++s_fsd_calm_frames >= 8) {
             // ／：「calm」= 冇喺上面嗰條 `>= FSD_BACKOFF_GAP_MS(300)` 退避分支
-            //  入面，即間隔 < 300 ms（正常光毯幀 ~245 ms 都算 calm）。連續 32 幀先 ÷2 還原。
+            //  入面，即間隔 < 300 ms（正常光毯幀 ~245 ms 都算 calm）。
+            // §123C：32→8 幀快速恢復。baseline 實證枱架 c=45 全程冇退避
+            //  （gap 175–205 ms < 300 門檻），但實車斷續扭舵（泊車）時 32 幀
+            //  ≈ 6 s 先還原一級 ⇒ cad 一度升上去就長時間食住。8 幀 ≈1.6 s：
+            //  仍比退避（單幀即 ×2/×4）慢得多 ⇒ 唔會 300↔門檻来回震盪；
+            //  BACKOFF_GAP=300 唔郁（紅線：門檻唔准低於光毯幾何幀地板成本）。
             // （舊注：<40 ms 永遠成立唔到 ⇒ cad 永久釘死 600/1200； 把退避門檻抬到 300
             // 之後，光毯幀自己唔再觸發退避，cad 自然落返去  嘅基數 150。）
             s_fsd_calm_frames = 0;
@@ -4034,7 +4320,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
         //  · 真轉向唔會唔跟：`fsd_delta` 係同**插值角**比較，唔係同上一筆原始值比較，
         //  所以 1°/幀嘅慢轉會累積，跨 3° 就畫 ⇒ 最多延遲一拍。
         //  · `|Δ|<=4°` 一次到位（snap）⇒ 唔會留低永久幾何偏差（舊寫法 step 下限 3°
-        //  配上 1° 死區，會永久差住 1–2°）。
+        //  配上 1° 死區，會永久差住 1–2°）。（§123B：snap 門檻 4°→6°、大舵加增益，見下面 step）
         // 已將節拍基數 300→150，真轉向段每幀都畫得起；呢度唔使再靠死區削頻。
         // 唔准改返「每幀都無條件重算幾何」：嘅 `vTaskDelay(1)` 已保證 IDLE 餵狗
         //  窗口（task_wdt 唔係呢度嘅風險），但 143–227 ms/幀係實打實嘅渲染預算，
@@ -4061,16 +4347,26 @@ void NaviUI::update(const TeslaCarStatus& car) {
         int eff_speed_75j = car.unitIsMph ? (int)roundf(car.speed * 0.621371f) : car.speed;
         bool digit_will_move = (car.gear == 'D') && !car.isHold
                                && (eff_speed_75j != s_speed_roll.shown());
+        // §123D：大舵角豁免讓幀——泊車減速時數字幾乎每幀都郁、而幀距恒 ≥120 ms，
+        //  舊规则會穩定形成「畫一幀光毯、讓一幀」⇒ 有效光毯幀率腰斩。
+        //  |Δ|>15° 代表司機正快速打舵（跟手度呢一刻比車速數字早一幀重要），
+        //  直接豁免；細舵角照舊讓，數字優先嘅原始契约唔拆。
         bool defer_fsd = !fsd_fresh_entry && digit_will_move
-                         && (fsd_frame_gap_ms >= 120) && (s_fsd_defer_runs < 1);
+                         && (fsd_frame_gap_ms >= 120) && (s_fsd_defer_runs < 1)
+                         && (fabsf(fsd_delta) <= 15.0f);
         if (defer_fsd) s_fsd_defer_runs++; else s_fsd_defer_runs = 0;
         if (!s_last_show_fsd || cur_fsd_r != s_last_fsd_r || (angle_moved && rate_ok && !defer_fsd)) {
             s_last_fsd_r = cur_fsd_r;
             // 本拍行幾何 ⇒ 插值推进一步（未行重繪時 anim 唔郁，避免無效累積）
-            // |Δ|<=4° 直接 snap（消除 3° 死區留低嘅永久偏差）
+            // §123B：非線性增益跟手——baseline 實測 fps≈5.7，舊 `|Δ|/3 min3°`
+            //  60° 大舵要 5–7 幀（~1.0–1.2 s）先收敛，係「唔跟手」嘅最大來源。
+            //  新口径：|Δ|≤6° 即刻 snap（吞晒噪音帶以上嘅細舵，唔留永久偏差）；
+            //  6–25° 推進 60%；>25° 推進 80% ⇒ 任何幅度急轉 2–3 幀（~350–500 ms）到位。
+            //  死區 1.5°／方向／snap 語義唔郁 ⇒ 慢舵平滑度由噪音閘繼續執。
             float abs_d = fabsf(fsd_delta);
-            float step = (abs_d <= 4.0f) ? abs_d
-                                         : (abs_d / 3.0f < 3.0f ? 3.0f : abs_d / 3.0f);
+            float step = (abs_d <= 6.0f)  ? abs_d
+                       : (abs_d <= 25.0f) ? abs_d * 0.60f
+                                          : abs_d * 0.80f;
             s_fsd_anim_angle += (fsd_delta >= 0.0f ? step : -step);
             s_last_fsd_angle = (int16_t)(s_fsd_anim_angle >= 0.0f
                                              ? s_fsd_anim_angle + 0.5f
@@ -4137,14 +4433,14 @@ void NaviUI::update(const TeslaCarStatus& car) {
             lv_obj_add_flag(s_p_loading_box, LV_OBJ_FLAG_HIDDEN);
             navi_show(s_p_charging_box);
 
-            // ---- Hero：SOC＋閃電圖標 ----
+            // ---- Hero：閃電＋SOC＋%（§121 次序）----
             char val_buf[16];
             snprintf(val_buf, sizeof(val_buf), "%d", car.batterySoc);
             const lv_font_t* soc_font = &lv_font_uni_80;
             navi_set_text_font(s_charge_val_label, soc_font);
             navi_label_set_text(s_charge_val_label, val_buf);
-            // 「數字＋閃電」成組中心化（用家「減少 margin」）。
-            // ⚠ 兩處都會令「睇落嘅縫」比個數大，要逐個扣返：
+            // 「閃電＋數字＋%」成組中心化（§121 用家指令：閃電改放數字**前面**、
+            //  加回比數字細嘅「%」）。⚠ 兩處都會令「睇落嘅縫」比個數大，要逐個扣返：
             //   ① `lv_txt_get_width` 返嘅係 **advance**（含右側 side bearing）⇒ 用最後一個
             //      字嘅**墨跡右緣**（`offset_x + box_w`）錨定；
             //   ② `lv_icon_lightning_64`（64×64）嘅閃電墨跡 **§102 重生成後實量 x=13..50**
@@ -4156,6 +4452,8 @@ void NaviUI::update(const TeslaCarStatus& car) {
             const lv_coord_t icon_w = 64;
             const lv_coord_t icon_pad_x = 13;   // §102 premultiplied 素材墨跡左右透明邊
             const lv_coord_t icon_gap = 2;      // 8 → 2（且改食墨跡，唔食 advance）
+            const lv_coord_t icon_ink_w = icon_w - 2 * icon_pad_x;  // 38（墨跡闊）
+            const lv_coord_t pct_gap = 2;       // §121 數字墨跡右緣 →「%」
             lv_coord_t ink_right = w_val;       // 攞唔到字形 ⇒ 退回 advance（唔准算出負 gap）
             lv_font_glyph_dsc_t gd;
             if (lv_font_get_glyph_dsc(soc_font, &gd, (uint32_t)val_buf[strlen(val_buf) - 1], 0)) {
@@ -4163,11 +4461,34 @@ void NaviUI::update(const TeslaCarStatus& car) {
                 ink_right = w_val - last_adv + gd.ofs_x + (lv_coord_t)gd.box_w;
                 if (ink_right <= 0 || ink_right > w_val + 8) ink_right = w_val;
             }
-            const lv_coord_t group_w = ink_right + icon_gap + (icon_w - 2 * icon_pad_x);
+            const lv_coord_t pct_w = lv_txt_get_width("%", 1, &lv_font_montserrat_28, 0,
+                                                      LV_TEXT_FLAG_NONE);
+            // §116④b 用家指令：未插槍（`!isChargingNow && chargeStatusCode==0`）⇒
+            //   64×64 閃電圖標冇意義（佢講緊「入緊電」），收埋並用「數字＋%」嘅墨跡
+            //   寬重新置中；插槍即復原。位置／顯隱照舊經讀回比較閘門。
+            const bool gun_plugged = !(car.chargeStatusCode == 0u && !car.isChargingNow);
+            const lv_coord_t group_w = (gun_plugged ? icon_ink_w + icon_gap : 0)
+                                       + ink_right + pct_gap + pct_w;
             lv_coord_t start_x = (466 - group_w) / 2;
+            lv_coord_t x_num = start_x + (gun_plugged ? icon_ink_w + icon_gap : 0);
             lv_coord_t y_num = CHG_Y_SOC;
-            navi_set_pos(s_charge_val_label, start_x, y_num);
-            navi_set_pos(s_charge_lightning, start_x + ink_right + icon_gap - icon_pad_x, y_num);
+            navi_set_pos(s_charge_val_label, x_num, y_num);
+            if (gun_plugged) {
+                // 閃電改喺數字**前面**：要錨嘅係墨跡**右緣**（= object_x + (64−13)），
+                //   令佢 = 數字位 − icon_gap ⇒ object_x = x_num − gap − (icon_w − icon_pad_x)。
+                //   ⚠ 唔可以鏡像右擺時嘅「− icon_pad_x」（嗰邊錨墨跡左緣）——用 13 會令
+                //   成幅 64 圖壓入數字 35+ px（§121 首版重疊教訓）。
+                navi_set_pos(s_charge_lightning,
+                             x_num - icon_gap - (icon_w - icon_pad_x), y_num);
+                navi_show(s_charge_lightning);
+            } else {
+                lv_obj_add_flag(s_charge_lightning, LV_OBJ_FLAG_HIDDEN);
+            }
+            // 「%」基線對齊數字：label 原點→基線 = line_height − base_line
+            //   （uni_80：59−1=58；montserrat_28：30−5=25 ⇒ 同 y 會移低 33 px）。
+            navi_set_pos(s_charge_pct_label, x_num + ink_right + pct_gap,
+                         y_num + (lv_font_uni_80.line_height - lv_font_uni_80.base_line)
+                               - (lv_font_montserrat_28.line_height - lv_font_montserrat_28.base_line));
 
             // 「緊喺入電」用 `actively_charging` 而唔係 `isChargingNow`：後者
             //  COMPLETE(4)／STOPPED(5)都照樣 true，狀態字話「完成／停止」時動畫就要企住。
@@ -4187,8 +4508,10 @@ void NaviUI::update(const TeslaCarStatus& car) {
             //  混色 ⇒ §104 實測得 5.5–8.1 fps）：像素寫 s_ring_buf（真相源）＋
             //  鏡入「已推上屏」嘅全屏 draw buffer，再一筆推本幀變化像素嘅 bbox
             //  rect（20° 帶對角 ≤~100px ⇒ 推靚唔超過 1 ms，60fps 先至有可能）。
-            //  ⚠ 外環帶弧（車門／BSM／轉向／煞車／大燈）或 AP 頂帶任何一個可見
-            //    ⇒ 退回 canvas 弄污路徑：提示永遠贏過充電環（用家紅線）。
+            //  ⚠ §122：外環帶弧唔再一票退回 canvas——**實色弧**（車門 6 區／BSM／
+            //    轉向／大燈，opa=COVER）逐像素遮蔽：佢哋嘅角度×徑向內環像素唔准直寫，
+            //    提示照贏、其餘角度環繼續 60 fps。只有硬閘（半透明煞車環／AP 頂帶盒／
+            //    s_arc_ap）先退回 canvas 弄污路徑。
             //  降級路徑（PSRAM 攞唔起 buffer）：改寫 s_arc_charging 實色 INDICATOR 角度。
             {
                 int soc_ring = car.batterySoc < 0 ? 0 : (car.batterySoc > 100 ? 100 : car.batterySoc);
@@ -4198,7 +4521,11 @@ void NaviUI::update(const TeslaCarStatus& car) {
                 // §106b：direct 模式＝環完全由直寫路徑＋flush 時 composite 負責，
                 //   canvas 由 LVGL 摘走 ⇒ 整屏重組唔再 blit 217k px canvas 混色
                 //   （實測每次要 ~116 ms，即係每秒 2 次「環跳 14°」嘅元兇）。
-                const bool direct_now = comet && s_ring_direct && !ring_band_arc_visible();
+                // §122：遮蔽表要喺每次直寫評估前重建（弧opa／角度本幀可能已變，
+                //   apply_indicator 喺上面跑完先至到呢度 ⇒ 同幀一致）。
+                bool ring_hard = true;
+                if (comet && s_ring_direct) ring_hard = ring_occ_rebuild();
+                const bool direct_now = comet && s_ring_direct && !ring_hard;
                 if (direct_now != s_ring_cv_direct) {
                     s_ring_cv_direct = direct_now;
                     if (direct_now) {
@@ -4343,8 +4670,11 @@ void NaviUI::update(const TeslaCarStatus& car) {
                                 const uint16_t trk = charge_ring_track_color(soc_ring).full;  // §110② 基準跟 tier
                                 for (uint32_t k = 0; k < s_ring_px_n; k++) {
                                     const uint32_t v = s_ring_px[k];
-                                    const uint32_t degq = ((v >> 18) & 0x3FFu) * 4u;
+                                    const uint32_t deg = (v >> 18) & 0x3FFu;
+                                    const uint32_t degq = deg * 4u;
                                     if (degq < 664u || degq > 816u) continue;
+                                    // §122：遮蔽位嘅 fb 本來就係弧像素，唔算「推送漏」
+                                    if (((v >> 28) & 0xFu) >= s_ring_occ[deg]) continue;
                                     const uint32_t idx = v & 0x3FFFFu;
                                     if (s_ring_buf[idx] != trk) sb++;
                                     if (fb[idx] != trk) sf++;
@@ -4398,6 +4728,18 @@ void NaviUI::update(const TeslaCarStatus& car) {
                 charge_lbl = charge_lbl_buf;
             }
             navi_label_set_text(s_charge_spec_label, charge_lbl);
+            // §116④a 用家指令：`CHARGE STOPPED`（插咗槍但停止入電＝異常態）改琥珀
+            //   #FF9500，同「進行中／完成」嘅綠 #00E676 分級；寫入經讀回比較閘門
+            //   ⇒ 狀態唔變零寫入（本 label 喺 466 寬 TOP_MID 行，寫一次＝一條全寬帶）。
+            {
+                const lv_color_t want =
+                    (charging_view && car.chargeStatusCode == 5u)
+                        ? lv_color_make(0xFF, 0x95, 0x00)
+                        : lv_color_make(0x00, 0xE6, 0x76);
+                if (lv_color_to32(lv_obj_get_style_text_color(s_charge_spec_label, 0))
+                    != lv_color_to32(want))
+                    lv_obj_set_style_text_color(s_charge_spec_label, want, 0);
+            }
 
             // ---- 底帶：續航數字 48px 置中＋「KM」細字在旁 ----
             {
@@ -4448,10 +4790,12 @@ void NaviUI::update(const TeslaCarStatus& car) {
             navi_label_set_text(s_r_unit_label, "km/h");
             navi_set_text_color(s_r_unit_label, lv_color_make(200, 210, 220));
 
-            // 字體選擇同 D 檔邏輯
+            // 字體選擇同 D 檔邏輯（§119：改經 navi_set_text_font 讀回閘——舊版每幀
+            //  無條件 set_style_text_font ⇒ 倒車期間每幀 refresh_style＋layout dirty，
+            //  同紅線①「寫只變更」矛盾；D 檔本段由頭就用 helper，呢度係漏網）。
             const bool three_digit = (car.speed >= 100);
             const lv_font_t* r_speed_font = three_digit ? &lv_font_uni_270 : &lv_font_uni_280;
-            lv_obj_set_style_text_font(s_r_dist_label, r_speed_font, 0);
+            navi_set_text_font(s_r_dist_label, r_speed_font);
             lv_coord_t want_ls = three_digit ? -10 : 0;
             if (lv_obj_get_style_text_letter_space(s_r_dist_label, 0) != want_ls)
                 lv_obj_set_style_text_letter_space(s_r_dist_label, want_ls, 0);
@@ -4464,12 +4808,26 @@ void NaviUI::update(const TeslaCarStatus& car) {
         //  而佢 30px 高嘅盒子喺「主字 334／單位 343..366／胎壓膠囊 334..361／徽章
         //  378..422」排滿嘅底部帶入面已經冇位——留低就係張相嗰種重疊。
 
-        // 左右角障礙
-        if (car.cornerRadarLeft) navi_show(s_r_corner_l);
-        else lv_obj_add_flag(s_r_corner_l, LV_OBJ_FLAG_HIDDEN);
-
-        if (car.cornerRadarRight) navi_show(s_r_corner_r);
-        else lv_obj_add_flag(s_r_corner_r, LV_OBJ_FLAG_HIDDEN);
+        // 左右角障礙 ◀▶（§115④ 觸發解封）：raw76 冇角雷達欄 ⇒ cornerRadarLeft/Right
+        //   恆 false（舊閘死碼）。改食舵角：|θ|>90° ⇒ 光毯彎邊佢就指邊
+        //   （同 updateFsdGeometry 一致：θ>0 ⇒ 毯朝 +x ⇒ ▶）。遲滯：90° 入、75° 出；
+        //   「而家開緊」直接讀物件 HIDDEN flag ⇒ P/D/N 分支每幀隱藏都自然入帳，
+        //   唔會有跟蹤器同物件狀態漂移嘅問題。
+        {
+            const int ang = (int)car.steeringAngle;
+            const bool l_cur = !lv_obj_has_flag(s_r_corner_l, LV_OBJ_FLAG_HIDDEN);
+            const bool r_cur = !lv_obj_has_flag(s_r_corner_r, LV_OBJ_FLAG_HIDDEN);
+            const bool l_want = l_cur ? (ang <= -75) : (ang < -90);
+            const bool r_want = r_cur ? (ang >=  75) : (ang >  90);
+            if (l_want != l_cur) {
+                if (l_want) navi_show(s_r_corner_l);
+                else lv_obj_add_flag(s_r_corner_l, LV_OBJ_FLAG_HIDDEN);
+            }
+            if (r_want != r_cur) {
+                if (r_want) navi_show(s_r_corner_r);
+                else lv_obj_add_flag(s_r_corner_r, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
 
     } else if (car.gear == 'D') {
         navi_show(s_speed_box);
@@ -4479,9 +4837,15 @@ void NaviUI::update(const TeslaCarStatus& car) {
         lv_obj_add_flag(s_r_corner_l, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_r_corner_r, LV_OBJ_FLAG_HIDDEN);
 
-        // D 檔：羅盤方位紅色小三角（跟隨 heading 移動到螢幕邊緣）
+        // D 檔：羅盤方位冰藍小三角（跟隨 heading 移動到螢幕邊緣）
         navi_show(s_heading_box);
-        lv_obj_move_foreground(s_heading_box);  // 確保在最上層
+        // §119：move_foreground 只在「入 D 邊沿」做一次（舊版每幀執行＝每幀改
+        //  child order，同 docs §5.13「每次入 D」宣稱不符）。
+        static char s_heading_fg_last_gear = '\0';
+        if (s_heading_fg_last_gear != car.gear) {
+            s_heading_fg_last_gear = car.gear;
+            lv_obj_move_foreground(s_heading_box);  // 確保在最上層
+        }
         if (car.vehicleHeading != s_heading_last) {
             s_heading_last = car.vehicleHeading;
             heading_update_position(s_heading_box, car.vehicleHeading);
@@ -4507,7 +4871,6 @@ void NaviUI::update(const TeslaCarStatus& car) {
             navi_set_text_font(s_speed_label, &lv_font_uni_105);
             navi_label_set_text(s_speed_label, "HOLD");
             navi_align(s_speed_label, LV_ALIGN_CENTER, 0, -5);  // HOLD 同步上移 10px（5→−5）
-            lv_obj_add_flag(s_kmh_label, LV_OBJ_FLAG_HIDDEN);
         } else {
             // 介面唔顯示 MPH ⇒ 主速數唔做 mph 換算，恆顯 km/h（car.speed 內部本來就係 km/h）。
             int effective_speed = car.speed;
@@ -4564,9 +4927,14 @@ void NaviUI::update(const TeslaCarStatus& car) {
                     lv_obj_set_style_text_letter_space(s_speed_label, want_ls, 0);
             }
             navi_align(s_speed_label, LV_ALIGN_CENTER, three_digit ? -12 : 0, -7);  // 車速上移 10px（3→−7）；三位數向左 12px 補負字距
+        }
 
-            // MPH 字樣停用，單位標籤恆隱藏。
-            lv_obj_add_flag(s_kmh_label, LV_OBJ_FLAG_HIDDEN);
+        // §116⑤ 單位錨收放（唯一寫點，D 檔分支末端）：HOLD 同光毯上屏時收起 ——
+        //  HOLD 嘅「HOLD」字本身已係完整語意、光毯會壓住 y 345 一带。
+        {
+            const bool kmh_want = !car.isHold && s_fsd_opa == 0;
+            if (kmh_want) navi_show(s_kmh_label);
+            else lv_obj_add_flag(s_kmh_label, LV_OBJ_FLAG_HIDDEN);
         }
 
 
@@ -4657,6 +5025,9 @@ void NaviUI::update(const TeslaCarStatus& car) {
     }
 
     // P3:檔位徽章縮放彈出 — 切檔瞬間觸發 150ms 彈出動畫（256→320→256）
+    // §117⑤ 用家實車指令：恢復常駐外框——§116③「2 秒後退底＋落 y−14 淨低彩色字」
+    //   喺實車睇落係「檔位冇咗外框」，整個撤銷；徽章恆 y−44、bg_opa=80、1px 邊框
+    //   （樣式由 init 寫死＋上面切檔塊重寫，呢度只保留彈出動畫）。
     {
         static char s_last_gear = '\0';
         static uint32_t s_gear_anim_ts = 0;
