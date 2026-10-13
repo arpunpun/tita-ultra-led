@@ -202,6 +202,56 @@ static lv_color_t *buf2;
 #define HUD_MERGED_FLUSH 1
 #endif
 
+// ==============================================================================
+// §127 Exp-A：`HUD_SHADOW_DIRECT`——陰影面板 = LVGL 唯一 draw buffer（direct_mode）
+// ------------------------------------------------------------------------------
+// 痛點：合併推送（§99/§107）每幀要付「陰影抄檔」——LVGL 渲染入 draw buffer，
+//   flush_cb 再逐區 memcpy 入陰影（讀＋寫 2×bytes 行同一條 OPI PSRAM 總線，
+//   全屏 ~43 ms）。但 draw buffer 而家已經係**整屏大細**（466 行雙緩衝 868 KB），
+//   陰影再佔 434 KB ⇒ 1.3 MB PSRAM 做緊兩份重疊職責。
+// 做法（LVGL 8.3 原生 `direct_mode`，唔改 LVGL 源碼；源碼實證）：
+//   · `lv_refr.c:638-652`：direct_mode 之下 `buf_area`=整屏、`clip_area`=髒區
+//     ⇒ 渲染**直接寫入緩衝嘅絕對座標**（像素 (x,y) 就係 buf[y*466+x]）；
+//   · ⇒ draw_buf 直接指陰影（單緩衝 buf2=NULL）、full_refresh=0、rounder 照鎖全寬；
+//   · flush_cb 抄檔循環整個消失：is_last 時由 `inv_areas`（join 後嘅本幀髒區清單）
+//     反推 bbox，寫回 DCache 後照 `mf_push_bbox` 推一筆（推嘅本來就係陰影 ⇒ 零改）。
+// ⚠ 坑（全部有源碼根據，唔係推測）：
+//   ① direct_mode 之下 flush_cb 收到嘅 `area` 恒係**整屏**、`color_p` 恒係**基址**
+//      （lv_refr.c:1302 傳 `draw_ctx->buf_area`/`draw_ctx->buf`）⇒ 舊「逐區 join bbox」
+//      口徑失效，bbox 一定要從 inv_areas 反推，唔准用 area 參數（用咗就恒全屏）。
+//   ② `_lv_inv_area`（lv_refr.c:212）喺渲染期間拒絕任何髒區修改 ⇒ inv_areas
+//      喺 flush 時就係本幀完整清單，冇「渲染中補髒」漏網（LVGL 會 log error，
+//      我哋嘅代碼本来就要遵守呢條紀律）。
+//   ③ 髒區清單溢出（>LV_INV_BUF_SIZE）時 LVGL 直接落**整屏**一條（:255-257）
+//      ⇒ 反推出嚟嘅 bbox 自動變全屏，推送與陰影同步降級，唔會推少。
+//   ④ 單緩衝 ⇒ 渲染下一區前要等上一筆 flush 返嚟（lv_refr.c:709）；我哋 flush_cb
+//      係同步推送＋即刻 `lv_disp_flush_ready` ⇒ 構造上唔會 deadlock。
+//   ⑤ 充電環（canvas 已摘走、LVGL 唔畫）保護要改時機：舊路徑喺抄檔**前**複寫入
+//      區 buffer；direct 無抄檔 ⇒ 改喺 is_last 推送**前**將環像素複寫入陰影 bbox 行，
+//      再寫回、再推（§106b 教訓平移，唔准省略）。
+// 紅線自查：一幀一筆構造唔變（紅線 1）；只推全寬 Y-band／全屏（治理規則照守）；
+//   屏底 COVER 前提照用（陰影就係渲染底，花屏風險同 mf 同一個口徑）。
+// 對帳口：同 mf env 逐變數對照——`t_sum=`／`px_sum=` 口徑唔變（仍計真推送）；
+//   幀時間睇 `[UI] fps=` 同 `[FREEZE]` 嘅 refr 段；`n=` 應該 ≈ mf（一幀一筆）。
+// ⚠ 預設 **0**：產線（default／lean／mf／navi）一個 bit 冇改；只喺
+//   `env:esp32-s3-devkitc-1-sd` 開。枱架未跑對帳之前，呢條路唔准交付。
+// ==============================================================================
+#ifndef HUD_SHADOW_DIRECT
+#define HUD_SHADOW_DIRECT 0
+#endif
+#if HUD_SHADOW_DIRECT && !HUD_MERGED_FLUSH
+#undef HUD_SHADOW_DIRECT
+#define HUD_SHADOW_DIRECT 0
+#warning "HUD_SHADOW_DIRECT 係合併推送嘅子模式（靠陰影==面板不變量）；HUD_MERGED_FLUSH=0 時強制熄滅"
+#endif
+#if HUD_SHADOW_DIRECT && HUD_INV_VERIFY
+// 殘影驗證器假設「flush_cb 逐區抄檔」先至守得住 shadow；direct 模式陰影就係渲染底，
+// 對帳語義唔同 ⇒ 寧願熄驗證器，唔准靜默半開（同 s_panelTruth 失敗收口同一口徑）。
+#undef HUD_INV_VERIFY
+#define HUD_INV_VERIFY 0
+#warning "HUD_SHADOW_DIRECT 與 HUD_INV_VERIFY 互斥 => INV_VERIFY 強制 0（驗證器要另外改寫先適用 direct）"
+#endif
+
 // 合併推送揀邊條推法，用**成本模型**估，唔准用「bbox 細就一定慳」呢種直覺：
 //   逐行推送嘅成本 = 行數 × 每行事務開銷 ＋ bytes ÷ 匯流排吞吐
 //   成個屏嘅成本　 = 434 KB ÷ 匯流排吞吐（一筆過，冇逐行事務）
@@ -517,6 +567,39 @@ static uint32_t mf_push_bbox(const lv_area_t *bb) {
 }
 #endif  // HUD_MERGED_FLUSH
 
+#if HUD_SHADOW_DIRECT
+// §127 Exp-A：由 LVGL 內部「本幀髒區清單」反推外接矩形。
+//   direct_mode 之下 flush_cb 嘅 area 參數恒係整屏（見上面坑①），真髒區只喺
+//   `lv_disp_t.inv_areas[]`（public struct：hal/lv_hal_disp.h:186-188）。
+//   flush 回調發生喺 `refr_invalid_areas()` 迴圈內 ⇒ 清單尚未清（lv_refr.c:344），
+//   `lv_refr_join_area()` 已將重疊區合併進非 joined 嘅條目 ⇒ 取 all non-joined
+//   嘅外接矩形，正好等於本幀實際渲染範圍（溢出降整屏嘅場景自動包含，坑③）。
+//   ⚠ `_lv_refr_get_disp_refreshing()` 係 lv_refr.h 嘅內部符號（LVGL 自帶 driver
+//     example 都用佢）；呢度只讀欄位、唔改任何清单內容。
+extern "C" lv_disp_t * _lv_refr_get_disp_refreshing(void);
+
+static bool sd_frame_bbox(lv_area_t *out) {
+    lv_disp_t *d = _lv_refr_get_disp_refreshing();
+    if (!d || d->inv_p == 0) return false;
+    bool found = false;
+    lv_area_t acc = {0, 0, -1, -1};
+    for (uint16_t i = 0; i < d->inv_p; i++) {
+        if (d->inv_area_joined[i]) continue;      // 已被合併吸收
+        const lv_area_t *a = &d->inv_areas[i];
+        if (!found) { acc = *a; found = true; }
+        else {
+            if (a->x1 < acc.x1) acc.x1 = a->x1;
+            if (a->y1 < acc.y1) acc.y1 = a->y1;
+            if (a->x2 > acc.x2) acc.x2 = a->x2;
+            if (a->y2 > acc.y2) acc.y2 = a->y2;
+        }
+    }
+    if (!found) return false;
+    *out = acc;
+    return true;
+}
+#endif  // HUD_SHADOW_DIRECT
+
 #if HUD_MERGED_FLUSH
 // §107 全寬鎖：LVGL 8.3 喺 `_lv_inv_area`（partial 模式）對每個髒區呼叫 rounder，
 //   再喺 `get_max_row` 用同一 rounder 校行數 ⇒ 函數必須純幾何、冪等、唔准讀外部狀態。
@@ -783,6 +866,16 @@ static void hudRingPushRect(int x0, int y0, int x1, int y1) {
 }
 static NaviUIRingDirect s_ring_direct_api = { hudRingFb, hudRingPushRect };
 
+// §131 幀成本三段歸因（量測手，預設 env 生效、唔改任何行為）：
+//   copy=「抄陰影＋DCache 寫回」逐區累計；push=is_last 推送累計＋最差一筆；
+//   blit 屬 LVGL 內部冇計時點 ⇒ 用 `refr − copy − push` 反推（refr 見 [PERF]）。
+//   目的：光毯幁 500–650 ms 得返 canvas 14 ms 認咗帳，剩低嘅未歸因段一直係推測；
+//   §129／§130 兩刀都押錯位（拆矩形／減段數），要實數先定得到下一刀落喺 blit 定 push。
+static uint32_t s_s131_copy_us = 0, s_s131_copy_max = 0, s_s131_copy_px = 0;
+static uint32_t s_s131_push_us = 0, s_s131_push_max = 0, s_s131_push_n = 0;
+static uint32_t s_s131_push_px = 0;
+static uint32_t s_s131_refr_us = 0;   // 本窗口最差一輪 `lv_timer_handler()`（渲染＋推送全程）
+
 void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color_p) {
     // Xtensa 記憶體屏障：確保 CPU 渲染寫入已完全 Commit
     __asm__ __volatile__ ("memw" : : : "memory");
@@ -800,6 +893,36 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
 
 #if HUD_MERGED_FLUSH
     if (s_panelShadow) {
+#if HUD_SHADOW_DIRECT
+        // §127 Exp-A（direct_mode）：LVGL 已將每區渲染入陰影嘅**絕對座標**
+        //   ⇒ 冇抄檔、冇逐區 bbox join（呢度收到嘅 area 恒係整屏，見旗標段坑①）。
+        //   中間區只 `lv_disp_flush_ready()` 放行；唯一一筆推送喺 is_last：
+        //   由 inv_areas 反推本幀真髒區 → 複寫充電環行（坑⑤）→ DCache 寫回（§106c）
+        //   → `mf_push_bbox`（推嘅本來就係陰影 ⇒ 同 mf 共用，零改）。
+        //   ⚠ inv_p 溢出降整屏（坑③）／rounder 失效冇全寬 ⇒ mf_push_bbox 自有
+        //     三條出路兜底，呢度唔准自作聰明收窄。
+        if (is_last) {
+            lv_area_t bb;
+            if (sd_frame_bbox(&bb)) {
+                if (bb.x1 == 0 && bb.x2 == (lv_coord_t)(SCREEN_WIDTH - 1)) {
+                    // 全寬帶 ⇒ 環行複寫＋寫回都係一段連續位址
+                    naviui_ring_composite_rows(&s_panelShadow[(uint32_t)bb.y1 * SCREEN_WIDTH],
+                                               bb.y1, bb.y2);
+                    Cache_WriteBack_Addr((uint32_t)&s_panelShadow[(uint32_t)bb.y1 * SCREEN_WIDTH],
+                                         (uint32_t)(bb.y2 - bb.y1 + 1) * SCREEN_WIDTH * sizeof(uint16_t));
+                } else {
+                    // 唔該但唔明：rounder 失守（正常唔會發生）⇒ 保守寫回成個屏，
+                    //   推送形態交返 mf_push_bbox 成本模型揀（寧貴唔錯）。
+                    Cache_WriteBack_Addr((uint32_t)&s_panelShadow[0],
+                                         (uint32_t)PANEL_PX * sizeof(uint16_t));
+                }
+                const uint32_t t_push = micros();
+                push_px     = mf_push_bbox(&bb);
+                dt_flush_us = micros() - t_push;
+                pushed      = true;
+            }
+        }
+#else
         const uint16_t *src = (const uint16_t *)&color_p->full;
         // §107：direct 模式下 LVGL 唔畫環（canvas 已摘走）⇒ 任何同環帶重疊嘅區
         //   未複寫就抄陰影，會用「冇環嘅背景」抹走環像素（§106b 教訓喺 mf 模式移植）。
@@ -809,6 +932,10 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
         if (area->x1 == 0 && area->x2 == SCREEN_WIDTH - 1) {
             naviui_ring_composite_rows((uint16_t *)&color_p->full, area->y1, area->y2);
         }
+        // §131 量測手：以下「抄檔＋DCache 寫回＋is_last 推送」分段計時（只累加唔印，
+        //   判詞行喺 [FLUSH_SEG]）——blit 屬 LVGL 內部、唔能直接包圈，用
+        //   `refr − copy − push` 反推。幀成本归因呢家先有三段實數。
+        const uint32_t t_seg0 = micros();
         // ① 本區原樣抄入陰影（陰影 = 我哋認為面板而家應該係嘅完整內容）
         for (uint32_t row = 0; row < h; row++) {
             memcpy(&s_panelShadow[(uint32_t)(area->y1 + row) * SCREEN_WIDTH + area->x1],
@@ -819,6 +946,14 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
         if (area->x1 == 0 && w == SCREEN_WIDTH) {
             Cache_WriteBack_Addr((uint32_t)&s_panelShadow[(uint32_t)area->y1 * SCREEN_WIDTH],
                                  (uint32_t)h * SCREEN_WIDTH * sizeof(uint16_t));
+        }
+        {   // §131：本區「抄檔＋寫回」段累計（含未全寬而跳過寫回嘅區）
+            static uint32_t s131_copy_us = 0, s131_copy_max = 0, s131_px = 0;
+            const uint32_t dseg = micros() - t_seg0;
+            s131_copy_us += dseg;
+            if (dseg > s131_copy_max) s131_copy_max = dseg;
+            s131_px += w * h;
+            s_s131_copy_us = s131_copy_us; s_s131_copy_max = s131_copy_max; s_s131_copy_px = s131_px;
         }
         // ② 併入本幀外接矩形（手動 min/max：LVGL 8.3 嘅 `_lv_area_join` 係內部符號，唔准靠）
         if (s_mf_bbox.x2 < s_mf_bbox.x1) {
@@ -836,7 +971,14 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
             dt_flush_us = micros() - t_push;
             pushed      = true;
             s_mf_bbox.x1 = 0; s_mf_bbox.y1 = 0; s_mf_bbox.x2 = -1; s_mf_bbox.y2 = -1;
+            {   // §131：本幀推送段累計（一幀一筆）
+                s_s131_push_us += dt_flush_us;
+                if (dt_flush_us > s_s131_push_max) s_s131_push_max = dt_flush_us;
+                s_s131_push_n++;
+                s_s131_push_px += push_px;
+            }
         }
+#endif  // HUD_SHADOW_DIRECT
     } else
 #endif
     {
@@ -940,6 +1082,21 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
         s_mf_all = 0;
 #endif
         for (int i = 0; i < NAVI_FULLINV_N; i++) g_navi_fullinv[i] = 0;
+#if HUD_MERGED_FLUSH
+        // §131 三段歸因（1 s 一條，同 [FLUSH_STAT] 同窗）：
+        //   refr=本窗最差一輪 lv_timer_handler()（渲染＋推送全程）；
+        //   copy=抄檔＋寫回累計 µs／最差區／累計 px；push=推送筆數／累計 µs／最差筆／px。
+        //   blit＝refr−copy−push（LVGL 內部逐區渲染冇計時點，只能反推；canvas 14 ms 喺 blit 內）。
+        Serial.printf("[FLUSH_SEG] refr=%u us | copy=%u us max=%u us px=%u | push n=%u sum=%u us max=%u us px=%u\n",
+                      (unsigned)s_s131_refr_us,
+                      (unsigned)s_s131_copy_us, (unsigned)s_s131_copy_max,
+                      (unsigned)s_s131_copy_px, (unsigned)s_s131_push_n,
+                      (unsigned)s_s131_push_us, (unsigned)s_s131_push_max,
+                      (unsigned)s_s131_push_px);
+        s_s131_refr_us = 0;
+        s_s131_copy_us = s_s131_copy_max = s_s131_copy_px = 0;
+        s_s131_push_us = s_s131_push_max = s_s131_push_n = s_s131_push_px = 0;
+#endif
     }
 
 #if HUD_RENDER_DIAG || HUD_MERGED_FLUSH
@@ -2331,6 +2488,7 @@ void TaskDisplay(void *pvParameters) {
         hudPhase("refr");
         lv_timer_handler();
         uint32_t t_refr_us = micros() - t_refr0;
+        if (t_refr_us > s_s131_refr_us) s_s131_refr_us = t_refr_us;   // §131 歸因用
 
         // ---- §98 [FREEZE]：渲染任務單次迭代超過 HUD_FREEZE_MS 先印一行 ----------------
         //   判嘅係「渲染任務本身有冇被排到／有冇食住 CPU」，同用家所報「屏幕凍住」直接對應。
@@ -2433,7 +2591,12 @@ void TaskDisplay(void *pvParameters) {
             //   只夠「而家冇截到」而非「構造上冇得截」：一旦 `flush=`／`frames=`
             //   累計到 8–10 位數，被截走嘅正正係行尾嘅 `fev=`。
             //   ⚠ 新加欄要重算呢條數，並保持 `fev=` 唔喺 `#if HUD_DEBUG_UI` 範圍內。
-            char ui_line[512];
+            //     §128／§128b 加 `gov=<降檔幀>/<壓住寫入數>`／`gap=`（最壞 +42 B：19 個
+            //     `%u` ×10 位 ＋ 標籤 59 B ⇒ `lag_suf` 實需 250 B）⇒ lag_suf 272→312、
+            //     ui_line 512→640，
+            //     新算式：297 基底 + 312 lag_suf + 48 fev_suf + NUL = 658 ⇒ 640 仍係
+            //     「極端 10 位數計數器先會截尾」，正常窗口（計數器每秒清零）離封頂好遠。
+            char ui_line[640];
             snprintf(ui_line, sizeof(ui_line),
                      "[UI] gear=%c speed=%d hold=%d soc=%d%% range=%d "
                      "ap=%d/%d gate=%d park=%d mode=%d linked=%d "
@@ -2473,16 +2636,24 @@ void TaskDisplay(void *pvParameters) {
                 // §106f 掃描閘量測：本窗口被延遲嘅 push 數／單次最長等待 µs（印完即清）
                 const uint32_t slg_n = s_sl_gate_n, slg_wait = s_sl_wait_us_max;
                 s_sl_gate_n = 0; s_sl_wait_us_max = 0;
-                char lag_suf[272];
+                // §128b 幀預算閘：`gov=<降檔幀>/<壓住寫入數>`（窗口累計，印完即清）＋
+                //   `gap=` 本窗口最壞 `NaviUI::update()` 間距。⚠ 舊版 `gov=` 印嘅係
+                //   **印行嗰一刻**嘅 0/1 ⇒ 光毯段成窗降檔都會被讀成 0（三條場景全部假死），
+                //   所以改成累計；預設 env 旗標熄 ⇒ 恆 0/0。
+                uint32_t gov_gap = 0, gov_blocked = 0;
+                const uint32_t gov_aframes = naviui_gov_stat_128(&gov_gap, &gov_blocked);
+                char lag_suf[312];
                 snprintf(lag_suf, sizeof(lag_suf),
-                         " | lag=%u/%u/%u t=%u o=%u c=%u f=%u p=%u q=%u w=%u rg=%u/%u c=%u pu=%u slg=%u/%uu",
+                         " | lag=%u/%u/%u t=%u o=%u c=%u f=%u p=%u q=%u w=%u rg=%u/%u c=%u pu=%u slg=%u/%uu gov=%u/%uu gap=%u",
                          (unsigned)lag_max, (unsigned)lag_avg, (unsigned)lag_n,
                          (unsigned)lag_trail, (unsigned)open_ms,
                          (unsigned)cad_ms, (unsigned)fsd_opa, (unsigned)tick_ms,
                          (unsigned)pix_max, (unsigned)pix_n,
                          (unsigned)rg_n, (unsigned)rg_rows_max, (unsigned)rg_comp,
                          (unsigned)rg_push_us,
-                         (unsigned)slg_n, (unsigned)slg_wait);
+                         (unsigned)slg_n, (unsigned)slg_wait,
+                         (unsigned)gov_aframes, (unsigned)gov_blocked,
+                         (unsigned)gov_gap);
                 size_t used = strlen(ui_line);
                 strncat(ui_line, lag_suf, sizeof(ui_line) - used - 1);
             }
@@ -2765,9 +2936,23 @@ void setup() {
     Serial.println("[LVGL] Initializing LVGL 8.3 with PSRAM Draw Buffer...");
     lv_init();
 
+#if HUD_SHADOW_DIRECT
+    // §127 Exp-A：陰影面板**先行**＝佢就係 draw buffer。攞到 434 KB ⇒ 成段
+    //   Tier 1–4 雙緩衝（868 KB）唔使配、flush 亦冇「渲染完再抄檔」呢個彎；
+    //   攞唔到 ⇒ 照落原雙緩衝＋memcpy 合併推送路徑（印警告，唔准靜默降級）。
+    s_panelShadow = (uint16_t *)heap_caps_aligned_alloc(64, (size_t)PANEL_PX * sizeof(uint16_t),
+                                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    const bool s_sd_ok = (s_panelShadow != NULL);
+    if (s_sd_ok) memset(s_panelShadow, 0, (size_t)PANEL_PX * sizeof(uint16_t));
+    else Serial.println("[SHADOW_DIRECT] WARN: 434 KB PSRAM 攞唔到 => 退回雙緩衝＋memcpy 合併推送");
+#endif
+
     uint32_t buf_lines = SCREEN_HEIGHT; // 466 行滿屏全畫格雙緩衝 (466x466x2 = 434KB x 2 = 868KB PSRAM，徹底消除水平分塊撕裂)
     size_t buf_bytes = SCREEN_WIDTH * buf_lines * sizeof(lv_color_t);
 
+#if HUD_SHADOW_DIRECT
+    if (!s_sd_ok) {   // §127：陰影已到手 ⇒ 跳過成段雙緩衝配置（慳 868 KB PSRAM）
+#endif
 #if HUD_DRAW_BUF_LINES
     // A/B 量測用：把繪圖緩衝**強制**放進內部 SRAM（行數由建置旗標給）。
     //   動機：[PERF] 實測顯示大部分時間唔係 QSPI 推屏，而係 LVGL 軟體渲染——
@@ -2834,7 +3019,20 @@ void setup() {
     Serial.printf("[LVGL] Draw buffer initialized: %u lines (%u bytes/buf x %d) in %s\n",
                   (unsigned)buf_lines, (unsigned)buf_bytes, buf2 ? 2 : 1,
                   esp_ptr_external_ram(buf1) ? "PSRAM" : "Internal SRAM");
+#if HUD_SHADOW_DIRECT
+    }   // if (!s_sd_ok) —— 雙緩衝配置段結束
+#endif
 
+#if HUD_SHADOW_DIRECT
+    if (s_sd_ok) {
+        // §127：陰影＝唯一 draw buffer（單緩衝）。buf_act 永遠係陰影基址；
+        //   渲染經 direct_mode 寫絕對座標 ⇒ 「緩衝內容 == 面板應有內容」由 flush
+        //   維持（同 §99 不變量同一條命，只係抄檔改成「直接畫喺度」）。
+        lv_disp_draw_buf_init(&draw_buf, (lv_color_t *)s_panelShadow, NULL, PANEL_PX);
+        Serial.printf("[LVGL] §127 SHADOW_DIRECT: shadow = single draw buffer (%u B PSRAM, aligned 64; buf1/buf2 未配置)\n",
+                      (unsigned)(PANEL_PX * sizeof(uint16_t)));
+    } else
+#endif
     lv_disp_draw_buf_init(&draw_buf, buf1, buf2, SCREEN_WIDTH * buf_lines);
 
     static lv_disp_drv_t disp_drv;
@@ -2866,6 +3064,9 @@ void setup() {
     //   · 殘影驗證器靠佢做逐像素對帳。
     // ⇒ 邊個旗標要就分配，兩邊**共用同一塊**（唔准分兩次 malloc：兩塊 434 KB 係 8 MB
     //   PSRAM 入面唔細嘅數，而且兩份「面板應該係乜」必然分岔）。
+#if HUD_SHADOW_DIRECT
+    if (!s_panelShadow)   // §127：SHADOW_DIRECT 已喺 draw buffer 配置前搶咗呢塊 ⇒ 唔准再 malloc
+#endif
     s_panelShadow = (uint16_t *)heap_caps_malloc((size_t)PANEL_PX * sizeof(uint16_t),
                                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 # if HUD_INV_VERIFY
@@ -2915,6 +3116,16 @@ void setup() {
     if (disp_drv.full_refresh == 0) {
         disp_drv.rounder_cb = disp_rounder_fullwidth;
         Serial.println("[LVGL] §107 rounder: 全部髒區鎖 X=0..465 全寬＋Y 偶數界");
+    }
+#endif
+#if HUD_SHADOW_DIRECT
+    // §127：direct_mode 只准喺「陰影到手＋partial」呢個組合成立；
+    //   full_refresh 降級路徑（shadow 冇咗／flush_cb 行原本整屏 push 邏輯）一律唔准
+    //   有 direct bit —— flush_cb 嘅 SD 分支同 inv_areas 反推假設 direct 語義，
+    //   兩條路混埋一齊會推錯坐標。
+    if (s_sd_ok && disp_drv.full_refresh == 0) {
+        disp_drv.direct_mode = 1;
+        Serial.println("[LVGL] §127 SHADOW_DIRECT armed: 渲染直寫陰影絕對座標；flush 免抄檔，is_last 由 inv_areas 反推 bbox 推一筆");
     }
 #endif
     lv_disp_drv_register(&disp_drv);

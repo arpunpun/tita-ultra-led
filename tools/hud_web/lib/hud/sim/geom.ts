@@ -125,3 +125,35 @@ export function hex565(v: number): string {
     .toString(16)
     .padStart(6, "0")}`;
 }
+
+// ============================================================================
+// §128 最小保持閃爍狀態機 —— 逐行照抄 src/NaviUI.cpp 嘅 BlinkHold／blink_hold_step
+// ----------------------------------------------------------------------------
+// 之前 sim 全部用 `Math.floor(now/period)%2` 呢類**牆鐘相位推算**：韌體喺實測幀距
+// 143–300 ms 之下會令暗拍整段消失（急警告變長亮），sim 每 16 ms 一幀所以永遠唔會
+// 重現該缺陷 ⇒ 雙端不同形。改成同一個狀態機之後，sim 呢邊嘅「實際成幀」＝ rAF 幀，
+// 同韌體嗰邊嘅「渲染完成嘅一幀」語義對齊。
+// ============================================================================
+export interface BlinkHold {
+  periodMs: number;   // 而家食緊嘅半週期（0＝未錨定）
+  toggleMs: number;   // 上次「真翻咗嗰一幀」嘅時刻
+  on: boolean;
+  wasActive: boolean;
+}
+export const newBlinkHold = (): BlinkHold => ({ periodMs: 0, toggleMs: 0, on: true, wasActive: false });
+
+export function blinkHoldStep(
+  b: BlinkHold,
+  active: boolean,
+  periodMs: number,
+  now: number
+): boolean {
+  if (!active || periodMs === 0) { b.wasActive = false; b.on = true; return true; }
+  if (!b.wasActive || periodMs !== b.periodMs) {
+    b.on = true; b.toggleMs = now; b.periodMs = periodMs;  // 進場／換週期：第一拍必亮
+  } else if (now - b.toggleMs >= periodMs) {
+    b.on = !b.on; b.toggleMs = now;
+  }
+  b.wasActive = true;
+  return b.on;
+}

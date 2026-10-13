@@ -5,7 +5,7 @@
 // 家規：所有幾何／色值／字串照抄源碼（每處標行號），唔准憑感覺估；動畫相位一律由 s.now 直接
 //  推算（韌體 lv_tick_get 口徑；NaviRoll.cpp L82-88「一次補足實際步距」精神），唔准逐幀累加。
 // 跨幀狀態一律用模組頂層變數（韌體 static 等價物，唔加 SimState 欄位）。
-import { CX, CY, SCREEN, hexColor, roundRectPath, rgba } from "./geom";
+import { CX, CY, SCREEN, hexColor, roundRectPath, rgba, blinkHoldStep, newBlinkHold } from "./geom";
 import { fsdOpa } from "./fsd"; // §116⑤：D 檔單位錨要食「光毯唔喺屏」閘
 import type { Sprite } from "./sprites";
 import type { SimCtx } from "./viewctx";
@@ -271,6 +271,9 @@ export function renderGearBg(ctx: CanvasRenderingContext2D, s: SimCtx): void {
 //  因為 P/D/N 分支每幀隱藏緊呢兩粒 label）。
 let cornerLOn = false;
 let cornerROn = false;
+// §128：R 邊框急閃嘅最小保持狀態機（NaviUI.cpp s_border_hold 等價物；要跨 speed<6 一路睇到，
+//  所以同角標遲滯一樣擺模組頂層）。
+const sBorderHold = newBlinkHold();
 export function noteNonReverseGear(): void {
   cornerLOn = false;
   cornerROn = false;
@@ -287,11 +290,13 @@ export function renderReverse(ctx: CanvasRenderingContext2D, s: SimCtx): void {
   //  radarValid 恆 false ⇒ d 恆 2.5 ⇒ period = 120 + ((2.5−0.2)/1.8)^1.3×950 ≈ 1426 ms，
   //  50% duty；on=w4/OPA_COVER、off=w2/LV_OPA_20(51)、色 #FF1E38（建立 L2145-2146、翻色 L3082-3086）。
   //  LVGL v8 border 畫喺物件輪廓內側 ⇒ arc 半徑 233−lw/2。
+  //  §128：翻相改最小保持狀態機（同 NaviUI.cpp s_border_hold）——翻相間隔＝period/2，
+  //  唔再食 `s.now % period` 牆鐘相位；speed<6（源碼隐藏路徑）⇒ wasActive=false 重錨。
   if (m.speed >= 6) {
     const d = 2.5;
     let period = 120 + Math.floor(Math.pow(Math.max(0, (d - 0.2) / 1.8), 1.3) * 950);
     if (period < 240) period = 240;
-    const on = (s.now % period) < period / 2;
+    const on = blinkHoldStep(sBorderHold, true, Math.floor(period / 2), s.now);
     ctx.save();
     ctx.strokeStyle = hexColor(0xff1e38);
     ctx.lineWidth = on ? 4 : 2;
@@ -300,6 +305,8 @@ export function renderReverse(ctx: CanvasRenderingContext2D, s: SimCtx): void {
     ctx.arc(CX, CY, 233 - ctx.lineWidth / 2, 0, Math.PI * 2);
     ctx.stroke();
     ctx.restore();
+  } else {
+    sBorderHold.wasActive = false;
   }
 
   // ---- §115④ 角標 ◀▶（舵角觸發＋遲滯）----

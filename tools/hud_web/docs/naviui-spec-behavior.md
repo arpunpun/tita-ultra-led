@@ -13,6 +13,8 @@
   `full_refresh=1` 之下任何「真改動」＝整屏 466×466（434KB）推送 ⇒ 規格入面每個「節流/最短間隔/變更先寫」都係源碼明文。
 - **顯示層 z-order**（由底到頂）：`s_bg_layer` → `s_bg_car_img` → `s_aeb_layer` → `s_pedal_layer` → `s_traffic_light_circle` → `s_ap_warning_box` → `s_rim_layer`（r_border_flash, light_arc, brake_ring, brake_light_arc, arc_ap, bsm arcs/bands, turn boxes）→ `s_drive_layer`（speed_box, fsd_carpet, loading/charging/reverse 盒）→ TPMS 膠囊 → limit/temp labels → 門弧 → `lv_layer_top`（gear_box, heading_box, sentry_flash）。
 - **功能旗標**（HudFeatures.h）：`HUD_DEBUG_UI` 預設 `1`（L36-38）；`HUD_AUX_BADGES` 預設 `0`（L40-42，「關閉：能耗條＋驅動模式徽章（用家要求刪除）」）⇒ **能耗條同駕駛模式徽章默認唔渲染**。
+- **§128 翻相口徑（全域，取代所有牆鐘 modulo 相位）**：屏上每一組明暗交替都食同一個最小保持狀態機 `blink_hold_step(BlinkHold&, active, toggle_ms, now)`（`NaviUI.cpp:751`），**唔准再用 `(now/period)%2` 或 `el%cycle<on` 呢類牆鐘相位推算**。語義：`active` 由 false→true 或 `toggle_ms` 改變 ⇒ 重錨定、`on=true`（第一拍必亮）、`toggle_ms=now`；否則 `now − toggle_ms ≥ toggle_ms` 先翻相並錨喺呢一刻；`active==false` ⇒ `was_active=false`、回 `on=true`（下次入場重錨）。**本檔涉及嘅七個點**：AP 環（§3.13，§127 Exp-B 先行）、R 邊框慢閃（§3.2）、AP 頂帶（§3.14）、AEB（§3.18）、交通燈雙閃（§3.19）、TPMS 低壓（§3.12）、哨兵三下（§3.21）。動機：實測幀距 143–300 ms，牆鐘口徑之下暗拍會整段消失（急警告睇落長亮）、週期 ≈2× 半週期時整拍漏閃。**web sim 單一來源**：`lib/hud/sim/geom.ts` 導出 `BlinkHold`／`newBlinkHold()`／`blinkHoldStep()`，`overlay.ts`／`drive.ts`／`rims.ts` 一律 import，唔准各檔自己複製狀態機。
+- **§128／§128b 幀預算閘（`HUD_FRAME_GOVERNOR`，預設 0 ⇒ 出貨 env 行為不變）**：`gov_tick(now, hi_prio_active)` 喺 `NaviUI::update()` 開頭呼叫一次（`NaviUI.cpp:3225`），壓力訊號 = update() 兩次呼叫嘅間距（**`GOV_GAP_MS=120`**；§128b 枱架定標：300 ms 係推測值，實測 `gap=` 70–148 ms ⇒ 從未觸發。120 ms ＝一個全幀 pass 嘅渲染成本 ~116 ms）；`hi_prio_active` = 上一幀口徑「光毯未收（`s_fsd_opa!=0`）或車速大數字 500 ms 內寫過（`s_speed_digit_ms`）」。兩個條件同時成立先降檔，`GOV_CALM_FRAMES=8` 拍唔超閘、或高優先級層收咗 ⇒ 放檔。降檔期間低優先級**幾何**寫入壓到 `GOV_LOWPRIO_MS=200` 網格，放行查詢 `gov_lowprio_due()`；**使用點只有兩個**：功率帶高度（§3.20）＋交通燈 `set_size`（§3.19）。**合約「凍幾何唔凍色」**：色／opa／安全脈動／歸零寫入一概唔經閘；TPMS（§3.12）實裝時明確豁免。default env 之下 `s_gov_slot` 恆 true ⇒ 模擬器唔使鏡像閘門行為（`overlay.ts` 只留註解）。取證欄：`[UI] … gov=<降檔幀數>/<被壓住嘅幾何寫入數> gap=<ms>`（`naviui_gov_stat_128()`，需 `HUD_DEBUG_UI`；§128b 改成**窗口累計**＋印完即清，舊版印 instantaneous 旗標 ⇒ 慢場景一律 `gov=0` 假死）；A/B env＝`[env:esp32-s3-devkitc-1-gov]`（同 mf 只差 `HUD_FRAME_GOVERNOR`）。**§128b 對測結論（2026-10-13 枱架）**：`carpet_sweep_d` `gov=122/0`（有降檔、無低優先級寫入可挡、`px/push` 同 fps 兩邊一致）、`traffic_light` `gov=0/0`（`gap_max=111` 唔跨線）、新增 `carpet_pedal_stress`（光毯每拍重繪＋功率帶行程同時存在）`gov=18/15` 而 `-mf`/`-gov` 推送數 200/199、`t/push` 9.1/9.1 ms ⇒ **目前只證實咗「唔傷」，未證實「有收益」**。
 
 ## 1. 更新節奏（main.cpp）
 
@@ -46,7 +48,7 @@ if (!farewell_now && targetBrightness != 0) { g_NaviUI.update(car); }
 ```
 "[UI] gear=%c speed=%d hold=%d soc=%d%% range=%d ap=%d/%d gate=%d park=%d mode=%d linked=%d | flush=%u frames=%u fps=%.1f | bleRx=%u drop=%u"
 ```
-另有 `lag=` / `rg=` 後綴（HUD_DEBUG_UI 探針）。
+另有 `lag=` / `rg=` / `slg=` 後綴（HUD_DEBUG_UI 探針；`slg=` 屬 §106f 掃描閘，同 §128 無關）。**§128b 末尾兩欄**：`gov=<降檔幀數>/<被壓住嘅幾何寫入數>`（窗口累計，印完即清；預設 env 旗標熄 ⇒ 恆 `0/0`）＋ `gap=<ms>`（本窗口最壞 `NaviUI::update()` 間距，印完即清）；判詞喺 `[env:esp32-s3-devkitc-1-gov]` 條（同 mf 單變數對照）。⚠ 舊版 `gov=%u` 印 instantaneous 旗標，慢幀場景一律讀到 `gov=0`（假死），已經淘汰。
 
 ## 2. 充電版面（P 檔）
 
@@ -181,9 +183,11 @@ out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
 
 ## 3. 主畫面（非 P）
 
-### 3.1 自測/淡出（開發用）
-- `in_self_test = (elapsed < 1500)`（僅 debug 探針用；factory=false）。
-- fade_k：1500–1800 ms 之間 `1 − (elapsed−1500)/300`。
+### 3.1 開機自測（§130 已取消）
+- 用家撤回「開機畫面全部外框都顯示幾秒」呢條要求 ⇒ 假訊號自檢**連調試版一齊熄**：
+  `in_self_test`／`fade_k`／`s_boot_time` 已由 `NaviUI.cpp` 刪除，屏上任何指示弧／轉向／
+  BSM／胎壓膠囊**只由真實 raw76 訊號驅動**，開機第一幀就係行車態判詞。
+- `apply_indicator` 得返一條路徑：即時 `COVER↔TRANSP`（逐幀 ±20 漸變分支已刪）。
 
 ### 3.2 背景（L2877-3000）
 - **R 檔 type4**：`d = radarValid ? radarDistanceM : 2.5f`（clamp 0.2..2.5）；
@@ -193,10 +197,10 @@ out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
 - **N 檔**：type1 premul (65,70,80)、opa 70。
 - **D 檔**：透明。
 - **R 邊框慢閃**（§115③ 觸發解封）：顯示條件 `(radarValid && radarDistanceM <= 2.0) || speed >= 6`；
-  `period_ms = 120 + powf(fmaxf(0,(d−0.2f)/1.8f),1.3f)*950`，下限 240；`flash_on = ((now%period) < (period/2))`；
+  `period_ms = 120 + powf(fmaxf(0,(d−0.2f)/1.8f),1.3f)*950`，下限 240；**§128：`flash_on = blink_hold_step(s_border_hold, true, period_ms/2u, now)`**（舊 `((now%period) < (period/2))` 牆鐘相位已淘汰 ⇒ 亮／暗各自 period/2 且錨喺真上屏）；
   亮= 4px opa COVER、暗= 2px opa 20；色 (255,30,56)，466×466 圓。
   `radarValid` 永 false ⇒ d 恆 2.5 ⇒ **period≈1426 ms**（倒車車速 ≥6 km/h 先慢閃）；
-  熄滅路徑（閘關／非 R 檔）會隱藏＋將 `s_last_border_flash_on` 歸 −1，重新展示即重寫樣式。
+  熄滅路徑（閘關／非 R 檔）會隱藏＋將 `s_last_border_flash_on` 歸 −1＋`s_border_hold.was_active=false`（下次入場重錨、第一拍必亮），重新展示即重寫樣式。⚠ `s_border_hold` 係 **update() 層 static**（要跨 R 閃／R 停閃／非 R 三條分支），唔准落返入 if 區塊。web sim 鏡像 `drive.ts`（模組頂層 `sBorderHold`）。
 
 ### 3.3 車速位 D 檔（L4299-4390）
 - 單位：`int effective_speed = car.speed;` ⇒ **恆 km/h，冇 mph 換算**（註釋：「介面唔顯示 MPH」；`car.speed` 內部即 km/h）。
@@ -285,14 +289,14 @@ out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
 
 ### 3.12 TPMS 膠囊（L3644-3707）
 - 數據：`tpms_low = received && (tpms < 2.5f || tpmsWarning[i])`；`tpms_high = received && tpms > 3.2f`；
-  `psi = (int)(v*14.503774f + 0.5f)`；`valid = !in_self_test && tpmsReceived[i] && v > 0 && v <= 5`。
+  `psi = (int)(v*14.503774f + 0.5f)`；`valid = tpmsReceived[i] && v > 0 && v <= 5`（§130：冇自測旗標）。
 - 文字：`"%d"` 或 `"--"`（無效時）。
 - 顯示條件：`valid && tpms_gear_ok && (tpms_low || tpms_high)`，其中 `tpms_gear_ok = (gear == 'D')` ⇒ **只有 D 檔、只有異常時才顯示**。
 - 樣式：
   - band1（低壓或 warning）：bg (120,8,16)、border (255,30,56)
   - band2（高壓）：border (255,149,0)、text (255,190,90)
   - 正常：bg (12,14,18)、border (58,64,74)、白字
-- bg opa 閃爍：band1 → `(now/500)%2 ? 215 : 70`；其餘 180 恆定。
+- bg opa 閃爍：band1 → **§128 `blink_hold_step(s_tpms_hold, true, 500u, now) ? 215 : 70`**（4 輪共用同一個 `BlinkHold`；舊 `(now/500)%2` 牆鐘相位已淘汰——幀距 143–300 ms 之下暗拍會整段消失）；其餘 180 恆定。⚠ **呢度明確豁免 §128 負載閘**：TPMS 係胎壓告警、唔係低優先級装饰，閘咗等於慢幀之下收咗一次警告。
 - 膠囊 82×28、r14；位置 @CENTER 偏移 dx{−115,115,−115,115} dy{−138,−138,125,125}（FL,FR,RL,RR）。
 - label：FL/FR/RL/RR ms_12 (0x8A,0x93,0xA0)；值 ms_18 白；單位 `"PSI"` ms_12。
 - **源碼冇警告文字膠囊**（低胎壓只有上述視覺變化，無數字提示文字）。
@@ -311,15 +315,15 @@ out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
   - ACC（`apSteeringState == 1`）：(0x4F,0x4F,0x4F)、常亮、7px
   - 其他：(0x00,0xA8,0xFF)、8px
 - 顯示條件：`ring_on = ((apDisplayGate || apSteeringState == 1 || ap_quit_soon || ap_take_over) && gear == 'D')`。
-- 閃爍相位：`((now/flash_period) % 2) == 0`。
+- 閃爍相位：**§127 Exp-B 最小保持狀態機**（舊 `((now/flash_period) % 2) == 0` 已淘汰）：進入閃爍／換週期 ⇒ 重錨定、第一拍必亮；否則淨係 `now − 上次實際翻相 ≥ flash_period` 先翻相，翻相時刻錨喺真實格時。web sim 鏡像 `rims.ts`（模組頂層 statics `sApBlinkPeriod/sApToggleMs/sApPhaseOn/sApWasBlink`）。**§128：呢個口徑已由 AP 環一處抽成全域共用件 `blink_hold_step()`（見 §0 末條），AP 頂帶／AEB／交通燈雙閃／TPMS／R 邊框／哨兵六處一率改食佢；AP 環係本檔唯一仲用自己 4 支 statics 嘅實例（佢有 per-state 週期 `flash_period`，語義相同），其餘六處用 `BlinkHold`。**
 - 幾何：135°..405°（左中經頂到底，跨 270°），464 盒。
 
 ### 3.14 AP 頂帶（§115② 單盒漸變；update 閘 L4469-4504 語義不變）
-- `band_on = ((band_take_over || band_quit) && gear == 'D' && !in_self_test)`。
+- `band_on = ((band_take_over || band_quit) && gear == 'D')`（§130：自測旗標已刪）。
 - §115②：466×140 **單盒垂直漸變**（舊 10 條 466×14 子帶＋`AP_BAND_FADE[10]` 已刪）：
   頂色 = 端色 col、底色 = col×16/255（等价舊 fade 尾段 16），`LV_DITHER_ORDERED`（零分配）。
   黑底上「色域遞淡 × uniform alpha」同舊「逐條 alpha 階梯」像素等價（C·base·16/255²）。
-- base opa（寫入盒嘅 `bg_opa`）：take_over → `(now/250)%2==0 ? LV_OPA_90 : LV_OPA_40`；quit → `LV_OPA_50`。
+- base opa（寫入盒嘅 `bg_opa`）：take_over → **§128 `blink_hold_step(s_apband_hold, true, 250u, now) ? LV_OPA_90 : LV_OPA_40`**（舊 `(now/250)%2==0` 已淘汰）；quit → `LV_OPA_50`。閘關／非 D／自測 ⇒ `s_apband_hold.was_active=false` 重錨。sim 鏡像 `overlay.ts`（`sApBandHold`）。
 - 色：take_over 紅 (255,30,56)、quit 琥珀 (255,149,0)；方向盤圖示紅 (255,30,56)（裝飾）。
 - ⚠ 已知代價：base>0 時盒底段近黑彩色薄紗會蓋住重疊區（交通燈圓），比 §101⑥ 拒用嘅純黑 COVER 漸變薄；枱架觀察項。
 
@@ -337,20 +341,21 @@ out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
   v：hazard → `(isTurn ? 255 : 80)`；否則 `(lvl>=2 ? 205 : 120)`；色 lvl≥2 紅、否則黃。
 
 ### 3.16 轉向弧（L3599-3630；常量 NaviUI.h：TURN_AMBER_MS 400）
-- `turn_l_active = in_self_test || (car.isHazardActive ? car.isTurnLeft : (car.turnLevelLeft != 0))`（右同理）。
+- `turn_l_active = car.isTurnLeft`（§130：舊 `in_self_test || …` 已刪；`isTurnLeft` 係 raw76
+  `indicator==2` 亮階段口徑，雙閃由 `isHazardActive` 餵同一條欄）⇒ 右同理。
 - 幾何：盒 72×280 @(0,93)/(394,93)（TURN_BOX_L_X 0 / R_X 394，TURN_BOX_Y 93）；弧 L 145°..215°、R 325°..395°；radius 233（TURN_ARC_FG_RADIUS），width 13（TURN_ARC_FG_WIDTH）。
 - 色：默認綠 (0x00,0xFF,0x66)。
-- 琥珀窗口：`(l_session && !in_self_test && (now − session_ms) < TURN_AMBER_MS)` ⇒ 打燈後 400 ms 內琥珀 (255,149,0)，之後轉綠常亮。session = `turnLevel != 0 || isHazardActive` 邊沿起計。
+- 琥珀窗口：`(l_session && (now − session_ms) < TURN_AMBER_MS)` ⇒ 打燈後 400 ms 內琥珀 (255,149,0)，之後轉綠常亮。session = `turnLevel != 0 || isHazardActive` 邊沿起計。
 
 ### 3.17 車門弧（L3482-3494 + L2630-2649）
 - 6 區（紅芯 11px (255,30,56) + 黑底 16px）：
   - frunk 250°..290°；FL 190°..240°；FR 300°..350°；RL 120°..170°；RR 10°..60°；trunk 70°..110°。
 - 對應 `TeslaCarStatus.doors` bit（FL/FR/RL/RR/Frunk/Trunk）。
-- 顯示：行車態即時（`arc_opa` COVER/TRANSP 直接切）；自測/淡出步進 ±20/幀。
+- 顯示：即時（`arc_opa` COVER/TRANSP 直接切）；§130 起連開機都冇 ±20/幀步進漸變。
 
 ### 3.18 AEB（L4506-4537）
-- `st = fcwWarning>=3 ? 3 : fcwWarning>=2 ? 2 : 0`（自測中 → 0）。
-- st2：全屏紅暈 OPA_40 恆亮。st3：300 ms 脈衝 `(now/300)%2` — phase0 OPA_90、phase1 OPA_40。
+- `st = fcwWarning>=3 ? 3 : fcwWarning>=2 ? 2 : 0`（§130：自測旗標已刪，直接食真訊號）。
+- st2：全屏紅暈 OPA_40 恆亮。st3：300 ms 脈衝 **§128 `blink_hold_step(s_aeb_hold, true, 300u, now)`**（舊 `(now/300)%2` 牆鐘相位已淘汰）— 亮拍 OPA_90、暗拍 OPA_40；`st` 有任何變更（0↔2↔3）⇒ `s_aeb_hold.was_active=false` 重錨定，每次入 3 級第一拍必係亮；st2 常亮檔唔食狀態機。sim 鏡像 `overlay.ts`（`sAebHold`＋`sAebState`）。
 - 圖層：466 圓、垂直漸變紅 (255,30,56) → (24,0,4)。
 
 ### 3.19 交通燈（L3096-3243）
@@ -361,51 +366,55 @@ out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
               car.trafficLightState >= 1 && car.trafficLightState <= 2);
   ```
 - 目標尺寸：`speed == 0` → 419；distance ≤0 → 419；≥100 → 100；否則 `100 + 319*k, k = (100 − d)/100`。
-- 平滑跟隨：`TL_GROW_PX_PER_S = 150.0f`；dt = `(prev && now−prev<400) ? now−prev : 16`；step clamp ≤ max_step；`shown_size` clamp 100..419；寫入最短間隔 60 ms。
-- 進場/換狀態：`s_tl_size_cur <= 0` 直接對齊目標。
-- 紅→綠轉換閃爍：`s_tl_flash_count = 2`（600 ms ×2 = 1200 ms 全程）；每 600 ms 內前 300 ms 亮、後 300 ms 暗；
-  第 1 下（yellow）：色 (255,220,0)、opa `flash_visible ? LV_OPA_90 : LV_OPA_30`；第 2 下（green）：色 (22,184,58)（§121 減亮）同 opa 規則。
+- 平滑跟隨：`TL_GROW_PX_PER_S = 150.0f`；dt = `(prev && now−prev<400) ? now−prev : 16`；step clamp ≤ max_step；`shown_size` clamp 100..419；寫入最短間隔 60 ms，**＋§128 `gov_lowprio_due()` 閂**（`HUD_FRAME_GOVERNOR=1` 且降檔中 ⇒ `set_size` 壓到 200 ms 網格；色／opa 照寫——合約「凍幾何唔凍色」）。
+- 尺寸凍結（§118＋§127 Exp-C）：`tl_size_frozen = tl_flash_active || s_fsd_opa > 0`；**§128：`tl_flash_active` 嘅判詞由「wall 1200 ms 窗口」改做狀態機旗標 `s_tl_flash_run`**（＝雙閃仲有拍未真上屏），跟雙閃實際壽命一致；光毯喺屏期間跟隨器唔步進、唔寫 set_size（**凍尺寸唔凍色**，色／opa 照寫）。web sim `overlay.ts` 讀 `fsdOpa()`（render 次序慢一幀 ≤16 ms，對判詞無影響）。
+- 進場/換狀態：`s_tl_size_cur <= 0` 直接對齊目標；進場／出場同時清 `s_tl_flash_count`／`s_tl_flash_run`（收返凍結窗口）。
+- 紅→綠轉換閃爍：`s_tl_flash_count = 2`、`s_tl_flash_run = true`。**§128 改最小保持＋按「真上屏亮拍數」收口**：`flash_visible = blink_hold_step(s_tl_hold, true, TL_FLASH_ON_MS=300, now)`，只喺 `flash_visible && !s_tl_prev_on`（呢一下亮拍真係上咗屏）先 `count--`；`count==0 && !flash_visible` ⇒ 散會＋`was_active`/`prev_on` 复位（⇒ 黃、綠**兩下都画過先收**，舊版喺慢幀下第二下（綠）可以整下未上屏就 wall 到期）。**兜底**：`now − s_tl_flash_start_ms > TL_FLASH_PERIOD_MS*8`（4800 ms）仍未收工 ⇒ 強制散會，唔容許尺寸凍結窗口被拖成無限。
+  第 1 下（yellow，`count >= 1`）：色 (255,220,0)、opa `flash_visible ? LV_OPA_90 : LV_OPA_30`；第 2 下（green）：色 (22,184,58)（§121 減亮）同 opa 規則。
 - 恆常紅燈：色 (255,30,30)、opa `flash_visible ? LV_OPA_60 : LV_OPA_20`。
 - 綠燈常態：色 (22,184,58)（§121 原 (30,255,80) ×0.72）、opa 90/30。
 - 隱藏（`!tl_valid`）時復位跟隨器（`s_tl_size_cur = 0.0f; s_tl_prev_ms = 0;`），下次直接對齊。
 
 ### 3.20 腳踏/功率層（§115② 連續高度）
 - `is_regen = car.powerKw < 0.0f; mag = |powerKw|`。
-- 目標高度（舊 `pw_h[9]` 8 級階梯已刪）：`!in_self_test && gear=='D' && mag>=1.0f` 時
+- 目標高度（舊 `pw_h[9]` 8 級階梯已刪）：`gear=='D' && mag>=1.0f` 時
   `h = mag * 233 / full`（full = regen ? 81 : 135），clamp 下限 40（可視地板）、上限 233，
   再 2px 偶數對齊（`h &= ~1u`）；否則 target=0（熄）。
 - 平滑：EMA α=0.45，只喺未節流嘅幀推进；本輪首幀（sent==0xFFFF）直接對齊 target 唔由 0 爬；
   target=0 即時熄＋EMA 歸零；應用高度再 clamp [40,232] 偶數。
 - 端色：回收 (6,210,120)、輸出 (255,149,10)；垂直漸變（頂黑→底端色），ALIGN_BOTTOM_MID(0,0)。
-- 節流：target != 0 時 60 ms 最短寫入間隔；歸零即時放行。
+- 節流：target != 0 時 60 ms 最短寫入間隔；歸零即時放行。**§128 負載閘**：`gov_block_geo = !gov_lowprio_due() && target_h != 0`（`NaviUI.cpp:3576`）⇒ 降檔中高度步進壓到 200 ms 網格，**歸零／端色照樣即時**（凍幾何唔凍色）；旗標 0（全部出貨 env）⇒ 恆放行。
 - ⚠ 呢層係**輸出/回收功率**，唔係踏板開度（註釋明文）。
 
 ### 3.21 哨兵閃（L3245-3278）
-- `SENTRY_ON_MS = 160u; SENTRY_OFF_MS = 140u; SENTRY_BLINKS = 3u;` ⇒ 全程 900 ms。
+- `SENTRY_ON_MS = 160u; SENTRY_OFF_MS = 140u; SENTRY_BLINKS = 3u;` ⇒ 理想全程 900 ms；**§128 實際節奏 150 ms 亮／150 ms 熄 ×3 ⇒ 全程 ≥900 ms（按真上屏幀計，幀越慢拖越耐）**：`on = blink_hold_step(s_sentry_hold, true, SENTRY_CYCLE_MS/2u, now)`——狀態機只容對稱半週期，160/140 因此收斂成 150/150。
+- **收場判詞改「暗拍累計滿 3 下」**（`s_sentry_offs >= SENTRY_BLINKS`，`s_sentry_offs` 只喺 `on` 翻 false 嗰一刻++），唔再靠 `el >= SENTRY_TOTAL_MS`（該常量已刪）；`s_sentry_last_on` 保證進場必寫一次亮拍。
 - 亮 opa 80、暗 opa 10；466 全屏圓紅 (255,30,56)，在 top layer。
-- ⚠ 觸發來源：只由 `naviui_sentry_flash_request()` 置旗標（~SENT 手動命令）；`sentryModeState` 並**冇**接線到此閃（源碼無此 wiring）⇒ trigger «未接線»。
+- ⚠ 觸發來源：只由 `naviui_sentry_flash_request()` 置旗標（~SENT 手動命令）；`sentryModeState` 並**冇**接線到此閃（源碼無此 wiring）⇒ trigger «未接線»。web sim 鏡像 `overlay.ts`（`SENTRY_TOGGLE_MS`／`sSentryHold`／`sSentryOffs`／`sSentryLastOn`）。
 
 ### 3.22 燈毯 FSD（光毯）
-- 顯示條件（L3728-3729）：
+- 顯示條件（§122 修訂：±5° 顯示閘＋3 秒退場窗口）：
   ```c
-  show_fsd = (car.gear == 'R') || (car.gear == 'D' && car.speed <= 25 && abs((int)car.steeringAngle) > 5);
+  fsd_show_raw = (gear=='R') || (gear=='D' && speed <= 25 && |steeringAngle| > 5);
+  // show_raw 真 ⇒ show；D 檔 ≤25 且（opa≠0 或上次顯示）⇒ 3000 ms 倒數，窗口內照跟實時舵角渲染（唔凍）；
+  // 窗口內再跨出 ±5° ⇒ 取消倒數續命；倒數完／速度跨 25／離開 D ⇒ 即時隱藏。
   ```
 - 淡入：每步 60 ms、步進 +85 opa ⇒ `0→85→170→255` 恰 3 步 = 180 ms。
 - 淡出：**即時歸 0**（`fsd_target == 0` 分支直接 `s_fsd_opa = 0;`，L3752-3755，冇過渡；源碼註釋明言「淡出改為『即刻歸零』」）。
 - 幾何（updateFsdGeometry L1250-1299）：
-  - `steeringAngle` clamp ±360；`K = (angle/360) * 55°`（maxHeadingRad = 55°）。
+  - `steeringAngle` clamp ±260（§132 實用滿舵角）；`K = (angle/260) * 55°`（maxHeadingRad = 55°，分母跟 clamp）。插值目標同樣先 clamp 先比較 ⇒ 回舵頭一幀唔會「有步長冇幾何變化」；§122 顯示閘（|舵角|>5）照食**原始**舵角。
   - 原點：xCenter 233、yBottom 466、yTop 0、height 466、halfW 80。
   - D：`cy = 466 − dy`；R：`cy = dy`（鏡像）。
-  - `dx = (1−cos(Kt))/K * 466`、`dy = sin(Kt)/K * 466`；20 取樣（FSD_SAMPLES=20）。
-  - 尺標線在取樣索引 {3,7,11,15,18}（R 檔反向），共 5 條（**源碼冇斑馬線/橫道元素**）。
-  - 箭頭（L1311-1356）：由 idx 20→3 搵 tip（沿切線內縮 14px）+ 兩翼（後退 42、張開 30），全部限制 r ≤ 226。
+  - `dx = (1−cos(Kt))/K * 466`、`dy = sin(Kt)/K * 466`；12 取樣（FSD_SAMPLES=12，§130 舊 20）。
+  - 尺標線在自適應索引 `idx = 3 + k·(FSD_SAMPLES−1−3)/4`（§130；12 樣下 {3,5,7,9,11}，R 檔反向），共 5 條（**源碼冇斑馬線/橫道元素**）。
+  - 箭頭（L1311-1356）：由 idx FSD_SAMPLES→3 搵 tip（沿切線內縮 14px）+ 兩翼（後退 42、張開 30），全部限制 r ≤ 226。
 - 顏色/opa（fsd_canvas_render L1524-1598 與 fsd_carpet_draw_cb L1030-1191 一致）：
   - 毯身：R (255,30,56) 近端 opa 110；D (0x00,0xD2,0xFF) 近端 opa 80；遠端 = 近端 ×50%（FSD_FAR_PCT=50）。
   - 邊線：R (255,59,48)/D (0x00,0xFF,0xFF)；寬 3、近端 opa 235。
   - 尺標：R {(255,30,56),(239,68,68),(245,158,11),(251,191,36),(56,189,248)}；D {(0x00,0xE5,0xFF),(0x38,0xBD,0xF8),(0x00,0xB4,0xFF),(0x00,0x90,0xFF),(0x00,0x66,0xCC)}；寬 2（k<3）否則 1；opa 由 240 漸到 50%。
   - 箭頭：R (255,92,84)/D (0x7F,0xE8,0xFF)；寬 6、opa 200。
   - 中軸導引線**唔畫**。
-- 幾何更新節奏（L3784-3896）：deadband `FSD_ANGLE_DEADBAND_DEG = 1.5`（§108 噪音閘）；最小間隔 `FSD_MIN_UPDATE_MS_BASE = 45`；幀距 ≥ `FSD_BACKOFF_GAP_MS = 300` 時 backoff ×2（gap>500 時 ×4），上限 `FSD_MIN_UPDATE_MS_MAX = 1200`；**§123C：連續 8 幀（舊 32）平穩後 ÷2 回落**；插值 **§123B：`|Δ|≤6°` snap、`6–25°` 推進 `0.6|Δ|`、`>25°` 推進 `0.8|Δ|`**（舊 `|Δ|≤4 snap / max(3, |Δ|/3)`；baseline fps≈5.7 下 60° 大舵收敛 5–7 幀 → 2–3 幀）。
+- 幾何更新節奏（L3784-3896）：deadband `FSD_ANGLE_DEADBAND_DEG = 1.5`（§108 噪音閘）；最小間隔 `FSD_MIN_UPDATE_MS_BASE = 45`；幀距 ≥ `FSD_BACKOFF_GAP_MS = 300` 時 backoff ×2（gap>500 時 ×4），上限 `FSD_MIN_UPDATE_MS_MAX = 1200`；**§123C：連續 8 幀（舊 32）平穩後 ÷2 回落**；插值 **§130（取代 §123B）：`|Δ|≤6°` snap、`>6°` 推進 `max(5°, 0.65|Δ|)`**（清場實測 ~1–1.5 fps＝全寬 push 主導，舊 0.6/0.8 增益收斂太慢＝大階梯；60° 3 幀收）。
 - 另：digit 移動且 gap ≥120 ms 且 defer_runs < 1 時 defer；**§123D：`|Δ|>15°`（快速打舵中）豁免讓幀**，防泊車減速「畫一幀讓一幀」腰斩光毯幀率。
 - §123A 渲染寫入路徑（輸出逐位不變，只削成本）：底帶改 `fsd_cv_poly_wo` 純寫入 scanline（da==0 由構造保證：clear 區 memset ＋凸包 ⊂ geom_bb ＋底帶係第一層）＋每幀 64 相位 dither LUT；src-over 慢路 `/outA` 改 `recip4096` 定點乘、`/255` 改 `fsd_div255`（baseline：底帶 quad=27ms/cb，成幀 ms/cb=32）。
 

@@ -104,6 +104,11 @@ let sTurnLSessionMs = 0;
 let sTurnRSessionMs = 0;
 let sTurnLPrev = false;
 let sTurnRPrev = false;
+// §127 Exp-B AP 環閃爍最小保持狀態機（NaviUI.cpp 同口徑）：唔再用 now/period 相位推算。
+let sApBlinkPeriod = 0;     // s_ap_bl_period：上次生效嘅閃爍週期
+let sApToggleMs = 0;        // s_ap_toggle_ms：上次【實際】翻相嘅牆鐘（以真幀時間重錨）
+let sApPhaseOn = true;      // s_ap_phase_on
+let sApWasBlink = false;    // s_ap_was_blink：邊沿偵測（進場／換週期即重錨）
 
 /** 外環警示弧層一幀。呼叫時機：非 P 檔、renderDrive 之後（render.ts）。 */
 export function renderRims(ctx: CanvasRenderingContext2D, s: SimCtx): void {
@@ -134,7 +139,21 @@ export function renderRims(ctx: CanvasRenderingContext2D, s: SimCtx): void {
     let ringOn =                                                                               // L3784-3786
       (m.apDisplayGate || m.apSteeringState === 1 || apQuitSoon || apTakeOver) && m.gear === "D";
     if (ringOn && flashPeriod !== 0) {
-      ringOn = Math.floor(now / flashPeriod) % 2 === 0;   // L3788 相位推算，冇累加器
+      // §127 Exp-B：改「最小保持狀態機」（鏡像韌體 statics）。舊口徑
+      //   Math.floor(now/flashPeriod)%2 係相位推算：模擬格週期 ≈2×半週期時會整拍漏閃、
+      //   對齊唔住閃爍節奏 ⇒ 改做「實際翻轉時刻＋最小保持」。翻轉頻率結構上 ≤ 舊版。
+      if (!sApWasBlink || flashPeriod !== sApBlinkPeriod) {
+        sApPhaseOn = true;              // 進入閃爍／換档位：重新錨定，第一拍必亮
+        sApToggleMs = now;
+        sApBlinkPeriod = flashPeriod;
+      } else if (now - sApToggleMs >= flashPeriod) {
+        sApPhaseOn = !sApPhaseOn;       // 夠鐘先翻轉，翻轉時刻錨喺真實格時
+        sApToggleMs = now;
+      }
+      ringOn = sApPhaseOn;
+      sApWasBlink = true;
+    } else {
+      sApWasBlink = false;              // 離開閃爍（常亮檔／熄環）：下次進入重新錨定
     }
     if (ringOn) strokeArc(ctx, CX, CY, AP_R, w, AP_A0, AP_A1, hexColor(col));
   }

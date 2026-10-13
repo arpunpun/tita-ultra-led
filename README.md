@@ -280,6 +280,52 @@ Build：三條 env `pio run` 全部 SUCCESS、零新增 warning；`firmware.bin`
 | ③ §122 枱架證 | — | 新場景 `inject_scenarios.py charge_door`（20 s：冇門→FL→FL+FR→trunk→全收，P 檔入電 62%）。跑後板端回傳：**`[RGBOX]` 1078 筆 ≈ 54/s 開門段完全唔塌**（判詞舊行為 ~2/s）；`dh` 恒 5–8°＝彗星每 tick 連續推進冇跳格；`[RGBTM]` 全部 `buf_stale==fb_stale`（三筆 72/429/239 出現喺 head 216°–234°＝40° 尾未出探針窗口嘅**正常同步行**，真漏推送會 fb>buf；head 975/243.75° 起尾出窗 ⇒ 恒 0）；大面積推送全場得 3 筆（首幀＋開門嗰兩下一次性 bbox 膨脹，唔係逐幀）；0 Guru／abort／FREEZE。web sim 暫判唔使改（`render.ts` P 檔先 charge 後 rims ⇒ 弧天然蓋環） |
 | ④ 枱架事故登記 | — | 本批燒錄一度極難：實況＝**多 session 同時搶 `/dev/cu.usbmodem1101`**（12:51–12:56 目擊另外兩個 session 嘅 esptool/pio 並行），compressed stub 寫入喺 1–39% 隨機斷 link。端口完全空嘅時候 `--no-compress` 一次過 0→100% verified（已記落 memory：`reference-esp32s3-usb-flash`）。**§123 節尾「板可能半寫」嘅交代已清**：四段 bin 已完整重刷＋hash verified，而家板上就係 12:36 內含 §123 全改動嘅 `firmware.bin`；port 已由 101 改枚舉做 **1101**（`inject_scenarios.py` 第二個位置參數可指定）。⚠ 併發燒錄風險仍未解除——各 session 接板前請先 `pgrep -fl "esptool|pio run"` |
 
+## 1v. §128 批次（2026-10-13：全局渲染引擎四提案審查＋「最小保持」推廣到六個閃爍＋幀預算閘落地成可編譯骨架）
+
+> 來源：用家要求停止「頭痛醫頭」，改對**渲染與推送引擎**做一次全局手術（四項：全域時間網格／零抄檔統一緩衝／內外分離 Rim 合成／QSPI 長尾＋負載閘）。本節先記**審查結論**（邊項已存在、邊項前提係錯），再記落地邊項。
+
+| 項 | 審查／落地 | 證據 |
+|---|---|---|
+| 手術 1（全域時間網格＋合併） | **部分已存在＋部分否決，剩低嘅係「推廣口徑」**：合併推送（§99）本來就將同一幀內所有翻相合併成**一筆** bbox ⇒ 「再起一個 50/100 ms 相位網格去合併刷新」買唔到增量（同 §1u① 對「全域網格」嘅否決同一理由）。真正有增量嘅係將 §127 Exp-B 嘅**最小保持狀態機**推廣到本檔其餘用牆鐘取模嘅閃爍 ⇒ 本批做完（下面①） | `main.cpp` §99/§107 合併段＋`disp_rounder_fullwidth`；`NaviUI.cpp` `blink_hold_step` |
+| 手術 2（零抄檔統一緩衝） | **已經存在＝§127 Exp-A `HUD_SHADOW_DIRECT`（env `-sd`）**，而且**枱架對帳已跑**（見 §1u 末表：`traffic_light` 每窗口 push 224→266、fps 中位 7.3→8.5）。外部分析寫「每幀有 43 ms memcpy 稅」係**未讀呢條 env 嘅舊前提** | §1u 末表＋`main.cpp` `sd_frame_bbox` |
+| 手術 3（內外分離） | 3A **骨幹已喺樹**：P 檔充電環早就係極座標 LUT（`s_ring_px`/`s_ring_buf`/`s_ring_occ`）＋`naviui_ring_composite_rows`＋`RG_YBAND` 直寫推送 ⇒「Universal Rim LUT」係**將 AP 環搬入呢套引擎**，唔係新寫一套（Task ③，未動）。3B（中心層靜態快取）**前提錯**：`s_drive_layer`／`s_rim_layer` 已經係分層物件，冇「整屏重畫 651 KB canvas」；而「凍中心＝唔弄污中心」要改 LVGL 失效模型＝**紅線（唔准改 LVGL 源碼）** | `NaviUI.cpp` 充電環 LUT 段；`docs/effects-by-gear.md` §2【P 檔】充電版面＋§1.1 推送模式 |
+| 手術 4（QSPI 長尾＋負載閘） | 前半**前提錯**：`Arduino_ESP32QSPI` 已有 `MALLOC_CAP_DMA` 內部 SRAM 彈跳緩衝（`_buffer`/`_2nd_buffer`），`ESP32QSPI_MAX_PIXELS_AT_ONCE=1024` 係**軟件**上限（匯流排本身已容忍 8192 px）⇒「加 max_transfer_sz」唔係 27→170 ms 長尾嘅答案，真因要等 ② 取證先判（`writePixels` 同 `drawRGBBitmap` 嘅 ping-pong 差異係唯一可行落刀位，Task ⑤）。後半（負載閘）本批落地成**可編譯骨架＋新 env `-gov`**，預設熄 ⇒ 產線逐位元冇改 | `lib/Arduino_GFX/src/databus/Arduino_ESP32QSPI.{h,cpp}:9,45,93,98`；`platformio.ini` `[env:esp32-s3-devkitc-1-gov]` |
+
+① **最小保持狀態機推廣（六個牆鐘取模點）**：`BlinkHold`＋`blink_hold_step`（`NaviUI.cpp` §128 段）——R 邊框急閃（翻相間隔 `period_ms/2`）、交通燈紅→綠雙閃（窗口判詞由 wall-clock 1200 ms 改「**真上屏嘅亮拍數**」，慢幀下第二下綠唔會再被跳過；另加 8× 半週期兜底散會，防凍結窗口拖無限）、哨兵三閃（160/140 收斂做對稱 **150/150**，全程語義由「固定 900 ms」改「≥900 ms、按實際成幀計」——幀越慢告警拖越耐，但三下一定睇到；舊版喺慢幀下根本閃唔夠三下）、TPMS 四角共用呼吸（500 ms）、AP 頂帶 250 ms 脈動、AEB 300 ms 脈動。成本紀律：新口徑「真翻咗先重錨」⇒ 翻相頻率結構上 **≤** 舊版，紅線 2（466×466 禁止逐幀動畫）唔會因為呢個改動多食一次失效。
+② **`HUD_FRAME_GOVERNOR`（預設 0）接完骨架＋枱架定標（§128b）**：壓力訊號重用 §123 光毯退避嗰條通道（`NaviUI::update()` 之間嘅間隔＝上一幀塞死嘅直接證據，唔另起第二個計時器）；**門檻 300→120 ms**（`GOV_GAP_MS`）——`-gov` 實測 `gap=` 70–148 ms ⇒ 300 ms **從未觸發**（等於沒改），120 ms 先有物理意義（全幀渲染 ~116 ms＝一個 pass）。閘門語義＝**凍幾何唔凍色** ⇒ 只閘交通燈圓 `set_size`（`gov_lowprio_due()`）同 pedal 功率帶 `set_height`+`align`（且**歸零永遠放行**），安全脈動（AP 環／頂帶／AEB／哨兵／R 邊框）一概唔閘。TPMS 呼吸**由「閘」改為「唔閘」**（§128 決策修正：佢係 opa 寫入，閘佢就係凍色，違反自己訂嘅口徑；佢真正嘅收益已由 min-hold 拿到）。量測面（§128b 改口徑）：舊 `[UI] gov=` 印**印行嗰一刻**嘅 instantaneous 旗標 ⇒ 光毯段成窗食咗幾十幀降檔、只要鬆手嗰下喺 0 就永遠讀到 `gov=0`（2026-10-13 三條場景全部假死）；改印**窗口累計** `gov=<降檔幀數>/<被壓住嘅幾何寫入數>` ＋ `gap=<ms>`（`naviui_gov_stat_128`，淨 `HUD_DEBUG_UI=1`，印完即清，同 `rg=`／`pu=` 口徑）；`ui_line` 512→640（新欄最壞 ＋30 B，算式已寫喺 main.cpp 嗰段）。**單變數對測（`-mf` vs `-gov`，2026-10-13 枱架）**：`carpet_sweep_d` `gov=122/0`（降檔 122 幀，但呢條場景根本冇低優先級幾何寫入俾閘挡）／`traffic_light` `gov=0/0`（`gap_max=111`，唔跨線）／`ap_attention` `gov=8/0`（只喺開頭一窗跨線）⇒ 三條舊場景「有壓力」同「有寫入」從冇重疊。新增 `carpet_pedal_stress`（D 檔 `speed=8` 光毯常駐＋三角波慢扭跨 3° 死區＝壓力源，同時跑功率帶全行程＝可被壓嘅低優先級寫入）：`-gov` `gov=18/15`，兩邊 `pushes` 200/199、`px/push` 71,042/71,118、`t/push` 9.1/9.1 ms、`fps_avg` 9.3/9.3 ⇒ **本批證據只證明閘門「唔傷」，「換返幾多 fps」未被證實**；閘門照舊 baked 0，唔進產線。
+③ **雙端同步（紅線 8）**：`blinkHoldStep`／`newBlinkHold` 抽做 `tools/hud_web/lib/hud/sim/geom.ts` 單一來源，`overlay.ts`（AEB／AP 頂帶／TPMS／交通燈雙閃／pedal 註解／哨兵）＋`drive.ts`（R 邊框）全部改食同一份狀態機；sim 每 16 ms 一幀，舊牆鐘口徑**永遠重現唔到**韌體慢幀漏閃，改完先對得住帳。`docs/effects-by-gear.md`：§1（新增兩條＝全域翻相口徑＋幀預算閘合約）、§3（R 邊框慢閃行）、§5.1（車速數字新增「§128 壓力訊號」行）、§5.6（AP 環段加「口徑已抽成共用件」＋頂帶 250 ms）、§5.7（AEB）、§5.8（功率帶負載閘）、§5.11（雙閃按真上屏亮拍數收口＋4800 ms 兜底＋`set_size` 閂＋凍結窗口判詞）、§5.12（TPMS 共用 `BlinkHold`＋豁免負載閘）、§6（哨兵 150/150、≥900 ms）。`tools/hud_web/docs/naviui-spec-behavior.md`：§0（新增兩條全域前提）、§1.4（`[UI] gov=/gap=`）、§3.2（R 邊框）、§3.12／3.13／3.14／3.18／3.19／3.20／3.21 逐節改口徑。`tsc --noEmit` clean。
+
+Build（2026-10-13）：`default` SUCCESS RAM 260,328 B（79.4%）／Flash 2,672,585 B（72.8%）；`-gov`（§128b 後）RAM 260,344 B（79.5%）／Flash 2,672,881 B（72.8%，bin 2,673,248 B）；`-mf` bin 2,673,040 B；`-navi`／`-sd` 全部 SUCCESS。枱架腳本新增場景 `carpet_pedal_stress`（`tools/inject_scenarios.py`，`--selfcheck` 38 條／3,710 state 全過）。⚠ `-lean` **連結失敗**：`dram0_0_seg overflowed by 4224 bytes`——已用**獨立 worktree 喺 HEAD 4e5ed2c 驗證同口徑失敗** ⇒ **唔係本批造成**（lean 係唯一 `FLIGHTLOG_ENABLE=1` 嘅 env，嫌疑集中喺 flightlog DRAM 環衝上 DRAM 上限）；本批未修，待用家決定（削環大小／挪 PSRAM／定 lean 直接廢）。
+⚠ **HEAD 4e5ed2c 本身唔過編譯**：嗰個 commit 收咗本批**半成品**（`s_border_hold` 喺 R 分支內宣告、分支外引用 ⇒ `'s_border_hold' was not declared`）。本節 ① 嗰個 hoist 已喺工作樹修正；未 push、未重燒。
+⚠ 已閉環（2026-10-13 枱架）：`-gov`（`GOV_GAP_MS=120`＋§128b 窗口累計欄）同 `-mf` 都經 128 KB 分段燒錄實測，四條場景 `traffic_light`／`carpet_sweep_d`／`ap_attention`／`carpet_pedal_stress` 全跑完、`rows/all=0`、零 crash／零重啟 ⇒ 上面嗰段單變數對測數字就係呢輪嘅帳。閘門**未見收益**（見 ②），所以維持 baked 0、唔進產線。
+⚠ 未閉環：②（170 ms 推送長尾歸因）、③（AP 環搬落 ring LUT）、⑤（`writePixels` ping-pong）未動；`-sd`（手術 2）嘅**目視验收**仍喺用家嗰邊（枱架帳：`traffic_light` 每窗 push 224→266、fps 中位 7.3→8.5；`carpet`／`ap`／`charge` 三條無可見差異）。
+
+## 1u. §127 批次（2026-10-13：外部 frame-budget 分析四提案落地——AP 閃爍狀態機／交通燈撞光毯退避／陰影=draw_buf 免抄檔新旗標）
+
+> 來源：`docs/ap-ring-traffic-light-fullrefresh-brief.md` 交咗畀外部 AI 分析「點解任何物件失效都全屏重繪」，回覆四項提案 Exp-A/B/C/D。本批收 A/B/C，D 兩案表決紀錄喺下面④。
+
+| 項 | 內容 | 落地 |
+|---|---|---|
+| ① Exp-B | **AP 環閃爍改「最小保持狀態機」**：舊 `(now/flash_period)%2==0` 相位推算喺格週期 ≈2×半週期時整拍漏閃（aliasing）＋翻相最遲慢一幀。新口徑：進入閃爍／換週期重錨定（第一拍必亮），之後淨 `now − 上次實際翻相 ≥ period` 先翻相、翻相時刻錨喺真實格時。翻相頻率結構上 ≤ 舊版（紅線 2「唔會閃多過一半推送」安全）。**「全域 50/100 ms 相位網格」合併提案已否決**：合併推送本来就將一幀內所有翻相合併成一筆 bbox，網格冇增量 | `NaviUI.cpp` AP 環段 4 支 statics；sim `rims.ts` 鏡像（同 4 支模組頂層 statics） |
+| ② Exp-C | **交通燈圓撞光毯退避**：§118 凍結條件由 `tl_flash_active` 擴做 `tl_flash_active \|\| s_fsd_opa > 0`——光毯喺屏期間交通燈**凍尺寸唔凍色**（set_size ⇒ 466×466 全幅物件整屏失效，閃爍期疊每 60 ms 縮尺寸＝脏區放大冇新資訊）。鬆手後跟隨器 `s_tl_size_cur` 保留自然續接 | `NaviUI.cpp` 交通燈段；sim `overlay.ts`（讀 `fsdOpa()`；render 次序 underlay→fsd 慢一幀 ≤16 ms，淡入淡出每步 ±85 opa/60 ms，對判詞無影響，已喺註解老實寫低） |
+| ③ Exp-A | **`HUD_SHADOW_DIRECT`（新旗標＋新 env `-sd`）**：陰影面板直接做 LVGL 唯一 draw_buf（單緩衝 `direct_mode=1`）⇒ flush_cb 收全屏 area＋緩衝基址，**~43 ms memcpy 根除**、免返 868 KB 雙緩衝 PSRAM。真脏區喺 is_last 由 `_lv_refr_get_disp_refreshing()->inv_areas[]` 重組（direct 模式下 flush `area` 參數唔可信）；全寬閘照守，唔全寬就保守寫回成塊陰影再 `mf_push_bbox`。5 條代碼實證陷阱（rounder 純函數／inv 溢出當全屏／單緩衝同步 ready／`get_max_row` 死路／P 檔充電環 `naviui_ring_composite_rows` 直寫陰影要補行）寫死喺 main.cpp 旗標註解。互斥閘：冇 `HUD_MERGED_FLUSH` 或開 `HUD_INV_VERIFY` ⇒ 強制關旗標＋`#warning` | `main.cpp` 旗標段＋`sd_frame_bbox`＋flush_cb `#if` 分支＋setup 緩衝初始化；`platformio.ini` `[env:esp32-s3-devkitc-1-sd]`（同 default 只差 `HUD_MERGED_FLUSH=1`+`HUD_SHADOW_DIRECT=1` 兩條旗標，同 mf 對照得**一個**變數） |
+| ④ Exp-D 表決紀錄 | **D-A「直寫陰影 LUT 閃 AP」否決**：LVGL 下次重繪會抹掉直寫像素，除非物件永久隱藏——同 §106a-h 凹口雷區相同形態。**D-B「AP 改頂拱局部閃（y<90）」唔係工程決定，係視覺設計改動**（環形態變更），押後等枱架 A/B 結果再用家拍板 | — |
+
+雙端同步已完成：`rims.ts`＋`overlay.ts`（`tsc --noEmit` clean）、`docs/effects-by-gear.md` §5.6/§5.11、`tools/hud_web/docs/naviui-spec-behavior.md` §3.13/§3.19。
+
+Build：`default` SUCCESS RAM 260,240 B（79.4%）／Flash 2,672,045 B（72.8%）；`-sd` SUCCESS RAM 260,224 B／Flash 2,672,473 B。零新增 warning（CO5300_TFTWIDTH 等重定義係既有）。default 路徑行為一個 bit 冇改（SD 碼編譯期閂死；B/C 係 default 唯一可見改動）。
+
+⚠ **枱架對帳（2026-10-13 凌晨，板 `/dev/cu.usbmodem101`，mf vs sd 同一套四場景同時長）**：
+
+| 場景 | mf（win/push/px每筆/t每筆/fps中位·峰） | sd（同口徑） | 判詞 |
+|---|---|---|---|
+| `ap_attention` 40 s | 24／53／203,651／25.8 ms／2.0·3.9 | 24／55／200,736／25.4 ms／2.0·4.0 | 結構上封頂 2 拍/秒（500 ms 閃），兩邊等價＝冇回歸；Exp-B 目視拍子待用家確認 |
+| `traffic_light` 40 s | 26／224／161,648／20.6 ms／7.3·11.1 | 26／**266**／162,392／20.7 ms／**8.5·12.5** | **Exp-A 收益在此**：每筆 push 成本口徑不變（推送段冇改），但同窗完成多 19% 幀＋fps 中位 +16% ⇒ 慳咗嘅 ~43 ms memcpy 直接變返幀吞吐 |
+| `carpet_sweep_d` 30 s | 9／18／217,156／27.3 ms／1.4·2.5 | 9／18／217,156／27.5 ms／1.4·2.0 | 光毯幀被 canvas 渲染段主导（非 memcpy 段），兩邊等價；冇回歸 |
+| `charge_door` 25 s | 5／8／157,508／19.9 ms／0.5·2.0 | 4／8／157,508／20.0 ms／0.5·1.5 | P 檔慢拍場景等價；**坑⑤（ring composite 直寫陰影）視覺未驗** |
+
+四場景 sd 全部 **0 crash／0 重啟**（`rows=0 all=0` ⇒ 成本模型照判全寬/全屏，路徑 C 冇搶單）。`-sd` 開機見 `[LVGL] §127 SHADOW_DIRECT armed`、`reset_reason` 正常。**未收之數**：花屏／残影／拍子目視係用家嘅眼——AP 閃爍連打、交通燈由大收細、告別屏漸填、充電環彗星四項需喺板上睇多一轮先算閉環。**事故登記**：本輪枱架一度 boot loop（`traffic_light` 開跑即斷鏈，`rst:0x3` 零 app 輸出）；事後用同一映像重跑 `traffic_light` **唔重現** ⇒ 判為 USB/供電事故而非 §127 代碼（斷點恆喺連續寫入 ~200 KB ⇒ 能量相關；救法＝BOOT 入 download mode＋**128 KB 分段 `--no-compress` 寫入**，21 段全部 hash verified）。另證實 **master 嗰張 partitions.csv 仍係 §124 燒機版**（64KB NVS 跨 0xe000＋app0@0x20000）——master 對照燒機必須用 worktree 獨立 build，唔好直接 `pio run -t upload`。
+
 ---
 
 
@@ -298,6 +344,52 @@ Build：三條 env `pio run` 全部 SUCCESS、零新增 warning；`firmware.bin`
 
 安全紅線：行車中永不熄屏；只有 P 檔＋時速 0＋埋門先會熄（四重計時守衛，
 見 `src/main.cpp:171-178`）。
+
+## 1w. §130 批次（2026-10-13：取消「開機畫面全部外框亮幾秒」——假訊號自檢連調試版一齊熄）
+
+用家指令：「取消開機畫面全部外框都顯示幾秒嘅要求」⇒ 喺用家三個候選（開機 1.5 秒假訊號自檢／入 D 檔 5 秒四角膠囊全顯 §116⑥／告別屏 5 秒）中確認取消**第一條**，§116⑥ 同告別屏語義一字冇改。
+
+| 項 | 內容 | 落地 |
+|---|---|---|
+| ① 刪自檢 | 舊 `#if HUD_DEBUG_UI` 令**調試版**喺開機首 1500 ms 把轉向弧／車門弧／BSM／胎壓膠囊一次過亮起（假訊號入真實渲染路徑），1500→1800 ms 再用 `fade_k = 1−(el−1500)/300` 逐幀 `arc_opa ±20` 淡出。出廠版本來就恆 `false`，而家**兩條路徑都無**：`in_self_test`／`fade_k`／`s_boot_time`（連同 init 入面嗰次 `millis()` 寫入）成個概念由 `NaviUI.cpp` 刪除 | `NaviUI.cpp:3237-3240`（原宣告位）、`:4050-4082`（`apply_indicator` 得返即時 COVER↔TRANSP 一條路徑） |
+| ② 八個使用點收口 | 功率帶目標高度、`turn_l/r_active`、琥珀 400 ms 窗口、TPMS `valid`、AP 頂帶 `band_on`、AEB 分級 `st` 全部改食純真實訊號（`in_self_test \|\| …`／`&& !in_self_test` 逐條拆走）；開機第一幀起判詞同行車態一致 | `NaviUI.cpp:3548,4228-4229,4244-4248,4310,5260,5300` |
+| ③ 雙端同步（紅線 8） | web sim `overlay.ts` 刪除 `IN_SELF_TEST` 常數＋四處使用（佢本來就恆 false ⇒ **渲染結果零變化**，改嘅係「唔准再有意義不明嘅閘」）；`rims.ts` 嗰句「冇 in_self_test」註解保留做歷史。文檔：`docs/effects-by-gear.md`（「開機自測」行改寫＋§119 遮蔽表兩處 stale 理據重寫）、`tools/hud_web/docs/naviui-spec-behavior.md` §3.1／§3.2／§3.12／§3.14／§3.18／§3.20、`docs/ap-ring-traffic-light-fullrefresh-brief.md` §4.4（兩條路徑 → 一條）。`npx tsc --noEmit` clean | `overlay.ts:24-25,47,93,301,392` |
+
+Build（未燒錄，用家口徑「先改代碼不燒錄」）：`default` SUCCESS RAM 260,328 B（79.4%）／Flash 2,672,253 B（72.8%，比改動前 **−332 B**：刪咗 fade 循環＋一支 uint32 static）；`-navi` SUCCESS。`-lean` 仍然係 §128b 已登記嘅 `dram0_0_seg overflowed by 4224 B`（同本批無關）。
+⚠ 未收之數＝用家對眼：開機由「先亮一輪全部外框」變做「由第一幀就只反映實車況」⇒ 未_link_ 時屏上應該得返底色＋車速「--」／Loading 層，任何指示弧都唔應該自己郁。
+
+---
+
+## 1x. §132 批次（2026-10-13：光毯「大舵冇角度變化」——實用滿舵角 260°，方案 A）
+
+用家兩報：「都係一格一格」＋「−360 至 −250 光毯都沒有角度的變化」⇒ 判詞唔喺渲染鏈：`dx=(1−cos Kt)/K` 嘅 cos 平尾被攤到實測 lock-to-lock ±360，尾段結構上冇像素可畀。用家拍板方案 A（實用滿舵角 260，可調）。
+
+| 項 | 內容 | 落地 |
+|---|---|---|
+| ① 同源常數 | 新增 `FSD_PRACTICAL_LOCK_DEG 260.0f`：曲線分母、`updateFsdGeometry` clamp、**插值目標空間**三處食同一個數（唔准拆開）。只收本處目標，`car.steeringAngle` 本身唔改 ⇒ §122 顯示閘（\|舵角\|>5）照食原始值 | `NaviUI.cpp:684-689`（常數）、`:1462-1489`（clamp＋分母）、`:4536-4549`（插值前 clamp） |
+| ② 實算判詞 | 同式逐 1° 差分（S=12、D 檔、帶左緣 `x=233+dx−80·cos(Kt)`）：舊 ±360 ⇒ mid **0.156–0.196 px/°**、遠端 0.62–0.69，而 −360..−250 成 110° 行程 mid 淨係郁 **11.7 px**（0.106 px/°＝打多 10° 先跨一粒像素）；新 ±260 ⇒ mid **0.215–0.271**、遠端 **0.86–0.95 px/°**（≈×1.4，全段近似線性）。0..260 總位移 63.9 px ＝ 舊 0..360 ⇒ **冇加幾何範圍**，只將範圍壓返入用得到嘅區間。代價：260..355（最後 ~95°）变設計上嘅滿舵平台 | `fsd_bbox_sim.py` 實跑：最壞 D 240°＝147,256 px（67.8% 全屏），240/300/360 三格同數 ⇒ 平台如設計 |
+| ③ 同 §130 步長嘅衝突核查（用家指定） | **冇衝突，唔使再調增益**：260 刻度下 `max(5°, \|Δ\|×0.65)` 一步＝mid 1.1–1.35 px、遠端 4.3–4.8 px（睇得到郁）；舊 ±360 下同一步只得 0.8–1.0 px mid ⇒ 先至有「有步長、冇像素」。舊 §123B 三段增益（0.6/0.8）已喺 §130 由呢條追趕式取代，雙端一致 | `NaviUI.cpp:4541-4544`（註解記錄） |
+| ④ 雙端同步（紅線 8） | `fsd.ts`：`FSD_STEER_CLAMP_DEG 360` → `FSD_PRACTICAL_LOCK_DEG 260`、clamp＋分母同源、新增 `fsdTargetAngle`（插值目標先 clamp，`rawAngle` 仍只供顯示閘）。**補返兩筆漏帳**：`tools/fsd_bbox_sim.py` 佢檔頭明列「改嗰邊要改呢邊」，但 §129 `PAD 6→3`、§130 `SAMPLES 20→12` 從冇同步過去 ⇒ 本批一併補齊（`ANGLE_CLAMP 260`）。文檔：`docs/fsd-carpet-tech-brief.md`、`docs/effects-by-gear.md` 幾何節、`tools/hud_web/docs/naviui-spec-behavior.md` 舵角段 | `fsd.ts:39-45,231-235,429-431,513-518` |
+
+Build（隔離副本 `/tmp/tita_s132/firmware`，同 c3013ac baseline 對照）：`default` SUCCESS，RAM 260,272 B（79.4%，**±0**）／Flash 2,672,529 B（72.8%，baseline 2,672,513 ⇒ **+16 B**，一個 float 常數＋分母改寫）；`npx tsc --noEmit` clean。
+⚠ 本批原係 patch bundle（`/tmp/tita_s132/s132_bundle.patch`，因 2026-10-13 12:17 併發 session 喺主 worktree 留低 `src/NaviUI.cpp` UU 衝突）；§133 搬支之後已連 bundle 一齊落喺 `hud-sync-to-master`（見下面 §1y 節）。
+⚠ 未收之數＝用家對眼：260 見頂係唔係太早（實車最後 ~95° 變平台）、尾段跟手感、`carpet_sweep_d` 扫到 ±300/±355 應該係「郁到 240–260 就停」而唔係「冇郁」。
+
+## 1y. §133 批次（2026-10-13：`feature/navi-amap-integration` 唔會合併入——非 AMap 改動全部搬返 master）
+
+用家決策：呢條 feature 支唔會 merge。由分叉點 `e50589c` 計，branch 上面 12 個 commit 入面**同高德／ANCS 無関**嘅改動要落 master。做法唔係 merge：喺隔離 worktree 做 **squash 三方合併**（master `edd8419` × feature `c3013ac`），再逐條剔除 amap island，成果做新 branch `hud-sync-to-master`（master ref 由用家批先郁）。
+
+| 項 | 內容 | 判詞 |
+|---|---|---|
+| ① island 邊界（剔除） | amap 專屬：`src/NaviANCS.{cpp,h}`、`src/NaviText.h`、`_ancs_restore/`、`docs/navi-amap-integration.md`、`docs/navi-ancs-iphone-link-brief.md`、`docs/reference/`（AmapAuto PDF＋解析 txt，master 本來冇呢個目錄）、`platformio.ini` 嘅 `[env:…-navi]`、`src/HudFeatures.h` 嘅 `HUD_NAV_ANCS` 段、`src/HudBleServer.cpp` 兩段 `#if HUD_NAV_ANCS`、`src/main.cpp` include＋ANCS tick 段、`src/TeslaSerial.cpp`（新增 29 行入面 20 行係 `~NAVA=`／`~ANCSLIST`／`~ANCS=`＋廣告取證 tap ⇒ 成檔取 master 版） | 全樹 grep `ANCS\|amap\|NaviText\|HUD_NAV_ANCS`：得返 master 自己嘅三句歷史註解（`main.cpp:13`、`TeslaSerial.cpp:62`、`lv_conf.h:66`），冇新引入；本檔冇死 link 去已刪文檔 |
+| ② 搬咗過去（保留） | §122（光毯 ±5° 顯示閘＋3 秒退場窗口）／§127（Exp-A 陰影即 draw buffer `-sd`、Exp-B AP 環最小保持、Exp-C 交通燈凍尺寸唔凍色）＋枱架收數／§128＋§128b（六個牆鐘取模改最小保持＋幀預算閘骨架 `-gov`）／§129（髒矩形拆兩條＋餘裕 6→3 px）／§130（取消開機假訊號自檢、`FSD_SAMPLES 20→12`、追趕步長 `max(5°, \|Δ\|×0.65)`）／§131（`[FLUSH_SEG]` 三段歸因）／§132（實用滿舵角 260°，連同未 commit 嘅 bundle）＋`docs/ap-ring-traffic-light-fullrefresh-brief.md`＋sim 雙端（`geom/overlay/drive/rims/fsd`）＋`inject_scenarios` 場景 | 兩邊關鍵符號同樹共存：`s_egress_drive_seen`／`belt=`／`CFGSET`（master §126／§124）× `HUD_SHADOW_DIRECT`／`naviui_gov_stat_128`／`blink_hold_step`／`FSD_PRACTICAL_LOCK_DEG`／`§129–§131`（feature）⇒ 衝突標記 0 支；§130 刪走嘅 `in_self_test` 冇被 master 側復活（得返兩句歷史註解） |
+| ③ 最大實際收益＝分區表 | master 張 `partitions.csv` 一直仲係 §124 燒機版（nvs 64KB 跨 0xe000、app0@0x20000，而平台硬編 `board_upload.offset_address=0x10000` ⇒ 每次有線燒機寫 8 KB 落配置區＋ROM 搵唔到 app＝`entry 0x403c98d0`→`rst:0x3` boot loop），修復從前只喺 feature 支 ⇒ 本次連修復同平台硬約束理據一齊入 master | 合併後：`nvs 0x9000+0x5000 / otadata 0xe000 / app0 0x10000 / app1 0x3A0000 / spiffs 0x720000`，冇 `phy_init` 格 ⇒ `pio run -t upload` 同手動 `write_flash 0x10000` 兩條路重新成立 |
+| ④ 順手收嘅漏帳 | §132 連 `tools/fsd_bbox_sim.py` 一齊補返 §129 `PAD 6→3`／§130 `SAMPLES 20→12`（呢檔檔頭明列「改嗰邊要改呢邊」，兩批都漏咗）＋`ANGLE_CLAMP 260` | 實跑 `--worst`：最壞 D 240°＝147,256 px（67.8% 全屏），240/300/360 同數 ⇒ 滿舵平台如設計 |
+
+Build（`/tmp/tita_master_sync` 隔離 worktree，主 worktree ＋ master ref 全程冇郁）：`default` SUCCESS RAM 260,384 B（79.5%）／Flash 2,681,161 B（73.1%）——對照 c3013ac baseline（260,272／2,672,529）⇒ RAM +112／Flash +8,632，即 master 側 §124 QR 配置屏＋§126 presence 碼；`-mf` 260,384／2,681,193、`-sd` 260,360／2,681,469（Shadow-Direct 慳返 24 B DRAM）、`-gov` 260,400／2,681,425；**`-lean` 亦 SUCCESS**（RAM 251,960 B 76.9%／Flash 2,215,233 B）⇒ §128b 登記嘅 `dram0_0_seg overflowed by 4224 B` 喺合併樹唔再出現（同時有 master 嘅 `-DHUD_WIFI_CONFIG=0` ＋ feature 嘅 `fsd_recip4096` DROM 搬移，兩數相加先解到——呢條舊帳可以收）。`npx tsc --noEmit` clean（§124 配置 tab × §129–132 sim 同樹）。
+⚠ 未燒未枱架：合併後嘅 default 映像未落板；搬支屬**重構唔係重寫**，所以判詞唔係「編到＝啱」——返 master 之後第一件事照舊係 `carpet_sweep_d`／`traffic_light`／`ap_attention`／`charge_door` 四條行程 ＋ §131 `[FLUSH_SEG]` 實數。
+
+---
 
 ## 3. 點樣編譯同燒錄
 

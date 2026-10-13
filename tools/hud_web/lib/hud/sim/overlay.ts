@@ -4,8 +4,11 @@
 //  腳踏功率層 L3228-3294／TPMS 膠囊 L3884-3973／哨兵閃 L3444-3493。
 // 模組內次序 = 韌體 z-order（render.ts 註解 §0）：aeb → pedal → traffic_light →
 //  ap_warning_box →（rim／drive 層喺 render.ts 先後呼叫）→ TPMS → … → lv_layer_top（哨兵閃）。
-// 動畫相位一律由 s.now 推算，唔做逐幀遞增（紅線）。
-import { CX, CY, R_PANEL, SCREEN, hexColor, roundRectPath } from "./geom";
+// ⚠ §128 起：閃爍相位**唔再**由 s.now 牆鐘推算，一律經 geom.ts 嘅 blinkHoldStep
+//   （最小保持狀態機，逐行照抄 NaviUI.cpp BlinkHold）——舊口徑喺韌體慢幀下會漏暗拍，
+//   sim 每 16 ms 一幀永遠重現唔到 ⇒ 雙端要食同一份語義先對得住帳。
+import { CX, CY, R_PANEL, SCREEN, hexColor, roundRectPath, blinkHoldStep, newBlinkHold } from "./geom";
+import { fsdOpa } from "./fsd";
 import type { SimCtx } from "./viewctx";
 
 // ---- LVGL opa → 0..255（lv_style.h LV_OPA_* 定點值，唔係百分比字面量）----
@@ -18,10 +21,15 @@ const OPA_60 = 153;
 const OPA_80 = 204;
 const OPA_90 = 229;
 
-// ---- 自測閘 ----
-// 韌體 in_self_test = 開機 1500 ms 內（NaviUI.cpp L2877 一帶，spec §3.1）。
-// sim 冇開機時鐘概念（規矩：唔准加 SimState 欄位）⇒ 恆 false：畫面當行車態。
-const IN_SELF_TEST = false;
+// ---- §130：開機假訊號自檢已從韌體刪除（調試版都唔跑）⇒ sim 冇 `IN_SELF_TEST` 概念，
+//      所有指示一律跟真實車況。
+
+// ============================================================================
+// §128 最小保持閃爍狀態機：`blinkHoldStep`／`newBlinkHold` 已抽去 geom.ts
+// （本檔同 drive.ts 共用；逐行對照 src/NaviUI.cpp 嘅 BlinkHold／blink_hold_step，
+//   動機同解釋見 geom.ts 嗰段）。本檔使用點：AEB 300／AP 頂帶 250／TPMS 500／
+//   交通燈雙閃 300／哨兵 150。
+// ============================================================================
 
 // ============================================================================
 // 1) AEB 前撞紅背景（NaviUI.cpp L4595-4626；建立 L2002-2018）
@@ -29,12 +37,23 @@ const IN_SELF_TEST = false;
 const AEB_COL_TOP = 0xff1e38; // NaviUI.cpp L2007 bg_color（漸變頂）
 const AEB_COL_BOT = 0x180004; // NaviUI.cpp L2008 bg_grad_color（漸變底）
 
+// §128：300 ms 脈動經狀態機（同 NaviUI.cpp s_aeb_hold／s_aeb_state）
+const sAebHold = newBlinkHold();
+let sAebState = 0xff;   // 0xFF＝未寫過（首幀一定行「分級跨越」分支）
+
 function renderAeb(ctx: CanvasRenderingContext2D, s: SimCtx): void {
-  // 分級（L4607-4608）：自測→0；fcw>=3→3、>=2→2、其餘 0（0/1 唔顯示，1 係「偵測到但風險未成立」）
-  const st = IN_SELF_TEST ? 0 : s.model.fcwWarning >= 3 ? 3 : s.model.fcwWarning >= 2 ? 2 : 0;
+  const now = s.now;
+  // 分級（L4607-4608）：fcw>=3→3、>=2→2、其餘 0（0/1 唔顯示，1 係「偵測到但風險未成立」）
+  const st = s.model.fcwWarning >= 3 ? 3 : s.model.fcwWarning >= 2 ? 2 : 0;
+  let opa = OPA_40;
+  if (st !== sAebState) {
+    sAebState = st;
+    sAebHold.wasActive = false;   // 分級跨越：脈動重錨 ⇒ 本幀恆 OPA_40（同源碼嗰下寫入）
+  } else if (st === 3) {
+    // 同 NaviUI.cpp：st3 觸發 300 ms 脈衝，phase0=OPA_90／phase1=OPA_40
+    opa = blinkHoldStep(sAebHold, true, 300, now) ? OPA_90 : OPA_40;
+  }
   if (st === 0) return;
-  // opa（L4617＋L4619-4624）：st2 預警恆 LV_OPA_40；st3 觸發 300 ms 脈衝 phase0=OPA_90／phase1=OPA_40
-  const opa = st === 3 ? (Math.floor(s.now / 300) % 2 === 0 ? OPA_90 : OPA_40) : OPA_40;
   // 層：466×466 圓、垂直漸變 紅頂 → 暗紅底（L2002-2015；opa 乘喺顏色上）
   const g = ctx.createLinearGradient(0, 0, 0, SCREEN);
   g.addColorStop(0, hexColor(AEB_COL_TOP));
@@ -67,11 +86,11 @@ let s_pwSent = 0xffff;   // s_pw_h_sent（0xffff＝未寫過；0＝隱藏）
 let s_pwApplyMs = 0;     // s_pw_apply_ms
 
 function renderPedal(ctx: CanvasRenderingContext2D, s: SimCtx): void {
-  // §115② 段：is_regen / mag / target_h（門檻 |kW|≥1、淨 D 檔、非自測）
+  // §115② 段：is_regen / mag / target_h（門檻 |kW|≥1、淨 D 檔）
   const isRegen = s.model.powerKw < 0.0;
   const mag = isRegen ? -s.model.powerKw : s.model.powerKw;
   let targetH = 0;
-  if (!IN_SELF_TEST && s.model.gear === "D" && mag >= 1.0) {
+  if (s.model.gear === "D" && mag >= 1.0) {
     const full = isRegen ? 81.0 : 135.0; // 兩端滿刻度（Raw76Codec 實測 81/135 kW）
     let h = (mag * 233.0) / full;
     if (h < 40.0) h = 40.0;
@@ -79,6 +98,8 @@ function renderPedal(ctx: CanvasRenderingContext2D, s: SimCtx): void {
     targetH = Math.floor(h + 0.5) & ~1; // 2px 偶數對齊
   }
   // 節流：加壓最多 60 ms 一拍；歸零即時放行（同 NaviUI 語義）
+  // §128 幀預算閘：韌體 `gov_block_geo`（HUD_FRAME_GOVERNOR）**預設 0 ⇒ 恒放行**，
+  //  而且「歸零永遠放行」係源碼硬規則 ⇒ sim 鏡像預設產線行為，唔需要第二份閘門狀態。
   const throttled = targetH !== 0 && s_pwSent !== 0xffff && s.now - s_pwApplyMs < PW_WRITE_MIN_MS;
   if (!(targetH === 0 && s_pwSent === 0) && !throttled) {
     if (targetH === 0) s_pwEma = 0.0;
@@ -112,16 +133,21 @@ const TL_GROW_PX_PER_S = 150.0; // NaviUI.cpp L3210 §94⑧ 平滑跟隨限速�
 const TL_SIZE_MIN = 100;        // L3243：距離 ≥100 m 時嘅最小直徑
 const TL_SIZE_MAX = 419;        // L3239：90% 屏（車速 0 或距離 ≤0 直接最大）
 const TL_WRITE_MIN_MS = 60;     // L3316：set_size 最短間隔（韌體寫入節流；照抄令大小更新節奏一致）
-const TL_FLASH_PERIOD_MS = 600; // §118：一下閃爍 = 300ms 亮 + 300ms 暗（凍結窗口 = ×2 = 1200ms）
+const TL_FLASH_PERIOD_MS = 600; // §118：一下閃爍 = 300ms 亮 + 300ms 暗（凍結窗口 = 雙閃全程）
+const TL_FLASH_ON_MS = TL_FLASH_PERIOD_MS / 2;  // §128：翻相間隔（亮／暗各半）= 300 ms
 
 // —— 跨幀狀態（韌體 static 等價物；規矩：模組頂層變數，唔加 SimState 欄位）——
-let s_tlLastState = 0;      // NaviUI.cpp L3202 s_tl_last_state
-let s_tlFlashCount = 0;     // L3203 s_tl_flash_count
-let s_tlFlashStartMs = 0;   // L3204 s_tl_flash_start_ms
-let s_tlSizeCur = 0.0;      // L3211 s_tl_size_cur（0 = 未跟隨，下次直接對齊）
-let s_tlPrevMs = 0;         // L3212 s_tl_prev_ms
-let s_tlLastSize = 0;       // L3205 s_tl_last_size（60 ms 閘用）
-let s_tlSizeApplyMs = 0;    // L3213 s_tl_size_apply_ms
+let s_tlLastState = 0;      // NaviUI.cpp s_tl_last_state
+let s_tlFlashCount = 0;     // s_tl_flash_count
+let s_tlFlashStartMs = 0;   // s_tl_flash_start_ms（§128 起只做 8× 窗口兜底散會）
+// §128：雙閃改「最小保持＋真上屏亮拍數」口徑（同 NaviUI.cpp s_tl_flash_run／s_tl_hold／s_tl_prev_on）
+let sTlFlashRun = false;
+const sTlHold = newBlinkHold();
+let sTlPrevOn = false;
+let s_tlSizeCur = 0.0;      // s_tl_size_cur（0 = 未跟隨，下次直接對齊）
+let s_tlPrevMs = 0;         // s_tl_prev_ms
+let s_tlLastSize = 0;       // s_tl_last_size（60 ms 閘用）
+let s_tlSizeApplyMs = 0;    // s_tl_size_apply_ms
 
 function renderTrafficLight(ctx: CanvasRenderingContext2D, s: SimCtx): void {
   const m = s.model;
@@ -135,6 +161,9 @@ function renderTrafficLight(ctx: CanvasRenderingContext2D, s: SimCtx): void {
   if (tlValid && m.trafficLightState === 2 && s_tlLastState === 1) {
     s_tlFlashCount = 2;
     s_tlFlashStartMs = now;
+    sTlFlashRun = true;
+    sTlHold.wasActive = false;   // 新會話 ⇒ 第一拍必亮（重錨定）
+    sTlPrevOn = false;
   }
   s_tlLastState = tlValid ? m.trafficLightState : 0; // L3220
 
@@ -142,6 +171,9 @@ function renderTrafficLight(ctx: CanvasRenderingContext2D, s: SimCtx): void {
     // 隱藏＋復位跟隨器（L3222-3230）：下次出現直接對齊目標
     s_tlLastSize = 0;
     s_tlFlashCount = 0;
+    sTlFlashRun = false;         // §128：入場／出場一律收返凍結窗口
+    sTlHold.wasActive = false;
+    sTlPrevOn = false;
     s_tlSizeCur = 0.0;
     s_tlPrevMs = 0;
     return;
@@ -159,15 +191,22 @@ function renderTrafficLight(ctx: CanvasRenderingContext2D, s: SimCtx): void {
 
   // §118 閃爍凍結（NaviUI.cpp）：紅→綠 1200 ms 閃爍窗口內唔步進尺寸跟隨器，
   //  否則「幾何縮細逐幀＋opa 閃」疊埋一齊 ⇒ 成個圈睇落唔係同時閃。
-  const tlFlashActive =
-    s_tlFlashCount > 0 && now - s_tlFlashStartMs < TL_FLASH_PERIOD_MS * 2;
+  // §127 Exp-C：光毯窗口（fsdOpa()>0）同凍——交通燈圓係 466×466 全幅物件，
+  //  set_size ⇒ 整屏失效；同光毯重疊期間每步尺寸都係一次全屏重繪。凍尺寸唔凍色，
+  //  鬆手後跟隨器（s_tlSizeCur 保留）自然續接。
+  // §128：窗口判詞由「wall-clock 1200 ms」改「雙閃仲有拍未上屏」（sTlFlashRun），
+  //  同 NaviUI.cpp `tl_flash_active = s_tl_flash_run` 一致。
+  const tlFlashActive = sTlFlashRun;
+  // ⚠ render.ts 次序係 underlay(:70) → fsd(:72)，呢度食到嘅 fsdOpa() 慢一幀（≤16 ms）。
+  //  光毯淡入淡出每步 ±85 opa／60 ms，一幀誤差對「凍尺寸」判詞冇影響；唔為呢個改 z 序。
+  const tlSizeFrozen = tlFlashActive || fsdOpa() > 0;
 
   // §94⑧ 平滑跟隨（L3257-3272）：dt 上限 400（之後當 16 ms），步進鉗 ≤150 px/s×dt
   const tlDt = s_tlPrevMs && now - s_tlPrevMs < 400 ? now - s_tlPrevMs : 16;
   s_tlPrevMs = now;
   if (s_tlSizeCur <= 0.0) {
     s_tlSizeCur = targetSize; // 進場／換檔：即刻對齊
-  } else if (!tlFlashActive) {
+  } else if (!tlSizeFrozen) {
     const maxStep = TL_GROW_PX_PER_S * (tlDt / 1000.0);
     let d = targetSize - s_tlSizeCur;
     if (d > maxStep) d = maxStep;
@@ -180,25 +219,37 @@ function renderTrafficLight(ctx: CanvasRenderingContext2D, s: SimCtx): void {
   shownSize = Math.min(TL_SIZE_MAX, Math.max(TL_SIZE_MIN, shownSize)); // L3274-3275
 
   // 60 ms 寫入閘（L3316-3319）：韌體只喺「值變＋夠鐘」先 set_size ⇒ 模擬畫面大小同步節拍
+  // §128 幀預算閘：`gov_lowprio_due()` 預設（HUD_FRAME_GOVERNOR=0）恒放行 ⇒ sim 鏡像預設產線。
   if (shownSize !== s_tlLastSize && now - s_tlSizeApplyMs >= TL_WRITE_MIN_MS) {
     s_tlLastSize = shownSize;
     s_tlSizeApplyMs = now;
   }
 
-  // 閃爍（L3280-3293）：600 ms ×2（前 300 亮後 300 暗）；第 1 下黃、第 2 下綠
+  // 閃爍（§128 最小保持）：紅→綠後閃黃一下＋綠一下，每下 300 ms 亮 + 300 ms 暗。
+  //  收口以**真上屏嘅亮拍數**計（count 只喺亮拍落地時遞減）⇒ 慢幀下第二下（綠）
+  //  唔會再被 wall-clock 窗口提前過期跳過；兜底 8× 半週期未收工強制散會，
+  //  唔容許凍結窗口拖成無限（同 NaviUI.cpp）。
+  if (sTlFlashRun && now - s_tlFlashStartMs > TL_FLASH_PERIOD_MS * 8) {
+    s_tlFlashCount = 0;
+    sTlFlashRun = false;
+    sTlHold.wasActive = false;
+    sTlPrevOn = false;
+  }
   let flashVisible = true;
   let flashIsYellow = false;
   if (s_tlFlashCount > 0) {
-    const elapsed = now - s_tlFlashStartMs;
-    const totalFlashTime = TL_FLASH_PERIOD_MS * 2; // §118 = 1200 ms
-    if (elapsed < totalFlashTime) {
-      const which = Math.floor(elapsed / TL_FLASH_PERIOD_MS); // 0=黃 1=綠
-      const phase = elapsed % TL_FLASH_PERIOD_MS;
-      flashVisible = phase < 300; // L3288
-      flashIsYellow = which === 0; // L3289
-    } else {
-      s_tlFlashCount = 0; // L3291 閃爍完成
+    flashVisible = blinkHoldStep(sTlHold, true, TL_FLASH_ON_MS, now);
+    if (flashVisible && !sTlPrevOn) s_tlFlashCount--;  // 呢一下真係上咗屏
+    flashIsYellow = s_tlFlashCount >= 1;               // 未閃第二下 ⇒ 而家係黃
+    sTlPrevOn = flashVisible;
+    if (s_tlFlashCount === 0 && !flashVisible) {
+      sTlFlashRun = false;    // 第二下嘅暗拍完 ⇒ 收工
+      sTlHold.wasActive = false;
+      sTlPrevOn = false;
     }
+  } else {
+    sTlHold.wasActive = false;   // 非閃爍態：下次入場重錨定
+    sTlPrevOn = false;
   }
 
   // 色＋opa（L3296-3311）
@@ -236,6 +287,9 @@ const AP_BOX_W = 466;     // 頂帶闊
 const AP_BOX_H = 140;     // 頂帶高
 const AP_FADE_END = 16;   // 底段色 = col × 16/255（舊 AP_BAND_FADE 尾段刻度）
 
+// §128：接管級 250 ms 脈動經狀態機（同 NaviUI.cpp s_apband_hold）
+const sApBandHold = newBlinkHold();
+
 function renderApBand(ctx: CanvasRenderingContext2D, s: SimCtx): void {
   const m = s.model;
   // AP 分級閘：apMainState 係衍生欄 = apAttention ? 3 : 0（Raw76Codec.cpp）
@@ -243,12 +297,21 @@ function renderApBand(ctx: CanvasRenderingContext2D, s: SimCtx): void {
   const apMainState: number = m.apAttention ? 3 : 0;
   const apQuitSoon = m.apHandsOnCode >= 5 || m.apStateCode === 8 || apMainState === 6;
   const apTakeOver = m.apStateCode === 14 || apMainState === 7;
-  // band_on：接管／即退出 其中一個＋D 檔＋非自測
-  if (!(apTakeOver || apQuitSoon) || m.gear !== "D" || IN_SELF_TEST) return;
+  // band_on：接管／即退出 其中一個＋D 檔
+  if (!(apTakeOver || apQuitSoon) || m.gear !== "D") {
+    sApBandHold.wasActive = false;   // 收帶：下次開帶重錨定，第一拍必亮
+    return;
+  }
 
   const col = apQuitSoon ? 0xff9500 : 0xff1e38; // 1=琥珀(255,149,0)／0=紅(255,30,56)
   // base：接管級 250 ms 脈動 OPA_90↔OPA_40；琥珀檔常亮 OPA_50
-  const base = apTakeOver ? (Math.floor(s.now / 250) % 2 === 0 ? OPA_90 : OPA_40) : OPA_50;
+  let base: number;
+  if (apTakeOver) {
+    base = blinkHoldStep(sApBandHold, true, 250, s.now) ? OPA_90 : OPA_40;
+  } else {
+    sApBandHold.wasActive = false;   // 琥珀檔唔食脈動 ⇒ 交返下一輪重新錨定
+    base = OPA_50;
+  }
 
   // 單一漸變盒：globalAlpha=base/255 ⇒ 逐像素 = mix(背後, 漸變色, base)，
   // 同 navi_set_ap_band＋LV_DITHER_ORDERED 喺黑底上嘅結果一致
@@ -302,11 +365,13 @@ const TPMS_CODE_COL = 0x8a93a0; // L2327/L2338 輪位＋"PSI" 暗字 (0x8A,0x93,
 // §116⑥ 入 D 檔邊沿計時（L3926-3927 statics；模組頂層 = 韌體 static）
 let tpmsGearLast = "";        // s_tpms_gear_last（初值 '\0' ⇒ 首幀就計到「非 D→D」）
 let tpmsDEnterMs = 0;         // s_tpms_d_enter_ms
+// §128：四角共用一個最小保持狀態機（同 NaviUI.cpp s_tpms_hold；每次翻相仍然只有一波寫入）
+const sTpmsHold = newBlinkHold();
 
 function renderTpms(ctx: CanvasRenderingContext2D, s: SimCtx): void {
   const m = s.model;
   const now = s.now;
-  const blinkPhase = Math.floor(now / 500) % 2; // L3912 四輪共用 500 ms 呼吸相位
+  const blinkPhase = blinkHoldStep(sTpmsHold, true, 500, now) ? 0 : 1; // 四輪共用呼吸相位
   const gearOk = m.gear === "D"; // L3921 只限 D 檔（R/N/P 一律隱藏）
   // §116⑥ 用家指令：非 D→D 邊沿重起計時，入檔頭 5000 ms 四粒全顯（有實測值先上屏），
   //  窗口過咗回復「只報異常」；喺 D 檔長期行駛唔會循環重放（L3928-3934）。
@@ -324,7 +389,7 @@ function renderTpms(ctx: CanvasRenderingContext2D, s: SimCtx): void {
     const high = m.tpmsReceived[i] && m.tpms[i] > 3.2;
     // valid（L3938-3939）：收過實測值＋0 < v ≤ 5（絕唔顯示 0／佔位值）
     const v = m.tpms[i];
-    const valid = !IN_SELF_TEST && m.tpmsReceived[i] && v > 0.0 && v <= 5.0;
+    const valid = m.tpmsReceived[i] && v > 0.0 && v <= 5.0;
     if (!(valid && gearOk && (selfCheck || low || high))) continue; // L3969-3971
 
     const psi = valid ? Math.floor(v * 14.503774 + 0.5) : -1; // L3940：PSI = Bar×14.503774 四捨五入
@@ -375,14 +440,20 @@ function renderTpms(ctx: CanvasRenderingContext2D, s: SimCtx): void {
 const SENTRY_ON_MS = 160; // NaviUI.cpp L3345
 const SENTRY_OFF_MS = 140; // L3345
 const SENTRY_CYCLE_MS = SENTRY_ON_MS + SENTRY_OFF_MS; // 300
-const SENTRY_TOTAL_MS = SENTRY_CYCLE_MS * 3; // L3347 = 900 ms
+// §128：翻相間隔＝半週期對稱 150 ms（狀態機只容得對稱值，160/140 收斂成 150/150）；
+//  全程由「暗拍累計 3 下」判定 ⇒ ≥900 ms、按實際成幀計（舊版 wall-clock 喺慢幀下閃唔夠三下）。
+const SENTRY_TOGGLE_MS = SENTRY_CYCLE_MS / 2;
+const SENTRY_BLINKS = 3;
 const SENTRY_COL = 0xff1e38; // L2422 紅 (255,30,56)
 
 // —— 跨幀狀態（韌體 static／volatile 等價物）——
 // ⚠ 觸發來源同韌體一致：凈係 ~SENT 手動 request（NaviUI.h L222-233 明文
 //   sentryModeState 冇接線到閃動；spec §3.21）⇒ PanelModel.sentryModeState 唔用。
-let s_sentryFlashReq = false; // NaviUI.cpp L1006 s_sentry_flash_req
-let s_sentryFlashT0 = 0;      // L1007 s_sentry_flash_t0（0 = 冇進行中嘅閃動）
+let s_sentryFlashReq = false; // NaviUI.cpp s_sentry_flash_req
+let s_sentryFlashT0 = 0;      // s_sentry_flash_t0（0 = 冇進行中嘅閃動）
+const sSentryHold = newBlinkHold();   // §128：s_sentry_hold
+let sSentryOffs = 0;                  // s_sentry_offs（已上屏嘅暗拍下數）
+let sSentryLastOn = false;            // s_sentry_last_on（false＝本輪未寫過亮拍）
 
 /** naviui_sentry_flash_request()（NaviUI.cpp L1954-1957）——畀測試台將來觸發用。 */
 export function sentryFlashRequest(): void {
@@ -391,19 +462,25 @@ export function sentryFlashRequest(): void {
 
 function renderSentry(ctx: CanvasRenderingContext2D, s: SimCtx): void {
   const now = s.now;
-  // 旗標落地（L3349-3352）：置旗嗰下對齊 s.now 起計
+  // 旗標落地：置旗嗰下對齊 s.now 起計（t0 只做「有冇進行中」旗標，計時交返狀態機）
   if (s_sentryFlashReq) {
     s_sentryFlashReq = false;
     s_sentryFlashT0 = now;
   }
   if (!s_sentryFlashT0) return;
-  const el = now - s_sentryFlashT0;
-  if (el >= SENTRY_TOTAL_MS) {
-    s_sentryFlashT0 = 0; // L3357-3361 完結：隱藏
-    return;
+  const on = blinkHoldStep(sSentryHold, true, SENTRY_TOGGLE_MS, now);
+  if (sSentryOffs >= SENTRY_BLINKS) {   // 三下暗拍都睇到 ⇒ 收場（同源碼）
+    s_sentryFlashT0 = 0;
+    sSentryOffs = 0;
+    sSentryLastOn = false;
+    sSentryHold.wasActive = false;
+    return;                              // 隱藏
   }
-  const on = el % SENTRY_CYCLE_MS < SENTRY_ON_MS; // L3364
-  const opa = on ? OPA_80 : OPA_10; // L3368-3369：亮 80／暗 10
+  if (on !== sSentryLastOn) {
+    sSentryLastOn = on;
+    if (!on) sSentryOffs++;
+  }
+  const opa = on ? OPA_80 : OPA_10; // 亮 80／暗 10
   // s_sentry_flash：466 圓、lv_layer_top 最頂層（L2417-2425）
   ctx.save();
   ctx.globalAlpha = opa / 255;

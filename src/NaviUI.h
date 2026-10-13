@@ -234,6 +234,11 @@ void naviui_fsd_draw_read_86(uint32_t* cb_n, uint32_t* quad_ms, uint32_t* edge_m
 // §99-B 取數：光毯几何外接矩形嘅「2 s 窗口聯集」（讀出後清零）。
 //   `bb=` 係最後一幀、`bbw=` 係窗口內最壞；收細 canvas 按 `bbw=`，唔准按一幀。
 void naviui_fsd_geom_bbox_win_read(int16_t* x1, int16_t* y1, int16_t* x2, int16_t* y2);
+// §128b 幀預算閘取數（枱架實證後改口徑）：回 **本 2 s 窗內降檔幀數**（唔係 instant 旗標——
+//   舊版印「印行嗰一刻」⇒ 三條場景全部假死 gov=0）；`gap_ms`=窗口最壞 update 間距、
+//   `blocked`=窗口內被降檔壓住嘅低優先級幾何寫入數。三者讀後清零。
+//   `[UI]` 行格式：`gov=<降檔幀>/<壓住寫入數> gap=<ms>`。
+uint32_t naviui_gov_stat_128(uint32_t* gap_ms, uint32_t* blocked);
 #endif
 
 // §99-B：目前光毯幾何外接矩形（含 6 px 餘裕、已 clamp 到 0..465）。
@@ -249,7 +254,9 @@ void naviui_fsd_geom_bbox(int16_t* x1, int16_t* y1, int16_t* x2, int16_t* y2);
 //   0=關閉／行車中、1=武裝待命（Armed/Standby）；「被觸發／警報」係邊一格**未實證**。
 //   用家决定：先收實車 log 分清楚兩格語義，先准把閃動接到訊號閘。
 // 所以呢兩個入口現階段只俾枱架／注入測試用（`~SENT`），效果＝全屏紅閃 3 下
-//   （160ms 亮／140ms 暗，全程 900ms，lv_layer_top 覆蓋層，寫opa 只喺相位翻轉嗰下）。
+//   （§128 起：150ms 亮／150ms 暗**最小保持**，全程 ≥900ms——每拍錨喺實際成幀，
+//    慢幀下告警拖長但三下都睇到；舊版 wall-clock 取模喺 143–300 ms 幀距下會漏閃。
+//    lv_layer_top 覆蓋層，寫 opa 只喺相位翻轉嗰下）。
 // 跨核：`request()` 只置旗標，實際改物件喺 TaskDisplay 嘅 `NaviUI::update()` 內。
 // ============================================================================
 void naviui_sentry_flash_request();

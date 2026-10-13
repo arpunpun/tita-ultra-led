@@ -124,6 +124,48 @@ def _carpet_slowturn_d_seq(sec=24.0):
         yield base(gear=4, uiSpeed=8, steeringAngle=steer(ang))
 
 
+def _carpet_pedal_stress_seq(sec=26.0):
+    """§128b 減壓對測專用：**壓力源同被壓嘅寫入要同時存在**，否則閘門無嘢可擋。
+    單跑 `carpet_sweep_d`（pressure 最高，gap 141–148 ms）入面冇任何低優先級
+    幾何寫入；單跑 `pedal_ramp`（有帶高寫入）speed=40 ⇒ 光毯唔上屏、gap 唔跨線。
+    ⇒ 呢條將兩者疊埋：
+      · gear=D、uiSpeed=8 ⇒ 光毯常駐（D 檔 `speed<=15` 閘門過咗）
+      · 舵角三角波 ±120° 每幀 +1° ＋ ±3° 抖動 ⇒ 逐幀跨 3° 死區，光毯幾何**每拍重繪**
+        （即 `carpet_slowturn_d` × `r_stress` 嘅最惡載荷口徑）
+      · 功率帶行程同 `_pedal_ramp_seq`（輸出 0→135 kW→回收 0→−81 kW→放回）
+        ⇒ 每拍都有「帶高」呢個低優先級幾何寫入俾閘門擋
+    判詞（`[UI]` 行）：`-gov` 應該見到 `gov=<降檔幀>/<壓住寫入數>` **兩者都 >0**；
+    `-mf` 永远 `gov=0/0u`。對照 `fps=`／`[FLUSH_STAT]` 先係真正嘅 A/B。
+    ⚠ 光毯（高優先級）喺呢度照樣每拍寫 ⇒ 閘門「凍幾何唔凍色」，轉向要照跟舵，
+      呢條同時係**誤傷檢查**：若舵角明顯滯後，即閘門連高優先級都擋咗。
+    """
+    V_RAW = 38400
+    I_OUT_FULL = int(round(135.0 * 1e6 / V_RAW))
+    I_REGEN_FULL = -int(round(81.0 * 1e6 / V_RAW))
+    t0 = time.monotonic()
+    i = 0
+    while time.monotonic() - t0 < sec:
+        el = time.monotonic() - t0
+        if el < 8.0:
+            cur = int(I_OUT_FULL * el / 8.0)
+        elif el < 10.0:
+            cur = I_OUT_FULL
+        elif el < 14.0:
+            cur = int(I_REGEN_FULL * (el - 10.0) / 4.0)
+        elif el < 16.0:
+            cur = I_REGEN_FULL
+        elif el < 20.0:
+            cur = int(I_REGEN_FULL * (1.0 - (el - 16.0) / 4.0))
+        else:
+            cur = 0
+        ph = i % 240                        # 0..120 上、120..240 落（三角波）
+        ang = (ph if ph <= 120 else 240 - ph) + (3.0 if (i % 2) else -3.0)
+        i += 1
+        yield base(gear=4, uiSpeed=8, steeringAngle=steer(ang),
+                   accelPedalPos=min(255, abs(cur) // 14),
+                   battVoltage=V_RAW, smoothBattCurrent=cur)
+
+
 def _p_layout_seq(sec=20.0, charge=False):
     """P 檔圓幕版面重疊回歸：把「P＋四輪胎壓＋時間／續航＋能量條」呢一屏做成一個
     指令可重放嘅場景，唔使開 GUI 逐個拖 slider。
@@ -404,6 +446,9 @@ SCENARIOS = {
     #   carpet_slowturn_d ⇒ 每幀 1° 慢扭仍要跟住舵（delta 對插值角累積跨過 3°）
     "carpet_noise_r":    lambda: _carpet_noise_r_seq(),
     "carpet_slowturn_d": lambda: _carpet_slowturn_d_seq(),
+    # ---- §128b 閘門減壓對測：光毯每拍重繪（壓力源）＋功率帶每拍改高（被壓嘅低優先級
+    #      幾何寫入）同時存在 ⇒ 先至量到 `gov=<降檔幀>/<壓住寫入數>`
+    "carpet_pedal_stress": lambda: _carpet_pedal_stress_seq(),
     # ---- 倒車載荷重現
     "r_stress":        lambda: _r_stress_seq(),
     # ---- 轉向弧貼邊（左右＋雙閃，16 s 一轮）

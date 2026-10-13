@@ -12,8 +12,8 @@
     ② 喺改代碼之前就知道「收細 canvas 有冇著數」，唔使試錯。
 
 ⚠ 呢個**唔係 golden test**：公式係由 `src/NaviUI.cpp` 嘅 `updateFsdGeometry()`
-  手工抄過嚟（同步點：`xCenter/yBottom/yTop/height/halfW/maxHeadingRad/clamp ±360/
-  FSD_SAMPLES`、箭嘴 `back=42 spread=30 tip 內縮 14`、餘裕 6 px）。
+  手工抄過嚟（同步點：`xCenter/yBottom/yTop/height/halfW/maxHeadingRad/實用滿舵角 260（§132）/
+  FSD_SAMPLES 12（§130）`、箭嘴 `back=42 spread=30 tip 內縮 14`、餘裕 3 px（§129））。
   改其中一处一定要改另一处，否则呢個預測器就會講大話——所以每行都標咺嚟自邊度。
   真正嘅判詞永远係固件印嘅 `bb=`／`bbw=`，唔係呢度。
 
@@ -33,9 +33,12 @@ Y_TOP = 0.0
 HEIGHT = 466.0
 HALF_W = 80.0                       # 寬度 160 px（66→80 加寬光毯）
 MAX_HEADING_RAD = math.radians(55.0)  # 40→55
-ANGLE_CLAMP = 360.0                 # 實車 lock-to-lock 全行程
-SAMPLES = 20
-PAD = 6                             # 邊線寬 3／箭嘴寬 6 之半 ＋ 端頭 1 px ＋ 取整
+# §132 實用滿舵角：曲線分母＋clamp 同源（舊 360＝實測 lock-to-lock 全行程）。
+#   判詞（同式逐 1° 差分）：±360 下 mid 帶緣 0.156–0.196 px/°、−360..−250 成 110°
+#   淨係郁 11.7 px ⇒「大舵冇角度變化」；260 ⇒ 0.215–0.271 px/°，總位移 63.9 px 冇變。
+ANGLE_CLAMP = 260.0
+SAMPLES = 12                        # §130（舊 20）
+PAD = 3                             # §129（舊 6）：8×8 dither＋圓端帽喺 3 px 內閉合
 ARROW_TIP_IN = 14.0
 ARROW_BACK = 42.0
 ARROW_SPREAD = 30.0

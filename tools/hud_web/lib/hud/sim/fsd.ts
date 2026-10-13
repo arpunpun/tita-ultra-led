@@ -8,11 +8,11 @@ import type { PanelModel } from "../raw76/apply";
 import type { SimCtx } from "./viewctx";
 
 // ======================== 常量（照抄 src/NaviUI.cpp，行號喺右邊） ========================
-const FSD_SAMPLES = 20; // L646 #define FSD_SAMPLES 20
+const FSD_SAMPLES = 12; // §130 L646 #define FSD_SAMPLES 20→12（⚠ 枱架：quad 成本綁面積唔綁段數，9–10 ms 冇落；12 屬行為口徑）
 // —— 觸發閘（L3831-3832）——
 const FSD_GEAR_SPEED_GATE_KMH = 25; // L3831-3832 D 檔 ≤25 km/h 先顯示（R 檔常駐）
-const FSD_SHOW_DEADBAND_DEG = 3; // §122 用家「3度唔係5度」：|舵角|>3° 先顯示（原 §94⑤ ±5°）
-const FSD_EXIT_HOLD_MS = 3000; // §122 用家「±3 邊沿閃來閃去」：舵角退返 ±3° 內 ⇒ 延遲 3 秒先收
+const FSD_SHOW_DEADBAND_DEG = 5; // §122 修訂：顯示閘返 ±5°（±3 實車「好卡＋古怪」⇒ 用家重申原意）
+const FSD_EXIT_HOLD_MS = 3000; // §122 用家「±5 邊沿閃來閃去」：舵角退返 ±5° 內 ⇒ 3 秒窗口維持顯示（跟舵唔凍），再跨出 ±5 取消倒數
 // —— 淡入淡出（L3838-3866；淡出即刻歸零 L3854-3858，淡入 60 ms/步 +85）——
 const FSD_OPA_FULL = 255; // L3838 fsd_target = show_fsd ? 255 : 0
 const FSD_FADE_STEP_OPA = 85; // L3862/3864 每步 ±85（0→85→170→255 恰 3 步）
@@ -28,16 +28,21 @@ const FSD_DEFER_GAP_MS = 120; // L3982 數字郁＋上一幀塞死（幀距 ≥1
 const FSD_DEFER_RUNS_MAX = 1; // L3982 s_fsd_defer_runs < 1（最長讓一幀，防活鎖）
 const FSD_DEFER_EXEMPT_DEG = 15.0; // §123D 大舵角豁免：|Δ|>15°（正快速打舵）唔讓幀
 const FSD_STEP_SNAP_DEG = 6.0; // §123B |Δ|≤6° 直接 snap（舊 4°）
-const FSD_STEP_MID_DEG = 25.0; // §123B 中舵分段門檻
-const FSD_STEP_GAIN_MID = 0.6; // §123B 6–25° 推進 60%（舊 |Δ|/3）
-const FSD_STEP_GAIN_HIGH = 0.8; // §123B >25° 推進 80% ⇒ 任何幅度急轉 2–3 幀到位
+const FSD_STEP_CATCH_GAIN = 0.65; // §130 >6° 高增益追趕（取代 6–25°×0.6／>25°×0.8——1 fps 下舊增益要 2–3 幀先收，即大階梯來源）
+const FSD_STEP_CATCH_MIN_DEG = 5.0; // §130 追趕步長下限：最細一步都睇得到郁
 // —— updateFsdGeometry（L1276-1437）——
 const FSD_X_CENTER = 233.0; // L1284
 const FSD_Y_BOTTOM = 466.0; // L1285
 const FSD_Y_TOP = 0.0; // L1286 上下完全貼邊
 const FSD_HEIGHT = 466.0; // L1287 全屏高度
 const FSD_HALF_W = 80.0; // L1288 毯寬 160
-const FSD_STEER_CLAMP_DEG = 360.0; // L1281-1282 舵角 clamp ±360
+// §132 方案 A（用家拍板 260，雙端同源）：實用滿舵角＝曲線分母＋clamp＋插值目標空間。
+//  旧 ±360（實測 lock-to-lock）將 `dx=(1−cos Kt)/K` 嘅 cos 平尾攤到成 110° 行程：
+//  同式實算 mid 處（帶左緣 233+dx−80·cos Kt，逐 1° 差分）舊 0.156–0.196 px/°、
+//  −360..−250 淨係郁 11.7 px（0.106 px/°）⇒「大舵冇角度變化」係幾何構造問題。
+//  收 260 ⇒ mid 0.215–0.271、遠端 0.86–0.95 px/°（總位移 63.9 px 冇變，只壓返入用得到嘅區間）；
+//  260..355（實車lock-to-lock 最後 ~95°）变成設計上嘅滿舵平台。只准改呢一個數。
+const FSD_PRACTICAL_LOCK_DEG = 260.0; // L1281-1282 clamp ＋ L1291 分母（§132）
 const FSD_MAX_HEADING_DEG = 55.0; // L1290 滿舵最大彎度 55°
 const FSD_PI = 3.14159265; // L1290 源碼字面量（唔用 Math.PI，照抄）
 const FSD_K_STRAIGHT_EPS = 0.001; // L1297 |K|<0.001 當直行
@@ -80,9 +85,14 @@ const CROSS_D = [
   "rgb(0,144,255)", // L1156 (0x00,0x90,0xFF)
   "rgb(0,102,204)", // L1157 (0x00,0x66,0xCC)
 ];
-// L1328-1329 標尺取樣索引（R 檔倒轉：段序 i=0 恆近端）
-const CROSS_IDX_D = [3, 7, 11, 15, 18]; // L1328
-const CROSS_IDX_R = [18, 15, 11, 7, 3]; // L1329
+// §130 標尺索引改自適應公式（等渲染端 idx=k·(SAMPLES−1)/4 口徑）：
+//   idx = 3 + k·(FSD_SAMPLES−1−3)/4 ⇒ 12 樣下 D={3,5,7,9,11}／R 倒轉。
+//   舊硬編碼 {3,7,11,15,18} 係 FSD_SAMPLES=20 逐個手挑嘅位，12 下 15/18 出界。
+const FSD_X_IDX_LAST = FSD_SAMPLES - 1; // 11
+const CROSS_IDX_D = Array.from({ length: 5 }, (_, k) =>
+  3 + Math.floor((k * (FSD_X_IDX_LAST - 3)) / 4),
+);
+const CROSS_IDX_R = [...CROSS_IDX_D].reverse(); // R 檔倒轉（段序 i=0 恆近端）
 
 // ======================== 跨幀狀態（韌體 static 等價物） ========================
 let sFsdOpa = 0; // s_fsd_opa（L677）：0..255 淡入淡出積分
@@ -95,7 +105,7 @@ export function fsdOpa(): number {
 }
 let sFsdFadeTs = 0; // s_fsd_fade_ts（L3845）
 let sLastShowFsd = false; // s_last_show_fsd（L3823）
-let sFsdExitPending = false; // §122 s_fsd_exit_pending：±3° 退場 3 秒倒數緊
+let sFsdExitPending = false; // §122 s_fsd_exit_pending：±5° 退場 3 秒倒數緊
 let sFsdExitT0 = 0; // §122 s_fsd_exit_t0：倒數起點
 let sLastFsdR = false; // s_last_fsd_r（L3824）
 let sLastFsdAngle = 9999; // s_last_fsd_angle（L3825；儲存係診斷口徑，唔影響繪製）
@@ -218,11 +228,11 @@ function roundAway(x: number): number {
 /** 幾何重算（韌體只在 L3984 條件成立時先叫；點位照抄，存入模組頂層陣列）。 */
 function updateFsdGeometry(steeringAngleDeg: number, isR: boolean): void {
   let angle = steeringAngleDeg; // L1280
-  if (angle < -FSD_STEER_CLAMP_DEG) angle = -FSD_STEER_CLAMP_DEG; // L1281
-  if (angle > FSD_STEER_CLAMP_DEG) angle = FSD_STEER_CLAMP_DEG; // L1282
+  if (angle < -FSD_PRACTICAL_LOCK_DEG) angle = -FSD_PRACTICAL_LOCK_DEG; // L1281（§132）
+  if (angle > FSD_PRACTICAL_LOCK_DEG) angle = FSD_PRACTICAL_LOCK_DEG; // L1282（§132）
 
   const maxHeadingRad = (FSD_MAX_HEADING_DEG * FSD_PI) / 180.0; // L1290
-  const K = (angle / 360.0) * maxHeadingRad; // L1291 滿舵 = 最大彎（分母跟 clamp）
+  const K = (angle / FSD_PRACTICAL_LOCK_DEG) * maxHeadingRad; // L1291 滿舵 = 最大彎（分母跟 clamp，§132 同源的 260）
 
   for (let i = 0; i <= FSD_SAMPLES; i++) {
     // L1293-1325
@@ -411,8 +421,15 @@ export function renderFsd(ctx: CanvasRenderingContext2D, s: SimCtx): void {
   const m = s.model;
   const now = s.now;
 
-  // —— 觸發閘（邊緣檢測照源碼；§122 ±3° 顯示閘＋退場 3 秒延遲）——
+  // —— 觸發閘（邊緣檢測照源碼；§122 修訂：±5° 顯示閘＋退場 3 秒窗口、窗口內跟舵唔凍）——
   const rawAngle = Math.trunc(m.steeringDeg); // (int)car.steeringAngle（steeringDeg 已係 1°/tic 整數）
+  // §132：插值目標空間要同幾何空間同寬 ⇒ clamp 喺**插值之前**（唔准淨係喺
+  // updateFsdGeometry 內收，否則 >260° 嘅 anim 余量會令回舵頭 1–2 幀冇幾何變化）。
+  //  ⚠ 顯示閘照食原始 rawAngle（韌體都係：閘喺 clamp 之前），唔准收 m.steeringDeg。
+  const fsdTargetAngle = Math.max(
+    -FSD_PRACTICAL_LOCK_DEG,
+    Math.min(FSD_PRACTICAL_LOCK_DEG, rawAngle),
+  ); // §132 韌體對應：update() 內 raw_angle 嗰兩行 clamp
   const fsdShowRaw =
     m.gear === "R" || // R 檔常駐
     (m.gear === "D" && // D 檔 ≤25 km/h ＋ |舵角|>3°
@@ -421,13 +438,13 @@ export function renderFsd(ctx: CanvasRenderingContext2D, s: SimCtx): void {
   let showFsd: boolean;
   if (fsdShowRaw) {
     showFsd = true;
-    sFsdExitPending = false; // 又郁返出 ±3° ⇒ 取消倒數
+    sFsdExitPending = false; // 又跨出 ±5° ⇒ 取消倒數
   } else if (
     m.gear === "D" &&
     m.speed <= FSD_GEAR_SPEED_GATE_KMH &&
     (sFsdOpa !== 0 || sLastShowFsd)
   ) {
-    // 唯一令 show_raw 翻 false 嘅係舵角退返 ±3°（且而家仲顯示緊／上次幀顯示緊）
+    // 唯一令 show_raw 翻 false 嘅係舵角退返 ±5°（且而家仲顯示緊／上次幀顯示緊）
     if (!sFsdExitPending) {
       sFsdExitPending = true;
       sFsdExitT0 = now;
@@ -493,11 +510,12 @@ export function renderFsd(ctx: CanvasRenderingContext2D, s: SimCtx): void {
     }
     const minUpdateMs = sFsdMinUpdateMs; // L3941
     // —— 插值角（L3959-3999）——
+    // §132：目標食 fsdTargetAngle（±260 clamp 後），唔食 rawAngle ⇒ 同幾何空間同寬。
     if (!sFsdAnimValid || freshEntry) {
-      sFsdAnimAngle = rawAngle; // L3962 新進入直接對齊，由零開始追
+      sFsdAnimAngle = fsdTargetAngle; // L3962 新進入直接對齊，由零開始追
       sFsdAnimValid = true; // L3963
     }
-    const delta = rawAngle - sFsdAnimAngle; // L3965
+    const delta = fsdTargetAngle - sFsdAnimAngle; // L3965
     const angleMoved = Math.abs(delta) >= FSD_ANGLE_DEADBAND_DEG; // L3966
     const rateOk = now - sFsdLastUpdMs >= minUpdateMs; // L3967
     const effSpeed = m.unitIsMph ? Math.round(m.speed * 0.621371) : m.speed; // L3978（(int)roundf；正數 ⇒ Math.round 同款）
@@ -518,13 +536,11 @@ export function renderFsd(ctx: CanvasRenderingContext2D, s: SimCtx): void {
     ) {
       sLastFsdR = curR; // L3985
       const absD = Math.abs(delta); // L3988
-      // §123B 非線性增益：≤6° snap；6–25° ×0.6；>25° ×0.8（舊 max(3,|Δ|/3)）
+      // §130：≤6° snap；>6° max(5°, |Δ|×0.65)（舊 §123B ≤25°×0.6／>25°×0.8）
       const step =
         absD <= FSD_STEP_SNAP_DEG
           ? absD
-          : absD <= FSD_STEP_MID_DEG
-            ? absD * FSD_STEP_GAIN_MID
-            : absD * FSD_STEP_GAIN_HIGH;
+          : Math.max(FSD_STEP_CATCH_MIN_DEG, absD * FSD_STEP_CATCH_GAIN);
       sFsdAnimAngle += delta >= 0.0 ? step : -step; // L3991
       sLastFsdAngle = roundAway(sFsdAnimAngle); // L3992-3994（量化後角度；診斷口徑）
       sFsdIsR = curR; // L3995
