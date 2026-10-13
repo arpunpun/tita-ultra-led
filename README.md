@@ -377,7 +377,7 @@ Build（隔離副本 `/tmp/tita_s132/firmware`，同 c3013ac baseline 對照）�
 
 ## 1y. §133 批次（2026-10-13：`feature/navi-amap-integration` 唔會合併入——非 AMap 改動全部搬返 master）
 
-用家決策：呢條 feature 支唔會 merge。由分叉點 `e50589c` 計，branch 上面 12 個 commit 入面**同高德／ANCS 無関**嘅改動要落 master。做法唔係 merge：喺隔離 worktree 做 **squash 三方合併**（master `edd8419` × feature `c3013ac`），再逐條剔除 amap island，成果做新 branch `hud-sync-to-master`（master ref 由用家批先郁）。
+用家決策：呢條 feature 支唔會 merge。由分叉點 `e50589c` 計，branch 上面 12 個 commit 入面**同高德／ANCS 無関**嘅改動要落 master。做法唔係 merge：喺隔離 worktree 做 **squash 三方合併**（master `edd8419` × feature `c3013ac`），再逐條剔除 amap island，成果做新 branch `hud-sync-to-master`；用家 2026-10-13 落令 `go` ⇒ 已 `git merge --ff-only` **快轉 master 至 `e939a0e`**（主 worktree 检出紧 master，即本倉）。
 
 | 項 | 內容 | 判詞 |
 |---|---|---|
@@ -386,7 +386,7 @@ Build（隔離副本 `/tmp/tita_s132/firmware`，同 c3013ac baseline 對照）�
 | ③ 最大實際收益＝分區表 | master 張 `partitions.csv` 一直仲係 §124 燒機版（nvs 64KB 跨 0xe000、app0@0x20000，而平台硬編 `board_upload.offset_address=0x10000` ⇒ 每次有線燒機寫 8 KB 落配置區＋ROM 搵唔到 app＝`entry 0x403c98d0`→`rst:0x3` boot loop），修復從前只喺 feature 支 ⇒ 本次連修復同平台硬約束理據一齊入 master | 合併後：`nvs 0x9000+0x5000 / otadata 0xe000 / app0 0x10000 / app1 0x3A0000 / spiffs 0x720000`，冇 `phy_init` 格 ⇒ `pio run -t upload` 同手動 `write_flash 0x10000` 兩條路重新成立 |
 | ④ 順手收嘅漏帳 | §132 連 `tools/fsd_bbox_sim.py` 一齊補返 §129 `PAD 6→3`／§130 `SAMPLES 20→12`（呢檔檔頭明列「改嗰邊要改呢邊」，兩批都漏咗）＋`ANGLE_CLAMP 260` | 實跑 `--worst`：最壞 D 240°＝147,256 px（67.8% 全屏），240/300/360 同數 ⇒ 滿舵平台如設計 |
 
-Build（`/tmp/tita_master_sync` 隔離 worktree，主 worktree ＋ master ref 全程冇郁）：`default` SUCCESS RAM 260,384 B（79.5%）／Flash 2,681,161 B（73.1%）——對照 c3013ac baseline（260,272／2,672,529）⇒ RAM +112／Flash +8,632，即 master 側 §124 QR 配置屏＋§126 presence 碼；`-mf` 260,384／2,681,193、`-sd` 260,360／2,681,469（Shadow-Direct 慳返 24 B DRAM）、`-gov` 260,400／2,681,425；**`-lean` 亦 SUCCESS**（RAM 251,960 B 76.9%／Flash 2,215,233 B）⇒ §128b 登記嘅 `dram0_0_seg overflowed by 4224 B` 喺合併樹唔再出現（同時有 master 嘅 `-DHUD_WIFI_CONFIG=0` ＋ feature 嘅 `fsd_recip4096` DROM 搬移，兩數相加先解到——呢條舊帳可以收）。`npx tsc --noEmit` clean（§124 配置 tab × §129–132 sim 同樹）。
+Build（先喺 `/tmp/tita_master_sync` 隔離 worktree 建 commit＋驗数，**建 commit 期間主 worktree 冇郁**；快轉後喺本倉再跑一次確認）：`default` SUCCESS RAM 260,384 B（79.5%）／Flash 2,681,161 B（73.1%）——對照 c3013ac baseline（260,272／2,672,529）⇒ RAM +112／Flash +8,632，即 master 側 §124 QR 配置屏＋§126 presence 碼；`-mf` 260,384／2,681,193、`-sd` 260,360／2,681,469（Shadow-Direct 慳返 24 B DRAM）、`-gov` 260,400／2,681,425；**`-lean` 亦 SUCCESS**（RAM 251,960 B 76.9%／Flash 2,215,233 B）⇒ §128b 登記嘅 `dram0_0_seg overflowed by 4224 B` 喺合併樹唔再出現（同時有 master 嘅 `-DHUD_WIFI_CONFIG=0` ＋ feature 嘅 `fsd_recip4096` DROM 搬移，兩數相加先解到——呢條舊帳可以收）。`npx tsc --noEmit` clean（§124 配置 tab × §129–132 sim 同樹）。
 ⚠ 未燒未枱架：合併後嘅 default 映像未落板；搬支屬**重構唔係重寫**，所以判詞唔係「編到＝啱」——返 master 之後第一件事照舊係 `carpet_sweep_d`／`traffic_light`／`ap_attention`／`charge_door` 四條行程 ＋ §131 `[FLUSH_SEG]` 實數。
 
 ---
