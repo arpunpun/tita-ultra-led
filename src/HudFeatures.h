@@ -30,6 +30,13 @@
 //  ⚠ 呢啲旗標都唔影響任何訊號解碼／數據層：p[] 照解、FlightLog 照記，
 //    走嘅只係「渲染」同「調試通道」。
 //
+//  HUD_FSD_GATE_PROBE（§134，純取證）
+//      0（預設）：唔編譯，量測面唔進生產映像。
+//      1          ：光毯每 2 秒印一行 `[S134G]`，將「點解呢一幀冇重繪」拆成
+//                 三道閘各自嘅拒収計數（`rmove` 死區／無移動、`rcad` 節流、
+//                 `rdefer` 數字優先讓位）。**只讀計數，唔改任何決策**。
+//                 只喺 `env:esp32-s3-devkitc-1-probe` 開，其他 env 必須保持 0。
+//
 //  HUD_WIFI_CONFIG（§124）
 //      1（預設）：手機連 HUD 熱點改配置＋經 WiFi 推 bin（OTA）。
 //      0          ：`HudPortal` 成段唔編譯 ⇒ 冇 WiFi／WebServer／Update 依賴，
@@ -48,6 +55,10 @@
 
 #ifndef HUD_AUX_BADGES
 #define HUD_AUX_BADGES 0      // 關閉：能耗條＋驅動模式徽章（用家要求刪除）
+#endif
+
+#ifndef HUD_FSD_GATE_PROBE
+#define HUD_FSD_GATE_PROBE 0  // §134：光毯閘門計數取證，只喺 -probe env 開
 #endif
 
 #ifndef HUD_WIFI_CONFIG

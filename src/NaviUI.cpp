@@ -177,7 +177,7 @@ static lv_obj_t* s_speed_box = nullptr;
 static lv_obj_t* s_speed_label = nullptr;
 static lv_obj_t* s_kmh_label = nullptr;
 
-// 羅盤方位指示（D 檔專屬）：冰藍小三角指向車頭朝向（vehicleHeading 0=北；§117⑦ 實車證逆時針，90=西）
+// 羅盤方位指示（D 檔專屬）：黃色小三角指向車頭朝向（§136；vehicleHeading 0=北；§117⑦ 實車證逆時針，90=西）
 static lv_obj_t* s_heading_triangle = nullptr;
 static lv_obj_t* s_heading_box = nullptr;
 static uint16_t  s_heading_last = 0xFFFF;  // 上次方位角（0xFFFF = 未寫過）
@@ -576,7 +576,7 @@ static void speed_tiles_render(int shown)
 }
 
 // 羅盤方位三角形指示器繪製回調
-// 繪製一個指向車輛朝向的三角形（§116② 冰藍，無邊框）
+// 繪製一個指向車輛朝向的三角形（§136 黃色，無邊框）
 static void heading_triangle_draw_cb(lv_event_t* e)
 {
     lv_obj_t* obj = lv_event_get_target(e);
@@ -586,9 +586,13 @@ static void heading_triangle_draw_cb(lv_event_t* e)
     lv_draw_rect_dsc_t tri_dsc;
     lv_draw_rect_dsc_init(&tri_dsc);
     // §116②：舊 #FF3030 同 BSM／AEB／車門紅弧／煞車環五種紅搶同一語義，
-    //  用家「唔係警示，唔准睇成撞車提示」⇒ 改科技冰藍（同 AP 藍環 00A8FF 同系
-    //  但更亮，保證細三角喺圓幕邊緣仍睇得清）。
-    tri_dsc.bg_color = lv_color_make(0x00, 0xE5, 0xFF);
+    //  用家「唔係警示，唔准睇成撞車提示」⇒ 改科技冰藍。
+    // §136 用家落令「羅盤改為黃色」⇒ 冰藍退位。黃嘅選值有兩條限制：
+    //  ① 唔准引入第三種黃——倉底琥珀家族已佔住 255,165,0（BSM L1／車門弧／轉向燈），
+    //     再開一個 0xFFxx 級別嘅新黃會令三個黃喺 AMOLED 上分唔清；
+    //  ② 復用倉底唯一嘅純黃 255,220,0（同 §121 交通燈閃黃同一份 RGB），
+    //     語義靠「位置（圓幕邊緣）＋形狀（實心小三角）＋恆亮唔閃」同交通燈分開。
+    tri_dsc.bg_color = lv_color_make(255, 220, 0);
     tri_dsc.bg_opa = LV_OPA_COVER;
     tri_dsc.border_width = 0;
 
@@ -647,7 +651,7 @@ static void speed_tiles_release(void)
     lv_obj_invalidate(s_speed_label);
 }
 
-// 羅盤方位小三角指示器（D 檔專屬，§116② 冰藍）
+// 羅盤方位小三角指示器（D 檔專屬，§136 黃色）
 // 歷史註記：早期用「方塊代替三角形」做位置驗證，而家畫嘅係真三角形（見 draw cb）。
 static void heading_update_position(lv_obj_t* obj, uint16_t heading)
 {
@@ -4628,6 +4632,42 @@ void NaviUI::update(const TeslaCarStatus& car) {
             updateFsdGeometry(s_fsd_anim_angle, s_fsd_is_r);   // 幾何跟插值角，唔跟量化級距
             s_fsd_geom_dirty = true;
         }
+#if HUD_FSD_GATE_PROBE
+        // §134 取證手（純量測，唔准改任何決策）：每 2 s 一行 `[S134G]`，把「光毯申請重繪」
+        //   呢條鏈上三個嫌疑閘一次攤開，唔再靠推理。
+        // 緣起（2026-10-13 枱架）：default 一幀 145 ms（`refr` 113 ms＝blit 46＋copy 40＋push 27），
+        //   `-sd` 收走 copy ⇒ 幀距 101 ms、`refr` 93 ms，**但 `[FSD86] cb` 得 1–2/s、fps 0.9–1.5**。
+        //   即单幁成本已经不是瓶颈，瓶颈变成「有冇嘢递交俾 LVGL 畫」⇒ 要分得出：
+        //     `rmove=` 死區擋（|delta| < 死區，含 §132 clamp 之後嘅平台段）
+        //     `rcad=`  節拍擋（now - last < cad；cad 係退避後嘅實際值，唔係基數）
+        //     `rdefer=` 讓車速數字擋（§123B）
+        //   `clamp=` 係 §132 收口後實際進入插值嘅目標角 ⇒ 直接睇到 260 平台段有冇食咗幾多幀。
+        //   `last_age=` 0 表示本幀啱啱行過幾何（gate 開咗）。
+        {
+            static uint32_t s_gp_t0 = 0, s_gp_upd = 0, s_gp_gate = 0, s_gp_rmove = 0;
+            static uint32_t s_gp_rcad = 0, s_gp_rdefer = 0;
+            const bool gp_pass = (angle_moved && rate_ok && !defer_fsd);
+            s_gp_upd++;
+            if (gp_pass) s_gp_gate++;
+            else if (!angle_moved) s_gp_rmove++;
+            else if (!rate_ok) s_gp_rcad++;
+            else s_gp_rdefer++;
+            if (now - s_gp_t0 >= 2000u) {
+                s_gp_t0 = now;
+                Serial.printf("[S134G] upd=%u gate=%u rmove=%u rcad=%u rdefer=%u "
+                              "cad=%u gap=%u last_age=%u | raw=%d clamp=%d anim=%d db=%d opa=%u defer=%d digit=%d\n",
+                              (unsigned)s_gp_upd, (unsigned)s_gp_gate,
+                              (unsigned)s_gp_rmove, (unsigned)s_gp_rcad, (unsigned)s_gp_rdefer,
+                              (unsigned)s_fsd_min_update_ms, (unsigned)fsd_frame_gap_ms,
+                              (unsigned)(now - s_fsd_last_upd_ms),
+                              (int)car.steeringAngle, (int)raw_angle,
+                              (int)(s_fsd_anim_angle * 10.0f),   // ×10 ⇒ 一位小數，唔靠 %f
+                              (int)(FSD_ANGLE_DEADBAND_DEG * 10.0f),
+                              (unsigned)s_fsd_opa, (int)defer_fsd, (int)digit_will_move);
+                s_gp_upd = s_gp_gate = s_gp_rmove = s_gp_rcad = s_gp_rdefer = 0;
+            }
+        }
+#endif
         s_last_show_fsd = true;
         // 隱藏旗標交由透明度收尾統一處理；此處只要確保顯示中不被 hidden
         navi_show(s_fsd_carpet);
@@ -5089,7 +5129,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
         lv_obj_add_flag(s_r_corner_l, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_r_corner_r, LV_OBJ_FLAG_HIDDEN);
 
-        // D 檔：羅盤方位冰藍小三角（跟隨 heading 移動到螢幕邊緣）
+        // D 檔：羅盤方位黃色小三角（§136；跟隨 heading 移動到螢幕邊緣）
         navi_show(s_heading_box);
         // §119：move_foreground 只在「入 D 邊沿」做一次（舊版每幀執行＝每幀改
         //  child order，同 docs §5.13「每次入 D」宣稱不符）。

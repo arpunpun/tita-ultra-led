@@ -257,7 +257,7 @@ out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
   right = (obj_cx + tri_base*0.5f*sinf(angle+2.0944f), obj_cy − tri_base*0.5f*cosf(angle+2.0944f));
   ```
   ⇒ 尖端離中心 10px、底兩角離中心 8px，底角在尖端方向 ∓120°（2.0944 rad = 2π/3）。
-- 顏色 (0xFF,0x30,0x30) opa cover，用 `lv_draw_polygon` 畫 3 點。
+- 顏色 **§136 純黃 `lv_color_make(255, 220, 0)`**（`#FFDC00`；同 §121 交通燈閃黃同一份 RGB，靠位置＋實心小三角＋恆亮同交通燈分語義）opa cover，用 `lv_draw_polygon` 畫 3 點。歷史：`#FF3030` 紅（§116② 前）→ `#00E5FF` 冰藍（§116②）→ 黃（§136 用家落令）。
 - ⚠ 只在 D 檔顯示；R/N/P 隱藏（L4227-4229 等）。
 
 ### 3.8 限速牌＋超速閃（L3282-3321）

@@ -189,7 +189,7 @@ function renderHeadingTriangle(ctx: CanvasRenderingContext2D, s: SimCtx): void {
   ctx.lineTo(leftX, leftY);
   ctx.lineTo(rightX, rightY);
   ctx.closePath();
-  ctx.fillStyle = "#00e5ff"; // §116② tri_dsc.bg_color (0x00,0xE5,0xFF) 科技冰藍（L576）
+  ctx.fillStyle = "#ffdc00"; // §136 tri_dsc.bg_color (255,220,0) 純黃（同 §121 交通燈閃黃同一份 RGB）（L595）
   ctx.fill(); // lv_draw_polygon 3 點（L611-619）；border_width=0 ⇒ 冇白邊（L578）
 }
 

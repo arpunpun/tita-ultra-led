@@ -435,7 +435,44 @@ def _traffic_light_seq(sec=30.0):
                        tcControlLightState=1, tcControlDistance=50)
 
 
+def _s135_combo_seq(sec=30.0):
+    """§135 用家回報組合（交通燈＋光毯＋速度＋BSM 四者同時）——殘影／卡帧嘅複載重現。
+
+    為咩要砌成一條：之前所有量測都係**單物件載荷**（`carpet_sweep_d` 得光毯、
+    `traffic_light` 得圈、`bsm_levels` 得弧），而用家目視講嘅係四樣疊埋一齊。
+    複載下失效面先會浮現：髒矩形多過 LVGL `LV_INV_BUF_SIZE` ⇒ 併成全屏、
+    光毯兩條提交矩形同交通燈／BSM 邊沿互相覆蓋。
+
+    節拍（5 s 一輪，跑 6 輪）：
+      · 舵角：±300° 連續往返（120°/s，跨 §132 見頂平台 ⇒ 同時驗平台段）
+      · 車速：uiSpeed=8 **恆定**（D 檔光毯閘門 `speed<=15`，而且速度數字唔郁
+              ⇒ 將「數字每幀都變」呢個變因剔走，剩幾何疊加）
+      · 交通燈：0–2.5 s 紅(tc=1)／2.5–5 s 綠(tc=2)，距離 50 m 固定（尺寸唔變 ⇒
+              只验閃色，唔把「凍尺寸」混入本次判詞）
+      · BSM：每 2.5 s 換一档（0 → L1 黃 → L2 紅 → 同側打燈），左右交替
+    判詞（配 `env:…-inv` 嘅 `[INVCHK] ghost=… bbox=`）：
+      · ghost bbox 落喺光毯帶（y≥200 且 x 隨舵角移）⇒ 光毯 canvas 清零面積唔蓋到繪圖面積；
+      · bbox 落喺圓周弧（BSM／交通燈）⇒ 邊沿物件自己冇 invalidate；
+      · ghost=0 而用家仍見殘影 ⇒ 殘影喺**面板／推送**層，唔喺 invalidate 層。
+    """
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < sec:
+        el = (time.monotonic() - t0) % 5.0
+        ph = ((time.monotonic() - t0) % 2.5) / 2.5
+        ang = (-300 + 600 * ph) if ph < 1 else (300 - 600 * (ph - 1))
+        cyc = int((time.monotonic() - t0) // 2.5) % 4
+        bsm = [dict(), dict(blindSpotRearLeft=1), dict(blindSpotRearRight=2),
+               dict(blindSpotRearLeft=2, indicatorLeft=2)][cyc]
+        st = dict(gear=4, uiSpeed=8, steeringAngle=steer(ang),
+                  tcControlDistance=50,
+                  tcControlLightState=1 if el < 2.5 else 2)
+        st.update(bsm)
+        yield base(**st)
+
+
 SCENARIOS = {
+    # ---- §135 複載重現（交通燈＋光毯＋速度＋BSM）：配 -inv env 攞 [INVCHK] ghost bbox
+    "combo_s135":      lambda: _s135_combo_seq(),
     # ---- 光毯流暢度：±360 平滑掃，120°/s，視覺应無一格一格
     #   ⚠ speed 必須 ≤15：D 檔 show_fsd 閘門係 `speed <= 15`（src/NaviUI.cpp），
     #     高速下光毯根本唔會上屏（R 檔無速度閘，carpet_sweep_r 維持原樣）。
