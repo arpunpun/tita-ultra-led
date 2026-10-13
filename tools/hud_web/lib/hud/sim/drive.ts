@@ -204,16 +204,28 @@ export function renderDrive(ctx: CanvasRenderingContext2D, s: SimCtx): void {
   const gearJustSwitched = lastGearInSpeedBox !== "D"; // L4613-4616（本分支只跑 gear=='D'）
   lastGearInSpeedBox = "D";
   if (m.isHold) {
-    // HOLD 分支（L4621-4626）：顯示字串 "HOLD" 唔係數字 ⇒ 每次 resync（L4623），
+    // HOLD 分支（L4621-4634）：顯示字串唔係數字 ⇒ 每次 resync（L4623），
     // 否則回到數字時會由上一筆時速滾過來（L4608-4611）
     wasHold = true;
     rollResync = true; // s_speed_roll.resync()
-    // uni_105 "HOLD" 白 @CENTER(0,−5)（L4624-4626）
-    f.uni105.draw(ctx, "HOLD", 0, CY - 5 - f.uni105.lineHeight / 2, {
-      color: WHITE,
-      align: "center",
-      containerW: SCREEN,
-    });
+    if (m.speed === 0) {
+      // §137（用家直令）：HOLD 狀態下先至「0 變 H」——0 呢個显示位嘅替換，唔係
+      //  「H＝0」符號等價（非 HOLD 嘅 0 照行數字路徑）。uni_280 同普通兩位數時速
+      //  同款字體（glyph 'H' 喺 cmap 內），對齊 y=−7 同數字一致；
+      //  韌體鏡像 NaviUI.cpp §137 分支。
+      f.uni280.draw(ctx, "H", 0, CY - 7 - f.uni280.lineHeight / 2, {
+        color: WHITE,
+        align: "center",
+        containerW: SCREEN,
+      });
+    } else {
+      // 非零速 HOLD 照舊：uni_105 "HOLD" 白 @CENTER(0,−5)
+      f.uni105.draw(ctx, "HOLD", 0, CY - 5 - f.uni105.lineHeight / 2, {
+        color: WHITE,
+        align: "center",
+        containerW: SCREEN,
+      });
+    }
   } else {
     // 介面唔顯示 MPH ⇒ effective_speed = car.speed 原始值，恆 km/h（L4628-4629）
     const eff = m.speed;
@@ -309,12 +321,17 @@ export function renderReverse(ctx: CanvasRenderingContext2D, s: SimCtx): void {
     sBorderHold.wasActive = false;
   }
 
-  // ---- §115④ 角標 ◀▶（舵角觸發＋遲滯）----
-  //  韌體：|θ|>90° 入、75° 出；θ>0 ⇒ 光毯朝 +x ⇒ ▶（同 updateFsdGeometry 一致）。
+  // ---- §115④ 角標（舵角觸發＋遲滯）----
+  //  韌體：|θ|>90° 入、75° 出；θ>0 ⇒ 光毯朝 +x ⇒ 右指（同 updateFsdGeometry 一致）。
   //  韌體 cur 讀物件 HIDDEN flag（R 以外 P/D/N 每幀隱藏）⇒ 模擬器由 noteNonReverseGear()
-  //  喺非 R 幀歸 false，語義相同。字形：montserrat_22 "◀"/"▶" LEFT_MID(25,0)/RIGHT_MID(−25,0)，
-  //  琥珀 (255,149,0)（建立 L2746-2759）；vendored ms22 冇呢兩粒 glyph ⇒ 以等價實心三角近似
-  //  （闊 20×高 22，盒左緣 x=25／右緣 x=441、垂直置中 y=233）。
+  //  喺非 R 幀歸 false，語義相同。
+  //  §140 口徑對齊：本段舊註寫「montserrat_22 ◀/▶ ＋以等價實心三角近似」——真相係
+  //  U+25C0/25B6 從來唔喺 ms22 覆蓋範圍（檔頭 `-r 0x20-0x7F,0xB0,0x2022`＋FA5 符號表），
+  //  LVGL `LV_USE_FONT_PLACEHOLDER` 對缺字畫 1px 空心方 ⇒ 用家 R 檔所見「左右兩個方型」。
+  //  韌體現改自繪實心三角（NaviUI.cpp `r_corner_arrow_draw_cb`），本段由「近似」升做
+  //  「同一份幾何」：盒 21×23（LEFT_MID 25 ⇒ x 25..45；RIGHT_MID −25 ⇒ LVGL 右緣 466−1−25=440
+  //  ⇒ x 420..440，舊註 441 差 1 px 一齊收）、尖端朝外距盒緣 3 px、底邊 y 233±11、
+  //  琥珀 (255,149,0) 不變。
   const ang = Math.trunc(m.steeringDeg);
   cornerLOn = cornerLOn ? ang <= -75 : ang < -90;
   cornerROn = cornerROn ? ang >= 75 : ang > 90;
@@ -331,9 +348,9 @@ export function renderReverse(ctx: CanvasRenderingContext2D, s: SimCtx): void {
     }
     if (cornerROn) {
       ctx.beginPath();
-      ctx.moveTo(441 - 3, 233);         // tip（右）
-      ctx.lineTo(441 - 20, 233 - 11);
-      ctx.lineTo(441 - 20, 233 + 11);
+      ctx.moveTo(440 - 3, 233);         // tip（右）
+      ctx.lineTo(420, 233 - 11);
+      ctx.lineTo(420, 233 + 11);
       ctx.closePath();
       ctx.fill();
     }

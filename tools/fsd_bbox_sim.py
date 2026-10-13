@@ -12,7 +12,8 @@
     ② 喺改代碼之前就知道「收細 canvas 有冇著數」，唔使試錯。
 
 ⚠ 呢個**唔係 golden test**：公式係由 `src/NaviUI.cpp` 嘅 `updateFsdGeometry()`
-  手工抄過嚟（同步點：`xCenter/yBottom/yTop/height/halfW/maxHeadingRad/實用滿舵角 260（§132）/
+  手工抄過嚟（同步點：`xCenter/yBottom/yTop/height/halfW/maxHeadingRad/曲率分母 260（§132）＋
+  舵角範圍 360（§138）/
   FSD_SAMPLES 12（§130）`、箭嘴 `back=42 spread=30 tip 內縮 14`、餘裕 3 px（§129））。
   改其中一处一定要改另一处，否则呢個預測器就會講大話——所以每行都標咺嚟自邊度。
   真正嘅判詞永远係固件印嘅 `bb=`／`bbw=`，唔係呢度。
@@ -33,10 +34,14 @@ Y_TOP = 0.0
 HEIGHT = 466.0
 HALF_W = 80.0                       # 寬度 160 px（66→80 加寬光毯）
 MAX_HEADING_RAD = math.radians(55.0)  # 40→55
-# §132 實用滿舵角：曲線分母＋clamp 同源（舊 360＝實測 lock-to-lock 全行程）。
-#   判詞（同式逐 1° 差分）：±360 下 mid 帶緣 0.156–0.196 px/°、−360..−250 成 110°
-#   淨係郁 11.7 px ⇒「大舵冇角度變化」；260 ⇒ 0.215–0.271 px/°，總位移 63.9 px 冇變。
-ANGLE_CLAMP = 260.0
+# §132 實用滿舵角＝曲線分母（斜率 55°/260°）；§138 起 clamp 拆做 STEER_CEIL。
+#   判詞（同式逐 1° 差分）：±360 分母下 mid 帶緣 0.156–0.196 px/°、−360..−250 成 110°
+#   淨係郁 11.7 px ⇒「大舵冇角度變化」；分母 260 ⇒ 0.215–0.271 px/°，總位移 63.9 px 冇變。
+#   §132 連帶嘅 ±260 clamp 把 260..355 釘成死區（用家實測「270..360 冇郁」＝0.000 px/°），
+#   §138 改成：斜率照 260、範圍放返 360 ⇒ 260..360 攞返 0.153 px/°（淨移 15.3 px、
+#   逐档單調），360 處彎度 76.2°（maxHeading 55° 嘅語義改做「260° 處彎度」）。
+ANGLE_DENOM_DEG = 260.0             # NaviUI.cpp:1512 分母（§132 斜率）
+STEER_CEIL_DEG = 360.0              # NaviUI.cpp:1499-1500／4582-4583 clamp（§138）
 SAMPLES = 12                        # §130（舊 20）
 PAD = 3                             # §129（舊 6）：8×8 dither＋圓端帽喺 3 px 內閉合
 ARROW_TIP_IN = 14.0
@@ -51,8 +56,8 @@ ROW_XACT_US = 15                    # 一行 = CS＋cmd/addr＋DMA poll（未實
 
 def geometry_bbox(angle_deg: float, is_r: bool):
     """回傳 (x1, y1, x2, y2)（含 PAD、已 clamp 到 0..465），同 naviui_fsd_geom_bbox() 同口徑。"""
-    angle = max(-ANGLE_CLAMP, min(ANGLE_CLAMP, float(angle_deg)))
-    k = (angle / ANGLE_CLAMP) * MAX_HEADING_RAD
+    angle = max(-STEER_CEIL_DEG, min(STEER_CEIL_DEG, float(angle_deg)))  # §138 衛生閘 360
+    k = (angle / ANGLE_DENOM_DEG) * MAX_HEADING_RAD                    # §132 斜率 55°/260°
 
     pts_l, pts_r, pts_c = [], [], []
     for i in range(SAMPLES + 1):

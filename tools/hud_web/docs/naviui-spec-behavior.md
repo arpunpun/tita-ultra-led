@@ -206,7 +206,7 @@ out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
 - 單位：`int effective_speed = car.speed;` ⇒ **恆 km/h，冇 mph 換算**（註釋：「介面唔顯示 MPH」；`car.speed` 內部即 km/h）。
 - 字體：三位（`>= 100`）uni_270 + letter_space −10；兩位 uni_280 + ls 0。
 - 對齊：`navi_align(s_speed_label, LV_ALIGN_CENTER, three_digit ? -12 : 0, -7)`。
-- HOLD：`car.isHold` ⇒ uni_105 `"HOLD"` @CENTER(0,−5)（隱藏數字位）。
+- HOLD（§137 用家直令）：**只喺 HOLD 狀態下「0 變 H」**——`speed == 0` ⇒ 0 嘅显示位換做「H」uni_280 @CENTER(0,−7)（同兩位數時速同款字體＋同對齊）；**非 HOLD 嘅 0 唔受影響**（照行數字路徑顯示「0」，H 唔係 0 嘅通用替換符）。`speed > 0`（蠕行）⇒ uni_105 `"HOLD"` @CENTER(0,−5)。兩子態進入都 `s_speed_roll.resync()`；`s_kmh_label` 喺兩種 HOLD 都收起（可見閘 `!isHold` 冇改）。web sim 鏡像 `drive.ts` HOLD 分支。
 - 「km/h」小字：**源碼恆隱藏**（唔顯示；R 檔才有 km/h）。
 - 滾動（NaviRoll）：
   ```c
@@ -220,9 +220,13 @@ out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
 ### 3.4 R 檔（L4226-4270）
 - 車速大字同 D 檔同字體規則：`"%d"`，>=(100) uni_270 / 兩位 uni_280，ls −10/0，`navi_align(CENTER, speed>=100?-12:0, -7)`。
 - 單位 `"km/h"` ms_18 (200,210,220) @CENTER(0,112)。
-- 角標 `"◀"`/`"▶"` ms_22 (255,149,0) @LEFT_MID(25,0)/RIGHT_MID(−25,0)：§115④ 改由**舵角**驅動——
-  `|θ|>90°` 入、`<75°` 出（遲滯）；θ>0 ⇒ 光毯朝 +x ⇒ ▶（同 `updateFsdGeometry` 同向）。
+- 角標（§140 起為**自繪實心三角**，不再是 label 字形）：盒 21×23 @LEFT_MID(25,0)/RIGHT_MID(−25,0)，
+  20×22 尖端朝外、垂直置中 y=233、琥珀 (255,149,0)，`LV_EVENT_DRAW_MAIN` + `lv_draw_polygon`。
+  換載體原因：`montserrat_22` 覆蓋 `-r 0x20-0x7F,0xB0,0x2022` ＋ FontAwesome5 碼表，U+25C0/U+25B6 兩樣冇；
+  `LV_USE_FONT_PLACEHOLDER` 默認 1 ⇒ LVGL 用文字色畫 1px 空心方（即 R 檔相片「左右兩個方型」）。
+  觸發規則唔變：§115④ 由**舵角**驅動——`|θ|>90°` 入、`<75°` 出（遲滯）；θ>0 ⇒ 光毯朝 +x ⇒ 右（同 `updateFsdGeometry` 同向）。
   目前狀態直接讀物件 `LV_OBJ_FLAG_HIDDEN`（唔另開跟蹤器）⇒ P/D/N 分支每幀隱藏自然入帳。
+  模擬器 `drive.ts` §115④ 段同几何鏡像（右盒 x 420..440，跟 LVGL 實測盒緣 466−1−25）。
   （舊閘 `cornerRadarLeft/Right` 恆 false 已廢，欄位仍冇寫入點。）
 - **無測距膠囊**（註釋 L329-331：raw76 冇測距欄位）。
 - 源碼**冇**倒車鏡頭/距離數字。
@@ -402,7 +406,7 @@ out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
 - 淡入：每步 60 ms、步進 +85 opa ⇒ `0→85→170→255` 恰 3 步 = 180 ms。
 - 淡出：**即時歸 0**（`fsd_target == 0` 分支直接 `s_fsd_opa = 0;`，L3752-3755，冇過渡；源碼註釋明言「淡出改為『即刻歸零』」）。
 - 幾何（updateFsdGeometry L1250-1299）：
-  - `steeringAngle` clamp ±260（§132 實用滿舵角）；`K = (angle/260) * 55°`（maxHeadingRad = 55°，分母跟 clamp）。插值目標同樣先 clamp 先比較 ⇒ 回舵頭一幀唔會「有步長冇幾何變化」；§122 顯示閘（|舵角|>5）照食**原始**舵角。
+  - `steeringAngle` clamp **±360**（§138 訊號衛生閘 `FSD_STEER_CEIL_DEG`）；`K = (angle/260) * 55°`（§132 斜率分母 260，`maxHeadingRad`＝260° 處彎度；360° 處實際 76.2°）。§132 舊版兩處 clamp 都釘 260 ⇒ 260..355 死區 0.000 px/°（用家實測「270..360 冇郁」），§138 拆做「260 俾斜率、360 俾範圍」：0..260 仍 0.217 px/°，260..360 得 0.153 px/°（淨移 15.3 px、單調）。插值目標同樣先 clamp 先比較（**同值**，唔准只改一邊）⇒ 回舵頭一幀唔會「有步長冇幾何變化」；§122 顯示閘（|舵角|>5）照食**原始**舵角。
   - 原點：xCenter 233、yBottom 466、yTop 0、height 466、halfW 80。
   - D：`cy = 466 − dy`；R：`cy = dy`（鏡像）。
   - `dx = (1−cos(Kt))/K * 466`、`dy = sin(Kt)/K * 466`；12 取樣（FSD_SAMPLES=12，§130 舊 20）。
@@ -461,7 +465,7 @@ out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
 1. **Loading 環動畫**：NavIUI.h 舊註聲稱逐幀變角度，但源碼只建一次、從未改角度 ⇒ 靜態。
 2. **哨兵真 trigger**：`sentryModeState` → 閃光**冇 wiring**；只可手動 `~SENT`。
 3. **倒車測距**：raw76 冇欄位；R 檔只顯示車速，無距離雷達（radarValid 恆 false）。
-4. **角距標記 ◀▶**：cornerRadar* 恆 false ⇒ 舊閘死碼；§115④ 已改由舵角觸發（唔再「永不顯示」）。
+4. **角距標記**：cornerRadar* 恆 false ⇒ 舊閘死碼；§115④ 已改由舵角觸發（唔再「永不顯示」）；§140 載體由「◀▶ label」換做自繪實心三角（ms22 冇呢兩粒 glyph，placeholder 空心方＝用家 R 檔相片見到的「兩個方型」）。
 5. **限速牌**：`lim = -1` 停用。
 6. **能耗條 / 驅動模式徽章**：`HUD_AUX_BADGES 0` 唔編譯。
 7. **"CHARGING" 狀態字**：源碼冇此字串（只有 COMPLETE/STOPPED/HHMM LEFT）。

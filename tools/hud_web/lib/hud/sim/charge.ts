@@ -13,8 +13,8 @@ export function chargeViewActive(m: PanelModel): boolean {
 // ---- 常量（NaviUI.h L109-112／L55-62／L80-81）----
 const CHG_Y_CLOCK = 44;
 const CHG_Y_SOC = 92;
-const CHG_Y_RANGE = 346;
-const CHG_Y_STATUS = 402;
+const CHG_Y_RANGE = 402;     // §139 兩行互換：續航行（ms_48）落底（NaviUI.h 對調）
+const CHG_Y_STATUS = 346;    // §139：狀態字（ms_16，含 §111③ kW）升上續航行原址
 const RING_W = 6;            // NaviUI.h L55（18→16→14→10→8→6，LUT 帶 r∈(226,232]）
 const RING_R_OUT = 232;      // NaviUI.h L58（中心 232.5）
 const RING_C = 232.5;
@@ -151,10 +151,10 @@ export function renderChargeView(ctx: CanvasRenderingContext2D, s: SimCtx): void
     color: WHITE,
   });
 
-  // （§111③：kW 已併入下方狀態行，呢度唔再畫右側獨立標籤）
+  // （§111③：kW 已併入狀態行，呢度唔再畫右側獨立標籤）
 
-  // ---- 狀態字（L4462-4503＋init L2688-2697：ms_16 ls2 綠，TOP_MID y=402）----
-  // §111③：kW 併入狀態行（「x.xkW 2H50M LEFT」，即續航數字下面）；
+  // ---- 狀態字（L4462-4503＋init：ms_16 ls2 綠，TOP_MID；§139 起 y=346 喺續航行上面）----
+  // §111③：kW 併入狀態行（「x.xkW 2H50M LEFT」）；
   //   COMPLETE/STOPPED 時功率已歸零 ⇒ 唔會拼出超寬組合。
   //   charging_view（L4214 charge_view_active(car)，同 render.ts chargeViewActive 同口徑）：
   //   P 檔「已連線但未插槍」時 base 恆空，唔會誤顯示狀態字。

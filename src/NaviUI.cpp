@@ -639,6 +639,51 @@ static void heading_triangle_draw_cb(lv_event_t* e)
     lv_draw_polygon(draw_ctx, &tri_dsc, tri_points, 3);
 }
 
+// ============================================================================
+// §140 R 檔左右角標：實心三角（取代「◀／▶」文字）
+// ----------------------------------------------------------------------------
+// 根因（用家 R 檔相片「左右有兩個方型」）：`lv_label` 嗰兩粒字形 U+25C0／U+25B6
+//   根本唔喺 montserrat_22 嘅覆蓋範圍內——font 檔頭 `-r 0x20-0x7F,0xB0,0x2022`
+//   ＋一列 FontAwesome5 符號碼，U+25C0/25B6 兩樣冇。LVGL 對缺字嘅行為唔係「唔畫」
+//   而係 `LV_USE_FONT_PLACEHOLDER`（src/lv_conf.h 冇寫 ⇒ lv_conf_internal.h:1260
+//   默認 1）→ 用**文字色**畫一粒 1px 邊框空心方（lv_draw_sw_letter.c:108-122），
+//   尺寸取 font 嘅 box_w×box_h ⇒ 畫面就係琥珀空心長方。
+// 依據：模擬器早一輪已記錄同一事實並自行改畫實心三角（`drive.ts` §115④ 段
+//   「vendored ms22 冇呢兩粒 glyph ⇒ 以等價實心三角近似」）⇒ 三角先係本來的
+//   設計意圖，本批係把固件對返過嚟，唔係改設計。
+// 口徑：20×22 實心三角、尖端朝外、琥珀 255,149,0（原 label 色）、垂直置中 y=233；
+//   盒 21×23 貼 LEFT_MID(25,0)／RIGHT_MID(−25,0) ⇒ 左盒 x 25..45、右盒 x 420..440。
+//   ⚠ 盒尺寸唔可以再縮：DRAW_MAIN 會被 clip 到物件座標，三角必須完全喺盒內。
+// ============================================================================
+static void r_corner_arrow_draw_cb(lv_event_t* e)
+{
+    lv_obj_t* obj = lv_event_get_target(e);
+    lv_draw_ctx_t* draw_ctx = lv_event_get_draw_ctx(e);
+    if (!draw_ctx || !obj) return;
+
+    lv_area_t a;
+    lv_obj_get_coords(obj, &a);
+    const lv_coord_t cy = a.y1 + (lv_area_get_height(&a) - 1) / 2;
+    const bool point_left = ((lv_coord_t)(uintptr_t)lv_obj_get_user_data(obj)) == 0;
+    const lv_coord_t tip_x  = point_left ? a.x1 + 3  : a.x2 - 3;
+    const lv_coord_t base_x = point_left ? a.x2      : a.x1;
+
+    lv_draw_rect_dsc_t dsc;
+    lv_draw_rect_dsc_init(&dsc);
+    dsc.bg_color = lv_color_make(255, 149, 0);
+    dsc.bg_opa = LV_OPA_COVER;
+    dsc.border_width = 0;
+
+    lv_point_t pts[3] = {
+        { tip_x,  cy },
+        { base_x, (lv_coord_t)(cy - 11) },
+        { base_x, (lv_coord_t)(cy + 11) },
+    };
+    lv_draw_polygon(draw_ctx, &dsc, pts, 3);
+}
+
+// ⚠ 本檔嘅 `create_r_corner_arrow()` 排喺 `make_clean_box()` 之後（LVGL 盒工具段）
+
 // 交還給 label（N 檔「N」字／P／R／條件不满足時；只在 tile 模式是真的工作）
 static void speed_tiles_release(void)
 {
@@ -685,12 +730,16 @@ static void heading_update_position(lv_obj_t* obj, uint16_t heading)
 //   索引已改公式（見 cross_idx）；箭嘴回溯由 idx=FSD_SAMPLES 倒走 ⇒ 自動跟 12。
 #define FSD_SAMPLES 12
 
-// §132 方案 A：實用滿舵角——曲線分母、clamp、**插值目標空間**三處必須同源（用家拍板 260）。
-//  ⚠ 唔准只喺 updateFsdGeometry 收 clamp：插值角（s_fsd_anim_angle）係照原始 ±360 行程
-//     累積，若目標空間寬過幾何空間，司機喺 300° 回舵到 250° 時 anim 要由 300 行返落過
-//     260 先有幾何變化 ⇒ 回程頭 1–2 幀（~1 s）光毯照樣「冇郁」，正正係本單想消除嘅症狀。
-//     ⇒ 呼叫端一律先 clamp 再比較／插值（見 update 裡 raw_angle 嗰行）。
+// §132 方案 A：實用滿舵角——而家**只做曲線分母（斜率）**，唔再兼做 clamp（§138 拆開）。
+//  ⚠ 插值目標空間同幾何空間必須同寬 ⇒ 呼叫端照 `FSD_STEER_CEIL_DEG` clamp 先比較／插值
+//     （見 update 裡 raw_angle 嗰兩行）；目標空間窄過幾何空間 ⇒ 司機喺 300° 回舵到 250°
+//     時 anim 要由 300 行返落過閘先有幾何變化 ⇒ 回程頭 1–2 幀（~1 s）光毯「冇郁」。
+//     §132 舊版把兩處都釘喺 260 ⇒ 260..355 成死區（用家實測回報），§138 拆做：260 俾斜率、
+//     360 俾範圍。
 #define FSD_PRACTICAL_LOCK_DEG 260.0f
+// §138：訊號衛生閘＝實測 lock-to-lock 全行程 ±360°。佢**唔參與彎度計算**（斜率照食
+//   FSD_PRACTICAL_LOCK_DEG），只防 corrupt／超程舵角把光毯彎到反轉（90° 以上開始倒卷）。
+#define FSD_STEER_CEIL_DEG 360.0f
 static lv_point_t s_fsd_pts_c[FSD_SAMPLES + 1];
 static lv_point_t s_fsd_pts_l[FSD_SAMPLES + 1];
 static lv_point_t s_fsd_pts_r[FSD_SAMPLES + 1];
@@ -1466,23 +1515,34 @@ static void navi_set_bsm_band(bool left, uint8_t v, uint8_t lvl)
 // P 檔充電版面：環上漸變動態（流水點座標表已連同 6 粒點刪除）
 
 static void updateFsdGeometry(float steeringAngleDeg, bool isR) {
-    // §132 方案 A（用家拍板 260）：曲線分母／clamp 由實測 lock-to-lock ±360 收做
-    //  **實用滿舵 260°**。舊口徑下 `dx=(1−cos Kt)/K` 嘅 cos 平尾被攤到 ±360 ⇒
-    //  同式實算（S=12、D 檔、帶左緣 `x=233+dx−80·cos(Kt)`、逐 1° 差分）：
+    // §132 方案 A：260 做**曲率分母**（唔再兼做 clamp，見下面 §138）。舊口徑下
+    //  `dx=(1−cos Kt)/K` 嘅 cos 平尾攤到 ±360 ⇒ 中段變薄——同式實算（S=12、D 檔、
+    //  帶左緣 `x=233+dx−80·cos(Kt)`、逐 1° 差分）：
     //    · 舊 ±360：屏 mid（t=0.5）0.156–0.196 px/°、遠端（t=1）0.62–0.69 px/°；
     //      −360..−250 成 110° 行程 mid 處淨係郁 **11.7 px**（平均 0.106 px/°，即
     //      打多 10° 先跨得一粒像素）⇒ 用家所報「−360 至 −250 冇角度變化」係**幾何
     //      構造**問題，唔係渲染／卡幀。
-    //    · 新 ±260：mid 0.215–0.271 px/°、遠端 0.86–0.95 px/°（兩端都 ≈×1.4 且全段
+    //    · 分母 260：mid 0.215–0.271 px/°、遠端 0.86–0.95 px/°（兩端都 ≈×1.4 且全段
     //      近似線性）；0..260 總位移 63.9 px ＝ 舊 0..360 嘅總位移 ⇒ 冇加幾何範圍，
     //      只係將晒範圍壓返入用得到嘅舵角區間。
-    //  代價：260..355（實車 lock-to-lock 最後 ~95°）变成**設計上嘅滿舵平台**——攰滿舵
-    //    即最大彎度，呢段唔再有更動。若用家實車想更晚見頂，只准改下面一個數
-    //    （clamp 同分母同源，唔准拆開）。
-    //  歷史：±540（滿舵只得 66% 彎度）→ ±360（實測 lock-to-lock）→ §132 260（實用滿舵）。
+    // §138（用家實測回報「270..360 光毯都冇郁」）：§132 連帶落嘅 ±260 clamp 把
+    //  260..355 釘成**設計上嘅滿舵平台**，而實車 lock-to-lock 真係會打落呢段 ⇒ 喺用家
+    //  眼入面就係死區（實算 0.000 px/°）。修法係**拆開兩件事**，唔係把 260 改大：
+    //    · 260 繼續只做曲率分母 ⇒ 中段增益 0.217 px/° 一格唔郁（§132 戰果保留）；
+    //    · `FSD_STEER_CEIL_DEG 360` 只做訊號衛生閘（防 corrupt 舵角把光毯彎到反轉），
+    //      彎度照 260 條斜率一路長到 76.2°（360 處），260..360 唔再見頂。
+    //  同式再量（圓幕可見域質心、arc-length 加權、400 段採樣）：
+    //    · 0..260＝0.217 px/°（同 §132 逐位一致）；
+    //    · 260..360＝**0.153 px/°、淨移 15.3 px、逐档單調** ⇒ 尾段由死區變返「薄但跟手」；
+    //    · 360 處中心線遠端 x=−33.7（出圓幕），帶緣 39 個取樣點仍有 30 個可見、可見
+    //      bbox x 39..239 全部喺屏內 ⇒ 出界只係最遠一格，冇新增push 面積風險。
+    //  ⚠ 兩邊閘必須**同值同源**（本函數＋`update` 入面 `raw_angle` 嗰兩行）：目標空間窄過
+    //    幾何空間 ⇒ 回舵頭 1–2 幀冇幾何變化，正正係 §132 立條規則嘅原因，唔准拆。
+    //  歷史：±540（滿舵只得 66% 彎度）→ ±360（實測 lock-to-lock）→ §132 260（實用滿舵
+    //    ＋死區）→ §138（260 留做斜率、360 留做範圍）。
     float angle = steeringAngleDeg;
-    if (angle < -FSD_PRACTICAL_LOCK_DEG) angle = -FSD_PRACTICAL_LOCK_DEG;
-    if (angle >  FSD_PRACTICAL_LOCK_DEG) angle =  FSD_PRACTICAL_LOCK_DEG;
+    if (angle < -FSD_STEER_CEIL_DEG) angle = -FSD_STEER_CEIL_DEG;
+    if (angle >  FSD_STEER_CEIL_DEG) angle =  FSD_STEER_CEIL_DEG;
 
     const float xCenter = 233.0f;
     const float yBottom = 466.0f;
@@ -1491,7 +1551,10 @@ static void updateFsdGeometry(float steeringAngleDeg, bool isR) {
     const float halfW = 80.0f;          // 寬度 160.0f（66→80 加寬光毯）
 
     const float maxHeadingRad = 55.0f * 3.14159265f / 180.0f;   // 40→55，實車睇「彎度唔夠」
-    const float K = (angle / FSD_PRACTICAL_LOCK_DEG) * maxHeadingRad;   // 滿舵 = 最大彎（分母跟 clamp）
+    // §138：本行斜率（55°/260°＝0.2115 °/°）係 §132 嘅全部成果，唔准郁；改咗嘅只係
+    //  輸入範圍 ⇒ `maxHeadingRad` 而家嘅語義係「260° 處嘅彎度」，唔再係「滿舵最大彎」
+    //  （360° 處實際 76.2°）。
+    const float K = (angle / FSD_PRACTICAL_LOCK_DEG) * maxHeadingRad;
 
     for (int i = 0; i <= FSD_SAMPLES; i++) {
         float t = (float)i / (float)FSD_SAMPLES;
@@ -2277,6 +2340,22 @@ static lv_obj_t* create_arc_helper(int16_t start_angle, int16_t end_angle, uint8
     return box;
 }
 
+// §140 R 檔角標載體（根因與幾何口徑見 `r_corner_arrow_draw_cb` 檔頭）
+static lv_obj_t* create_r_corner_arrow(lv_coord_t side, lv_align_t align, lv_coord_t x_ofs)
+{
+    lv_obj_t* o = lv_obj_create(s_drive_layer);
+    lv_obj_set_size(o, 21, 23);
+    make_clean_box(o);
+    lv_obj_set_style_bg_opa(o, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(o, 0, 0);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_user_data(o, (void*)(uintptr_t)side);
+    lv_obj_add_event_cb(o, r_corner_arrow_draw_cb, LV_EVENT_DRAW_MAIN, NULL);
+    lv_obj_align(o, align, x_ofs, 0);
+    lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+    return o;
+}
+
 // ============================================================================
 // §115② AP 頂帶上色：單一漸變盒（col → col×16/255）＋ Ordered Dither
 // ----------------------------------------------------------------------------
@@ -3031,20 +3110,18 @@ void NaviUI::init() {
     lv_obj_set_style_text_color(s_charge_pct_label, lv_color_white(), 0);
     lv_label_set_text(s_charge_pct_label, "%");
 
-    // 狀態字：擺喺**底部**（頂帶畀時鐘）。
-    //   文字只准來自 `charge_label_75h` 已證取值＋剩餘時間 ⇒ COMPLETE／STOPPED／
-    //   「0H31M LEFT」；"CHARGING" 要 `~CHG` 載體有實證先會出。
-    //   CHG_Y_STATUS(402)：續航行（montserrat_48，line_height 52 @ CHG_Y_RANGE=346）
-    //   墨跡到 398 ⇒ 本行 402 起留 4px 縫；極值角 (330,422) ⇒ r≈213 <219 ✓。
+    // 狀態字：§139 用家「公里數同餘下充電時間兩行互換」⇒ NaviUI.h 兩個槽位值對調
+    //   （CHG_Y_STATUS 346／CHG_Y_RANGE 402），本行上移、48px 續航行落底。文字只准來自
+    //   `charge_label_75h` 已證取值＋剩餘時間 ⇒ COMPLETE／STOPPED／「0H31M LEFT」；
+    //   "CHARGING" 要 `~CHG` 載體有實證先會出。
+    //   幾何：ms_16 墨跡 ~346..366 喺上面寬帶，最長字串 "CHARGE COMPLETE"
+    //   （ms_16＋letter_space 2）≈195 寬綽有餘（舊 402 位先至要計 r≈213）。
     s_charge_spec_label = lv_label_create(s_p_charging_box);
     lv_obj_set_style_text_font(s_charge_spec_label, &lv_font_montserrat_16, 0);
     lv_obj_set_style_text_letter_space(s_charge_spec_label, 2, 0);
     lv_obj_set_style_text_color(s_charge_spec_label, lv_color_make(0x00, 0xE6, 0x76), 0);
     lv_label_set_text(s_charge_spec_label, "");
-    // §92② 392→CHG_Y_STATUS(402)（同續航行一齊落 10px）。上面條續航行（346..398）
-    //  要騰俾「＋續航」組合，本行墨跡 402..422；y=422 帶內半寬 √(219²−189²)≈110
-    //  ⇒ 可用寬 221，最長字串 "CHARGE COMPLETE"（ms_16＋letter_space 2）≈195 ✓。
-    lv_obj_align(s_charge_spec_label, LV_ALIGN_TOP_MID, 0, CHG_Y_STATUS);
+    lv_obj_align(s_charge_spec_label, LV_ALIGN_TOP_MID, 0, CHG_Y_STATUS);  // §139：值已對調（346）
 
     // 時鐘：單段 montserrat_28「HH:MM」（Montserrat 有 ':' 字形，唔需要分段＋圓點）。
     //   擺頂帶，水平置中喺更新段按實際文字寬度計。
@@ -3094,19 +3171,8 @@ void NaviUI::init() {
     //  本單位 @CENTER(0,112)、montserrat_18 lh≈24 ⇒ y 333..357 ⇒ 留約 9 行空、唔疊字。
     lv_obj_align(s_r_unit_label, LV_ALIGN_CENTER, 0, 112);
 
-    s_r_corner_l = lv_label_create(s_drive_layer);
-    lv_obj_set_style_text_font(s_r_corner_l, &lv_font_montserrat_22, 0);
-    lv_obj_set_style_text_color(s_r_corner_l, lv_color_make(255, 149, 0), 0);
-    lv_label_set_text(s_r_corner_l, "◀");
-    lv_obj_align(s_r_corner_l, LV_ALIGN_LEFT_MID, 25, 0);
-    lv_obj_add_flag(s_r_corner_l, LV_OBJ_FLAG_HIDDEN);
-
-    s_r_corner_r = lv_label_create(s_drive_layer);
-    lv_obj_set_style_text_font(s_r_corner_r, &lv_font_montserrat_22, 0);
-    lv_obj_set_style_text_color(s_r_corner_r, lv_color_make(255, 149, 0), 0);
-    lv_label_set_text(s_r_corner_r, "▶");
-    lv_obj_align(s_r_corner_r, LV_ALIGN_RIGHT_MID, -25, 0);
-    lv_obj_add_flag(s_r_corner_r, LV_OBJ_FLAG_HIDDEN);
+    s_r_corner_l = create_r_corner_arrow(0, LV_ALIGN_LEFT_MID, 25);
+    s_r_corner_r = create_r_corner_arrow(1, LV_ALIGN_RIGHT_MID, -25);
 
     // 檔位標籤 (底部單一檔位顯示)
     // ★ 移到 lv_layer_top() 確保永遠可見，唔會被其他圖層遮擋
@@ -4555,14 +4621,16 @@ void NaviUI::update(const TeslaCarStatus& car) {
         const uint32_t FSD_MIN_UPDATE_MS = s_fsd_min_update_ms;
         int raw_angle = (int)car.steeringAngle;
         // §132：插值目標空間同幾何空間必須同寬 ⇒ clamp 要喺**插值之前**，唔係只喺
-        //  updateFsdGeometry 內（否則 >260° 嘅 anim 余量會令回舵頭 1–2 幀冇幾何變化）。
+        //  updateFsdGeometry 內（否則超程嘅 anim 余量會令回舵頭 1–2 幀冇幾何變化）。
+        //  §138：呢個 clamp 由 260 改做 `FSD_STEER_CEIL_DEG`（360），同 updateFsdGeometry
+        //  嗰兩行**同值**（呢度改咗唔改嗰度＝兩邊空間唔同寬，死區由幾何側搬返去回舵側）。
         //  ⚠ 只收本處目標，唔准收 `car.steeringAngle` 本身：§122 顯示閘（|舵角|>5）
         //  同其佢消費者仍然食原始值（見上面 fsd_show_raw 嗰行），刻度口徑唔歸本單管。
-        //  §132③ 查過同 §130 追趕步長 `max(5°, |Δ|×0.65)` 有冇衝突：**冇，唔使再調增益**。
-        //  收 260 之後 5° 一步喺 mid 處行 1.1–1.35 px、遠端 4.3–4.8 px（用得上）；
-        //  舊 ±360 刻度下同一步只得 0.8–1.0 px mid ⇒ 先至出現「有步長、冇像素」嘅尾段死區。
-        if (raw_angle >  (int)FSD_PRACTICAL_LOCK_DEG) raw_angle =  (int)FSD_PRACTICAL_LOCK_DEG;
-        if (raw_angle < -(int)FSD_PRACTICAL_LOCK_DEG) raw_angle = -(int)FSD_PRACTICAL_LOCK_DEG;
+        //  §132③ 查過同 §130 追趕步長 `max(5°, |Δ|×0.65)` 有冇衝突：**冇，唔使再調增益**
+        //  （§138 冇改斜率 ⇒ 5° 一步喺 mid 處仍然行 1.1–1.35 px、遠端 4.3–4.8 px；
+        //   尾段 260..360 每 5° 行 0.77 px ⇒ 薄過 mid 但唔係死區，實測判詞見 README §2）。
+        if (raw_angle >  (int)FSD_STEER_CEIL_DEG) raw_angle =  (int)FSD_STEER_CEIL_DEG;
+        if (raw_angle < -(int)FSD_STEER_CEIL_DEG) raw_angle = -(int)FSD_STEER_CEIL_DEG;
         // →  收口：
         // 嘅方向啱（廢 10° 量化、改插值跟手），但死區收到 1° 係**代價被低估**：
         // 早已取證「實車舵角感測器抖動 + (int)截斷 ⇒ `abs(差)>= 1` 幾乎每幀成立」。
@@ -4682,6 +4750,16 @@ void NaviUI::update(const TeslaCarStatus& car) {
         if (s_fsd_opa == 0) {
             // 完全淡出後才隱藏，避免殘影
             lv_obj_add_flag(s_fsd_carpet, LV_OBJ_FLAG_HIDDEN);
+            // §140b（用家 R 檔相片「光毯右邊生多左個殘影」）：舊寫法只把 `s_fsd_dirty_prev`
+            //   清做空矩形就收工，**canvas 入面嗰一條帶冇人抹走** ⇒ 佢永遠留喺 651 KB 緩衝。
+            //   下次進入時清零面積＝新幾何 bbox ∪ prev（已空）⇒ 舊條帶喺清零範圍之外，
+            //   照樣複合上屏，睇落就係第二條完整光毯（自帶標尺同箭嘴，因為佢就係上一段
+            //   畫嘅嘢）。`[INVCHK] ghost=0` 睇唔到呢件事係結構性必然：驗證器 A／B 兩份
+            //   都從同一個 canvas 複合，canvas 內部嘅舊像素喺佢眼中等價於真相。
+            //   呢度係唯一嘅「收毯」收口點（淡出已改即刻歸零 ⇒ 每次顯示會話行一次），
+            //   所以清就喺呢度清：物件已 HIDDEN ⇒ 唔使再 invalidate（full_refresh 照複合背景）。
+            //   成本＝每次收毯一次 651 KB PSRAM memset（~1–3 ms），唔涉及任何圖元繪製改動。
+            if (s_fsd_cbuf) memset(s_fsd_cbuf, 0, FSD_CV_BYTES);
             s_fsd_dirty_prev.x1 = 0; s_fsd_dirty_prev.y1 = 0;
             s_fsd_dirty_prev.x2 = -1; s_fsd_dirty_prev.y2 = -1;
         } else {
@@ -4992,7 +5070,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
 
             // ---- 狀態字：只喺充電語意下有意義（：P 檔未充電呢行恆空）----
             // §111③ 用家指令：充電功率并入呢行（「x.xkW 2H50M LEFT」，綠 ms16 置中），
-            //   即「續航數字下面」。⚠ COMPLETE/STOPPED 時功率已由 §111① 歸零 ⇒ 唔會
+            //   即「續航數字上面」（§139 兩行互換後口徑）。⚠ COMPLETE/STOPPED 時功率已由 §111① 歸零 ⇒ 唔會
             //   拼出「7.2kW CHARGE COMPLETE」撐爆底帶可用寬 221（最長組合 ~198px）。
             const char* charge_base_lbl = "";
             if (!charging_view)                  charge_base_lbl = "";
@@ -5047,7 +5125,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
                 navi_set_pos(s_charge_km_lbl, rng_x + w_rng + km_gap,
                              CHG_Y_RANGE + lv_font_montserrat_48.line_height
                                           - lv_font_montserrat_28.line_height - 3);
-                // §111③：kW 已併入上方狀態行（續航數字下面），呢度唔再畫右側標籤。
+                // §111③：kW 已併入狀態行（§139 起喺續航行上面），呢度唔再畫右側標籤。
                 // 時鐘改單段「HH:MM」montserrat_28（縮細），幾何置中。
                 char clk_buf[8];
                 snprintf(clk_buf, sizeof(clk_buf), "%02d:%02d", car.hour, car.minute);
@@ -5105,6 +5183,8 @@ void NaviUI::update(const TeslaCarStatus& car) {
         //   （同 updateFsdGeometry 一致：θ>0 ⇒ 毯朝 +x ⇒ ▶）。遲滯：90° 入、75° 出；
         //   「而家開緊」直接讀物件 HIDDEN flag ⇒ P/D/N 分支每幀隱藏都自然入帳，
         //   唔會有跟蹤器同物件狀態漂移嘅問題。
+        //   ⚠ §140：本段語義（觸發／遲滯／顯隱）一字冇改——改嘅係**載體**，
+        //     由 `lv_label`「◀／▶」換做自繪實心三角（根因見 `r_corner_arrow_draw_cb`）。
         {
             const int ang = (int)car.steeringAngle;
             const bool l_cur = !lv_obj_has_flag(s_r_corner_l, LV_OBJ_FLAG_HIDDEN);
@@ -5160,9 +5240,21 @@ void NaviUI::update(const TeslaCarStatus& car) {
         if (car.isHold) {
             s_was_hold = true;
             s_speed_roll.resync();
-            navi_set_text_font(s_speed_label, &lv_font_uni_105);
-            navi_label_set_text(s_speed_label, "HOLD");
-            navi_align(s_speed_label, LV_ALIGN_CENTER, 0, -5);  // HOLD 同步上移 10px（5→−5）
+            if (car.speed == 0) {
+                // §137（用家直令）：HOLD 狀態下先至「0 變 H」——係 0 呢個显示位嘅
+                //   替換，唔係「H＝0」嘅符號等價：非 HOLD 嘅 0 照行數字路徑顯示「0」，
+                //   H 只喺 isHold ∧ 速 0 成立時出現。字階跟返正常兩位速數（uni_280，
+                //   glyph 集含 H）、置中口徑同速度數字同一條（0,−7），视觉上就係
+                //   「嗰個 0 換咗做 H」。HOLD 而速數非 0（蠕行）照食
+                //   舊口徑 uni_105「HOLD」——細字先唔會同外圍帶撞位。
+                navi_set_text_font(s_speed_label, &lv_font_uni_280);
+                navi_label_set_text(s_speed_label, "H");
+                navi_align(s_speed_label, LV_ALIGN_CENTER, 0, -7);
+            } else {
+                navi_set_text_font(s_speed_label, &lv_font_uni_105);
+                navi_label_set_text(s_speed_label, "HOLD");
+                navi_align(s_speed_label, LV_ALIGN_CENTER, 0, -5);  // HOLD 同步上移 10px（5→−5）
+            }
         } else {
             // 介面唔顯示 MPH ⇒ 主速數唔做 mph 換算，恆顯 km/h（car.speed 內部本來就係 km/h）。
             int effective_speed = car.speed;
@@ -5223,7 +5315,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
         }
 
         // §116⑤ 單位錨收放（唯一寫點，D 檔分支末端）：HOLD 同光毯上屏時收起 ——
-        //  HOLD 嘅「HOLD」字本身已係完整語意、光毯會壓住 y 345 一带。
+        //  HOLD 嘅「H」（§137，速 0）／「HOLD」字本身已係完整語意、光毯會壓住 y 345 一带。
         {
             const bool kmh_want = !car.isHold && s_fsd_opa == 0;
             if (kmh_want) navi_show(s_kmh_label);

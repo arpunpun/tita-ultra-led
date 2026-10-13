@@ -470,6 +470,22 @@ def _s135_combo_seq(sec=30.0):
         yield base(**st)
 
 
+def _s138_tail_seq(hold=4.0):
+    """§138 尾段台階：舵角逐檔**釘住**（240→260→280→300→320→340→360→240）。
+    判詞預案（唔靠目視「有冇郁」）：每檔 hold 4 s ⇒ 串口至少印兩行 `[FSD86] bb=`，
+      · §138 後（clamp＝`FSD_STEER_CEIL_DEG` 360）⇒ 260..360 每檔 bbox **單調變**；
+      · §132 舊 clamp（±260）⇒ 260/280/300/320/340/360 六檔 bbox **逐字相同**（死區）。
+    揀 20° 一檔：插值步長 `max(5°, |Δ|×0.65)` 由 240 跨到 260 只需 2 幀，4 s 內一定收斂。
+    檔位同 `carpet_sweep_d`（D＋speed 8 ≤15，過 `show_fsd` 閘門）。
+    """
+    for deg in (240.0, 260.0, 280.0, 300.0, 320.0, 340.0, 360.0, 240.0):
+        print(f"[s138] hold angle={deg:+.0f}")
+        st = base(gear=4, uiSpeed=8, steeringAngle=steer(deg))
+        t_end = time.monotonic() + hold
+        while time.monotonic() < t_end:
+            yield st
+
+
 SCENARIOS = {
     # ---- §135 複載重現（交通燈＋光毯＋速度＋BSM）：配 -inv env 攞 [INVCHK] ghost bbox
     "combo_s135":      lambda: _s135_combo_seq(),
@@ -478,6 +494,8 @@ SCENARIOS = {
     #     高速下光毯根本唔會上屏（R 檔無速度閘，carpet_sweep_r 維持原樣）。
     "carpet_sweep_d":  lambda: sweep_state(12, gear=4, speed=8),
     "carpet_sweep_r":  lambda: sweep_state(12, gear=2, speed=6),
+    # ---- §138 尾段台階（判詞＝260..360 每檔 `[FSD86] bb=` 要單調變，唔准逐字相同）
+    "carpet_tail_s138": lambda: _s138_tail_seq(),
     # ---- 死區噪音閘對測（fw 舵角死區 3°）：
     #   carpet_noise_r ⇒ ±2° 抖動必須零重繪（睇串口 `[FSD86] cb=…` 行核對）
     #   carpet_slowturn_d ⇒ 每幀 1° 慢扭仍要跟住舵（delta 對插值角累積跨過 3°）

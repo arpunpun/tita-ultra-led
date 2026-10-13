@@ -36,14 +36,18 @@ const FSD_Y_BOTTOM = 466.0; // L1285
 const FSD_Y_TOP = 0.0; // L1286 上下完全貼邊
 const FSD_HEIGHT = 466.0; // L1287 全屏高度
 const FSD_HALF_W = 80.0; // L1288 毯寬 160
-// §132 方案 A（用家拍板 260，雙端同源）：實用滿舵角＝曲線分母＋clamp＋插值目標空間。
+// §132 方案 A／§138 修訂（雙端同源）：260 而家**只做曲線分母（斜率）**，clamp 交俾
+//  FSD_STEER_CEIL_DEG。§132 舊文：實用滿舵角＝曲線分母＋clamp＋插值目標空間三處同源。
 //  旧 ±360（實測 lock-to-lock）將 `dx=(1−cos Kt)/K` 嘅 cos 平尾攤到成 110° 行程：
 //  同式實算 mid 處（帶左緣 233+dx−80·cos Kt，逐 1° 差分）舊 0.156–0.196 px/°、
 //  −360..−250 淨係郁 11.7 px（0.106 px/°）⇒「大舵冇角度變化」係幾何構造問題。
-//  收 260 ⇒ mid 0.215–0.271、遠端 0.86–0.95 px/°（總位移 63.9 px 冇變，只壓返入用得到嘅區間）；
-//  260..355（實車lock-to-lock 最後 ~95°）变成設計上嘅滿舵平台。只准改呢一個數。
-const FSD_PRACTICAL_LOCK_DEG = 260.0; // L1281-1282 clamp ＋ L1291 分母（§132）
-const FSD_MAX_HEADING_DEG = 55.0; // L1290 滿舵最大彎度 55°
+//  分母 260 ⇒ mid 0.215–0.271、遠端 0.86–0.95 px/°（總位移 63.9 px 冇變，只壓返入用得到嘅區間）。
+// §138（用家實測「270..360 光毯冇郁」）：§132 連帶嘅 ±260 clamp 就係死區本身（0.000 px/°）。
+//  拆法＝斜率照 260、範圍改 360（圓幕可見域質心、arc-length 加權實算）：
+//    0..260 0.217 px/°（冇變）｜260..360 0.153 px/°、淨移 15.3 px、逐档單調｜360 處彎度 76.2°。
+const FSD_PRACTICAL_LOCK_DEG = 260.0; // L1512 曲率分母（§132 斜率；§138 起唔再做 clamp）
+const FSD_STEER_CEIL_DEG = 360.0; // L1499-1500 幾何 clamp ＋ L4582-4583 目標 clamp（§138 訊號衛生閘，同值同源）
+const FSD_MAX_HEADING_DEG = 55.0; // L1510 260° 處嘅彎度（§138：唔再係「滿舵最大彎」，360° 實際 76.2°）
 const FSD_PI = 3.14159265; // L1290 源碼字面量（唔用 Math.PI，照抄）
 const FSD_K_STRAIGHT_EPS = 0.001; // L1297 |K|<0.001 當直行
 const FSD_ARROW_MIN_IDX = 3; // L1347 圓幕回溯最遠到 idx=3
@@ -228,11 +232,11 @@ function roundAway(x: number): number {
 /** 幾何重算（韌體只在 L3984 條件成立時先叫；點位照抄，存入模組頂層陣列）。 */
 function updateFsdGeometry(steeringAngleDeg: number, isR: boolean): void {
   let angle = steeringAngleDeg; // L1280
-  if (angle < -FSD_PRACTICAL_LOCK_DEG) angle = -FSD_PRACTICAL_LOCK_DEG; // L1281（§132）
-  if (angle > FSD_PRACTICAL_LOCK_DEG) angle = FSD_PRACTICAL_LOCK_DEG; // L1282（§132）
+  if (angle < -FSD_STEER_CEIL_DEG) angle = -FSD_STEER_CEIL_DEG; // L1499（§138：衛生閘改 360，斜率唔郁）
+  if (angle > FSD_STEER_CEIL_DEG) angle = FSD_STEER_CEIL_DEG; // L1500
 
-  const maxHeadingRad = (FSD_MAX_HEADING_DEG * FSD_PI) / 180.0; // L1290
-  const K = (angle / FSD_PRACTICAL_LOCK_DEG) * maxHeadingRad; // L1291 滿舵 = 最大彎（分母跟 clamp，§132 同源的 260）
+  const maxHeadingRad = (FSD_MAX_HEADING_DEG * FSD_PI) / 180.0; // L1510
+  const K = (angle / FSD_PRACTICAL_LOCK_DEG) * maxHeadingRad; // L1512 斜率 55°/260°（§138：360° 處得 76.2°，唔再見頂）
 
   for (let i = 0; i <= FSD_SAMPLES; i++) {
     // L1293-1325
@@ -424,12 +428,14 @@ export function renderFsd(ctx: CanvasRenderingContext2D, s: SimCtx): void {
   // —— 觸發閘（邊緣檢測照源碼；§122 修訂：±5° 顯示閘＋退場 3 秒窗口、窗口內跟舵唔凍）——
   const rawAngle = Math.trunc(m.steeringDeg); // (int)car.steeringAngle（steeringDeg 已係 1°/tic 整數）
   // §132：插值目標空間要同幾何空間同寬 ⇒ clamp 喺**插值之前**（唔准淨係喺
-  // updateFsdGeometry 內收，否則 >260° 嘅 anim 余量會令回舵頭 1–2 幀冇幾何變化）。
+  // updateFsdGeometry 內收，否則超程嘅 anim 余量會令回舵頭 1–2 幀冇幾何變化）。
+  // §138：呢度同 updateFsdGeometry 一齊由 260 改做 FSD_STEER_CEIL_DEG（360）——只改一邊
+  //  就違反「同寬」規則，死區會由幾何側搬去回舵側。
   //  ⚠ 顯示閘照食原始 rawAngle（韌體都係：閘喺 clamp 之前），唔准收 m.steeringDeg。
   const fsdTargetAngle = Math.max(
-    -FSD_PRACTICAL_LOCK_DEG,
-    Math.min(FSD_PRACTICAL_LOCK_DEG, rawAngle),
-  ); // §132 韌體對應：update() 內 raw_angle 嗰兩行 clamp
+    -FSD_STEER_CEIL_DEG,
+    Math.min(FSD_STEER_CEIL_DEG, rawAngle),
+  ); // §138 韌體對應：update() 內 raw_angle 嗰兩行 clamp（L4582-4583）
   const fsdShowRaw =
     m.gear === "R" || // R 檔常駐
     (m.gear === "D" && // D 檔 ≤25 km/h ＋ |舵角|>3°
@@ -510,7 +516,7 @@ export function renderFsd(ctx: CanvasRenderingContext2D, s: SimCtx): void {
     }
     const minUpdateMs = sFsdMinUpdateMs; // L3941
     // —— 插值角（L3959-3999）——
-    // §132：目標食 fsdTargetAngle（±260 clamp 後），唔食 rawAngle ⇒ 同幾何空間同寬。
+    // §132／§138：目標食 fsdTargetAngle（±FSD_STEER_CEIL_DEG＝360 clamp 後），唔食 rawAngle ⇒ 同幾何空間同寬。
     if (!sFsdAnimValid || freshEntry) {
       sFsdAnimAngle = fsdTargetAngle; // L3962 新進入直接對齊，由零開始追
       sFsdAnimValid = true; // L3963
