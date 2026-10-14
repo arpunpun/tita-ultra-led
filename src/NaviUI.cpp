@@ -3111,7 +3111,7 @@ void NaviUI::init() {
     lv_label_set_text(s_charge_pct_label, "%");
 
     // 狀態字：§139 用家「公里數同餘下充電時間兩行互換」⇒ NaviUI.h 兩個槽位值對調
-    //   （CHG_Y_STATUS 346／CHG_Y_RANGE 402），本行上移、48px 續航行落底。文字只准來自
+    //   （CHG_Y_STATUS 346／CHG_Y_RANGE 382，後者 §141 再上移 20），本行喺上面、48px 續航行喺下面。文字只准來自
     //   `charge_label_75h` 已證取值＋剩餘時間 ⇒ COMPLETE／STOPPED／「0H31M LEFT」；
     //   "CHARGING" 要 `~CHG` 載體有實證先會出。
     //   幾何：ms_16 墨跡 ~346..366 喺上面寬帶，最長字串 "CHARGE COMPLETE"

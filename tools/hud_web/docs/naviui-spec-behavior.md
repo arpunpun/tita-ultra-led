@@ -96,12 +96,13 @@ const bool p_main_view = s_has_ever_linked || charge_view_active(car);
 源碼**冇**任何隱藏/閃爍邏輯 ⇒ 靜態常顯。
 
 ### 2.7 續航（L4193-4204）
-- 數字：`snprintf(rng_buf, 16, "%d", car.remainRangeKm)`，ms_48，y = `CHG_Y_RANGE = 346`。
+- 數字：`snprintf(rng_buf, 16, "%d", car.remainRangeKm)`，ms_48，y = `CHG_Y_RANGE = 382`
+  （行序歷史：§91② 346 喺狀態字上面 → §139 用家「兩行互換」346→402 → §141 用家「P 擋公里數向上 20px」402→382）。
 - 單位字：`lv_label_set_text(s_charge_km_lbl, "km")`（**小寫 "km"**，ms_28 白色），
-  `rng_x = (466 − (w_rng + km_gap(6) + 40))/2`；單位 y = `346 + montserrat_48.line_height − montserrat_28.line_height − 3`。
+  `rng_x = (466 − (w_rng + km_gap(6) + 40))/2`；單位 y = `382 + montserrat_48.line_height − montserrat_28.line_height − 3`。
 - 源碼**冇** km/mile 切換：此處文字恆 "km"，唔理 `car.unitIsMph`。
 
-### 2.8 狀態字（L4179-4191，y = CHG_Y_STATUS = 402，ms_16 ls2，綠 0x00E6,0x76）
+### 2.8 狀態字（L4179-4191，y = CHG_Y_STATUS = 346，ms_16 ls2，綠 0x00E6,0x76）
 ```c
 const char* charge_lbl = "";
 if (!charging_view)                charge_lbl = "";

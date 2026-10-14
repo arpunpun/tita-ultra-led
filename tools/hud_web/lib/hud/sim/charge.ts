@@ -13,7 +13,7 @@ export function chargeViewActive(m: PanelModel): boolean {
 // ---- 常量（NaviUI.h L109-112／L55-62／L80-81）----
 const CHG_Y_CLOCK = 44;
 const CHG_Y_SOC = 92;
-const CHG_Y_RANGE = 402;     // §139 兩行互換：續航行（ms_48）落底（NaviUI.h 對調）
+const CHG_Y_RANGE = 382;     // §139 兩行互換（續航行 ms_48 落底）＋§141「P 擋公里數向上 20px」：402→382
 const CHG_Y_STATUS = 346;    // §139：狀態字（ms_16，含 §111③ kW）升上續航行原址
 const RING_W = 6;            // NaviUI.h L55（18→16→14→10→8→6，LUT 帶 r∈(226,232]）
 const RING_R_OUT = 232;      // NaviUI.h L58（中心 232.5）
