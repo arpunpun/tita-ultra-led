@@ -467,6 +467,23 @@ Build／檢查：`pio run -e esp32-s3-devkitc-1` SUCCESS（Flash 2,681,421 B）�
 Build／檢查：`pio run -e esp32-s3-devkitc-1`／`-sd`／`-probe` 全部 SUCCESS；`npx tsc --noEmit` clean。⚠ §141① 屬佈局改動 ⇒ **未燒**（照「美妝唔使上板」口徑），simulate 撳「連接」即刻見到。⚠ §134 對帳之後仍未收嘅數：`-sd` 嘅**目視接受與否**（佢唔係出貨映像，`HUD_SHADOW_DIRECT` 同 `HUD_MERGED_FLUSH` 共用 434 KB 陰影面板）——要唔要轉做預設，用家對住塊板拍板。
 
 
+## 20. §142 批次（2026-10-14：`hud_simulator.py` 補返三件調試工具——串口取證 console／raw76 幀解碼對帳／溫度 mux＋int8 回繞預覽；固件一字冇改）
+
+用家口徑「之後加左好多功能例如温度但沒有調試工具」⇒ 本批唔加新功能，係把**枱架本身變成可取證嘅儀器**。舊 `hud_simulator.py`（1710 行）係注入器：佢知自己送咗啲乜，但①板回嘅 log 只留 `[LED]`／`[CFG]` 兩類、其他全丟；②冇任何地方可以逐欄對帳「我想送嘅值 → 線上嘅 bit → 固件讀到嘅工程單位」；③溫度係 mux 協議而面板係單滑桿（§140b⑥ 已登記：枱架結構上攞唔到「車內」）。三樣全做，刀口只落喺 `tools/hud_simulator.py`（＋776 行）。
+
+| 項 | 內容 | 判詞／實數（全部由代碼派生，唔抄第二份真相） |
+|---|---|---|
+| ① 串口取證 console | `Sender._read_loop` 由「過濾後只剩兩 tag」改成**全行入 buffer**（`_push_log`，`log_max_lines=3000`，環形修剪帶 `log_base` 水位）；每行帶 **ms 時間戳**；新增 tab「串口取證 log」：tag 過濾下拉＋自由文字過濾（空格=AND）＋暫停刷新＋自動行到底＋全量重畫＋清除＋導出（`filedialog`，檔頭寫低過濾條件／`tx_frames`／命中數）；崩潰行紅底 | tag 清單由 `load_log_tags()` 扫 `src/` 字面量產生（`TAG_RE`）⇒ 實測 **34 個**，改固件 log 名自動跟，唔存在手維護清單；`LOG_CRASH_RE` 釘 `Guru Meditation\|abort()\|panic\|Stack canary\|__assert_func\|Invalid image block\|can't boot\|boot:0x0 (DOWNLOAD\|Rx timeout`；狀態行「板行累計 N｜buffer M（上限 3000）｜顯示 K｜x 行/秒｜⚠ 崩潰/異常 C｜tx_frames=…」＋ top-12 逐 tag 計數。輪詢 250 ms 用**絕對水位**增量 append，buffer 修剪到未畫行才降做全量重畫（唔使每 250 ms 重繪 1200 行） |
+| ② 幀解碼對帳 inspector | 新 tab「幀解碼對帳」：兩個來源（「面板 → 幀」即時砌幀／「板實送嘅最後一幀」＝真正落線嗰 76 B，帶 `tx_frames` 同幾秒之前）；Treeview 逐欄 `意圖值 → 線上值 → 固件讀到（工程單位）` ＋ 16 byte/行 hex dump ＋ 一鍵複製信封+payload | 位表由 `load_fields()` 解析 `Raw76Codec.cpp` 嘅 `X()` 宏 ⇒ **128 欄／608 bit／重疊出界 0**（`bit_map_audit`）。三級判定：🔴「截位」（意圖超出欄寬有效區間，例 odometer 5e9 落入 32bit ⇒ 板食 705032704）、🔴「round-trip 唔齊」（pack→unpack 變咗 ⇒ 位表漂移／工具同映像唔配對）、🟠「結構上玩唔到」。默認列法 14 行（非零＋警告），警告列法 0 🔴／45 🟠。固件語義鏡像逐處標行號：車速 ≤510＋mph×1.609344（`:313-322`）、檔位「P＋speed>0⇒D」（`:335-347`）、uSOE 只收 1..100／uiRange raw 係英里（`:349-355`）、舵角 0.1°/tic 中心 8192（`:398-400`）、`chargeHoursRemaining` 實係**分鐘**（`:444-459`）、powerKw=V×A/1e6（`:484-488`）、融合限速 ×5 clamp 0xFF（`:501-505`）、交通燈（`:507-517`）、溫度 mux（`:519-531`）、TPMS mux（`:533-546`）、FSD clamp `±360`（`NaviUI.cpp:739/742`） |
+| ③ 溫度 mux 掣（**默認關**）＋ int8 回繞 | 新 `default_temp_cfg()`＝`{"mux": False, "inside": 640, "outside": 128}`；`mux_temp()` 照 `mux_tpms()` 同款結構（每幀交替 `TEMP_MUX_CYCLE=[0,1]`，idx0 車內 raw/10、idx1 車外 raw/2）；控件：「車內/車外 輪替發送」checkbutton ＋ 兩粒 `ttk.Scale(0..2047)`，每粒即時顯示 `temp_line()` | 向後兼容係**算術證明唔係口頭承諾**：`mux=False` 時 `mux_temp` 原樣回傳 ⇒ 同幀逐 byte 相同（實測 `pack_frame` 76 B **byte-identical: True**），舊場景／預設零回歸。打勾後 raw 442／idx 1 直接印「idx=1 raw=442 ⇒ +181.0°C ⇒ 板畫 −75°C ⚠ int8 回繞」⇒ §140b⑥ 用家相片的 −75 °C 由「推返出嚟」變做「枱架即時重現」；raw 0／2047 明講「固件唔寫入 ⇒ 膠囊維持舊值」。`lroundf()` 用 `math.floor/ceil` 鏡像 C 嗰邊（唔係 Python `round()` 嘅 banker's rounding）。**固件側 int8 回繞照舊冇加 clamp**（冇可信非法值策略之前唔靠猜，§140b⑥ 登記繼續懸空） |
+| ④ 「桌面玩具」自標籤（本批副產品） | `load_field_extraction()` 用可證明的正則扫 `vdfGet[S]?\(\s*frame\s*,\s*F_(\w+)\)` ⇒ `FIELD_EXTRACTED`；`_zombie()` 把判詞直接貼落控件標籤（「｜⚠codec冇提取＝板收唔到」） | **128 欄只有 90 欄被 codec 提取**；38 欄未提取当中 19 粒係 `_reserved0..18`，剩低 **18 粒真欄位固件從來唔讀**（`activeTouchPoints`、`ambientLightEquipped`、`hvacReqKeepClimateOn`、`locatedAtHome/Work/Favorite`、`sideCollisionAvoid/Inhibit/Warning`、`simpleLockStatus`、`speedTestResult`、`tcTelltaleFlash`、`telltaleLimRegen`、`tpmsTellTale`、`trackModeState`、`tractionControlMode`、`vdcTelltaleFlash`、`rearFogStatus`）。其中**面板有控件嘅 6 粒**（`rearFogStatus`／`simpleLockStatus`／`speedTestResult`／`tpmsTellTale`／`trackModeState`／`tractionControlMode`）＝拉完冇反應唔係板問題，係位表有欄、固件冇食。舊版靠「欄名有冇出現喺其他檔」判斷，呢條已經降級做「線索…codec 會改名落 car.* ⇒ 唔算定案」，硬判詞只用可證嘅 `vdfGet` 計數 |
+| ⑤ 契約／回歸核查 | `inject_scenarios.py` 未改一行，照 `import` 食 `hs.DEFAULTS/ENVELOPE/FIELDS/pack_frame/unpack_frame/mux_tpms/default_tpms_cfg`；`Sender(port, baud, tpms_cfg, temp_cfg)` 新參數做 keyword＋預設 | `--selfcheck` **scenarios=41 states=4148 fields_known=128 ✓**（同 §138 口徑逐位一致）＋「✓ 全部場景欄位／pack／TPMS mux 通過」；`py_compile` clean；真 Tk 冒煙測試（brew python，Tk 9.1）跑晒全部預設、溫度 mux 開關、兩條來源嘅幀對帳、過濾／搜尋、假 sender 餵 log 走增量輪詢、清除、導出路徑、`poll_stat` ⇒ `SMOKE OK` |
+
+**紅線 8（雙端同步）本批冇分岔**：改動全部係**枱架取證面**，固件（`src/`）、TypeScript 模擬器（`tools/hud_web/lib/hud/sim/*`）、`fsd_bbox_sim.py` 一字冇動 ⇒ 冇新常數、冇新渲染語義要對帳。反而 inspector 而家係**讀固件位表同提取清單**產生判詞，所以佢同真相只有一份（`src/Raw76Codec.cpp`）。
+
+⚠ **未燒未枱架**（照用家「先改代碼不燒錄」口徑，本批都唔需要上板）：固件行為零改變 ⇒ 唔使重刷映像。用家接返板先至要做嘅兩件事：①「板實送嘅最後一幀」撳一次，確認 hex 同 `意圖值` 逐欄齊（呢度先係 §125 以來所有「數值睇落唔啱」嘅第一道閘）；②「串口取證 log」行「⚠ 崩潰/異常」計數應該喺正常行程入面恆為 **0**，一旦唔係 0 就導出成個 log 再傾点解。⚠ 溫度 mux 打勾後**每幀只送一欄**係協議本質（唔係工具 bug），所以「車內」「車外」兩粒膠囊輪替更新係預期現象；要兩粒同時有數得靠固件改協議，唔属于本批。
+
+
 ## 3. 點樣編譯同燒錄
 
 1. 裝 [VS Code](https://code.visualstudio.com/) + PlatformIO 擴充功能。

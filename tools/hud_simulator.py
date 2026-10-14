@@ -25,6 +25,20 @@ HUD 離車調試介面 — 唔使落車，喺桌面直接模擬 76-byte raw76 �
     brakeLightStatus、lightingState(0-7 選單)、highBeamStatus、frontFog、
     hazard、BSM、horn、sentry、simpleLock、chargeStatus、加熱電池、odometer。
 
+調試面板（§141 三樣，成個 tab 由 `src/` 即時派生，唔抄第二份真相）：
+  * 「串口取證 log」：板嘅**全部**輸出行都收（舊版只留 [LED]/[CFG]，其他丟晒），
+    ms 時間戳、tag 過濾下拉（tag 由 `load_log_tags()` 扫 `src/` 度出嘅字面量）、
+    逐 tag 計數、崩潰/異常行紅底、可導出過濾後原文。
+  * 「幀解碼對帳」：逐欄「意圖值 → 線上值 → 固件讀到（工程單位）」三欄對帳，
+    自動偵測截位（意圖超出欄寬）、pack→unpack round-trip 唔齊（位表重疊／
+    工具同映像唔配對）同「結構上玩唔到」（面板冇控件／codec 根本冇 vdfGet）。
+    來源可揀「面板即時砌幀」或「板實送嘅最後一幀」（後者先係真正落線嗰 76 B）。
+  * 溫度 mux：協議同 TPMS 一樣係每幀只報一欄（idx0=車內 raw/10−40、
+    idx1=車外 raw/2−40）。新掣「車內/車外 輪替發送」**默認關** ⇒ 熄嘅時候注入
+    語義同舊版逐 byte 相同（舊單滑桿照行）；打勾先每幀交替 idx，並即時顯示
+    int8_t 回繞（Raw76Codec/NaviUI.cpp:4035-4036）⇒ raw 442／idx 1 會寫明
+    「+181.0°C ⇒ 板畫 −75°C」，§140b⑥ 嗰個 −75 °C 唔使再靠估。
+
 用法（⚠ 必須用 brew python：系統 /usr/bin/python3 嘅 Tk 8.5 喺新版 macOS
      係出了名嘅「空白窗」bug；brew python 先要 `brew install python-tk@3.14`）：
     /opt/homebrew/bin/python3 tools/hud_simulator.py    # 圖形介面
@@ -40,12 +54,13 @@ import re
 import sys
 import time
 import json
+import math
 import threading
 from pathlib import Path
 
 try:
     import tkinter as tk
-    from tkinter import ttk
+    from tkinter import ttk, filedialog
 except ImportError:
     sys.exit("需要 tkinter（macOS 內置 python3 通常已有；brew install python-tk）")
 
@@ -102,6 +117,68 @@ def unpack_frame(frame: bytes, name: str) -> int:
         b = bit + k
         v |= (frame[b >> 3] >> (b & 7) & 1) << k
     return v
+
+def sign_extend(v: int, width: int) -> int:
+    """鏡像 C 端 vdfGetS()：最高位係符號位。位表標 signed 嘅欄先至要行呢步。"""
+    if width <= 0 or width >= 63:
+        return v
+    top = 1 << (width - 1)
+    return v - (1 << width) if v & top else v
+
+def decode_frame(frame: bytes) -> dict:
+    """整幀逐欄讀返（name -> 有符號欄已擴展嘅值）。『幀解碼對帳』分頁嘅底座。"""
+    out = {}
+    for name, (_bit, width, signed) in FIELDS.items():
+        raw = unpack_frame(frame, name)
+        out[name] = sign_extend(raw, width) if signed else raw
+    return out
+
+# 位表靜態健檢（同一份位表砌幀之前先問：有冇兩欄食同一粒 bit、有冇出界）。
+#   §91④ 嗰類「欄位竄入／錯位渲染」嘅根源就係位表／信封漂移；呢度喺桌面即刻見到，
+#   唔使等上板睇畫面猜。
+def bit_map_audit(fields: dict):
+    owner, conflicts = {}, []
+    for name, (bit, width, _signed) in fields.items():
+        for k in range(width):
+            b = bit + k
+            if b in owner:
+                conflicts.append((owner[b], name, b))
+            else:
+                owner[b] = name
+            if b >= FRAME_BYTES * 8:
+                conflicts.append((name, "超出 76B 幀尾", b))
+    return conflicts, len(owner), FRAME_BYTES * 8
+
+BIT_CONFLICTS, BITS_USED, BITS_TOTAL = bit_map_audit(FIELDS)
+
+# ============================================================================
+# 取證 log tag 清單：由 src/ 即時掃，唔準喺呢度抄一份
+# ----------------------------------------------------------------------------
+# 點解要掃：固件每加一個取證 tag（[S134G]／[FLUSH_SEG]／[INVCHK]…）就要呢度跟一次
+#   係必然漂移。扫出嘅清單只做**過濾建議**（下拉選單），唔做白名單——過濾閘一旦變
+#   「冇入清單嘅行就丟」，就变返舊版 `_read_loop()` 嗰種「唔識嘅行即掉」嘅盲點。
+# ============================================================================
+SRC_DIR = Path(__file__).resolve().parent.parent / "src"
+TAG_RE = re.compile(r'"[^"\n]*\[\s*([A-Z][A-Z0-9_]{2,15})\][^"\n]*"')
+
+def load_log_tags(src_dir: Path):
+    tags = {}
+    for p in sorted(src_dir.glob("*.[ch]")) + sorted(src_dir.glob("*.cpp")):
+        try:
+            txt = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for m in TAG_RE.finditer(txt):
+            tags.setdefault(m.group(1), p.name)
+    return tags
+
+LOG_TAGS = load_log_tags(SRC_DIR)
+# 一行裏面嘅 [TAG]（計數用；ESP log 行頭通常係 `I (12345) TAG:`，所以唔靠行首）
+TAG_IN_LINE_RE = re.compile(r'\[([A-Z][A-Z0-9_]{2,15})\]')
+# 崩潰標記：呢啲行一出现就唔係「睇唔見到」而係「要即刻知」⇒ console 標紅＋計數
+LOG_CRASH_RE = re.compile(
+    r'Guru Meditation|abort\(\)|panic|Stack canary|__assert_func|Invalid image block|'
+    r"can't boot|boot:0x0 \(DOWNLOAD|Rx timeout|download mode")
 
 # ============================================================================
 # §124 用家配置（NVS）鏡像：欄位定義由 src/HudConfig.cpp 嘅 kCfgFields 即時解析
@@ -480,15 +557,229 @@ def mux_tpms(state: dict, cfg: dict, frame_index: int) -> dict:
     d["tpmsHardWarning"] = 1 if cfg["hard"][i] else 0
     return d
 
+# ---------------------------------------------------------------- 溫度 mux
+# 固件語義（Raw76Codec.cpp:519-531）：`temperature`（11bit）係**單一感知器讀數**，
+#   `tempIdx`（3bit）先講緊呢個讀數屬於邊個感測器——0=車內 raw/10−40 °C、
+#   1=車外 raw/2−40 °C，2/3=高壓電池包、6=壓縮機；idx 0/1 之外嘅值**唔入 car 模型**。
+#   raw==0 或 2047（11bit SNA）⇒ 唔寫入、保留舊值。
+# ⇒ 舊版 GUI 只有「一個 temperature slider ＋一個 tempIdx 選單」，即每幀只送一粒
+#   idx ⇒ 枱架結構上永遠攞唔到「車內」（README §140b⑥ 已登記呢條缺口）。
+# 修法照搬 TPMS 嗰條路：逐幀輪替 idx 0→1，兩邊各俾自己嘅 raw ⇒ 兩個 valid flag 都起得到。
+#   ⚠ 預設**關**：關咗就照舊由單 slider＋單 idx 決定，舊 scenario／preset 嘅注入語義
+#     一字冇改（開啟先係新行為）。
+TEMP_MUX_CYCLE = [0, 1]        # 車內 → 車外；idx 2/3/6 固件唔落 car 模型 ⇒ 輪替唔使計
+TEMP_RAW_SNA = 2047            # 11-bit 全 1＝無效值
+TEMP_INSIDE_TIC = 10.0         # °C = raw/10 − 40
+TEMP_OUTSIDE_TIC = 2.0         # °C = raw/2 − 40
+
+def default_temp_cfg():
+    # 車內 24°C ⇒ raw = (24+40)×10 = 640；車外 24°C ⇒ raw = (24+40)×2 = 128
+    return {"mux": False, "inside": 640, "outside": 128}
+
+def mux_temp(state: dict, cfg: dict, frame_index: int) -> dict:
+    """cfg["mux"]=True ⇒ 逐幀輪替 tempIdx 0/1，temperature 跟嗰輪嘅 raw。
+    False ⇒ 原樣返回（單 slider＋單 tempIdx 舊行為，零注入語義改變）。"""
+    if not cfg.get("mux"):
+        return state
+    d = dict(state)
+    idx = TEMP_MUX_CYCLE[frame_index % len(TEMP_MUX_CYCLE)]
+    d["tempIdx"] = idx
+    d["temperature"] = int(cfg["inside"] if idx == 0 else cfg["outside"])
+    return d
+
+def temp_valid(raw: int) -> bool:
+    return raw != 0 and raw != TEMP_RAW_SNA
+
+def temp_c(idx: int, raw: int):
+    """固件工程值：回 °C（float）或 None（raw 無效／idx 唔落 car 溫度模型）。"""
+    if not temp_valid(raw):
+        return None
+    if idx == 0:
+        return raw / TEMP_INSIDE_TIC - 40.0
+    if idx == 1:
+        return raw / TEMP_OUTSIDE_TIC - 40.0
+    return None
+
+def lroundf(v: float) -> int:
+    """C 嘅 lroundf：半數远离零進位（Python round() 係銀行家舍入，兩者對 .5 唔同）。"""
+    return math.floor(v + 0.5) if v >= 0 else math.ceil(v - 0.5)
+
+def int8_wrap(v: float) -> int:
+    """鏡像 NaviUI.cpp:4035-4036：`int8_t t = (int8_t)lroundf(tempC)`。
+    超出 −128..127 ⇒ 二補數回繞（181 °C 睇落 −75 °C）。呢度唔係猜：佢就係板會畫出嘅數。"""
+    return (lroundf(v) + 128) % 256 - 128
+
+def temp_line(idx: int, raw: int) -> str:
+    """一行講清「板會點畫」：有效性 ＋ °C ＋ int8 回繞後嘅顯示值。"""
+    if not temp_valid(raw):
+        return f"raw={raw} ⇒ 固件唔寫入（0／2047＝SNA）⇒ 膠囊維持舊值"
+    c = temp_c(idx, raw)
+    if c is None:
+        return f"idx={idx} raw={raw} ⇒ 固件唔落 car 溫度模型 ⇒ 注入照送、唔上屏"
+    exact, shown = lroundf(c), int8_wrap(c)
+    warn = "" if exact == shown else f"  ⚠ int8 回繞"
+    return f"idx={idx} raw={raw} ⇒ {c:+.1f}°C ⇒ 板畫 {shown}°C{warn}"
+
+# ============================================================================
+# 固件工程視圖：raw76 欄值 → 「板讀到／會畫嘅數」
+# ----------------------------------------------------------------------------
+# 調試真正要問嘅從來唔係「slider 係幾多」，而係「固件由呢一幀算到幾多」。
+#   呢度逐條 mirror `src/Raw76Codec.cpp::raw76ApplyTo()` 嘅公式＋守門（源頭行號標喺
+#   每條），配「幀解碼對帳」分頁用。⚠ 佢係**取證面**唔係第二份真相：固件改公式而
+#   呢度唔跟 ⇒ 對帳會講唔攏，唔會靜默默認（同 `cfg_line()` 同一立場）。
+# 冇公式嘅欄唔好亂填「未定案」以外嘅嘢（§140b⑥ 立嘅規矩：冇可信策略之前唔靠猜）。
+# ============================================================================
+MPH_TO_KM = 1609344  # 固件整數算式：round(raw × 1.609344) = (raw×1609344+500000)/1e6
+
+def _mph_to_km(raw: int) -> int:
+    return (int(raw) * MPH_TO_KM + 500_000) // 1_000_000
+
+def load_field_mentions(exclude_codecs=True):
+    """name -> 其他檔（Raw76Codec 以外）有冇出現過呢個**欄名**（'yes'／''）。
+    ⚠ 只能當消極證據＋線索：全無出現 ⇒ 大概率冇渲染消費者；有出現可能淨係註解；
+      而 codec 好多時會改名落 car.*（例：indicatorLeft → car.turnLevelLeft），
+      所以「冇提及」唔等於「冇人食」。定案仍然只信板上 `[RAW76]`／目視。"""
+    texts = {}
+    for p in sorted(SRC_DIR.iterdir()):
+        if p.suffix not in (".cpp", ".h", ".hpp", ".c") or not p.is_file():
+            continue
+        if exclude_codecs and p.name.startswith("Raw76Codec"):
+            continue
+        try:
+            texts[p.name] = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+    blob = "\n".join(f"//{n}\n{t}" for n, t in texts.items())
+    return {name: ("yes" if name in blob else "") for name in FIELDS}
+
+FIELD_MENTIONS = load_field_mentions()
+
+def load_field_extraction():
+    """codec 有冇 `vdfGet(frame, F_x)`／`vdfGetS(...)` 真正提取呢欄。
+    呢條係**可證**嘅：冇提取 ⇒ 板由頭到尾收唔到呢格，面板控件屬「殭屍欄」。"""
+    txt = (SRC_DIR / "Raw76Codec.cpp").read_text(encoding="utf-8", errors="replace")
+    return set(re.findall(r'vdfGetS?\(\s*frame\s*,\s*F_(\w+)\s*\)', txt))
+
+FIELD_EXTRACTED = load_field_extraction()
+
+def fw_view(raw: dict, temp_mux: bool = False) -> dict:
+    """raw: 由幀解碼出嘅欄值（signed 欄已符號擴展）。回 name -> (顯示值, 備註)。"""
+    v = {}
+    spd = raw.get("uiSpeed", 0)
+    mph = bool(raw.get("distanceUnits", 0))
+    # 車速（:313-322）：≤510 先收；distanceUnits 置位 ⇒ raw 係英里
+    speed_km = _mph_to_km(spd) if mph else spd
+    if spd > 510:
+        v["uiSpeed"] = (str(spd), "511+＝SNA ⇒ 固件唔更新 car.speed（維持舊值）")
+    else:
+        v["uiSpeed"] = (f"{speed_km} km/h", "mph 旗置位 ⇒ 固件 ×1.609344 轉 km/h"
+                        if mph else "km/h 直通")
+    # 檔位（:335-347）＋物理仲裁
+    g = GEAR_NAME.get(raw.get("gear", 1), "P?")
+    v["gear"] = (g, "1P/2R/3N/4D；0/5/6/7 ⇒ 落 P")
+    if g == "P" and speed_km > 0:
+        v["gear"] = ("D", "⚠ 固件仲裁：P＋車速>0 ⇒ 修正做 D（:346）")
+    # 時鐘（:302-311，tz 預設 UTC+8）
+    ts = raw.get("timeStamp", 0)
+    if ts:
+        v["timeStamp"] = (time.strftime("%H:%M:%S", time.gmtime(ts + 480 * 60)),
+                          "解碼用 UTC+8（Raw76Codec s_tz_offset_minutes=480）")
+    else:
+        v["timeStamp"] = ("0", "0 ⇒ 固件唔更新 car.hour/minute/second")
+    # 轉向（:398-400 0.1°/tic → 度；光毯另有一層 clamp）
+    st01 = raw.get("steeringAngle", 8192) - 8192
+    deg = lroundf(st01 / 10.0)
+    note = "光毯用呢個度數：斜率分母 260°／訊號閘 ±360°（NaviUI.cpp:739/742）"
+    if abs(deg) > 360:
+        note = f"⚠ |{deg}°| > 360 ⇒ 光毯俾 FSD_STEER_CEIL_DEG 閘住，只有數字跟住變"
+    v["steeringAngle"] = (f"{deg}°", note)
+    # SoC／續航（:349-355）
+    soc = raw.get("uSOE", 0)
+    v["uSOE"] = (str(soc), "OK" if 1 <= soc <= 100 else "⚠ 固件只收 1..100 ⇒ 呢格唔落 batterySoc")
+    rng = raw.get("uiRange", 0)
+    v["uiRange"] = (f"{_mph_to_km(rng)} km" if 0 < rng != 1023 else str(rng),
+                    "raw 係英里 ⇒ 固件 ×1.609344" if 0 < rng != 1023
+                    else "0／1023(SNA) ⇒ 保留舊值")
+    # 燈（:357-361／:548-559）
+    for k, lbl in (("indicatorLeft", "左"), ("indicatorRight", "右")):
+        r = raw.get(k, 0)
+        v[k] = (str(r), f"{lbl}燈：固件只当 ==2 係亮（1＝暗階段，唔入 isTurn*）")
+    v["lightingState"] = (str(raw.get("lightingState", 0)),
+                          "==4 ⇒ isLowBeam" if raw.get("lightingState") == 4 else "近光要 ==4")
+    v["highBeamStatus"] = (str(raw.get("highBeamStatus", 0)), "==1 ⇒ isHighBeam")
+    v["frontFogStatus"] = (str(raw.get("frontFogStatus", 0)), "==1 ⇒ isFogLight ⇒ 夜間亮度判據")
+    ls = raw.get("lightSwitch", 0)
+    v["lightSwitch"] = (str(ls), {0: "AUTO", 1: "ON", 2: "PARKING", 3: "OFF", 4: "SNA"}.get(ls, "?"))
+    # 顯示（:561-570）
+    v["displayBrightness"] = (str(raw.get("displayBrightness", 0)),
+                               "7bit ⇒ 0..127（127=最光）")
+    v["isDarkMode"] = (str(raw.get("isDarkMode", 0)), "§93 夜間亮度判據（車燈 OR isDarkMode）")
+    v["isSunUp"] = (str(raw.get("isSunUp", 0)), "⚠ 語義未經實車證實 ⇒ 只准取證，唔准入決策")
+    # HOLD（:331-333）
+    hold = raw.get("vehicleHoldTelltaleOn", 0)
+    v["vehicleHoldTelltaleOn"] = (str(hold),
+                                  "⚠ 車速>0 ⇒ 固件強制 isHold=false（:333）" if hold and speed_km > 0
+                                  else "speed==0 先至食到 HOLD 大字「H」（§137）")
+    # 限速／超速（:501-505）
+    fl = raw.get("fusedSpeedLimit", 0)
+    v["fusedSpeedLimit"] = (f"{min(fl * 5, 255)} km/h" if fl else "0",
+                            "牌面 = raw×5，clamp 0xFF；超速 = speed≥floor(1.1×牌) 且 ≥60")
+    # 交通燈（:507-517）
+    td = raw.get("tcControlDistance", 255)
+    v["tcControlDistance"] = (str(td), "≥254＝SNA ⇒ 有舊值就保留（避免閃爍）"
+                              if td >= 254 else "m")
+    # 充電（:444-459）
+    cs = raw.get("chargeStatus", 0)
+    v["chargeStatus"] = (str(cs), f"isChargingNow={cs >= 2}"
+                         + ("；chargeComplete=1（SOC≥100 且 ≥2）"
+                            if cs >= 2 and soc >= 100 else ""))
+    v["chargeHoursRemaining"] = (str(raw.get("chargeHoursRemaining", 0)),
+                                 "欄名係歷史誤名 ⇒ 固件當**分鐘**用（chargeRemainMin）")
+    kw = (raw.get("battVoltage", 0) * raw.get("smoothBattCurrent", 0)) / 1e6
+    v["battVoltage"] = (str(raw.get("battVoltage", 0)),
+                        f"powerKw = V_raw×A_raw/1e6 = {kw:+.1f} kW（:488）"
+                        f"｜驅動量程 {'135' if raw.get('drivetrainType') else '108'} kW")
+    # 溫度（:519-531，含 §140b 回繞）
+    idx, traw = raw.get("tempIdx", 0), raw.get("temperature", 0)
+    c = temp_c(idx, traw)
+    v["temperature"] = (f"{c:+.1f}°C" if c is not None else "無效", temp_line(idx, traw))
+    v["tempIdx"] = (str(idx), "0=車內 raw/10−40、1=車外 raw/2−40；2/3/6 唔落 car 模型"
+                    + ("｜車內/車外 輪替 mux 已開 ⇒ 呢兩格由 Sender 逐幀覆寫，人手 slider 唔生效"
+                       if temp_mux else ""))
+    v["brakeTemp"] = (f"{raw.get('brakeTemp', 0) - 40}°C",
+                      "°C=raw−40（靜止 raw=70 ⇒ 30°C，codec:281 實證）")
+    # 胎壓（:533-546）
+    p = raw.get("tpmsPressure", 0)
+    loc = raw.get("TPMSLocation", 0)
+    bar = p * TPMS_BAR_PER_RAW
+    v["tpmsPressure"] = (f"{bar:.2f} bar" if 0 < p < 200 else str(p),
+                         f"輪={TPMS_WHEELS[loc]}｜0<raw<200 先收，×0.025 bar"
+                         if loc <= 3 else "⚠ location>3 ⇒ 固件唔收")
+    # G-Force／電機（:266-281 註解；HUD_AUX_BADGES=0 ⇒ 唔上屏）
+    for k in ("accelLongitudinal", "accelLateral"):
+        v[k] = (f"{raw.get(k, 0) / 30.0:+.2f} G", "raw/30 ≈ G（食變化率嘅取樣窗先會觸發）")
+    for k, off, unit in (("frontPower", 1024, "kW"), ("rearPower", 1024, "kW"),
+                        ("frontTorque", 4096, "Nm"), ("rearTorque", 4096, "Nm")):
+        v[k] = (f"{raw.get(k, 0) - off} {unit}", "⚠ HUD_AUX_BADGES=0：注入照送、唔上屏")
+    # 能量／里程
+    v["kwhChargeTotal"] = (f"{raw.get('kwhChargeTotal', 0)} Wh",
+                           "§111 充電功率由呢個累計計 ≥8 s 窗口差分 ⇒ 要揞 sim kW 先有 kW 讀數")
+    v["odometer"] = (f"{raw.get('odometer', 0)} km", "raw 直通")
+    v["vehicleHeading"] = (f"{raw.get('vehicleHeading', 0)}°", "0=北、90=東（羅盤三角）")
+    v["sentryModeState"] = (str(raw.get("sentryModeState", 0)),
+                            "⚠ 只證 0=關／1=武裝；其餘語義未定案 ⇒ 渲染閘未接")
+    return v
+
 # ---------------------------------------------------------------- 发送线程
 class Sender(threading.Thread):
-    def __init__(self, port, baud=115200, tpms_cfg=None):
+    def __init__(self, port, baud=115200, tpms_cfg=None, temp_cfg=None):
         super().__init__(daemon=True)
         self.ser = serial.Serial(port, baud, timeout=1)
         self._wlock = threading.Lock()   # raw76 幀與 '~' 命令共用同一串口，逐次寫入要排隊
         self.stop_evt = threading.Event()
         self.state = dict(DEFAULTS)
         self.tpms = tpms_cfg or default_tpms_cfg()
+        self.temp = temp_cfg or default_temp_cfg()
         self.rate = 10.0
         self.auto_ts = True
         # §111 模擬充電功率（kW）：>0 且 chargeStatus∈[2,3] ⇒ run() 逐幀把
@@ -510,6 +801,21 @@ class Sender(threading.Thread):
         self.cfg_lines = []
         self.cfg_max_lines = 60
         self.cfg_total = 0
+        # —— 取證 console：板吐嘅**每一行**都要留底。
+        #   舊版 _read_loop() 只摘 [LED]／[CFG]，其餘（[RAW76]／[FSD86]／[S134G]／
+        #   [FLUSH_SEG]／[INVCHK]… src 裏頭 40+ 個 tag）即掉 ⇒ 想睇取證行一定要殺咗
+        #   GUI 先開得到 port，注入面同取證面永遠唔能夠時喺同一個窗口。
+        #   時間戳帶毫秒：幀距／節流類判詞（[S134G] cad/gap）用秒級時間戳量唔到。
+        self.log_lines = []
+        self.log_max_lines = 3000
+        self.log_total = 0
+        self.log_base = 0           # log_lines[0] 嘅絕對序號（截頭會移位，GUI 水位靠佢）
+        self.log_crash = 0          # 命中 LOG_CRASH_RE 嘅行數（由來全計，唔受過濾影響）
+        self.log_tags = {}          # tag -> 累计行数（只統計 [TAG] 開頭嗰種）
+        # 實際落線嘅最後一幀（76B payload）＋嗰幀嘅 mux 後狀態，俾 inspector 對帳
+        self.last_wire_frame = b""
+        self.last_wire_state = {}
+        self.last_wire_at = 0.0
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
 
@@ -534,6 +840,10 @@ class Sender(threading.Thread):
             while b"\n" in buf:
                 line, buf = buf.split(b"\n", 1)
                 text = line.decode("utf-8", "replace").rstrip("\r").strip()
+                if not text:
+                    continue
+                # 每一行都先入取證 buffer：旧版由呢度開始就只認 [LED]/[CFG]，其餘掉晒
+                self._push_log(text)
                 if "[LED]" in text:
                     ts = time.strftime("%H:%M:%S")
                     entry = f"[{ts}] {text}"
@@ -548,6 +858,26 @@ class Sender(threading.Thread):
                     self.cfg_total += 1
                     if len(self.cfg_lines) > self.cfg_max_lines:
                         self.cfg_lines = self.cfg_lines[-self.cfg_max_lines:]
+
+    def _push_log(self, text: str):
+        """取證 console 嘅寫入點：帶毫秒時間戳＋tag 計數。
+        ⚠ 截頭會令索引移位 ⇒ buffer 用 `log_base`（第 0 格嘅絕對序號）做基準，
+          GUI 嗰邊個水位先至可以一直用絕對序號比对，唔會因為溢出而错畫／漏畫。"""
+        now = time.time()
+        stamp = f"{time.strftime('%H:%M:%S', time.localtime(now))}" \
+                f".{int((now % 1) * 1000):03d}"
+        self.log_lines.append((stamp, text))
+        self.log_total += 1
+        if LOG_CRASH_RE.search(text):
+            self.log_crash += 1
+        for m in TAG_IN_LINE_RE.finditer(text):
+            t = m.group(1)
+            if t in self.log_tags or len(self.log_tags) < 96:
+                self.log_tags[t] = self.log_tags.get(t, 0) + 1
+        overflow = len(self.log_lines) - self.log_max_lines
+        if overflow > 0:
+            del self.log_lines[:overflow]
+            self.log_base += overflow
 
     def set_ramp(self, field, to_val, dur=0.5):
         """本幀起對 field 做 dur 秒線性斜坡到 to_val（未連接就唔好 call）。"""
@@ -592,9 +922,16 @@ class Sender(threading.Thread):
                 # pack 都要入 try：位表改咗而 DEFAULTS 未跟 ⇒ pack_frame KeyError，
                 #   舊版唔設 error ⇒ poll_stat 永遠顯示「注入中」但 frames 凍住，誤導。
                 try:
-                    frame = pack_frame(mux_tpms(self.state, self.tpms, self.tx_frames))
+                    wire = mux_temp(mux_tpms(self.state, self.tpms, self.tx_frames),
+                                    self.temp, self.tx_frames)
+                    frame = pack_frame(wire)
                     with self._wlock:
                         self.ser.write(ENVELOPE + frame)
+                    # 取證面要睇嘅係**實際落線嘅幀**（含 TPMS/溫度 mux 覆寫），
+                    #   唔係面板 dict——两者唔同先係 mux 類 bug 嘅現場。
+                    self.last_wire_frame = frame
+                    self.last_wire_state = wire
+                    self.last_wire_at = time.time()
                 except Exception as e:
                     self.error = f"注入幀失敗: {e}"
                     break
@@ -621,6 +958,12 @@ class App:
         self.vars = {}          # field -> (tkvar, kind, offset, on_value)
         self.tpms = default_tpms_cfg()
         self.tpms_vars = []     # [(IntVar/BooleanVar, wheel_idx, kind)]
+        self.temp = default_temp_cfg()   # 溫度 mux cfg（GUI-only，唔係 raw76 欄）
+        # —— 取證 console 狀態 ——
+        self._log_seen = 0        # 已入 Text 嘅絕對序號水位（log_total 口徑）
+        self.log_show_max = 1200  # Text widget 最多畫幾多行（溢出先截頭，唔拖死 Tk）
+        self._log_shown_rows = 0
+        self._log_at = (time.time(), 0)   # (上次 poll 時間, 上次 log_total) ⇒ 行速
         self._refreshers = []   # preset 之後重畫 label
         self._led_seen = 0      # 已入 Text widget 嘅 led_total 水位
         # §124 配置頁：[CFG] 增量水位＋「上次套用落板嘅一組值」（diff 用）
@@ -687,6 +1030,8 @@ class App:
         apf = ttk.Frame(nb); nb.add(apf, text="AP / 警示燈效")
         misc = ttk.Frame(nb); nb.add(misc, text="充電 / 其他")
         ledtab = ttk.Frame(nb); nb.add(ledtab, text="LED 燈帶")
+        logtab = ttk.Frame(nb); nb.add(logtab, text="串口取證 log")
+        frmtab = ttk.Frame(nb); nb.add(frmtab, text="幀解碼對帳")
         cfgtab = ttk.Frame(nb); nb.add(cfgtab, text="§124 配置 / WiFi config")
         self.build_config_tab(cfgtab)
 
@@ -822,11 +1167,40 @@ class App:
         odo = tk.IntVar(value=DEFAULTS["odometer"])
         ttk.Entry(ef, textvariable=odo, width=12).pack(side="left")
         self.var("odometer", odo)
-        self.slider(misc, "車頭溫度 temperature raw（純渲染）", "temperature", 0, 2047)
+        ttk.Label(misc, text="—— 溫度（tempIdx 係 mux：一幀只報一個感測器）——").pack(anchor="w", pady=(8, 0))
+        ttk.Label(misc, foreground="#555", justify="left", text=(
+            "固件 Raw76Codec.cpp:519-531：temperature 係**單一感知器讀數**，tempIdx 先話佢係邊個——\n"
+            "  0=車內 raw/10−40 °C、1=車外 raw/2−40 °C、2/3=電池包、6=壓縮機（後两者唔落 car 溫度模型）。\n"
+            "  raw 0／2047＝SNA ⇒ 唔寫入、膠囊維持舊值。\n"
+            "⚠ 舊版只有「單 slider＋單 idx」⇒ 每幀淨係餵到一邊，「車內」膠囊喺枱架結構上永遠攞唔到數\n"
+            "   （README §140b⑥ 登記緊呢條缺口）。要兩邊都有數就打落面嘅「輪替發送」。"
+        )).pack(anchor="w", pady=2)
+        tmv = tk.BooleanVar(value=self.temp["mux"])
+        self.temp_mux_var = tmv
+        ttk.Checkbutton(misc, text="車內/車外 輪替發送（開⇒下面兩格各自生效；關⇒照舊用 temperature＋tempIdx 單欄）",
+                        variable=tmv, command=self.push_temp).pack(anchor="w")
+        tiv = tk.IntVar(value=self.temp["inside"])
+        tov = tk.IntVar(value=self.temp["outside"])
+        self.temp_in_var, self.temp_out_var = tiv, tov
+        rin = ttk.Frame(misc); rin.pack(fill="x", pady=1)
+        lin = ttk.Label(rin, text="", width=58, anchor="w")
+        lin.pack(side="left")
+        ttk.Scale(rin, from_=0, to=2047, variable=tiv, orient="horizontal", length=200,
+                  command=lambda _e: self.push_temp()).pack(side="left", fill="x", expand=True)
+        rout = ttk.Frame(misc); rout.pack(fill="x", pady=1)
+        lout = ttk.Label(rout, text="", width=58, anchor="w")
+        lout.pack(side="left")
+        ttk.Scale(rout, from_=0, to=2047, variable=tov, orient="horizontal", length=200,
+                  command=lambda _e: self.push_temp()).pack(side="left", fill="x", expand=True)
+        self.temp_lbl_in, self.temp_lbl_out = lin, lout
+        self._refreshers.append(self._temp_lbls)
+        self._temp_lbls()
+        self.slider(misc, "單欄 temperature raw（輪替熄咗先有意義）", "temperature", 0, 2047)
         # ★ 盲點破解（2026-10-10）：tempIdx 多工溫度感知器
-        self.option(misc, "溫度源 tempIdx（多工器）", "tempIdx",
+        self.option(misc, "單欄 tempIdx（輪替熄咗先有意義）", "tempIdx",
                     [(0, "0 車內"), (1, "1 車外"), (2, "2 電池"), (3, "3 電池"),
                      (6, "6 壓縮機")])
+
         # ★ 盲點破解（2026-10-10）：brakeTemp °C = raw - 40（靜止 raw=70 ⇒ 30°C）
         self.slider(misc, "剎車溫度 brakeTemp raw（°C=raw-40）", "brakeTemp", 0, 1023)
 
@@ -937,9 +1311,20 @@ class App:
         self.led_status_lbl.pack(side="left", padx=8)
         self._led_log_poll()
 
+        self.build_log_tab(logtab)
+        self.build_frame_tab(frmtab)
+        self._log_poll()
         self.push()
 
     # ---------------- 控件 helpers ----------------
+    @staticmethod
+    def _zombie(key):
+        """欄名喺位表但 codec 從未 `vdfGet` ⇒ 拉break死都冇反應，喺控件標籤上直接講明，
+        等用家唔使再靠「點解拖咗冇事」去猜工具定板（呢格係可證嘅，唔係猜）。"""
+        if key in FIELD_EXTRACTED or key.startswith("_"):
+            return ""
+        return "｜⚠codec冇提取＝板收唔到"
+
     def ports(self):
         return [p.device for p in serial.tools.list_ports.comports()
                 if "usbmodem" in p.device or "usbserial" in p.device]
@@ -953,6 +1338,7 @@ class App:
         return int(round((raw - offset) / FIELD_GAIN.get(key, 1)))
 
     def slider(self, parent, label, key, lo, hi, offset=0):
+        label += self._zombie(key)
         f = ttk.Frame(parent); f.pack(fill="x", pady=1)
         # 初始值要經「顯示單位」換算，唔可以擺 raw 入 IntVar（否則 8192
         #   俾 scale 鉗到 360，再俾 collect() 當 360° 加返 8192 ⇒ 一開機就偏舵）。
@@ -976,9 +1362,10 @@ class App:
         lbl.configure(text=f"{label}: {int(v.get())}")
 
     def spin(self, parent, label, key, lo, hi):
+        label += self._zombie(key)
         f = ttk.Frame(parent); f.pack(fill="x", pady=1)
         v = tk.IntVar(value=DEFAULTS.get(key, 0))
-        lbl = ttk.Label(f, text=label, width=42, anchor="w")
+        lbl = ttk.Label(f, text=label, width=(58 if self._zombie(key) else 42), anchor="w")
         lbl.pack(side="left")
         ttk.Spinbox(f, from_=lo, to=hi, textvariable=v, width=6,
                     command=self.push).pack(side="left")
@@ -999,8 +1386,10 @@ class App:
                 return
 
     def option(self, parent, label, key, pairs):
+        label += self._zombie(key)
         f = ttk.Frame(parent); f.pack(fill="x", pady=1)
-        ttk.Label(f, text=label, width=42, anchor="w").pack(side="left")
+        ttk.Label(f, text=label, width=(58 if self._zombie(key) else 42),
+                  anchor="w").pack(side="left")
         v = tk.IntVar(value=DEFAULTS.get(key, 0))
         choices = [txt for _num, txt in pairs]
         cb = ttk.Combobox(f, values=choices, textvariable=None, width=24, state="readonly")
@@ -1016,6 +1405,7 @@ class App:
         return f
 
     def check(self, parent, label, key, inline=False, on_value=1):
+        label += self._zombie(key)
         v = tk.BooleanVar(value=bool(DEFAULTS.get(key, 0)))
         kw = dict(side="left") if inline else dict(anchor="w")
         cb = ttk.Checkbutton(parent, text=label, variable=v, command=self.push)
@@ -1076,6 +1466,28 @@ class App:
             with self.lock:
                 self.sender.state = self.collect()
                 self.sender.tpms = self.snapshot_tpms()
+                self.sender.temp = self.snapshot_temp()
+
+    def snapshot_temp(self):
+        """溫度 mux 快照（GUI-only 配置，唔入 raw76 欄位表）。"""
+        try:
+            inside = max(0, min(TEMP_RAW_SNA, int(self.temp_in_var.get())))
+            outside = max(0, min(TEMP_RAW_SNA, int(self.temp_out_var.get())))
+        except (tk.TclError, ValueError):
+            inside, outside = self.temp["inside"], self.temp["outside"]
+        return {"mux": bool(self.temp_mux_var.get()),
+                "inside": inside, "outside": outside}
+
+    def push_temp(self):
+        self.temp = self.snapshot_temp()
+        self._temp_lbls()
+        self.push()
+
+    def _temp_lbls(self):
+        """兩格 live 標籤：直接講「固件算到幾多」＋「板會畫幾多」（含 int8 回繞）。"""
+        cfg = self.snapshot_temp()
+        self.temp_lbl_in.configure(text="車內 " + temp_line(0, cfg["inside"]))
+        self.temp_lbl_out.configure(text="車外 " + temp_line(1, cfg["outside"]))
 
     def push_tpms(self):
         for i, v, soft, hard in self.tpms_vars:
@@ -1598,6 +2010,364 @@ class App:
             else:
                 self.cfg_status_lbl.configure(text="板 == 本地（配置已對帳）", foreground="#0a0")
         self.root.after(500, self._cfg_log_poll)
+
+    # ==================================================================
+    # 串口取證 console
+    # ------------------------------------------------------------------
+    # 舊版 `_read_loop()` 只摘 [LED]／[CFG]，其餘板吐嘅行全部掉咗 ⇒ 想睇
+    #   [RAW76]／[FSD86]／[S134G]／[FLUSH_SEG]／[INVCHK] 呢類取證行，一定要殺咗
+    #   GUI 先開到 port（串口只認一個使用者），即「注入面」同「取證面」永遠唔能够時
+    #   喺同一個窗口。呢頁就係收呢條缺口：全行留底＋過濾＋計數＋導出。
+    # tag 下拉由 `load_log_tags()` 喺 src/ 掃出（唔抄第二份清單）；佢只做建議，
+    #   過濾閘係「包含先畫」，冇「唔識就丟」呢種盲點。
+    # ==================================================================
+    def build_log_tab(self, tab):
+        ttk.Label(tab, foreground="#555", justify="left", text=(
+            "板吐嘅**每一行**都留底（唔再只係 [LED]/[CFG]）；毫秒時間戳 ⇒ 幀距/節流類判詞先量到。\n"
+            "過濾：空格分隔＝AND，例如 `bb=` 定 `[FSD86] 360`；崩潰行（Guru/abort/panic/download mode）標紅＋計數。"
+        )).pack(anchor="w", pady=(2, 4))
+
+        r = ttk.Frame(tab); r.pack(fill="x", padx=4)
+        ttk.Label(r, text="Tag:").pack(side="left")
+        self.log_tag_cb = ttk.Combobox(r, width=18, state="readonly",
+                                       values=["（全部）"] + [f"[{t}]" for t in sorted(LOG_TAGS)])
+        self.log_tag_cb.set("（全部）")
+        self.log_tag_cb.bind("<<ComboboxSelected>>", lambda _e: self._log_redraw())
+        self.log_tag_cb.pack(side="left", padx=4)
+        ttk.Label(r, text="過濾:").pack(side="left", padx=(8, 0))
+        self.log_filter_var = tk.StringVar()
+        e = ttk.Entry(r, textvariable=self.log_filter_var, width=30)
+        e.pack(side="left")
+        e.bind("<KeyRelease>", lambda _ev: self._log_redraw())
+        self.log_pause_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(r, text="暫停刷新", variable=self.log_pause_var,
+                        command=self._log_resume).pack(side="left", padx=6)
+        self.log_autoscroll_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(r, text="自動行到底", variable=self.log_autoscroll_var).pack(side="left")
+        ttk.Button(r, text="全量重畫", width=10,
+                   command=self._log_redraw).pack(side="left", padx=4)
+        ttk.Button(r, text="清除", width=8, command=self._log_clear).pack(side="left")
+        ttk.Button(r, text="導出（過濾後）", width=14,
+                   command=self._log_export).pack(side="left", padx=4)
+
+        self.log_stat_lbl = ttk.Label(tab, text="未連接串口", foreground="#555")
+        self.log_stat_lbl.pack(anchor="w", padx=4)
+        self.log_tagcount_lbl = ttk.Label(tab, text="", foreground="#333",
+                                          font=("Menlo", 9), wraplength=1080, justify="left")
+        self.log_tagcount_lbl.pack(anchor="w", padx=4)
+
+        lf = ttk.Frame(tab); lf.pack(fill="both", expand=True, padx=4, pady=4)
+        self.log_text = tk.Text(lf, font=("Menlo", 10), state="disabled",
+                                bg="#14141f", fg="#e0e0e0", insertbackground="white",
+                                wrap="none")
+        sb = ttk.Scrollbar(lf, command=self.log_text.yview)
+        self.log_text.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.log_text.pack(side="left", fill="both", expand=True)
+        self.log_text.tag_configure("crash", foreground="#ff5f56", background="#3a0f0f")
+        self._log_shown_rows = 0
+
+    def _log_terms(self):
+        terms = []
+        t = self.log_tag_cb.get()
+        if t and t != "（全部）":
+            terms.append(t.lower())
+        terms += [w for w in self.log_filter_var.get().lower().split() if w]
+        return terms
+
+    def _log_hit(self, text, terms):
+        low = text.lower()
+        return all(t in low for t in terms)
+
+    def _log_line(self, stamp, text):
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", f"{stamp}  {text}\n",
+                             "crash" if LOG_CRASH_RE.search(text) else "normal")
+        self.log_text.configure(state="disabled")
+
+    def _log_resume(self):
+        # 「暫停」期間 buffer 照收；放開時由全量重畫追返，唔靠補水水位（會漏畫）
+        if not self.log_pause_var.get():
+            self._log_redraw()
+
+    def _log_redraw(self):
+        s = self.sender
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", "end")
+        self.log_text.configure(state="disabled")
+        self._log_shown_rows = 0
+        if s:
+            terms = self._log_terms()
+            rows = [(st, tx) for st, tx in s.log_lines if self._log_hit(tx, terms)]
+            head = max(0, len(rows) - self.log_show_max)
+            for st, tx in rows[head:]:
+                self._log_line(st, tx)
+            self._log_shown_rows = len(rows) - head
+            self._log_seen = s.log_total      # 追平水位：之後只 append 新增行
+            if self.log_autoscroll_var.get():
+                self.log_text.see("end")
+        self._log_status()
+
+    def _log_clear(self):
+        s = self.sender
+        if s:
+            s.log_lines.clear()
+            s.log_base = s.log_total          # 清空 ⇒ 絕對序號起點推平，水位唔會錯位
+            s.log_tags.clear()
+            s.log_crash = 0
+        self._log_seen = s.log_total if s else 0
+        self._log_redraw()
+
+    def _log_export(self):
+        s = self.sender
+        if not s or not s.log_lines:
+            self.log_stat_lbl.configure(text="buffer 冇嘢可以導出")
+            return
+        fn = filedialog.asksaveasfilename(
+            title="導出取證 log",
+            initialdir=str(Path(__file__).resolve().parent),
+            initialfile=f"hud_serial_{time.strftime('%Y%m%d_%H%M%S')}.log",
+            defaultextension=".log",
+            filetypes=[("log", "*.log"), ("text", "*.txt")])
+        if not fn:
+            return
+        terms = self._log_terms()
+        rows = [(st, tx) for st, tx in s.log_lines if self._log_hit(tx, terms)]
+        try:
+            with open(fn, "w", encoding="utf-8") as f:
+                f.write(f"# TITA HUD 取證 log｜{time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+                f.write(f"# 過濾={' '.join(terms) if terms else '（全部）'}｜"
+                        f"tx_frames={s.tx_frames}｜命中={len(rows)}/{s.log_total}\n")
+                for st, tx in rows:
+                    f.write(f"{st}  {tx}\n")
+        except OSError as e:
+            self.log_stat_lbl.configure(text=f"導出失敗：{e}")
+            return
+        self.log_stat_lbl.configure(text=f"已導出 {len(rows)} 行 → {fn}")
+
+    def _log_status(self):
+        s = self.sender
+        if not s:
+            self.log_stat_lbl.configure(text="未連接串口", foreground="#888")
+            self.log_tagcount_lbl.configure(text="")
+            return
+        now, last = self._log_at
+        total = s.log_total
+        rate = (total - last) / (now - last) if now - last > 0.5 else None
+        self._log_at = (time.time(), total)
+        rtxt = f"{rate:5.1f} 行/秒" if rate is not None else "  --/-- 行/秒"
+        self.log_stat_lbl.configure(
+            text=(f"板行累計 {total}｜buffer {len(s.log_lines)}（上限 {s.log_max_lines}）｜"
+                  f"顯示 {self._log_shown_rows}｜{rtxt}｜⚠ 崩潰/異常 {s.log_crash}"
+                  f"｜tx_frames={s.tx_frames}"),
+            foreground="#c00" if s.log_crash else "#333")
+        hits = sorted(s.log_tags.items(), key=lambda kv: -kv[1])[:12]
+        self.log_tagcount_lbl.configure(
+            text="tag 計數：" + ("  ".join(f"[{t}]={c}" for t, c in hits) if hits else "（而家冇 [TAG] 行）"))
+
+    def _log_poll(self):
+        """250 ms 增量刷新：只喺有新增行先碰 Text（抄 _led_log_poll 嘅水位做法）。"""
+        s = self.sender
+        if s:
+            total = s.log_total
+            if total != self._log_seen and not self.log_pause_var.get():
+                base = s.log_base
+                new = total - self._log_seen
+                if 0 < new <= len(s.log_lines) and self._log_seen >= base:
+                    terms = self._log_terms()
+                    lo = self._log_seen - base
+                    for st, tx in s.log_lines[lo:]:
+                        if self._log_hit(tx, terms):
+                            self._log_line(st, tx)
+                            self._log_shown_rows += 1
+                    shown = int(self.log_text.index("end-1c").split(".")[0]) - 1
+                    if shown > self.log_show_max + 200:
+                        self.log_text.configure(state="normal")
+                        self.log_text.delete("1.0", f"{shown - self.log_show_max + 1}.0")
+                        self.log_text.configure(state="disabled")
+                        self._log_shown_rows = self.log_show_max
+                    if self.log_autoscroll_var.get():
+                        self.log_text.see("end")
+                else:
+                    # 水位對唔上（截頭截走咗未畫嘅行）⇒ 全量重畫兜底
+                    self._log_redraw()
+                self._log_seen = total
+            self._log_status()
+        self.root.after(250, self._log_poll)
+
+    # ==================================================================
+    # raw76 幀解碼對帳（「我送咗乜」對「板讀到乜」）
+    # ------------------------------------------------------------------
+    # 呢個係 `unpack_frame()` 檔頭一直寫「調試/斷言用」但 GUI 從未接嗰條數。
+    #   三個方向：①意圖值 vs 線上值 ⇒ 抓「超出欄寬被截位」；②線上值 vs 位表 ⇒ 抓
+    #   「欄位重疊／位表漂移」（§91④ 嗰類錯位渲染，呢度喺桌面就見到，唔使上板）；
+    #   ③工程單位鏡像 fw_view() ⇒ 「板會畫幾多」直接同目視／[RAW76] 對。
+    # 「板實送嘅最後一幀」同「面板 → 幀」要分得清：TPMS／溫度 mux 由 Sender 逐幀覆寫，
+    #   面板 dict 係「意圖」，落線嗰幀先係事實。
+    # ==================================================================
+    def build_frame_tab(self, tab):
+        ttk.Label(tab, foreground="#555", justify="left", text=(
+            "位表由 `src/Raw76Codec.cpp` 即時解析；「板實送嘅最後一幀」＝真正落線嗰 76 byte（含 TPMS/溫度 mux 覆寫）。\n"
+            "口徑：截位＝意圖值超出欄寬；重疊＝兩欄食同一粒 bit（位表漂移）；固件讀到＝signed 欄已符號擴展。\n"
+            "🔴＝呢一幀有異常（截位／round-trip 唔齊）；🟠＝結構上玩唔到（面板冇控件、或 codec 根本冇 vdfGet 呢欄）。"
+        )).pack(anchor="w", pady=(2, 4))
+
+        r = ttk.Frame(tab); r.pack(fill="x", padx=4)
+        ttk.Button(r, text="面板 → 幀", width=12,
+                   command=lambda: self._frame_inspect(False)).pack(side="left")
+        ttk.Button(r, text="板實送嘅最後一幀", width=16,
+                   command=lambda: self._frame_inspect(True)).pack(side="left", padx=4)
+        ttk.Button(r, text="複製 hex", width=10, command=self._frame_copy_hex).pack(side="left")
+        ttk.Label(r, text="  列法:").pack(side="left")
+        self.fmt_view_var = tk.StringVar(value="非零＋警告")
+        ttk.OptionMenu(r, self.fmt_view_var, "非零＋警告",
+                       "非零＋警告", "全部欄", "只有警告/殭屍",
+                       command=lambda _e: self._frame_refresh()).pack(side="left")
+        ttk.Label(r, text="搜尋欄名:").pack(side="left", padx=(8, 0))
+        self.fmt_search_var = tk.StringVar()
+        e = ttk.Entry(r, textvariable=self.fmt_search_var, width=18)
+        e.pack(side="left")
+        e.bind("<KeyRelease>", lambda _ev: self._frame_refresh())
+
+        self.fmt_hex_lbl = ttk.Label(tab, text="", font=("Menlo", 10), justify="left",
+                                     foreground="#333")
+        self.fmt_hex_lbl.pack(anchor="w", padx=4, pady=(4, 0))
+        self.fmt_sum_lbl = ttk.Label(tab, text="", foreground="#333", font=("Menlo", 10),
+                                     wraplength=1080, justify="left")
+        self.fmt_sum_lbl.pack(anchor="w", padx=4)
+
+        tf = ttk.Frame(tab); tf.pack(fill="both", expand=True, padx=4, pady=4)
+        cols = ("name", "bit", "w", "sign", "want", "wire", "fw", "note")
+        self.fmt_tree = ttk.Treeview(tf, columns=cols, show="headings", height=18)
+        heads = {"name": ("欄名", 180, "w"), "bit": ("bit", 50, "center"),
+                 "w": ("寬", 40, "center"), "sign": ("符號", 50, "center"),
+                 "want": ("意圖值", 80, "center"), "wire": ("線上值", 80, "center"),
+                 "fw": ("固件讀到", 120, "center"), "note": ("備註／警告", 470, "w")}
+        for c, (txt, w, anchor) in heads.items():
+            self.fmt_tree.heading(c, text=txt)
+            self.fmt_tree.column(c, width=w, minwidth=36, anchor=anchor,
+                                 stretch=(c == "note"))
+        sb = ttk.Scrollbar(tf, command=self.fmt_tree.yview)
+        self.fmt_tree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.fmt_tree.pack(side="left", fill="both", expand=True)
+        self.fmt_tree.tag_configure("warn", foreground="#b00020")
+        self.fmt_tree.tag_configure("dead", foreground="#a05a00")
+        self.fmt_tree.tag_configure("quiet", foreground="#888")
+        self._fmt_rows = []
+        self._frame_inspect(False)
+
+    def _frame_inspect(self, from_wire):
+        mux = bool(self.temp["mux"])
+        if from_wire:
+            s = self.sender
+            if not s or not s.last_wire_frame:
+                self.fmt_sum_lbl.configure(
+                    text="未連接／板未送過幀 ⇒ 用「面板 → 幀」（佢即時砌幀，唔使串口）")
+                return
+            frame = s.last_wire_frame
+            want = dict(s.last_wire_state)
+            mux = bool(s.temp.get("mux"))
+            src = (f"來源＝板實送嘅最後一幀｜tx_frames={s.tx_frames}｜"
+                   f"{max(0.0, time.time() - s.last_wire_at):.2f} s 之前")
+        else:
+            state = mux_temp(mux_tpms(self.collect(), self.tpms, 0), self.temp, 0)
+            frame, want = pack_frame(state), state
+            src = ("來源＝面板即時砌幀（frame_index=0：TPMS 輪=FL、溫度" +
+                   ("輪替 idx=0 車內" if mux else "單欄 idx=%s" % state.get("tempIdx")) + "）")
+
+        raws = decode_frame(frame)
+        view = fw_view(raws, mux)
+        rows, trunc = [], 0
+        for name, (bit, width, signed) in sorted(FIELDS.items(), key=lambda kv: kv[1][0]):
+            mask = (1 << width) - 1
+            w = want.get(name)
+            on_wire = raws[name]
+            notes, tag, dead = [], "", False
+            if w is None:
+                want_s = "—"
+                notes.append("⚠ 位表有呢欄、DEFAULTS／面板冇對應控件 ⇒ 永遠送 0")
+                dead = True
+            else:
+                want_s = str(w)
+                lo = -(1 << (width - 1)) if signed else 0
+                hi = (1 << (width - 1)) - 1 if signed else mask
+                if not lo <= w <= hi:
+                    trunc += 1
+                    notes.append(f"⚠ 截位：意圖 {w} 喺 {width}bit 有效區間 [{lo}..{hi}] 之外 "
+                                f"⇒ 板食到 {on_wire}")
+                    tag = "warn"
+                if (w & mask) != unpack_frame(frame, name):
+                    notes.append("⚠ round-trip 唔齊：pack→unpack 變咗 ⇒ 位表重疊／工具同映像唔配對")
+                    tag = "warn"
+            unit, note = view.get(name, ("", ""))
+            if note:
+                notes.append(note)
+            if name not in FIELD_EXTRACTED:
+                if not name.startswith("_reserved"):
+                    notes.append("⚠ 殭屍欄：codec 冇 `vdfGet(frame, F_%s)` ⇒ 板永遠收唔到，"
+                                 "呢個控件只係桌面玩具" % name)
+                    dead = True
+            elif not FIELD_MENTIONS.get(name):
+                notes.append("（線索：除 codec 外冇其他檔出現過呢個欄名；"
+                             "codec 會改名落 car.* ⇒ 唔算定案）")
+            txt = " ｜ ".join(notes)
+            rows.append({"name": name, "bit": bit, "w": width,
+                         "sign": "有號" if signed else "", "want": want_s,
+                         "wire": str(on_wire), "fw": unit, "note": txt,
+                         "tag": tag or ("dead" if dead else "quiet"),
+                         "zero": (w or 0) == 0 and on_wire == 0,
+                         "annot": bool(txt or unit)})
+        self._fmt_rows = rows
+        self._frame_render(frame, src, trunc)
+
+    def _frame_render(self, frame, src, trunc):
+        lines = [f"{i:3d}  " + " ".join(f"{b:02X}" for b in frame[i:i + 16])
+                 for i in range(0, len(frame), 16)]
+        self.fmt_hex_lbl.configure(
+            text="byte offset｜76 B payload（信封 " + ENVELOPE.hex().upper() + "）\n"
+                 + "\n".join(lines))
+        conflicts = len(BIT_CONFLICTS)
+        warn_rows = sum(1 for r in self._fmt_rows if r["tag"] == "warn")
+        dead_rows = sum(1 for r in self._fmt_rows if r["tag"] == "dead")
+        detail = ""
+        if BIT_CONFLICTS:
+            detail = "  ⚠ " + "；".join(f"{a}/{b}@bit{c}" for a, b, c in BIT_CONFLICTS[:6])
+        self.fmt_sum_lbl.configure(
+            text=(f"{src}｜欄位 {len(FIELDS)} 個／bit 使用 {BITS_USED}/{BITS_TOTAL}"
+                  f"｜欄位重疊/出界 {conflicts} 處｜截位 {trunc}｜🔴呢幀異常 {warn_rows}"
+                  f"｜🟠結構上玩唔到 {dead_rows}（冇控件／codec 冇 vdfGet）" + detail),
+            foreground="#c00" if (conflicts or warn_rows) else "#333")
+        self._frame_refresh()
+
+    def _frame_refresh(self, *_ev):
+        if not hasattr(self, "fmt_tree"):
+            return
+        q = self.fmt_search_var.get().strip().lower()
+        mode = self.fmt_view_var.get()
+        self.fmt_tree.delete(*self.fmt_tree.get_children())
+        for r in self._fmt_rows:
+            if q and q not in r["name"].lower() and q not in r["note"].lower():
+                continue
+            if mode == "只有警告/殭屍":
+                if r["tag"] not in ("warn", "dead"):
+                    continue
+            elif mode != "全部欄" and r["tag"] != "warn" and r["zero"]:
+                continue
+            self.fmt_tree.insert("", "end", values=(r["name"], r["bit"], r["w"], r["sign"],
+                                                    r["want"], r["wire"], r["fw"], r["note"]),
+                                 tags=(r["tag"],))
+
+    def _frame_copy_hex(self):
+        if not self._fmt_rows:
+            return
+        s = self.sender
+        frame = s.last_wire_frame if s and s.last_wire_frame else b""
+        if not frame:
+            frame = pack_frame(mux_temp(mux_tpms(self.collect(), self.tpms, 0), self.temp, 0))
+        self.root.clipboard_clear()
+        self.root.clipboard_append(ENVELOPE.hex().upper() + frame.hex().upper())
+        self.fmt_sum_lbl.configure(text=f"已複製 {len(ENVELOPE) + len(frame)} byte hex 到剪貼簿")
 
     def poll_stat(self, bound=None):
         """統計行更新。⚠ 必須行喺 Tk 主線程：之前用背景線程直接 configure/讀
