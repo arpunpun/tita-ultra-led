@@ -547,6 +547,34 @@ default 今批重跑確認：**SUCCESS，RAM 145,736 B（44.5%）／Flash 2,685,
 **未燒未枱架（本節追加部分照舊）**：`-rdiag-nopp` 同 §140b⑥ 兩樣都要上板先收口——① 乒乓 A/B：`-rdiag` vs `-rdiag-nopp` 行同一條行程（`tools/inject_scenarios.py`）各跑 60 s，判 `[FLUSH_STAT] t_sum=`／`t_max=` 同 `[FRAMESTAT] render p50=`，`t_max=` 冇跌而 `copy=` 冇變 ⇒ 乒乓冇益，default 嗰邊改返 0；② 溫度：枱架撳「車內/車外 輪替發送」＋車外滑桿拉去 raw 442，**板應該維持舊值／冇膠囊更新**，唔准再見到任何負得離譜嘅 °C（見 −75 °C 即代表個閘冇生效，要查燒錄嘅係咪本映像）。
 
 
+## 22. §145 批次（2026-10-15：取消溫度數字變色邏輯；美妝，未燒）
+
+用家落令「取消温度變色顯示logic」⇒ 收口 §112 溫度三色帶（>25 柔和紅 `#E85C5C`／18..25 白／<18 冰藍 `#6FB6FF`）。
+
+| 項 | 刀口 | 口徑 |
+|---|---|---|
+| ① 固件 | `temp_band_color()`（NaviUI.cpp:303）刪走；唯一兩個消費者（膠囊數字 `s_temp_lbl_in/out` 寫入點，read-compare-write 三段）連色帶寫入一齊移除 ⇒ label 食 `make_temp_pill` 建立時嘅 `lv_color_white()`，之後永遠唔改 | 膠囊底色（藍=車內／橙=車外，§114）**一字冇郁**——用家自己條規「顏色／形狀承載語意」，底色先係語意載體，數字色帶係第二份重疊編碼，刪啱唔刪錯。文字寫入／mux 閘／§140b⑥ 寫入端 `≤127` 閘／成組顯隱全部照舊 |
+| ② 雙端同步（紅線 8） | `tools/hud_web/lib/hud/sim/drive.ts` `band()` 刪走、兩粒 pill 文字改恆白 `#ffffff`（鏡像固件建立時 set 一次、之後冇改） | 註解三處（NaviUI.cpp 頂帶宣告、init、更新段）＋`effects-by-gear.md` 溫度膠囊節跟口徑 |
+
+Build／檢查：`pio run -e esp32-s3-devkitc-1` SUCCESS，RAM 145,736→**145,728**（−8 B）／Flash 2,685,177→**2,685,161**（−16 B，色帶函式＋兩處讀回比較消失）；`npx tsc --noEmit` clean。⚠ 屬純美妝 ⇒ **唔燒**（照「美妝唔使上板」口徑），模擬器即刻見到：R／N 頂槽同 P 槽膠囊內數字任何溫度都係白。
+
+
+## 23. §144 批次（2026-10-15：用家兩條「取消 HOLD H 的顯示」＋「方向燈第一次閃會係橙色」）
+
+⚠ 編號唔係時間序：本節用 §144 空位（§145 已被另一 session 登记溫度變色，兩批無重疊檔位——§145 動 `temp_band_color`／溫度膠囊，本批動 HOLD 分支＋轉向弧琥珀窗口）。
+
+| 項 | 用家原話 | 刀口 | 口徑／證據 |
+|---|---|---|---|
+| ① HOLD 取消「H」 | 「取消HOLD H的顯示」 | `NaviUI.cpp:5537-5545`（§137 條 `isHold ∧ speed==0 ⇒ uni_280「H」@CENTER(0,−7)` 整條刪除，退回 `uni_105「HOLD」@CENTER(0,−5)`）；`NaviUI.cpp:5605` 單位錨註解跟口徑 | **只取消 H，唔係取消 HOLD 表達**：`isHold` 一律「HOLD」，同速數有冇 0 無關。非 HOLD 泊定嘅「0」從來食數字路徑（§137 冇改過佢，所以呢度唔使改）。`s_speed_roll.resync()`／`s_kmh_label` 可見閘 `!isHold`／tile 快路徑閘全部一字冇郁 |
+| ② 第一閃恒橙 | 「方向燈第一次閃會係橙色」 | `NaviUI.cpp:4602-4639` 琥珀窗口由 wall-clock 改做**閃爍邊沿狀態機**；`NaviUI.h:32-36` 刪 `TURN_AMBER_MS 400`（冇死常數：全倉唯一消費者就係呢兩行） | 根因唔係「400 ms 唔夠長」係「改唔準」：舊值量嘅係**推桿後 400 ms**，而推桿嗰一刻 raw 常先落暗階段（`indicator==1`），第一粒亮拍要等半拍（≈350 ms）先開始 ⇒ 窗口喺第一閃開始前已過期。枱架狀態機對照（140 ms 幀距／700 ms 週期／350 ms 亮拍）：**相位 A（先暗）舊版第一閃＝全程綠、新版＝全程橙；相位 B（先亮）兩版第一閃都係橙；第二閃起兩版都係綠**⇒ 呢條改動正中用家見到嘅情況。新口徑：會話邊沿（`turnLevel!=0 ∥ isHazardActive`）起 `s_turn_*_amber=true`，到第一次「亮→滅」結算先轉綠；順序係**先結算、後重置** ⇒ 新會話第一幀必然返琥珀。⚠ 狀態來源同可見性用同一個數（`car.isTurn*`＝`indicator==2`），唔准再食 `now` 推算閃爍（§128 立例同一條規） |
+| ③ 雙端同步（紅線 8） | — | `drive.ts:210-219`（HOLD 分支鏡像）、`rims.ts:100-107＋248-266`（同款邊沿狀態機，宣告由 `sTurn*SessionMs` 換做 `sTurn*LitPrev`／`sTurn*Amber`）、`tools/hud_simulator.py:723`（§142 取證判詞：「speed==0 先至食到 HOLD 大字『H』」→「isHold ⇒ 板畫 uni_105『HOLD』」——照 §142 自己條規，預測錯嘅判詞比冇判詞更糟） | 文檔兩份跟口徑：`docs/effects-by-gear.md`（§4 N 檔行／§5 D 檔 HOLD 行／§5.3 琥珀→綠行）、`tools/hud_web/docs/naviui-spec-behavior.md`（§3.3／§3.16 連常數名一齊收） |
+
+Build／檢查：`pio run -e esp32-s3-devkitc-1` SUCCESS，RAM **145,728**／Flash **2,685,161**（⚠ 呢兩個數含工作區內 §145 未提交改動 ⇒ 唔能當做 §144 單獨 delta；本批本身只把兩個 `uint32_t` 換做四個 `bool`，尺寸方向＝零）；`npx tsc --noEmit` clean；`tools/hud_simulator.py` `py_compile` clean。
+
+⚠ **未燒**（照「美妝唔使上板」口徑：兩項都屬顯示層選字／選色，模擬器即刻見到）。返板／枱架判詞：① 停定入 HOLD ⇒ 大字應該係「HOLD」而唔再係「H」，非 HOLD 泊定照見「0」；② 打燈（單邊或雙閃）⇒ **第一粒橙、由第二粒起先綠**，同一個會話入面橙唔准喺亮拍中途變綠；③ 推桿→熄→再推 ⇒ 第二個會話第一粒要再次係橙（會話邊沿重置，唔係一次過）。
+
+
+
 ## 3. 點樣編譯同燒錄
 
 1. 裝 [VS Code](https://code.visualstudio.com/) + PlatformIO 擴充功能。

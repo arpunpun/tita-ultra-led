@@ -207,7 +207,7 @@ out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
 - 單位：`int effective_speed = car.speed;` ⇒ **恆 km/h，冇 mph 換算**（註釋：「介面唔顯示 MPH」；`car.speed` 內部即 km/h）。
 - 字體：三位（`>= 100`）uni_270 + letter_space −10；兩位 uni_280 + ls 0。
 - 對齊：`navi_align(s_speed_label, LV_ALIGN_CENTER, three_digit ? -12 : 0, -7)`。
-- HOLD（§137 用家直令）：**只喺 HOLD 狀態下「0 變 H」**——`speed == 0` ⇒ 0 嘅显示位換做「H」uni_280 @CENTER(0,−7)（同兩位數時速同款字體＋同對齊）；**非 HOLD 嘅 0 唔受影響**（照行數字路徑顯示「0」，H 唔係 0 嘅通用替換符）。`speed > 0`（蠕行）⇒ uni_105 `"HOLD"` @CENTER(0,−5)。兩子態進入都 `s_speed_roll.resync()`；`s_kmh_label` 喺兩種 HOLD 都收起（可見閘 `!isHold` 冇改）。web sim 鏡像 `drive.ts` HOLD 分支。
+- HOLD（§144① 用家「取消 HOLD H 的顯示」＝§137 整體退場）：`isHold` 一律 uni_105 `"HOLD"` @CENTER(0,−5)，**同速數有冇 0 無關**；§137 嗰條「`speed == 0` ⇒ 0 位換做 uni_280「H」」已刪（非 HOLD 嘅 0 本來就食下方數字路徑，從未受影響）。進入 HOLD 時 `s_speed_roll.resync()`；`s_kmh_label` HOLD 收起（可見閘 `!isHold` 冇改）。web sim 鏡像 `drive.ts` HOLD 分支。
 - 「km/h」小字：**源碼恆隱藏**（唔顯示；R 檔才有 km/h）。
 - 滾動（NaviRoll）：
   ```c
@@ -345,12 +345,13 @@ out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
 - 側帶：72×280 @左(0,93)/右(394,93)；6 條 12px；`fall = v*(6−i)/6`；
   v：hazard → `(isTurn ? 255 : 80)`；否則 `(lvl>=2 ? 205 : 120)`；色 lvl≥2 紅、否則黃。
 
-### 3.16 轉向弧（L3599-3630；常量 NaviUI.h：TURN_AMBER_MS 400）
+### 3.16 轉向弧（L3599-3630；§144② 後 NaviUI.h 已冇 `TURN_AMBER_MS`，琥珀窗口改食閃爍邊沿）
 - `turn_l_active = car.isTurnLeft`（§130：舊 `in_self_test || …` 已刪；`isTurnLeft` 係 raw76
   `indicator==2` 亮階段口徑，雙閃由 `isHazardActive` 餵同一條欄）⇒ 右同理。
 - 幾何：盒 72×280 @(0,93)/(394,93)（TURN_BOX_L_X 0 / R_X 394，TURN_BOX_Y 93）；弧 L 145°..215°、R 325°..395°；radius 233（TURN_ARC_FG_RADIUS），width 13（TURN_ARC_FG_WIDTH）。
 - 色：默認綠 (0x00,0xFF,0x66)。
-- 琥珀窗口：`(l_session && (now − session_ms) < TURN_AMBER_MS)` ⇒ 打燈後 400 ms 內琥珀 (255,149,0)，之後轉綠常亮。session = `turnLevel != 0 || isHazardActive` 邊沿起計。
+- 琥珀窗口（§144②）：`s_turn_l_amber` 係**邊沿狀態機**，唔係計時——① `l_session && lit_prev && !active` ⇒ 第一次「亮→滅」結算（轉綠）；② `l_session && !prev_session` ⇒ 新會話重置返琥珀；順序係先 ①後 ②，令新會話第一幀必然係琥珀。session = `turnLevel != 0 || isHazardActive`。
+- ⚠ 舊口徑（wall-clock 400 ms）已廢止：佢量嘅係「推桿後 400 ms」而唔係「第一閃」，硬件先落暗階段嗰陣第一閃整粒變綠（枱架序列 A 實測）。
 
 ### 3.17 車門弧（L3482-3494 + L2630-2649）
 - 6 區（紅芯 11px (255,30,56) + 黑底 16px）：

@@ -111,7 +111,7 @@ function lroundf(v: number): number {
 }
 
 /** §114 溫度膠囊（NaviUI.cpp make_temp_pill L2362-2396＋更新段 L3537-3601）：
- *  藍=車內（風扇）喺左、橙=車外（太陽）喺右；72×26，數字仍食 §112 temp_band_color。
+ *  藍=車內（風扇）喺左、橙=車外（太陽）喺右；72×26，數字恆白（§145 取消 §112 色帶）。
  *  §116④c/④d 用家確認口徑（取代 §114「P＋充電即收」閘）：
  *   · P 檔**常駐**（泊車同充電中都顯示）⇒ 槽位落 y312..337（CENTER 偏移 +92）；
  *     韌體嗰邊順帶修咗 §114 bug（舊閘只喺充電中收 ⇒ P 未充電時膠囊壓住時鐘 44..77）。
@@ -133,7 +133,10 @@ export function renderTempTopband(ctx: CanvasRenderingContext2D, s: SimCtx): voi
   // §117④（取代 §116④d AP 帶閘）：**D 檔一律隱藏**溫度膠囊（用家實車：行車中無意義）；
   //  R／N 留頂槽、P 常駐唔變。
   if ((!outOk && !inOk) || m.gear === "D") return;                    // L3552 want_hidden
-  const band = (t: number): string => (t > 25 ? "#e85c5c" : t < 18 ? "#6fb6ff" : "#ffffff");
+  // §145（用家「取消温度變色顯示logic」）：數字恆白，唔再有 >25紅/<18冰藍 色帶；
+  //   膠囊底色（藍=車內、橙=車外）係唯一色語意——鏡像固件 make_temp_pill 建立時
+  //   set_style_text_color(white) 之後永遠唔改。
+  const TXT_WHITE = "#ffffff";
   const PW = 88, PH = 26; // TEMP_PILL_W/H（§125 加長 72→88；NaviUI.h）
   const PWOFF = 48;       // TEMP_PILL_X_OFF（§125：∓40→∓48，保持中縫 8 px）
   const yOff = usePSlot ? 92 : -160; // TEMP_PILL_Y_P(92) / TEMP_PILL_Y_TOP(-160)（NaviUI.h L107-108）
@@ -157,9 +160,9 @@ export function renderTempTopband(ctx: CanvasRenderingContext2D, s: SimCtx): voi
     });
   };
   if (inOk)
-    pill(CX - PWOFF, "#2a6ea6", "#0e2e45", "#8cc6f0", s.sprites.fanIc, `${tin}\u00b0C`, band(tin!));
+    pill(CX - PWOFF, "#2a6ea6", "#0e2e45", "#8cc6f0", s.sprites.fanIc, `${tin}\u00b0C`, TXT_WHITE);
   if (outOk)
-    pill(CX + PWOFF, "#4a2a08", "#b96a16", "#f0b267", s.sprites.sunIc, `${tout}\u00b0C`, band(tout!));
+    pill(CX + PWOFF, "#4a2a08", "#b96a16", "#f0b267", s.sprites.sunIc, `${tout}\u00b0C`, TXT_WHITE);
 }
 
 /** 航向三角（D 檔專屬）：跟 heading 移去螢幕邊緣（D 段 navi_show L4600＋
@@ -208,24 +211,14 @@ export function renderDrive(ctx: CanvasRenderingContext2D, s: SimCtx): void {
     // 否則回到數字時會由上一筆時速滾過來（L4608-4611）
     wasHold = true;
     rollResync = true; // s_speed_roll.resync()
-    if (m.speed === 0) {
-      // §137（用家直令）：HOLD 狀態下先至「0 變 H」——0 呢個显示位嘅替換，唔係
-      //  「H＝0」符號等價（非 HOLD 嘅 0 照行數字路徑）。uni_280 同普通兩位數時速
-      //  同款字體（glyph 'H' 喺 cmap 內），對齊 y=−7 同數字一致；
-      //  韌體鏡像 NaviUI.cpp §137 分支。
-      f.uni280.draw(ctx, "H", 0, CY - 7 - f.uni280.lineHeight / 2, {
-        color: WHITE,
-        align: "center",
-        containerW: SCREEN,
-      });
-    } else {
-      // 非零速 HOLD 照舊：uni_105 "HOLD" 白 @CENTER(0,−5)
-      f.uni105.draw(ctx, "HOLD", 0, CY - 5 - f.uni105.lineHeight / 2, {
-        color: WHITE,
-        align: "center",
-        containerW: SCREEN,
-      });
-    }
+    // §144①（用家「取消 HOLD H 的顯示」）：§137 嗰條「速 0 ⇒ 0 呢個位換做 uni_280 巨型 H」
+    //  已整體退場。HOLD 一律 uni_105 "HOLD" 白 @CENTER(0,−5)，同速數係唔係 0 無關
+    //  （固件鏡像 NaviUI.cpp §144①）；非 HOLD 嘅 0 照食下方數字路徑，從來冇受呢條分支影響。
+    f.uni105.draw(ctx, "HOLD", 0, CY - 5 - f.uni105.lineHeight / 2, {
+      color: WHITE,
+      align: "center",
+      containerW: SCREEN,
+    });
   } else {
     // 介面唔顯示 MPH ⇒ effective_speed = car.speed 原始值，恆 km/h（L4628-4629）
     const eff = m.speed;

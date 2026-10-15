@@ -298,14 +298,6 @@ static lv_color_t charge_ring_track_color(int soc_pct) {
     return lv_color_make(0x3a, 0x0d, 0x18);
 }
 
-// §112 溫度色帶（用家定案）：>25 柔和紅／18..25 白／<18 冰藍。紅刻意唔食最鮮
-//   （屏上 0xFF1E38 級別太刺），冰藍同 0x8A939E 灰同明度級別、頂帶細字先睇得清。
-static lv_color_t temp_band_color(int8_t t) {
-    if (t > 25) return lv_color_make(0xE8, 0x5C, 0x5C);
-    if (t < 18) return lv_color_make(0x6F, 0xB6, 0xFF);
-    return lv_color_white();
-}
-
 // 產生充電環一幀（§106）：
 //   彗星模式（comet）：dist = (head_q4 − deg_q4) mod 1440（1/4°，全環 360°×4）。
 //     ⚠ §105 冇取模 ⇒ 頭掃過 12 點鐘 seam 後 dist≤0 全域熄火、帶喺 180° 位
@@ -1346,7 +1338,8 @@ static lv_obj_t* s_tpms_unit[4]   = {nullptr, nullptr, nullptr, nullptr};  // "P
 //  最遠繪製像素 r≈192 < 215 安全半徑。全部 hidden 預設、write-only-on-change。
 static lv_obj_t* s_limit_label = nullptr;
 // §114 溫度膠囊（取代 §112 三段標籤）：藍膠囊＝車內（風扇圖標）、橙膠囊＝車外（太陽），
-//   擺返頂帶 y−160；膠囊內文字仍食 §112 temp_band_color 色帶。
+//   擺返頂帶 y−160；膠囊內數字 §145 起恆白（§112 temp_band_color 色帶已取消，
+//   語義只由膠囊底色承載：藍=車內、橙=車外）。
 static lv_obj_t* s_temp_pill_in = nullptr;   // 藍（車內）
 static lv_obj_t* s_temp_pill_out = nullptr;  // 橙（車外）
 static lv_obj_t* s_temp_lbl_in = nullptr;
@@ -2919,7 +2912,7 @@ void NaviUI::init() {
 
     // §114 車內外溫度膠囊（參考圖雙色 pill）：藍＝車內（風扇＋「22°C」）喺左、
     //   橙＝車外（太陽＋「28°C」）喺右。圖標 CHROMA_KEYED（黑=透明）直接貼漸變底；
-    //   膠囊內數字仍食 §112 temp_band_color 色帶（>25 紅／<18 冰藍／否則白）。
+    //   膠囊內數字恆白（§145 取消 §112 temp_band_color 色帶；底色係唯一色語意）。
     //   幾何（§125 加長 72→88、中心 ∓40→∓48）：88×26 @ CENTER(∓48,−160)
     //   ⇒ x 左 141..229／右 237..325、y 60..86——中縫照舊 8 px；左緣開始壓住
     //   FL/FR 胎壓膠囊（x 77..159/307..389，y 81..109）~18 px，但 y 只重疊
@@ -4237,7 +4230,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
             navi_show(s_limit_label);
         }
 
-        // §114 溫度膠囊：藍(車內)／橙(車外)兩粒，數字仍食 §112 temp_band_color 色帶；
+        // §114 溫度膠囊：藍(車內)／橙(車外)兩粒，數字恆白（§145 取消 §112 色帶）；
         //   write-only-on-change：整數 °C 無變 → 零寫入。
         //   §116④c/④d 口徑嘅後續（§117④ 用家實車指令）：
         //   · P 檔**常駐**——泊車同充電中都顯示，槽位改 y312..338（車身圖墨跡底 304
@@ -4320,16 +4313,10 @@ void NaviUI::update(const TeslaCarStatus& car) {
             if (in_ok) {
                 snprintf(buf, sizeof(buf), "%d\xb0" "C", (int)tin);
                 navi_label_set_text(s_temp_lbl_in, buf);
-                lv_color_t want = temp_band_color(tin);
-                if (lv_color_to32(lv_obj_get_style_text_color(s_temp_lbl_in, 0)) != lv_color_to32(want))
-                    lv_obj_set_style_text_color(s_temp_lbl_in, want, 0);
             }
             if (out_ok) {
                 snprintf(buf, sizeof(buf), "%d\xb0" "C", (int)tout);
                 navi_label_set_text(s_temp_lbl_out, buf);
-                lv_color_t want = temp_band_color(tout);
-                if (lv_color_to32(lv_obj_get_style_text_color(s_temp_lbl_out, 0)) != lv_color_to32(want))
-                    lv_obj_set_style_text_color(s_temp_lbl_out, want, 0);
             }
             if (!want_hidden) {   // 成組可見才郁個別顯隱（充電態由下面成組閘統一收）
                 if (in_ok) navi_show(s_temp_pill_in); else lv_obj_add_flag(s_temp_pill_in, LV_OBJ_FLAG_HIDDEN);
@@ -4603,30 +4590,40 @@ void NaviUI::update(const TeslaCarStatus& car) {
     // §117③ 用家實車指令：恢復跟訊號閃動（取代 §101⑤「常亮唔閃」）：
     //  · 單邊／雙閃一律食 `car.isTurn*`＝raw76 indicator==2（硬件亮階段）
     //    ⇒ 同車身原廠方向燈 100% 同相位（≈1.43 Hz 明滅），唔加軟體假時鐘。
-    //  · 琥珀→綠嘅會話計時照舊用 turnLevel != 0（含暗階段），閃爍唔會重設琥珀窗口。
+    // §144② 用家「方向燈第一次閃會係橙色」：琥珀窗口由 wall-clock 改做**閃爍邊沿**計——
+    //  新會話（turnLevel 0→非 0，或雙閃起步）開始，到**第一次「亮→滅」**做完之前一律琥珀，
+    //  第二拍起先轉綠。舊 `TURN_AMBER_MS 400` 唔係「唔夠長」係「改唔準」：推桿嗰一刻 raw
+    //  通常先落暗階段（indicator==1），亮拍要等半拍（≈350 ms）先至開始，400 ms 喺第一閃結束
+    //  之前就已過期 ⇒ 用家睇到嘅「第一次閃」係橙定綠由硬件相位決定，唔係設計。
+    //  ⚠ 呢度唔准再食 `now` 推算閃爍：狀態來源就係可見性本身用嗰個數（`car.isTurn*`）。
     {
         bool turn_l_active = car.isTurnLeft;
         bool turn_r_active = car.isTurnRight;
         apply_indicator(s_turn_l_box, turn_l_active);
         apply_indicator(s_turn_r_box, turn_r_active);
 
-        // 琥珀→綠：只喺跨越（以及新会话開始）時寫色 ⇒ 每次寫入嘅都係 72×280 局部盒。
-        static uint32_t s_turn_l_session_ms = 0, s_turn_r_session_ms = 0;
-        static bool s_turn_l_prev = false, s_turn_r_prev = false;
+        // 琥珀→綠：只喺跨越（以及新會話開始）時寫色 ⇒ 每次寫入嘅都係 72×280 局部盒。
+        static bool s_turn_l_prev = false, s_turn_r_prev = false;          // 會話邊沿
+        static bool s_turn_l_lit_prev = false, s_turn_r_lit_prev = false;  // 亮拍邊沿
+        static bool s_turn_l_amber = true, s_turn_r_amber = true;         // true＝第一次完整閃未完成 ⇒ 琥珀
         const bool l_session = (car.turnLevelLeft != 0) || car.isHazardActive;
         const bool r_session = (car.turnLevelRight != 0) || car.isHazardActive;
-        if (l_session && !s_turn_l_prev) s_turn_l_session_ms = now;
-        if (r_session && !s_turn_r_prev) s_turn_r_session_ms = now;
+        // 順序有講究：先結算「亮→滅」，再落會話邊沿 ⇒ 新會話第一幀必然返琥珀，
+        // 唔會俾同一幀嘅結算吃掉（結算要 lit_prev，而嗰個數只能由上一個會話帶入）。
+        if (l_session && s_turn_l_lit_prev && !turn_l_active) s_turn_l_amber = false;
+        if (r_session && s_turn_r_lit_prev && !turn_r_active) s_turn_r_amber = false;
+        if (l_session && !s_turn_l_prev) s_turn_l_amber = true;
+        if (r_session && !s_turn_r_prev) s_turn_r_amber = true;
         s_turn_l_prev = l_session;
         s_turn_r_prev = r_session;
+        s_turn_l_lit_prev = turn_l_active;
+        s_turn_r_lit_prev = turn_r_active;
         const lv_color_t turn_green = lv_color_make(0x00, 0xFF, 0x66);
         const lv_color_t turn_amber = lv_color_make(255, 149, 0);
         navi_set_arc_color(s_turn_l_box,
-            (l_session && (uint32_t)(now - s_turn_l_session_ms) < TURN_AMBER_MS)
-                ? turn_amber : turn_green);
+            (l_session && s_turn_l_amber) ? turn_amber : turn_green);
         navi_set_arc_color(s_turn_r_box,
-            (r_session && (uint32_t)(now - s_turn_r_session_ms) < TURN_AMBER_MS)
-                ? turn_amber : turn_green);
+            (r_session && s_turn_r_amber) ? turn_amber : turn_green);
     }
 
     // 呢度原本係「車門與 BSM 盲區警報跳框文字」嘅 gate 彙總，膠囊已刪 ⇒ 只留註解。
@@ -5537,21 +5534,12 @@ void NaviUI::update(const TeslaCarStatus& car) {
         if (car.isHold) {
             s_was_hold = true;
             s_speed_roll.resync();
-            if (car.speed == 0) {
-                // §137（用家直令）：HOLD 狀態下先至「0 變 H」——係 0 呢個显示位嘅
-                //   替換，唔係「H＝0」嘅符號等價：非 HOLD 嘅 0 照行數字路徑顯示「0」，
-                //   H 只喺 isHold ∧ 速 0 成立時出現。字階跟返正常兩位速數（uni_280，
-                //   glyph 集含 H）、置中口徑同速度數字同一條（0,−7），视觉上就係
-                //   「嗰個 0 換咗做 H」。HOLD 而速數非 0（蠕行）照食
-                //   舊口徑 uni_105「HOLD」——細字先唔會同外圍帶撞位。
-                navi_set_text_font(s_speed_label, &lv_font_uni_280);
-                navi_label_set_text(s_speed_label, "H");
-                navi_align(s_speed_label, LV_ALIGN_CENTER, 0, -7);
-            } else {
-                navi_set_text_font(s_speed_label, &lv_font_uni_105);
-                navi_label_set_text(s_speed_label, "HOLD");
-                navi_align(s_speed_label, LV_ALIGN_CENTER, 0, -5);  // HOLD 同步上移 10px（5→−5）
-            }
+            // §144①（用家「取消 HOLD H 的顯示」）：§137 嗰條「isHold ∧ 速 0 ⇒ 0 呢個位換做 uni_280
+            //   巨型 H」已整體退場。HOLD 一律回到 §137 之前嘅口徑：uni_105「HOLD」@CENTER(0,−5)，
+            //   同速數係唔係 0 無關。非 HOLD 嘅 0 本來就食下方數字路徑，從來冇受呢條分支影響。
+            navi_set_text_font(s_speed_label, &lv_font_uni_105);
+            navi_label_set_text(s_speed_label, "HOLD");
+            navi_align(s_speed_label, LV_ALIGN_CENTER, 0, -5);  // HOLD 同步上移 10px（5→−5）
         } else {
             // 介面唔顯示 MPH ⇒ 主速數唔做 mph 換算，恆顯 km/h（car.speed 內部本來就係 km/h）。
             int effective_speed = car.speed;
@@ -5612,7 +5600,8 @@ void NaviUI::update(const TeslaCarStatus& car) {
         }
 
         // §116⑤ 單位錨收放（唯一寫點，D 檔分支末端）：HOLD 同光毯上屏時收起 ——
-        //  HOLD 嘅「H」（§137，速 0）／「HOLD」字本身已係完整語意、光毯會壓住 y 345 一带。
+        //  HOLD 嗰個「HOLD」字本身已係完整語意、光毯會壓住 y 345 一带。
+        //  （§144① 後 HOLD 不再區分速 0，故本閘門語義一字冇郁。）
         {
             const bool kmh_want = !car.isHold && s_fsd_opa == 0;
             if (kmh_want) navi_show(s_kmh_label);
