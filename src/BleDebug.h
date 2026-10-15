@@ -41,8 +41,26 @@ void bleDebugBegin(NimBLEServer* server);
 /** 取出待注入的位元組（由 taskReadSerial 呼叫）。回傳實際取出的長度，0 表示無資料。 */
 size_t bleDebugRead(uint8_t* dst, size_t maxLen);
 
-/** 對已訂閱的客戶端送出通知（未訂閱時直接返回）。text 建議 < 200 bytes。 */
+/** 對已訂閱的客戶端送出通知（未訂閱時直接返回）。text 建議 < 200 bytes。
+ *  ⚠ 呢個係**同步**呼叫：`NimBLECharacteristic::notify()` 會行進 NimBLE 棧
+ *  （mbuf 分配＋可能等 TX 空位）。渲染任務一律唔准用佢 ⇒ 用下面嘅 Async 版。
+ *  本函式留俺 BLE 上下文／非渲染任務直接使用。 */
 void bleDebugNotify(const char* text);
+
+/** §優化#7：**非阻塞**通知送出 —— 把文字塞入送話Queue（滿咗即丟並計數），
+ *  真正嘅 `notify()` 由 Core 0 嘅低優先級 `hudBleNotify` 任務執行。
+ *  動機：TaskDisplay（Core 1／pri 4）每 2 s 嘅 `[UI]`／`[MEM]`／`[BLEDBG]` 诊断行
+ *  一直直接叫 `bleDebugNotify()` ⇒ 等於喺渲染路徑中央入 BLE 棧；一旦 mbuf 攞唔到
+ *  就會喺 Core 1 阻塞，而渲染任務阻塞 = 屏幕凍喺上一幀（同 §115 把 nimble_host
+ *  釘去 Core 0 係同一條理由）。挪去 Core 0 先符合「Core 0＝BLE／通訊、
+ *  Core 1＝UI／解碼」嘅核隔離紅線。
+ *  行為：`HUD_DEBUG_UI=0`（出廠）⇒ 空作函式，零開銷；未訂閱照舊唔發出；
+ *  截斷口徑同 `bleDebugNotify()`（>244 B 截斷）。
+ *  ⚠ 呢個唔係「可靠投递」通道：調試流幀永遠允許丟（判據係「冇行」唔係「錯行」）。 */
+void bleDebugNotifyAsync(const char* text);
+
+/** Async 通道嘅丟棄計數（Queue 滿）＋任務有冇起咗。供诊断行取證。 */
+uint32_t bleDebugNotifyDrops();
 
 /** 目前是否有客戶端訂閱通知特徵。 */
 bool bleDebugSubscribed();

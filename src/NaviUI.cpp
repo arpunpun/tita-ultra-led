@@ -187,6 +187,12 @@ static uint16_t  s_heading_last = 0xFFFF;  // 上次方位角（0xFFFF = 未寫�
 // 不使用 lv_anim / lv_timer（本專案效能紅線）。
 static NaviRoll s_speed_roll;   // s_speed_label：時速
 static bool     s_speed_roll_init = false;
+// §優化#6：R 檔主字（`s_r_dist_label`，raw76 冇測距欄 ⇒ 佢而家承載嘅係車速）舊版係
+//   `snprintf` 直寫 ⇒ 每個整數跳一格，同 D 檔「滾動」口徑分化。改食同一支 NaviRoll
+//   （參數、>6 直跳、resync 語義全部照 D 檔 :5261 嗰段逐字對齊），兩檔先至可以
+//   攞同一份延遲數據對數。⚠ 唔准改用 lv_anim 做數字（上面 :186 嗰條紅線照留）。
+static NaviRoll s_r_speed_roll;
+static bool     s_r_speed_roll_init = false;
 
 // P 檔冇獨立嘅「正常駐車」版面：P（未充電）與 P 充電統一用充電版面。
 //（舊 6 粒流水點已取消 ⇒ 充電動態只由 canvas 填充脈衝環承擔，見 NaviUI.h CHARGE_RING_FILL_*）
@@ -832,6 +838,153 @@ static inline bool blink_hold_step(BlinkHold& b, bool active, uint32_t period_ms
     b.was_active = true;
     return b.on;
 }
+
+// ============================================================================
+// §優化#6 連續量跟隨器（提議 #6；開關 `HUD_UI_SMOOTH`，預設 1）
+// ----------------------------------------------------------------------------
+// 要收口嘅係**同一族結構缺陷**：本檔舊有平滑全部以「寫入拍」做步進單位——
+//   pedal 功率帶 `s_pw_h_ema += (target − ema) × 0.45f` 只喺「通過 60 ms 節流
+//   同 gov 放行」嗰一下先算一次（NaviUI.cpp:3692）。於是收斂時間唔係 wall-clock，
+//   而係「拍數 × 幀距」。§141 枱架實數：`carpet_sweep_d` 幀距 default 114–141 ms、
+//   `-sd` 面 93–116 ms ⇒ 同一腳本、同一條帶，兩條映像嘅「平滑速度」差一倍有多。
+//   手感隨載荷改變 ⇒ 呢種平滑冇辦法對數，亦唔可以當基線。
+// 新口徑：按**實際 dt** 做指數逼近，用「半衰期」（RC 電路同一個數）表述：
+//   v ← target + (v − target) · 2^(−dt/half)
+//   ⇒ 「误差剩低一半」嘅時刻只同 `now` 有關，同幀距／映像／gov 降檔一概無關。
+//   放行嗰一幀一次過補返晒進度（同 §128 對交通燈跟隨器嘅要求逐字一致：
+//   「跟隨器照舊每幀步進 ⇒ 降檔唔係縮慢，只係延後」）。
+// ⚠ 紅線（用家批覆原文：「必須保留 write-only-on-change 閘門……確保
+//   g_navi_fullinv[] 唔會因為 16ms 插值而暴增」）：
+//   本結構**只負責算，唔負責寫**。幾時寫、幾頻密寫、要唔要俾 gov 壓住，全部交返
+//   使用點原有嘅節流閘＋髒檢查 ⇒ 失效計數嘅口徑一字冇改。
+// ⚠ 唔准食呢條路嘅對象：FSD 光毯幾何／插值／memset（§7 紅線 3，本檔一律唔碰）、
+//   底色層（照 §107 舊口徑：`& ~0x1F` 量化＋200 ms 節流，見 :3546）。
+// ============================================================================
+struct HudFollow {
+    float v = 0.0f;
+    bool  anchored = false;   // false＝未對齊 ⇒ 下一拍直接落 target（由零爬升無意義）
+
+    // half_ms<=0 ⇒ 恒等 snap（退化返「直接對齊」，畀 HUD_UI_SMOOTH=0 使用）。
+    void step(float target, uint32_t dt_ms, float half_ms) {
+        if (!anchored || half_ms <= 0.0f) { v = target; anchored = true; return; }
+        if (dt_ms == 0u) return;                    // 同一毫秒被叫兩次：原值不動
+        const float k = expf(-(float)dt_ms * 0.6931472f / half_ms);
+        // expf 溢出／NaN 守衛：任何非有限或越界嘅 k 一律當「已收斂」，
+        //   唔容許一個壞 dt 把跟隨器帶去 NaN（帶 NaN 落 lroundf 係未定義行為）。
+        if (!(k > 0.0f) || !(k < 1.0f)) { v = target; return; }
+        v = target + (v - target) * k;
+        if (fabsf(v - target) < 0.5f) v = target;   // 1 個整數格以内當齊（慳一次寫入）
+    }
+    void snap(float target)   { v = target; anchored = true; }
+    void release()            { anchored = false; }
+    int  i() const            { return (int)lroundf(v); }
+};
+
+// 跟隨器專用 dt：`prev==0`＝本會話首拍 ⇒ 返 0（使用點靠 `anchored` 直接對齊）；
+//   dt 超過 `max_dt_ms`（熄屏返嚟、UI 重建、長停頓）一律鉗住，唔准慢慢爬一段
+//   舊幾秒前嘅數（§141 登記過「跨隱藏期陳舊值」呢類陷阱）。
+static inline uint32_t hudFollowDt(uint32_t now, uint32_t& prev_ms, uint32_t max_dt_ms)
+{
+    if (prev_ms == 0u) { prev_ms = now; return 0u; }
+    const uint32_t dt = (uint32_t)(now - prev_ms);
+    prev_ms = now;
+    return (dt > max_dt_ms) ? max_dt_ms : dt;
+}
+
+// ============================================================================
+// §優化#8 小 bbox 動畫白名單（提議 #8；開關 `HUD_UI_SMOOTH_ANIM`，預設 1）
+// ----------------------------------------------------------------------------
+// 白名單（用家批覆原文：「只准對小 Bounding Box 物件（檔位 chips、溫度膠囊 Y 軸
+//   位移、小型狀態／warning box 顯隱或位移）引入 lv_anim_t」）——本批只接兩處：
+//   · 檔位徽章縮放    `s_gear_box`          48×44
+//   · 溫度膠囊槽位位移 `s_temp_pill_in/out`  88×26（只郁 Y）
+//   其餘「小型 box 顯隱」一律**冇接**：本檔得返嘅顯隱點係安全脈動類（AP 環／AP 頂帶
+//   ／AEB／哨兵／R 邊框／BSM 弧），§128 已立例「警告可見度唔換流暢度」，加淡入
+//   等於俾急警告慢一截；而 §140 角標（21×23）嘅狀態來源就係 `LV_OBJ_FLAG_HIDDEN`
+//   本身，動畫會造出第三個「可見但透明」態去污染嗰台機 ⇒ 兩樣都係得不償失。
+// 黑名單（§94 教訓）：466×466 全屏層、大 `lv_arc`、canvas、大面積半透明 `opa`
+//   漸變一律唔准——合併推送之下每一拍都係一筆 434 KB QSPI，「動畫」喺呢級物件
+//   等於把幀率除以 N（舊 §94 就係咁卡死嘅）。
+// ⚠ 黑名單由**代碼**守，唔靠人工記憶：`hudAnimAdmit()` 將物件實際尺寸變成啟動前
+//   嘅硬閘，超格 ⇒ 回 false、呼叫端退回「一次性寫入」（失敗方向係退回舊行為，
+//   唔係退回「冇變化」）。本檔 5,700 行、20+ 粒 466 級物件，淨靠註解「記得唔准郁」
+//   係會出事嘅地方。
+// 成本模型（逐條讀過 `.pio/libdeps/esp32-s3-devkitc-1/lvgl/src/misc/lv_anim.c`
+//   先寫得落呢段，唔係背 API）：
+//   · anim 定時器週期 = `LV_DISP_DEF_REFR_PERIOD`（:60）⇒ Batch 1 提議 #3 之後係
+//     5 ms；但每支定時器每次 `lv_timer_handler()` 至多跑一遍（:366 `run_round`）
+//     ⇒ 實際節奏仍跟渲染幀，唔會憑空多出幀。
+//   · 值推進用 `lv_tick_elaps(last_timer_run)`（:354）＝真實時間 ⇒ 同 #6 一樣，
+//     手感唔俾幀距改寫（呢個正正係舊牆鐘斜坡做唔到嘅嘢）。
+//   · `new_value != current_value` 先 call `exec_cb`（:390）⇒ LVGL 自己就係
+//     write-only-on-change，同本檔紅線同源，唔使喺 exec 入面再加髒檢查。
+//   · 同 var＋同 exec 再 start ⇒ LVGL 先 del 再插（:81），所以槽位邊沿重複觸發
+//     唔會累積多支 anim；物件被 del 時 `lv_obj_core_destruct` 會 `lv_anim_del(obj,NULL)`
+//     （`lv_obj.c:462`）⇒ 熄屏／UI 重建唔會留低指向已釋放物件嘅 exec。
+//   · 每支 anim 一次 `lv_mem_alloc(sizeof(lv_anim_t))` ⇒ 屬於**峰值 LV 堆**嘅其中
+//     一項（#5 收 `LV_MEM_SIZE` 要連埋一齊睺）；`transform_zoom` 仲會行
+//     `LV_LAYER_TYPE_TRANSFORM`（`lv_obj_style.c:882`）⇒ 每次重畫開一塊物件面積
+//     嘅 temp layer（48×44×2 B ≈ 4.2 KB）＋一次 `lv_draw_sw_transform`。
+// ⚠ 數字（車速／kW／胎壓／續航）一律**唔准**改食 lv_anim：照用 NaviRoll，理由見
+//   :185 嗰條（lv_anim 逐幀 set_text ⇒ 逐幀堆積配置＋label 重量文字）。
+// ============================================================================
+static const lv_coord_t HUD_ANIM_MAX_SIDE = 128;   // 白名單幾何上限（48×44／88×26 喺度內；140／466 一律拒）
+
+#if HUD_UI_SMOOTH_ANIM
+// 面積守門：尺寸未知（未 layout，寬高 0）都算不合格 ⇒ 退回即時寫入，唔准當「細物件」。
+static bool hudAnimAdmit(lv_obj_t* o, const char* who)
+{
+    if (o == nullptr) return false;
+    const lv_coord_t w = lv_obj_get_width(o), h = lv_obj_get_height(o);
+    if (w <= 0 || h <= 0 || w > HUD_ANIM_MAX_SIDE || h > HUD_ANIM_MAX_SIDE) {
+#if HUD_DEBUG_UI
+        Serial.printf("[ANIM] !! %s %dx%d 唔喺白名單(≤%d) => 唔啟動（§94 黑名單）\n",
+                      who, (int)w, (int)h, (int)HUD_ANIM_MAX_SIDE);
+#endif
+        return false;
+    }
+    return true;
+}
+
+// 一次性 to-and-back／單向 anim 啟動器。回 false ⇒ **呼叫端有責任即刻寫終值**。
+static bool hudAnimTo(lv_obj_t* o, lv_anim_exec_xcb_t exec, int32_t from, int32_t to,
+                      uint32_t ms, uint32_t playback_ms, lv_anim_path_cb_t path,
+                      const char* who)
+{
+    if (!hudAnimAdmit(o, who)) return false;
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, o);
+    lv_anim_set_exec_cb(&a, exec);
+    lv_anim_set_values(&a, from, to);
+    lv_anim_set_time(&a, ms);
+    if (playback_ms != 0u) lv_anim_set_playback_time(&a, playback_ms);
+    lv_anim_set_path_cb(&a, path);
+    return lv_anim_start(&a) != nullptr;
+}
+
+// exec_cb 只准做**一件**事：把 anim 算出嘅整數值落到樣式。
+//   ⚠ 唔准喺呢度再加條件、讀回比較、印 log 或改第二個物件：anim 每拍都喺
+//   `lv_timer_handler()` 入面跑（= 渲染迴圈），任何多做嘅嘢都係直接食幀預算。
+//   LVGL 已經保證「值冇變就唔 call」（:390），所以呢度唔使再髒檢查。
+static void hudAnimGearZoom(void* var, int32_t v)
+{
+    lv_obj_set_style_transform_zoom((lv_obj_t*)var, (lv_coord_t)v, 0);
+}
+
+// 槽位滑動時長：太短（≤60 ms）喺 137–153 ms 幀距下根本得返一格＝等同瞬間跳，
+//   白費 anim 開銷；太長（≥200 ms）喺 P↔R 連續換檔時會拖尾。
+static const uint32_t HUD_PILL_SLOT_MS = 120;
+// ⚠ 值域係 **align 偏移**，唔係絕對 y：LVGL 8.3 `lv_obj_set_y`（`lv_obj_pos.c:66-78`）
+//   寫嘅係 style Y 屬性，而 style Y 喺 `lv_obj_refr_pos`（:629-708）先同
+//   `LV_ALIGN_CENTER` 基準相加換成坐標 ⇒ 餵絕對 y 等於「偏移＝絕對 y」嘅錯位。
+//   （呼叫端配 `lv_obj_get_style_y()` 讀同一個域，唔好同 `lv_obj_get_y()`
+//    （:519-535，返絕對坐標）混用。）
+static void hudAnimPillY(void* var, int32_t v)
+{
+    lv_obj_set_y((lv_obj_t*)var, (lv_coord_t)v);
+}
+#endif  // HUD_UI_SMOOTH_ANIM
 
 // ---- 全域幀預算閘（`HUD_FRAME_GOVERNOR`，預設 0＝產線行為逐位元唔改）--------
 // 壓力訊號**照用 §123 光毯退避嗰條通道**：`NaviUI::update` 之間嘅間隔。主迴圈係
@@ -3350,6 +3503,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
     if (car.resyncEpoch != s_last_resync_epoch) {
         s_last_resync_epoch = car.resyncEpoch;
         s_speed_roll.resync();
+        s_r_speed_roll.resync();   // §優化#6：R 檔主字同一條命——「一段一段補播」唔該兩檔都唔准出現
     }
 
     // §130 用家指令：「開機全部外框亮幾秒」嘅假訊號自檢**取消**，調試版都唔跑。
@@ -3613,12 +3767,38 @@ void NaviUI::update(const TeslaCarStatus& car) {
     }
     static uint16_t s_effort_w_last = 0xFFFF;
     static uint8_t s_effort_r_last = 0, s_effort_g_last = 0, s_effort_b_last = 0;
+#if HUD_UI_SMOOTH
+    // §優化#6：能耗條寬度本來係「解碼層整數 px 直落」，跳變位有兩個來源：
+    //   ①`powerBarPx` 跨過死區（0 ↔ 40..222）一瞬间條由冇變到有；
+    //   ②死區內改食速度差分 `effort_est_w`（:3530），兩個來源嘅量綱唔同 ⇒ 交接嗰下
+    //     可以差幾十 px。本條只係 222×16（全幕 1.6%），插值嘅代價係「多幾個整數格
+    //     被寫」，唔係「多幾筆推送」——合併推送之下同一幀內幾多次寫都還是一幀一筆，
+    //     所以呢度係全檔最安全嘅平滑對象（髒區只長本條自己嘅高度）。
+    //   寫入仍經原本嘅 `w != s_effort_w_last` 讀回閘 ⇒ 值冇變零寫入。
+    static const float EF_W_HALF_MS = 70.0f;   // 同 pedal 帶同一個數（反解舊節奏，唔另起手感）
+    static HudFollow   s_effort_w_follow;
+    static uint32_t    s_effort_w_prev_ms = 0;
+#endif
     if (s_effort_state != 0) {
         // 條長直接用 Raw76Codec 嘅 powerBarPx（0..222；222px＝108kW 行駛
         //  滿格／81kW 回充滿格；performance drivetrain 135kW 上限已喺解碼層處理）。
         // 功率死區（powerBarPx==0）時改用速度差分推估寬 effort_est_w，
         //  令輕加速／滑行回收都有視覺回饋。
         uint16_t w = (car.powerBarPx > 0) ? uint16_t(car.powerBarPx) : effort_est_w;
+#if HUD_UI_SMOOTH
+        // 未顯示過（s_effort_w_last==0xFFFF＝剛入場／上一輪收咗條）⇒ 直接對齊，
+        //   唔准由零爬（同 pedal 帶「新會話首拍落 target」同一條口徑）。
+        if (s_effort_w_last == 0xFFFF) {
+            s_effort_w_follow.snap((float)w);
+            s_effort_w_prev_ms = now;      // 入場重錨：下一拍嘅 dt 由呢一刻算起
+        } else {
+            s_effort_w_follow.step((float)w,
+                                   hudFollowDt(now, s_effort_w_prev_ms, 200u),
+                                   EF_W_HALF_MS);
+        }
+        w = (uint16_t)s_effort_w_follow.i();
+        if (w > 222u) w = 222u;    // 跟隨器唔會衝過頭（指數逼近唔越界），呢度只兜底
+#endif
         float k = w / 222.0f;   // 歸一化強度 0..1
         // 混色端點：行駛 琥珀(255,149,0)→紅橙(255,59,48)；回充 綠(0,200,80)→亮青綠(48,230,120)
         const lv_color_t c_lo = (s_effort_state == 1) ? lv_color_make(0xFF, 0x95, 0x00)
@@ -3640,6 +3820,9 @@ void NaviUI::update(const TeslaCarStatus& car) {
         }
     } else {
         s_effort_w_last = 0xFFFF;   // 下次顯示時強制重設寬度／顏色
+#if HUD_UI_SMOOTH
+        s_effort_w_prev_ms = 0;     // 收條 ⇒ dt 歸零（下次入場由 snap 重錨，唔食跨空窗嘅舊 dt）
+#endif
     }
 #endif  // HUD_AUX_BADGES（：能耗條渲染）
 
@@ -3671,10 +3854,31 @@ void NaviUI::update(const TeslaCarStatus& car) {
             target_h = (uint16_t)(h + 0.5f);
             target_h &= (uint16_t)~1u;
         }
-        static float    s_pw_h_ema  = 0.0f;
         static uint16_t s_pw_h_sent = 0xFFFF;   // 已寫屏高度（0＝隱藏）；0xFFFF＝未寫過
         static bool     s_pw_regen_last = false;
         static uint32_t s_pw_apply_ms = 0;
+#if HUD_UI_SMOOTH
+        // §優化#6：pedal 帶高度由「寫入拍 EMA」改做 wall-clock 指數跟隨（理由見
+        //   `HudFollow` 段頭）。半衰期唔係新參數，係由舊 α 反解返嚟嘅同一個數：
+        //   舊式每寫入拍誤差 ×(1−0.45)，寫入下限 60 ms
+        //   ⇒ half = 60·ln2 / ln(1/0.55) ≈ 69.6 ms ⇒ 取 70 ms（手感逐位等價，
+        //      差嘅只係「唔再俾幀距改寫收斂速度」）。
+        static const float    PW_H_HALF_MS = 70.0f;
+        static HudFollow      s_pw_h_follow;
+        static uint32_t       s_pw_h_prev_ms = 0;
+        // 步進**每幀**都做（同 §128 對交通燈跟隨器嘅要求一致）；放行嗰一幀一次過
+        //   補返晒進度 ⇒ gov 降檔只係延後，唔係縮慢。dt 上限 200 ms：熄屏／UI 重建
+        //   返嚟唔准由零爬一段舊數（嗰陣 s_pw_h_sent 已被重設，本來就該直接對齊）。
+        const uint32_t pw_dt = hudFollowDt(now, s_pw_h_prev_ms, 200u);
+        if (target_h == 0) {
+            s_pw_h_follow.snap(0.0f);          // 歸零即時（鬆腳／停穩唔食跟隨器）
+            s_pw_h_follow.release();           // ⇒ 下一條帶入場首拍直接落 target
+        } else {
+            s_pw_h_follow.step((float)target_h, pw_dt, PW_H_HALF_MS);
+        }
+#else
+        static float    s_pw_h_ema  = 0.0f;    // A/B 基線：改動前寫入拍 EMA
+#endif
         // 節流：加壓／回收最多 60 ms 一次；歸零（鬆腳／停穩）永遠即時放行。
         const bool throttled = (target_h != 0) && s_pw_h_sent != 0xFFFF &&
                                (uint32_t)(now - s_pw_apply_ms) < 60u;
@@ -3686,13 +3890,23 @@ void NaviUI::update(const TeslaCarStatus& car) {
             gov_note_block();   // §128b：呢幀本来要改帶高，俾降檔壓住
         }
         if (!(target_h == 0 && s_pw_h_sent == 0) && !throttled && !gov_block_geo) {
-            // EMA：新會話首拍直接落 target（由零爬升無意義）；中途收斂先平滑。
+            // 新會話首拍直接落 target（由零爬升無意義）；中途收斂先平滑。
+            //   §優化#6：呢兩句嘅語義全部由 `HudFollow` 嘅 anchored/snap 承擔（上面
+            //   每幀步進嗰段），呢度只係「把跟隨值取整＋落 2px 偶數格」。
+#if !HUD_UI_SMOOTH
+            // A/B 基線：舊寫法喺呢一度先算 EMA（即「寫入拍」先步進）＋歸零清零，
+            //   兩句都要留低，先至同改動前逐位元一致。
             if (target_h == 0) s_pw_h_ema = 0.0f;
             else if (s_pw_h_ema < 40.0f) s_pw_h_ema = (float)target_h;
             else s_pw_h_ema += ((float)target_h - s_pw_h_ema) * 0.45f;
+#endif
             uint16_t h = 0;
             if (target_h != 0) {
+#if HUD_UI_SMOOTH
+                h = (uint16_t)(s_pw_h_follow.v + 0.5f);
+#else
                 h = (uint16_t)(s_pw_h_ema + 0.5f);
+#endif
                 h &= (uint16_t)~1u;
                 if (h < 40u) h = 40u;
                 if (h > 232u) h = 232u;   // 233 係奇數：連續模式封頂取 232（偶數格）
@@ -4032,14 +4246,61 @@ void NaviUI::update(const TeslaCarStatus& car) {
         //     成日見到溫度冇意義）。R／N 檔照舊留頂槽 y60..85。
         //   槽位切換只喺 P↔非P 邊沿寫一次（每粒一次 align）；收放仍由 s_temp_grp_hidden
         //   成組記錄，個別顯隱只喺成組可見時先郁（保留 §112 write-only-on-change 語意）。
+        //   §140b⑥：呢度**唔加**任何 clamp／回繞補救——`Raw76Codec.cpp:523+` 係溫度
+        //   欄唯一寫入者，佢已保證不變量「`*TempValid ⇒ |°C| ≤ 127`」⇒ 下面嘅
+        //   `(int8_t)lroundf()` 構造上唔可能回繞，亦唔可能撞入 `INT8_MIN` 呢個
+        //   「冇效」sentinel 域。要改溫度取值範圍只准改寫入端嗰一條閘。
         int8_t tin  = car.insideTempValid  ? (int8_t)lroundf(car.insideTempC)  : INT8_MIN;
         int8_t tout = car.outsideTempValid ? (int8_t)lroundf(car.outsideTempC) : INT8_MIN;
         bool out_ok = (tout != INT8_MIN);
         bool in_ok  = (tin  != INT8_MIN);
         const bool use_p_slot = (car.gear == 'P');
         bool want_hidden = !(out_ok || in_ok) || (car.gear == 'D');
-        // 槽位判定讀「實際 y」而唔係靜態旗標：熄屏／UI 重建會重建頂槽膠囊，
+        // 槽位判定讀「物件自己嘅位置」而唔係靜態旗標：熄屏／UI 重建會重建頂槽膠囊，
         //  旗標會留低「已喺 P 槽」令新物件永遠唔落槽（同 §116③ 檔位徽章同一防線）。
+#if HUD_UI_SMOOTH_ANIM
+        // §優化#8 白名單 item 2：P↔非P 換槽由「瞬間跳」改做 120 ms ease_out 滑動。
+        //   ⚠ gate 同 anim 全程食 **align 偏移域**（見 `hudAnimPillY` 上方嘅
+        //     `lv_obj_pos.c:66-78`／`lv_obj_refr_pos:629-708` 說明），唔同於舊寫法
+        //     用 `lv_obj_get_y()` 嘅絕對坐標域——兩域混用會令 gate 永遠唔齊、
+        //     每一幀重新啟動 anim（呢個就係本次最難踩中嘅地雷）。
+        //   ⚠ 終點必齊：`lv_anim_path_ease_out`（`lv_anim.c:241-253`）喺
+        //     `act_time==time` 時 `lv_map`→1024、`lv_bezier3(1024,…)`（`lv_math.c:83-97`）
+        //     逐項精確返 1024 ⇒ `end_value` 原值落地，gate 随住收口。
+        //   ⚠ 慢幀自動降級：anim 值推进用牆鐘（`lv_anim.c:354`），而 exec 只喺
+        //     `new_value != current_value` 先 call（:390）⇒ 幀距 137–153 ms（§141 實測）
+        //     之下本動畫得返 1–2 格，視覺自然退回「舊嘅瞬間跳」，唔使另起閘門。
+        //   成本（合併推送口徑）：每格髒框＝膠囊 26 px＋該格位移 ⇒ 全寬 rounder 之下
+        //     約 (26+Δ)×466×2 B；只喺換檔邊沿發生，唔係逐幀常態。
+        const lv_coord_t want_pill_off = use_p_slot ? TEMP_PILL_Y_P : TEMP_PILL_Y_TOP;
+        const lv_coord_t cur_pill_off  = lv_obj_get_style_y(s_temp_pill_in, 0);
+        if (cur_pill_off != want_pill_off) {
+            // 兩粒必須同步 ⇒ 先齊齊過白名單閘；任何一粒唔合格 ⇒ 兩粒一齊退回舊寫法
+            //  （唔准出现「一粒滑、一粒跳」）。
+            const bool admit = hudAnimAdmit(s_temp_pill_in,  "temp pill slot") &&
+                               hudAnimAdmit(s_temp_pill_out, "temp pill slot");
+            // 已有一支飛緊、而且終點就係而家呢格 ⇒ 唔准重啟（每幀重啟＝永遠滑唔到尾）。
+            const lv_anim_t* run = lv_anim_get(s_temp_pill_in, hudAnimPillY);
+            const bool in_flight = (run != nullptr && run->end_value == want_pill_off);
+            bool moved = false;
+            if (admit && !in_flight) {
+                // `from` 讀當前偏移而唔係舊槽位常數：中途反轉（P→R→P）要由而家嘅位置接手。
+                moved = hudAnimTo(s_temp_pill_in,  hudAnimPillY, cur_pill_off, want_pill_off,
+                                  HUD_PILL_SLOT_MS, 0u, lv_anim_path_ease_out, "temp pill slot in") &&
+                        hudAnimTo(s_temp_pill_out, hudAnimPillY,
+                                  lv_obj_get_style_y(s_temp_pill_out, 0), want_pill_off,
+                                  HUD_PILL_SLOT_MS, 0u, lv_anim_path_ease_out, "temp pill slot out");
+                if (!moved) {   // 第二粒啟動失敗（LV 堆唔夠）⇒ 收返第一粒，兩粒一齊即時落槽
+                    lv_anim_del(s_temp_pill_in,  hudAnimPillY);
+                    lv_anim_del(s_temp_pill_out, hudAnimPillY);
+                }
+            }
+            if (!moved) {
+                lv_obj_align(s_temp_pill_in,  LV_ALIGN_CENTER, -TEMP_PILL_X_OFF, want_pill_off);
+                lv_obj_align(s_temp_pill_out, LV_ALIGN_CENTER,  TEMP_PILL_X_OFF, want_pill_off);
+            }
+        }
+#else
         const lv_coord_t want_pill_y =
             233 + (use_p_slot ? TEMP_PILL_Y_P : TEMP_PILL_Y_TOP) - TEMP_PILL_H / 2;
         if (lv_obj_get_y(s_temp_pill_in) != want_pill_y) {
@@ -4048,6 +4309,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
             lv_obj_align(s_temp_pill_out, LV_ALIGN_CENTER,  TEMP_PILL_X_OFF,
                          use_p_slot ? TEMP_PILL_Y_P : TEMP_PILL_Y_TOP);
         }
+#endif
         if (tin != s_temp_in_last || tout != s_temp_out_last) {
             s_temp_in_last = tin;
             s_temp_out_last = tout;
@@ -5150,20 +5412,55 @@ void NaviUI::update(const TeslaCarStatus& car) {
         lv_obj_add_flag(s_heading_box, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_p_charging_box, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_p_loading_box, LV_OBJ_FLAG_HIDDEN);
+        // 入 R 之前 s_speed_box 俾隱藏 ⇒ D 檔支滾動器收工。佢嘅「上次邊檔」旗標
+        //   （s_last_gear_in_speed_box）只喺 speed_box 分支更新，R 檔成段唔行 ⇒
+        //   R 返 D 時 `gear_just_switched` 結構上永遠 false ⇒ 舊數字會由入 R 前嗰格
+        //   慢慢滾返嚟。補一條 resync（零寫入、只改下一拍直接對齊）。
+        s_speed_roll.resync();
+        // R 檔主字入場重錨：由 reverse_box 嘅**實際** HIDDEN 旗標判邊沿（唔用靜態
+        //   旗標 ⇒ 熄屏／UI 重建之後新物件一律當「第一次入場」，同 §116③／溫度槽位
+        //   嗰兩條防線同一個道理）。
+        const bool r_enter = lv_obj_has_flag(s_r_reverse_box, LV_OBJ_FLAG_HIDDEN);
         navi_show(s_r_reverse_box);
 
         // R 檔車速字體同 D 檔統一：2 位數 uni_280，3 位數 uni_270
         {
+            int r_shown = car.speed;
+            bool r_digit_wrote = true;      // #else 分支：每次都交俾讀回閘判（＝改動前行為）
+#if HUD_UI_SMOOTH
+            if (!s_r_speed_roll_init) {
+                s_r_speed_roll.init(200, 24, 1);   // 參數逐字抄 D 檔 :5268（上限／步距／步長）
+                s_r_speed_roll_init = true;
+            }
+            if (r_enter) s_r_speed_roll.resync();
+            // 「差 >6 直跳」同 D 檔同一條理由：巨型數字區一次重繪 40–130 ms，
+            //   逐格滾實則每步都要排一場大面積重繪 ⇒ 落後實速數秒。
+            if (abs(car.speed - s_r_speed_roll.shown()) > 6) s_r_speed_roll.jumpTo(car.speed);
+            else s_r_speed_roll.update(car.speed, now);
+            r_shown = s_r_speed_roll.shown();
+            r_digit_wrote = s_r_speed_roll.changed();   // 效能紅線：冇變就唔碰 label
+#endif
             char sp_buf[8];
-            snprintf(sp_buf, sizeof(sp_buf), "%d", car.speed);
-            navi_label_set_text(s_r_dist_label, sp_buf);
+            snprintf(sp_buf, sizeof(sp_buf), "%d", r_shown);
+            if (r_digit_wrote) {
+                navi_label_set_text(s_r_dist_label, sp_buf);
+#if HUD_UI_SMOOTH
+                // R 檔主字同 D 檔一樣係 uni_280/270 巨型數字 ⇒ 一次重繪 40–130 ms，
+                //   理應算入 gov 嘅「高優先級動態層」訊號（:3401 嗰條）。
+                //   ⚠ 只喺平滑面唔報返基線：`#else` 分支逐幀都「寫」（r_digit_wrote 恆真），
+                //   若呢度照報就等於偷偷把 gov 嘅入口喺 R 檔打開 ⇒ A/B 會一次量到兩件事。
+                s_speed_digit_ms = now;
+#endif
+            }
             navi_label_set_text(s_r_unit_label, "km/h");
             navi_set_text_color(s_r_unit_label, lv_color_make(200, 210, 220));
 
             // 字體選擇同 D 檔邏輯（§119：改經 navi_set_text_font 讀回閘——舊版每幀
             //  無條件 set_style_text_font ⇒ 倒車期間每幀 refresh_style＋layout dirty，
             //  同紅線①「寫只變更」矛盾；D 檔本段由頭就用 helper，呢度係漏網）。
-            const bool three_digit = (car.speed >= 100);
+            //  ⚠ 位數判定食 **r_shown**（畫面實際嗰格）而唔係 car.speed：滾動期間
+            //   字級一定要同已顯示嘅數字一致，否則「97 未齊就縮成三位數級」會切字。
+            const bool three_digit = (r_shown >= 100);
             const lv_font_t* r_speed_font = three_digit ? &lv_font_uni_270 : &lv_font_uni_280;
             navi_set_text_font(s_r_dist_label, r_speed_font);
             lv_coord_t want_ls = three_digit ? -10 : 0;
@@ -5415,6 +5712,42 @@ void NaviUI::update(const TeslaCarStatus& car) {
     //   （樣式由 init 寫死＋上面切檔塊重寫，呢度只保留彈出動畫）。
     {
         static char s_last_gear = '\0';
+#if HUD_UI_SMOOTH_ANIM
+        // §優化#8（白名單第 1 項）：切檔彈出由「牆鐘手工斜坡」改做 `lv_anim_t`。
+        //   舊寫法三處結構問題一次收：
+        //   ① 兩段直線（0–75 升、75–150 降）到頂嗰下冇減速 ⇒ 觀感係「放大咗又縮返」，
+        //      唔係「彈」；`ease_out` ＋ LVGL 內建 playback（`lv_anim.c:440` 對調
+        //      start/end 同 time，回程終值構造上必等 256）先至有真正嘅緩衝落定。
+        //   ② 斜坡以「本幀」取樣 ⇒ 幀距 93–153 ms（§141 實數）下 150 ms 窗口得唔到
+        //      幾個樣本，有陣時成段彈出只畫到兩格；anim 用 `lv_tick_elaps` 推值
+        //      （:354）⇒ 幾貴嘅幀都照食真實時間。
+        //   ③ 舊寫法 `gear_elapsed<150` 每幀都叫一次 `set_style_transform_zoom`
+        //      （冇讀回閘！LVGL 每次 set 都 refresh_style＋invalidate）；
+        //      anim 側「值冇變唔 call」（:390）＝同紅線 1 同一口徑。
+        //   ⚠ 唔准把呢條搬到任何大物件：`transform_zoom` 行 `LV_LAYER_TYPE_TRANSFORM`
+        //     ⇒ 每拍開一塊物件面積嘅 temp layer；48×44 ≈ 4.2 KB 先係可接受嘅原因。
+        static uint32_t s_gear_anim_ts = 0;   // 只俾 HUD_DEBUG_UI 嘅自檢窗口讀（下面）
+        if (car.gear != s_last_gear) {
+            s_last_gear = car.gear;
+            s_gear_anim_ts = now;
+            if (!hudAnimTo(s_gear_box, hudAnimGearZoom, 256, 320, 75u, 75u,
+                           lv_anim_path_ease_out, "gear pop")) {
+                lv_obj_set_style_transform_zoom(s_gear_box, 256, 0);   // 唔合格 ⇒ 恆 256（無彈出）
+            }
+        }
+#if HUD_DEBUG_UI
+        // 4 秒自檢兜底：開機第一幀必然觸發上面嘅邊沿（s_last_gear='\\0'），若 anim
+        //   俾人 del（UI 重建／lv_anim_del）而 zoom 停喺非 256 ⇒ 徽章會永久放大。
+        //   呢度喺窗口外強制歸位一次；窗口內唔郁，唔該同 anim 搶同一個樣式。
+        if (s_gear_anim_ts != 0u && (uint32_t)(now - s_gear_anim_ts) >= 4000u) {
+            s_gear_anim_ts = 0;
+            if (lv_anim_get(s_gear_box, hudAnimGearZoom) == nullptr &&
+                lv_obj_get_style_transform_zoom(s_gear_box, 0) != 256) {
+                lv_obj_set_style_transform_zoom(s_gear_box, 256, 0);
+            }
+        }
+#endif
+#else
         static uint32_t s_gear_anim_ts = 0;
         if (car.gear != s_last_gear) {
             s_last_gear = car.gear;
@@ -5431,6 +5764,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
             // 動畫結束，恢復正常
             lv_obj_set_style_transform_zoom(s_gear_box, 256, 0);
         }
+#endif
     }
 
     // AP 頂帶（紅色／琥珀漸變 466×140 + 方向盤圖形）

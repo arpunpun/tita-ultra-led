@@ -36,8 +36,8 @@ HUD 離車調試介面 — 唔使落車，喺桌面直接模擬 76-byte raw76 �
   * 溫度 mux：協議同 TPMS 一樣係每幀只報一欄（idx0=車內 raw/10−40、
     idx1=車外 raw/2−40）。新掣「車內/車外 輪替發送」**默認關** ⇒ 熄嘅時候注入
     語義同舊版逐 byte 相同（舊單滑桿照行）；打勾先每幀交替 idx，並即時顯示
-    int8_t 回繞（Raw76Codec/NaviUI.cpp:4035-4036）⇒ raw 442／idx 1 會寫明
-    「+181.0°C ⇒ 板畫 −75°C」，§140b⑥ 嗰個 −75 °C 唔使再靠估。
+    int8_t 表示閘（§140b⑥ 收口）⇒ raw 442／idx 1（+181.0°C）會寫明「>127 ⇒ 固件唔寫入
+    ⇒ 膠囊維持舊值」；舊版預測「板畫 −75°C」嘅口徑已隨固件閘失效，呢度跟住改。
 
 用法（⚠ 必須用 brew python：系統 /usr/bin/python3 嘅 Tk 8.5 喺新版 macOS
      係出了名嘅「空白窗」bug；brew python 先要 `brew install python-tk@3.14`）：
@@ -604,21 +604,22 @@ def lroundf(v: float) -> int:
     """C 嘅 lroundf：半數远离零進位（Python round() 係銀行家舍入，兩者對 .5 唔同）。"""
     return math.floor(v + 0.5) if v >= 0 else math.ceil(v - 0.5)
 
-def int8_wrap(v: float) -> int:
-    """鏡像 NaviUI.cpp:4035-4036：`int8_t t = (int8_t)lroundf(tempC)`。
-    超出 −128..127 ⇒ 二補數回繞（181 °C 睇落 −75 °C）。呢度唔係猜：佢就係板會畫出嘅數。"""
-    return (lroundf(v) + 128) % 256 - 128
-
 def temp_line(idx: int, raw: int) -> str:
-    """一行講清「板會點畫」：有效性 ＋ °C ＋ int8 回繞後嘅顯示值。"""
+    """一行講清「板會點畫」：有效性 ＋ °C ＋ 固件嗰條「表示得落與否」嘅閘。
+
+    §140b⑥ 收口（2026-10-15）：固件喺寫入端加咗 `°C ≤ 127` 閘（`Raw76Codec.cpp:523+`），
+    超界 ⇒ **唔寫、保留舊值**，所以「+181 °C 睇落 −75 °C」呢種 int8 回繞已唔係板嘅行為。
+    呢度跟住改口徑：唔准再預測回繞後嘅假數（預測錯嘅判詞比冇判詞更糟）。
+    """
     if not temp_valid(raw):
         return f"raw={raw} ⇒ 固件唔寫入（0／2047＝SNA）⇒ 膠囊維持舊值"
     c = temp_c(idx, raw)
     if c is None:
         return f"idx={idx} raw={raw} ⇒ 固件唔落 car 溫度模型 ⇒ 注入照送、唔上屏"
-    exact, shown = lroundf(c), int8_wrap(c)
-    warn = "" if exact == shown else f"  ⚠ int8 回繞"
-    return f"idx={idx} raw={raw} ⇒ {c:+.1f}°C ⇒ 板畫 {shown}°C{warn}"
+    if c > 127.0:
+        return (f"idx={idx} raw={raw} ⇒ {c:+.1f}°C > 127 ⇒ 固件唔寫入"
+                f"（int8 表示唔到，§140b⑥ 閘）⇒ 膠囊維持舊值")
+    return f"idx={idx} raw={raw} ⇒ {c:+.1f}°C ⇒ 板畫 {lroundf(c)}°C"
 
 # ============================================================================
 # 固件工程視圖：raw76 欄值 → 「板讀到／會畫嘅數」
@@ -739,7 +740,7 @@ def fw_view(raw: dict, temp_mux: bool = False) -> dict:
     v["battVoltage"] = (str(raw.get("battVoltage", 0)),
                         f"powerKw = V_raw×A_raw/1e6 = {kw:+.1f} kW（:488）"
                         f"｜驅動量程 {'135' if raw.get('drivetrainType') else '108'} kW")
-    # 溫度（:519-531，含 §140b 回繞）
+    # 溫度（:519-531 ＋ §140b⑥ 「°C ≤ 127 先寫入」閘）
     idx, traw = raw.get("tempIdx", 0), raw.get("temperature", 0)
     c = temp_c(idx, traw)
     v["temperature"] = (f"{c:+.1f}°C" if c is not None else "無效", temp_line(idx, traw))
@@ -1484,7 +1485,7 @@ class App:
         self.push()
 
     def _temp_lbls(self):
-        """兩格 live 標籤：直接講「固件算到幾多」＋「板會畫幾多」（含 int8 回繞）。"""
+        """兩格 live 標籤：直接講「固件算到幾多」＋「板會畫幾多」（含 §140b⑥ 表示閘）。"""
         cfg = self.snapshot_temp()
         self.temp_lbl_in.configure(text="車內 " + temp_line(0, cfg["inside"]))
         self.temp_lbl_out.configure(text="車外 " + temp_line(1, cfg["outside"]))

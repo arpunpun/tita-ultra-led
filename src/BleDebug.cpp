@@ -8,6 +8,7 @@
 #include <string.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/stream_buffer.h>
+#include <freertos/queue.h>      // §優化#7 通知出口 Queue
 #include "FlightLog.h"
 
 // FlightLog：Serial 輸出同時鏡射到 flash（見 FlightLog.h）
@@ -29,6 +30,29 @@ static NimBLECharacteristic* s_notify = nullptr;
 static volatile uint32_t s_rxBytes = 0;
 static volatile uint32_t s_rxDropped = 0;
 static volatile uint32_t s_subscribed = 0;
+
+// ------------------------------------------------------------------------------
+// §優化#7 通知出口（渲染任務 ⇒ Queue ⇒ Core 0 任務 ⇒ NimBLE）
+// ------------------------------------------------------------------------------
+// 點解要第三隻任務：`notify()` 係同步入 BLE 棧（分配 mbuf、可能要等 controller
+//   返還）。以往 TaskDisplay（Core 1／pri 4）每 2 s 直接叫佢 ⇒ 棧一塞就凍屏，
+//   同 §115 點解要將 nimble_host 釘去 Core 0 係同一條理由。而 taskReadSerial 都係
+//   Core 1（pri 5）⇒ 放去嗰度等於換咗一個會搶渲染嘅任務，唔算修法。
+// 口徑：調試流幀永遠允許丟（丢咗最多係主機端少一行取證，唔會錯）⇒
+//   **非阻塞** `xQueueSend(..., 0)`，Queue 長 4，超出就累加 `s_tx_dropped`。
+//   固定大小 slot（而唔係 StreamBuffer）係刻意：逐 byte 流要自己處理分幀，
+//   而分幀錯位會令主機收到半行 ⇒ 對帳時最難查嘅一種假象。
+#if HUD_DEBUG_UI
+#define BLE_DEBUG_TX_LINE_MAX   245u   // 244 B payload（= ATT_MTU 247 − 3）＋ NUL
+#define BLE_DEBUG_TXQ_DEPTH     4u
+#define BLE_DEBUG_TX_TASK_STACK 3072u
+#define BLE_DEBUG_TX_TASK_PRIO  1
+#define BLE_DEBUG_TX_TASK_CORE  0      // 紅線 4：BLE 工作一律留喺 Core 0
+struct BleNotifyMsg { char text[BLE_DEBUG_TX_LINE_MAX]; };
+static QueueHandle_t s_txq = nullptr;
+static TaskHandle_t s_tx_task = nullptr;
+static volatile uint32_t s_tx_dropped = 0;
+#endif
 
 // ------------------------------------------------------------------------------
 // 特徵層 callbacks
@@ -54,6 +78,24 @@ class BleDebugCharCB : public NimBLECharacteristicCallbacks {
         Serial.printf("[BLEDBG] notify %s\n", s_subscribed ? "subscribed" : "unsubscribed");
     }
 };
+
+// ------------------------------------------------------------------------------
+// §優化#7 出口任務：唯一會喺呢度叫同步 `bleDebugNotify()` 嘅地方。
+//   佢行喺 Core 0、pri 1 ⇒ 永遠俾 nimble_host(pri 21) 同 taskReadSerial 壓住，
+//   但**永遠唔會 occupy Core 1** ⇒ 渲染任務交完行字就返去畫下一幀。
+//   portMAX_DELAY 阻塞：無通知時零 CPU（任務永远喺 Blocked）。
+// ------------------------------------------------------------------------------
+#if HUD_DEBUG_UI
+static void bleNotifyTxTask(void *) {
+    BleNotifyMsg m;
+    for (;;) {
+        if (xQueueReceive(s_txq, &m, portMAX_DELAY) == pdTRUE) {
+            m.text[BLE_DEBUG_TX_LINE_MAX - 1] = '\0';   // 入隊端已截斷，呢度只兜底
+            bleDebugNotify(m.text);
+        }
+    }
+}
+#endif
 
 // ------------------------------------------------------------------------------
 void bleDebugBegin(NimBLEServer* server) {
@@ -95,6 +137,23 @@ void bleDebugBegin(NimBLEServer* server) {
 
     svc->start();
 
+    // §優化#7：起 Core 0 嘅通知出口任務（失敗唔影響主功能，只是通知退回「無出口」）。
+    //   先起 Queue 再起任務 ⇒ 任務一入場就一定有嘢等，唔會見到 nullptr。
+    s_txq = xQueueCreate(BLE_DEBUG_TXQ_DEPTH, sizeof(BleNotifyMsg));
+    if (s_txq == nullptr) {
+        Serial.println("[BLEDBG] !! notify queue alloc failed (async notify disabled)");
+    } else {
+        BaseType_t ok = xTaskCreatePinnedToCore(bleNotifyTxTask, "hudBleNotify",
+                                                BLE_DEBUG_TX_TASK_STACK, nullptr,
+                                                BLE_DEBUG_TX_TASK_PRIO, &s_tx_task,
+                                                BLE_DEBUG_TX_TASK_CORE);
+        if (ok != pdPASS) {
+            vQueueDelete(s_txq);
+            s_txq = nullptr;
+            Serial.println("[BLEDBG] !! notify task create failed (async notify disabled)");
+        }
+    }
+
     Serial.printf("[BLEDBG] wireless injection ready\n");
     Serial.printf("[BLEDBG]   service %s\n", BLE_DEBUG_SERVICE_UUID);
     Serial.printf("[BLEDBG]   write   %s\n", BLE_DEBUG_WRITE_UUID);
@@ -125,6 +184,46 @@ void bleDebugNotify(const char* text) {
 }
 
 bool bleDebugSubscribed() { return s_subscribed != 0; }
+
+// ------------------------------------------------------------------------------
+// §優化#7 非阻塞出口（渲染任務專用；口徑見 BleDebug.h 同上面出口任務註解）
+// ------------------------------------------------------------------------------
+void bleDebugNotifyAsync(const char* text) {
+#if !HUD_DEBUG_UI
+    (void)text;                    // 出廠版：無線調試服務根本唔存在 ⇒ 空函数
+    return;
+#else
+    if (text == nullptr) return;
+    // 未訂閱 ⇒ 連入隊都唔使（同同步版嘅早退條件一致，唔准雨邊口徑唔同）
+    if (s_notify == nullptr || s_subscribed == 0 || s_txq == nullptr) return;
+
+    BleNotifyMsg m;
+    size_t len = strlen(text);
+    if (len == 0) return;
+    if (len > BLE_DEBUG_TX_LINE_MAX - 1) len = BLE_DEBUG_TX_LINE_MAX - 1;  // 244 B
+    memcpy(m.text, text, len);
+    m.text[len] = '\0';
+    if (xQueueSend(s_txq, &m, 0) != pdTRUE) {
+        // Queue 滿 ⇒ 丟，並攞一個**限流**嘅警告出去（唔准每丢一行就叫一次 Serial：
+        //   本函式喺渲染任務，Serial.println 又係 Core 1 ⇒ 同病未医）。
+        const uint32_t d = ++s_tx_dropped;
+        static uint32_t s_last_warn_ms = 0;
+        const uint32_t now = millis();
+        if (d == 1 || now - s_last_warn_ms >= 5000) {
+            s_last_warn_ms = now;
+            Serial.printf("[BLEDBG] notify queue full, dropped=%u\n", (unsigned)d);
+        }
+    }
+#endif
+}
+
+uint32_t bleDebugNotifyDrops() {
+#if !HUD_DEBUG_UI
+    return 0;
+#else
+    return s_tx_dropped;
+#endif
+}
 
 // §124：見 BleDebug.h 註解——一定要喺 NimBLEDevice::deinit() 之前清，
 //   否則 s_notify 變 dangling pointer，而 notify 使用點（diag 行、[Tesla] 行）

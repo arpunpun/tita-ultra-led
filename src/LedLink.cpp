@@ -449,7 +449,16 @@ static void ledClientTick() {
             ledSetState(LED_BACKOFF);
             break;
         }
-        if (!s_client->connect(2500)) {
+        // §優化#7 取證：燈帶連線同發光一樣係**阻塞**呼叫（`connect(2500)` 上限 2.5 s）。
+        //   本檔邊個任務叫就係邊個任務俾塞（§115 口徑：`ledLinkUpdate()` 喺
+        //   taskReadSerial ⇒ Core 1／pri 5，壓住渲染任務），所以呢度一定要留實數，
+        //   唔准再靠「應該唔會中」嘅推測。語意零改動，只係計時＋一行取證。
+        const uint32_t t_led_conn0_us = micros();
+        const bool led_conn_ok = s_client->connect(2500);
+        Serial.printf("[BLEBLOCK] led_connect=%uus ok=%d task=%s core=%d\n",
+                      (unsigned)(micros() - t_led_conn0_us), led_conn_ok ? 1 : 0,
+                      pcTaskGetName(nullptr), (int)xPortGetCoreID());
+        if (!led_conn_ok) {
             if (s_client->isConnected()) s_client->disconnect();
             NimBLEDevice::deleteClient(s_client);
             s_client = nullptr;

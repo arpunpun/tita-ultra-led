@@ -8,6 +8,26 @@
 #ifndef ESP32QSPI_MAX_PIXELS_AT_ONCE
 #define ESP32QSPI_MAX_PIXELS_AT_ONCE 1024
 #endif
+// ↑ TITA 口徑：本專案**保持 1024**（改大要同步計 RAM：兩塊 DMA buffer =
+//   2 × MAX_PIXELS × 2 B，全部食 `MALLOC_CAP_DMA` 內部 DRAM ⇒ 2048 就係 +4 KB，
+//   而本專案內部 DRAM 被 `LV_MEM_SIZE 160 KB` 壓到只剩 ~36 KB）。
+//   交易頭開銷（~25 µs/筆）由 213 筆降到 107 筆先唔使講，但**先至要收乒乓嘅益**：
+//   乒乓之後每筆嘅 CPU 交换已同 DMA 重疊，塊越大只代表「交易頭更少」，
+//   唔再代表「交换更少」⇒ 邊個益大要用實數判，唔准一次改兩條變數。
+//   正确順序：本批只改乒乓（`HUD_QSPI_PINGPONG=1`）→ 同行程對帳 `t_max=`／`t_sum=`
+//   → 通過後先單獨試 `-DESP32QSPI_MAX_PIXELS_AT_ONCE=2048`。
+// TITA §優化#1（2026-10-14 Batch 1）：`writePixels()` 嘅 **CPU 位元組交換 × DMA 傳輸
+// 乒乓重疊**。0 = 上游原樣（逐塊「填 buffer → 阻塞等推完」，兩段重疊 = 0）；
+// 1 = 照本檔 `writeYCbCrPixels()` 已經用咗嘅 `POLL_END → 填另一塊 → POLL_START`
+// 語意，用 `_2nd_buffer` 做備用 DMA 塊 ⇒ 填塊 k+1 同推塊 k 重疊。
+//   ⚠ 呢度唔使額外 RAM：`_2nd_buffer` 喺 `begin()` 本来就 malloc（舊路徑從冇用過）。
+//   ⚠ 回退方式：`-DHUD_QSPI_PINGPONG=0` 重編，一行旗標、唔使改代碼。
+//   時序风险（實測判詞）：`queue_size=1` 之下任何時刻只准有一筆 in-flight，
+//   本實現嚴格遵守（填塊期間唔碰 `_spi_tran` 欄位，改欄位一律喺 POLL_END 之後）。
+//   若實機出現黑凹口／花屏 ⇒ 即刻改 0 並用 `[FLUSH_STAT] t_max=` 對帳。
+#ifndef HUD_QSPI_PINGPONG
+#define HUD_QSPI_PINGPONG 1
+#endif
 #ifndef ESP32QSPI_FREQUENCY
 #define ESP32QSPI_FREQUENCY 80000000
 #endif

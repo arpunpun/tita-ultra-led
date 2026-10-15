@@ -315,6 +315,40 @@ static uint32_t  s_mf_rows = 0, s_mf_rows_sum = 0, s_mf_all = 0;
 #define HUD_FLUSH_STAT_SERIAL HUD_MERGED_FLUSH
 #endif
 
+// ============================================================================
+// §優化#4 渲染量測基建（2026-10-14 Batch 1）
+// ----------------------------------------------------------------------------
+// 動機（審計 P-5）：現有取證全部係「每秒彙總」＋「最差一筆」⇒ 只能回答
+//   「平均幾貴」同「最壞幾長」，答唔到流暢度真正嘅問題「分佈點喺邊」。
+//   實例：§141 嘅 default vs `-sd` 對帳用 114/123/141 ms 三個樣本講 −24%，
+//   而 [FREEZE] 只喺 ≥300 ms 先開口 ⇒ 中段（60–200 ms）嗰一大段完全係黑盒。
+// 本節加兩條分佈＋一條「真幀率」：
+//   ① render=  每**有畫嘅**一輪 `lv_timer_handler()` 耗時 µs 直方圖（p50/p95/max/mean）
+//              —— 呢個先係「UI 任務食咗幾多 CPU」嘅直接量化（用家方向 #4 原話）。
+//   ② period=  相鄰兩次「真係推出去嘅幀」之間嘅 ms 直方圖 ⇒ 面板實際更新間距，
+//              「掉幀／卡一格」喺呢度現形（亦係提議 #3 消除節拍 aliasing 嘅判詞欄）。
+//   ③ miss33=  period >33 ms 嘅幀數（即低于 30 fps 嘅帧距），一個數就係流暢度評分。
+// 口徑定義（唔准同其他欄混淆）：
+//   · 「有畫嘅一輪」= 本輪 LVGL 有髒區、行咗 `_lv_disp_refr_timer()` 並回過
+//     `monitor_cb`（`lv_refr.c:351` 只喺 `inv_p!=0` 先回呼 ⇒ 唔會將「空轉」計入 p50）。
+//   · render 嘅分佈窗口係 `lv_timer_handler()` 全程（含 flush_cb 內嘅抄檔＋推送），
+//     所以佢 ≥ [FLUSH_SEG] 嘅 copy+push 總和；blit 段要用 `render − copy − push` 反推
+//     （§131 已經噉做，呢度唔重複拆段，只補分佈）。
+//   · 空轉輪（冇 monitor_cb 回呼）另外計 `idle_n=`：佢哋代表「tick 有跑但冇嘢畫」，
+//     idle_n 大而 fr 細 ⇒ 遞交端冇嘢俾 LVGL（查 NaviUI 閘／[S134G]），唔係渲染慢。
+// ⚠ 治理：直方圖樣本本身只係「一次 micros() − 一次比較 ＋ 一次自增」（每幀 <1 µs），
+//   但**印行**係 USB 寫入 ⇒ 全部收喺 `HUD_FRAME_STAT`，預設跟 `HUD_RENDER_DIAG`
+//   （出廠 default／lean／mf／sd／gov 五條 env 全 0 ⇒ 編譯期就冇呢段代碼）。
+//   百份位係**桶邊界**（對數級距，唔係線性插值）⇒ 讀作「p50 ∈ (前一格, 呢格]」，
+//   唔准當精確值同別人嘅毫秒位對齊。要更幼就加桶，唔准改口徑。
+// ============================================================================
+#ifndef HUD_RENDER_DIAG
+#define HUD_RENDER_DIAG 0
+#endif
+#ifndef HUD_FRAME_STAT
+#define HUD_FRAME_STAT HUD_RENDER_DIAG
+#endif
+
 // 陰影面板：合并推送靠佢維持「面板而家應該係乜」呢個不變量，
 // 殘影驗證器靠佢做逐像素對帳 ⇒ 邊個要就分配，兩邊共用同一塊（唔准分兩次 malloc）。
 #if HUD_INV_VERIFY || HUD_MERGED_FLUSH
@@ -876,6 +910,131 @@ static uint32_t s_s131_push_us = 0, s_s131_push_max = 0, s_s131_push_n = 0;
 static uint32_t s_s131_push_px = 0;
 static uint32_t s_s131_refr_us = 0;   // 本窗口最差一輪 `lv_timer_handler()`（渲染＋推送全程）
 
+#if HUD_FRAME_STAT
+// ───────────────────────────────────────────────────────────────────────────
+// §優化#4 分佈量測（詳盡口徑見上面 `HUD_FRAME_STAT` 段）
+//   樣本源只有兩條，全部零堆分配、全靜態：
+//     · `disp_monitor_stat()` ＝ LVGL `monitor_cb` ⇒ 「本幀真係推完並清咗髒區」呢個事件
+//       （`lv_refr.c:351`，只喺 inv_p≠0 先回呼 ⇒ 天然過濾空轉）＋ 本幀重繪畫素數。
+//     · `hudFrameStatSample()` ＝ TaskDisplay 每輪 `lv_timer_handler()` 之後喂一次耗時。
+//   百份位用「桶上界（ms）」，唔做線性插值：插值會俾到人「p95=47.3 ms」呢種假精確，
+//   而桶嘅存在本身就係分佈形狀嘅取證（印行時附上 `hist=` 縮寫）。
+// ───────────────────────────────────────────────────────────────────────────
+// render 桶上界（ms）：1/2/5/10/15/20/30/40/60/80/120/160/250/400，第 15 桶 = >400
+static const uint32_t s_fs_render_edges[] = {1, 2, 5, 10, 15, 20, 30, 40, 60, 80, 120, 160, 250, 400};
+// period 桶上界（ms）：8/12/16/20/25/33/50/70/100/150/250/500，第 13 桶 = >500
+static const uint32_t s_fs_period_edges[] = {8, 12, 16, 20, 25, 33, 50, 70, 100, 150, 250, 500};
+#define FS_RENDER_BUCKETS (sizeof(s_fs_render_edges) / sizeof(s_fs_render_edges[0]) + 1u)
+#define FS_PERIOD_BUCKETS (sizeof(s_fs_period_edges) / sizeof(s_fs_period_edges[0]) + 1u)
+#define FS_PCT_SENTINEL   999u   // 百份位落入溢位桶 ⇒ 印 999（真正嘅尾數睇 max=）
+
+static uint32_t s_fs_render_hist[FS_RENDER_BUCKETS];
+static uint32_t s_fs_period_hist[FS_PERIOD_BUCKETS];
+static uint32_t s_fs_fr_n = 0, s_fs_fr_sum_us = 0, s_fs_fr_max_us = 0;
+static uint32_t s_fs_period_n = 0;          // period 樣本數（恆 = fr_n−1；獨立計，唔借 fr_n 算百份位）
+static uint32_t s_fs_idle_n = 0;            // 空轉輪（tick 有跑但 LVGL 冇畫）
+static uint32_t s_fs_miss33 = 0;            // period >33 ms 嘅幀距數（<30 fps 嘅格）
+static uint32_t s_fs_px_sum = 0;            // 本窗口 LVGL 上報嘅重繪畫素總數
+static uint32_t s_fs_last_mon_us = 0;       // 上一次的「真幀提交」時刻
+static uint32_t s_fs_win_ms = 0;            // 窗口起點（millis）
+static volatile bool s_fs_mon_this_call = false;  // monitor_cb 喺本輪 handler 有冇回呼
+
+static uint8_t fs_bucket_idx(const uint32_t *edges, uint8_t n_edges, uint32_t v_ms) {
+    for (uint8_t i = 0; i < n_edges; i++) {
+        if (v_ms <= edges[i]) return i;
+    }
+    return n_edges;                    // 溢位桶
+}
+
+/** 桶上界形式嘅百份位：傳返「累計到 pct% 嗰桶嘅上界（ms）」；溢位桶返 sentinel 999。 */
+static uint32_t fs_percentile_ms(const uint32_t *hist, uint8_t nb,
+                                 const uint32_t *edges, uint8_t n_edges,
+                                 uint32_t total, uint8_t pct) {
+    if (total == 0) return 0;
+    // 向上取整：p95 至少要有 ceil(0.95*total) 個樣本喺頭面 ⇒ 唔會因樣本少而低估尾
+    const uint32_t want = (total * (uint32_t)pct + 99u) / 100u;
+    uint32_t acc = 0;
+    for (uint8_t i = 0; i < nb; i++) {
+        acc += hist[i];
+        if (acc >= want) {
+            return (i < n_edges) ? edges[i] : FS_PCT_SENTINEL;
+        }
+    }
+    return FS_PCT_SENTINEL;
+}
+
+static void disp_monitor_stat(lv_disp_drv_t *drv, uint32_t time_ms, uint32_t px_num) {
+    (void)drv; (void)time_ms;          // LVGL 自報嘅 elaps 係 ms 級（太幼），一律唔采信
+    const uint32_t now_us = micros();
+    s_fs_mon_this_call = true;
+    s_fs_px_sum += px_num;
+    if (s_fs_last_mon_us) {
+        const uint32_t period_ms = (now_us - s_fs_last_mon_us) / 1000u;
+        s_fs_period_hist[fs_bucket_idx(s_fs_period_edges,
+                                       (uint8_t)(sizeof(s_fs_period_edges) / sizeof(uint32_t)),
+                                       period_ms)]++;
+        s_fs_period_n++;
+        if (period_ms > 33u) s_fs_miss33++;
+    }
+    s_fs_last_mon_us = now_us;
+}
+
+/** TaskDisplay 每輪 `lv_timer_handler()` 之後喂一次；1 s 窗口到點就自報一行並清零。 */
+static void hudFrameStatSample(uint32_t handler_us, uint32_t now_ms) {
+    if (s_fs_mon_this_call) {
+        s_fs_mon_this_call = false;
+        s_fs_fr_n++;
+        s_fs_fr_sum_us += handler_us;
+        if (handler_us > s_fs_fr_max_us) s_fs_fr_max_us = handler_us;
+        s_fs_render_hist[fs_bucket_idx(s_fs_render_edges,
+                                       (uint8_t)(sizeof(s_fs_render_edges) / sizeof(uint32_t)),
+                                       handler_us / 1000u)]++;
+    } else {
+        s_fs_idle_n++;
+    }
+
+    if (s_fs_win_ms == 0) { s_fs_win_ms = now_ms; return; }
+    const uint32_t win = now_ms - s_fs_win_ms;
+    if (win < 1000u) return;
+    s_fs_win_ms = now_ms;
+
+    const uint8_t re = (uint8_t)(sizeof(s_fs_render_edges) / sizeof(uint32_t));
+    const uint8_t pe = (uint8_t)(sizeof(s_fs_period_edges) / sizeof(uint32_t));
+    // hist= 七格代表區（併桶順序，15 桶全覆盖、無重疊）：
+    //   <=5ms | <=15 | <=30 | <=60 | <=120 | <=250 | >250
+    //   目的係一眼睇到「雙峰定長尾」；完整 15 桶表留咗喺記憶體，要晒細就匯出 flash。
+    Serial.printf("[FRAMESTAT] fr=%u idle=%u win=%ums fps=%.1f"
+                  " | render p50=%u p95=%u mean=%u max=%u ms hist=%u,%u,%u,%u,%u,%u,%u"
+                  " | period p50=%u p95=%u miss33=%u px=%u\n",
+                  (unsigned)s_fs_fr_n, (unsigned)s_fs_idle_n, (unsigned)win,
+                  s_fs_fr_n ? (float)s_fs_fr_n * 1000.0f / (float)win : 0.0f,
+                  (unsigned)fs_percentile_ms(s_fs_render_hist, FS_RENDER_BUCKETS,
+                                             s_fs_render_edges, re, s_fs_fr_n, 50),
+                  (unsigned)fs_percentile_ms(s_fs_render_hist, FS_RENDER_BUCKETS,
+                                             s_fs_render_edges, re, s_fs_fr_n, 95),
+                  s_fs_fr_n ? (unsigned)(s_fs_fr_sum_us / s_fs_fr_n / 1000u) : 0u,
+                  (unsigned)(s_fs_fr_max_us / 1000u),
+                  (unsigned)(s_fs_render_hist[0] + s_fs_render_hist[1] + s_fs_render_hist[2]),
+                  (unsigned)(s_fs_render_hist[3] + s_fs_render_hist[4]),
+                  (unsigned)(s_fs_render_hist[5] + s_fs_render_hist[6]),
+                  (unsigned)(s_fs_render_hist[7] + s_fs_render_hist[8]),
+                  (unsigned)(s_fs_render_hist[9] + s_fs_render_hist[10]),
+                  (unsigned)(s_fs_render_hist[11] + s_fs_render_hist[12]),
+                  (unsigned)(s_fs_render_hist[13] + s_fs_render_hist[14]),
+                  (unsigned)fs_percentile_ms(s_fs_period_hist, FS_PERIOD_BUCKETS,
+                                             s_fs_period_edges, pe, s_fs_period_n, 50),
+                  (unsigned)fs_percentile_ms(s_fs_period_hist, FS_PERIOD_BUCKETS,
+                                             s_fs_period_edges, pe, s_fs_period_n, 95),
+                  (unsigned)s_fs_miss33, (unsigned)s_fs_px_sum);
+
+    memset(s_fs_render_hist, 0, sizeof(s_fs_render_hist));
+    memset(s_fs_period_hist, 0, sizeof(s_fs_period_hist));
+    s_fs_fr_n = s_fs_fr_sum_us = s_fs_fr_max_us = 0;
+    s_fs_period_n = s_fs_idle_n = s_fs_miss33 = s_fs_px_sum = 0;
+}
+#endif  // HUD_FRAME_STAT
+
+
 void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color_p) {
     // Xtensa 記憶體屏障：確保 CPU 渲染寫入已完全 Commit
     __asm__ __volatile__ ("memw" : : : "memory");
@@ -937,13 +1096,25 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
         //   `refr − copy − push` 反推。幀成本归因呢家先有三段實數。
         const uint32_t t_seg0 = micros();
         // ① 本區原樣抄入陰影（陰影 = 我哋認為面板而家應該係嘅完整內容）
-        for (uint32_t row = 0; row < h; row++) {
-            memcpy(&s_panelShadow[(uint32_t)(area->y1 + row) * SCREEN_WIDTH + area->x1],
-                   &src[row * w], (size_t)w * sizeof(uint16_t));
+        //   §優化#2：rounder 已鎖 X=0..465 ⇒ **全寬係常態**，而全寬時區 buffer 嘅
+        //   行距（w=466）正好等於陰影行距（SCREEN_WIDTH=466）⇒ h 行喺兩邊都係
+        //   同一段連續位址，一条 memcpy 就係整區（舊寫法逐 row call 466 次 memcpy：
+        //   每次 ~932 B，函式開銷＋指針重算同數據本身同量級，屬純浪费）。
+        //   ⚠ 呢個等價性只喺「全寬」成立：x1≠0 或 w≠466 時 buffer 行距係 w、
+        //     陰影行距係 466 ⇒ 必須照舊逐行抄（下方 else）。
+        const bool full_row_pitch = (area->x1 == 0 && w == SCREEN_WIDTH);
+        if (full_row_pitch) {
+            memcpy(&s_panelShadow[(uint32_t)area->y1 * SCREEN_WIDTH],
+                   src, (size_t)h * SCREEN_WIDTH * sizeof(uint16_t));
+        } else {
+            for (uint32_t row = 0; row < h; row++) {
+                memcpy(&s_panelShadow[(uint32_t)(area->y1 + row) * SCREEN_WIDTH + area->x1],
+                       &src[row * w], (size_t)w * sizeof(uint16_t));
+            }
         }
         // §107 DCache 寫回：抄檔係 CPU 寫，而推送由陰影讀起（§106c 教訓）⇒
         //   推之前把本區涉及嘅陰影行全部落盤。全寬下就係一段連續位址。
-        if (area->x1 == 0 && w == SCREEN_WIDTH) {
+        if (full_row_pitch) {
             Cache_WriteBack_Addr((uint32_t)&s_panelShadow[(uint32_t)area->y1 * SCREEN_WIDTH],
                                  (uint32_t)h * SCREEN_WIDTH * sizeof(uint16_t));
         }
@@ -2489,6 +2660,14 @@ void TaskDisplay(void *pvParameters) {
         lv_timer_handler();
         uint32_t t_refr_us = micros() - t_refr0;
         if (t_refr_us > s_s131_refr_us) s_s131_refr_us = t_refr_us;   // §131 歸因用
+#if HUD_FRAME_STAT
+        // §優化#4：餵分佈樣本（每輪一次；函式自己判「本輪有冇真畫幀」＋自己管 1 s 窗口）。
+        //   放喺呢度而唔係 flush_cb：`t_refr_us` 係 handler 全程（渲染＋抄檔＋推送），
+        //   同 §131 三段歸因同源 ⇒ p50/p95 可以直接減 copy/push 反推 blit 分佈。
+        //   ⚠ 窗口時刻一律現取 `millis()`：本迴圈重幀時 `now_ms` 可以舊到 100+ ms，
+        //     用佢會將 1 s 窗口量成 1.1 s ⇒ `fps=` 假低。
+        hudFrameStatSample(t_refr_us, millis());
+#endif
 
         // ---- §98 [FREEZE]：渲染任務單次迭代超過 HUD_FREEZE_MS 先印一行 ----------------
         //   判嘅係「渲染任務本身有冇被排到／有冇食住 CPU」，同用家所報「屏幕凍住」直接對應。
@@ -2677,29 +2856,86 @@ void TaskDisplay(void *pvParameters) {
                 strncat(ui_line, fev_suf, sizeof(ui_line) - used - 1);
             }
             Serial.println(ui_line);
-            bleDebugNotify(ui_line);
+            // §優化#7：渲染任務一律走**非阻塞**出口（交俾 Core 0 嘅 hudBleNotify 任務
+            //   先至真係入 BLE 棧）。舊寫法直接叫 `bleDebugNotify()` ⇒ `notify()` 一塞
+            //   就喺 Core 1/pri 4 阻塞，屏幕凍喺上一幀；呢度就係呢條紅線嘅執行點。
+            bleDebugNotifyAsync(ui_line);
 
             // ---- LVGL 內部堆積水位 ------------------------------------------
-            // 為什麼需要：內部 SRAM 只剩 ~36 KB，而 LVGL 嘅靜態堆積 LV_MEM_SIZE
-            //   （見 src/lv_conf.h）係 DRAM 靜態用量嘅大頭。若實測水位遠低於
-            //   LV_MEM_SIZE，調低 LV_MEM_SIZE 可以**零效能代價**換返內部 SRAM——
-            //   呢行就係畀呢個決策做數據支撐。
+            // 為什麼需要：LVGL 嘅靜態堆積 LV_MEM_SIZE（見 src/lv_conf.h） historically
+            //   係 DRAM 靜態用量嘅大頭（160 KB／實測峰值 16.6 KB），而「調低佢」係
+            //   **零效能代價**換返內部 SRAM 嘅一條路——呢行当初就係畀呢個決策做數據支撐。
+            //   §優化#5 已據呢行嘅實數把 LV_MEM_SIZE 收到 48 KB，本行嘅角色由「取證」
+            //   升級做「常駐低水位告警」：`max_used` 係歷史峰值、`big=` 係最大連續空塊、
+            //   `[MEM!]` 先係會響嗰個（分配失敗本身另有 esp_system_abort，見 lv_conf.h）。
             // 安全性：本行與 update()／lv_timer_handler() 同在 TaskDisplay（§115 起 Core 1）
             //   同一任務內，不與其他核心競爭 LVGL 堆積；且 lv_mem_monitor 是唯讀統計。
             //   LV_MEM_CUSTOM != 0（改用 PSRAM 堆）時 LVGL 會回傳全 0，屬預期行為、不會編譯失敗。
             {
                 lv_mem_monitor_t mon;
                 lv_mem_monitor(&mon);
-                char mem_line[192];
+                // §優化#5 加欄（一律 append 喺行尾，前面舊欄位順序唔准郁：枱架／
+                //   `hw_ble_cmd` 嘅解析器食嘅係前綴次序）：
+                //   · `big=`  `free_biggest_size`＝LVGL 堆入面**最大嘅連續空塊**。
+                //       點解唔睺 `used=` 就夠：LVGL 呢個堆係 first-fit，碎咗之後
+                //       「總空量仲好大但攞唔到一块 4.2 KB」係會發生嘅，而嗰一块
+                //       正正係 §優化#8 `transform_zoom` 每拍開嘅 temp layer
+                //       （48×44×2 B）⇒ 要睇嘅係「最大塊」唔係「剩幾多」。
+                //   · `int_free=`／`int_largest=`／`dma_largest=`＝**系統堆**嘅內部 RAM
+                //       口徑（`heap_caps_get_*`，`esp_heap_caps.h:184/214`）。
+                //       呢三欄先係 #5 真正要驗嘅嘢：LV_MEM_SIZE 由 160→48 KB 還返嚟
+                //       嘅 ~112 KB 就係度；而 §124（WiFi 熱點＋OTA）同 BLE 棧要落
+                //       嘅亦係呢度 ⇒ 「LVGL 唔食緊」同「系統攞唔到」係兩個獨立判詞。
+                const uint32_t int_free   = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+                const uint32_t int_larges = (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+                const uint32_t dma_larges = (uint32_t)heap_caps_get_largest_free_block(
+                                                MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+                char mem_line[320];
                 snprintf(mem_line, sizeof(mem_line),
                          "[MEM] lv_mem used=%u/%u (%u%%) max_used=%u frag=%u%% "
-                         "| int_heap_free=%u min_free=%u\n",
+                         "| int_heap_free=%u min_free=%u "
+                         "| big=%u int_free=%u int_largest=%u dma_largest=%u\n",
                          (unsigned)(mon.total_size - mon.free_size), (unsigned)mon.total_size,
                          (unsigned)mon.used_pct, (unsigned)mon.max_used, (unsigned)mon.frag_pct,
                          (unsigned)esp_get_free_heap_size(),
-                         (unsigned)esp_get_minimum_free_heap_size());
+                         (unsigned)esp_get_minimum_free_heap_size(),
+                         (unsigned)mon.free_biggest_size,
+                         int_free, int_larges, dma_larges);
                 Serial.println(mem_line);
-                bleDebugNotify(mem_line);
+                bleDebugNotifyAsync(mem_line);   // §優化#7：同上，唔准喺渲染任務入 BLE 棧
+
+                // 低水位告警：獨立一行 `[MEM!]`（唔污染 `[MEM]` 格式），本行本身
+                //   已經係 2 秒一出 ⇒ 天然限速，唔使另加節流。
+                //   判詞分兩邊，因為**兩個堆係兩件事**：
+                //   · LVGL 側（`lv_big`）：`used_pct≥85`／`frag≥60%`／最大空塊 <6 KB
+                //       （6 KB = 4.2 KB temp layer + 餘裕；低過呢度就係下一格 anim
+                //        或者下一次 label 重量文字會 OOM 嘅前兆）。
+                //     ⚠ `mon.total_size==0` ⇒ LV_MEM_CUSTOM!=0（PSRAM 堆）時 LVGL 回全 0，
+                //       屬預期行為，唔准當告警。
+                //   · 系統側（`sys`）：內部最大連續塊 <24 KB ⇒ §124 個 config mode
+                //       （AP＋WebServer＋Update）開唔到／OTA 写到一半失敗嘅前兆。
+                //       24 KB 係「退守線」唔係「而家嘅實況」：#5 之後正常應有 ~100 KB。
+                {
+                    const bool lv_big = (mon.total_size != 0u) &&
+                                        (mon.used_pct >= 85u || mon.frag_pct >= 60u ||
+                                         mon.free_biggest_size < 6000u);
+                    const bool sys_big = (int_larges < 24u * 1024u);
+                    if (lv_big || sys_big) {
+                        char warn_line[224];
+                        snprintf(warn_line, sizeof(warn_line),
+                                 "[MEM!] !! %s%s lv(used=%u%% frag=%u%% big=%u) "
+                                 "sys(int_free=%u int_largest=%u dma_largest=%u) "
+                                 "-> %s\n",
+                                 lv_big ? "LVGL堆" : "", sys_big ? "內部RAM" : "",
+                                 (unsigned)mon.used_pct, (unsigned)mon.frag_pct,
+                                 (unsigned)mon.free_biggest_size,
+                                 int_free, int_larges, dma_larges,
+                                 lv_big ? "LV_MEM_SIZE 唔夠：退回 160KB(src/lv_conf.h §優化#5)"
+                                        : "內部 RAM 唔夠：HUD_DRAW_BUF_LINES 收返做 0(退回 PSRAM Tier1)");
+                        Serial.println(warn_line);
+                        bleDebugNotifyAsync(warn_line);
+                    }
+                }
             }
 
             // 光毯繪製成本**逐組分解**（quad／edge／center／ruler／arr），2 s 一行：
@@ -2768,7 +3004,7 @@ void TaskDisplay(void *pvParameters) {
                          (unsigned)bd.scanCount, bd.scanHit ? 1 : 0,
                          (unsigned)bd.attempts, (unsigned)bd.totalAttempts);
                 Serial.println(ble_line);
-                bleDebugNotify(ble_line);
+                bleDebugNotifyAsync(ble_line);   // §優化#7：非阻塞出口
 
                 for (uint8_t i = 0; i < bd.scanCount; i++) {
                     char sc[128];
@@ -3041,6 +3277,14 @@ void setup() {
     disp_drv.ver_res = SCREEN_HEIGHT;
     disp_drv.flush_cb = my_disp_flush;
     disp_drv.draw_buf = &draw_buf;
+#if HUD_FRAME_STAT
+    // §優化#4：`monitor_cb` ＝「本幀真係提交咗」呢個事件嘅唯一權威訊號源。
+    //   LVGL 只喺 `_lv_disp_refr_timer()` 有畫到嘢（inv_p≠0）先回呼（`lv_refr.c:348`），
+    //   所以佢天生過濾咗「空轉輪」⇒ 百份位唔會俾 0 ms 樣本拉低（呢個先係 p50 有意義嘅前提）。
+    //   ⚠ 唔准改用 `lv_timer_handler()` 嘅返回值、亦唔准用 `g_lvFrameCount` 差分嚟推分佈：
+    //     前者分唔開有冇畫，後者係 flush 側計數（口徑＝推送筆數，唔係提交幀）。
+    disp_drv.monitor_cb = disp_monitor_stat;
+#endif
     // 「一幀一推」：冇 full_refresh 時，就算有 466x466 滿屏雙緩衝，LVGL 仍會把同一幀的
     //   多個不相交髒區**逐區渲染＋逐區推送**（`lv_refr.c:666` 迴圈 ⇒ 每區一次
     //   flush）。推完 A 區要先用 CPU 渲染 B 區先推得出 B ⇒ 中間「A 新 B 舊」

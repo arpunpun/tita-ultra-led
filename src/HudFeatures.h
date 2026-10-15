@@ -65,4 +65,34 @@
 #define HUD_WIFI_CONFIG 1     // §124：熱點 config＋WiFi OTA（僅 config mode 存活）
 #endif
 
+//  HUD_UI_SMOOTH（渲染優化 Batch 2／提議 #6）
+//      1（預設）：連續量改用 `HudFollow`（按**實際 dt** 嘅指數跟隨，半衰期口徑），
+//                 同 `NaviRoll`（整數數字滾動，已係 wall-clock 節拍）合作：
+//                 · pedal 功率帶高度（`s_pedal_layer`）
+//                 · 能耗條寬度（`s_effort_bar`，只喺 `HUD_AUX_BADGES=1` 存在）
+//                 · R 檔車速數字（新增 `s_r_speed_roll`，對齊 D 檔滾動口徑）
+//      0        ：三處全部退回改動前行為（pedal 由「寫入拍 ×0.45」EMA、能耗條逐值直落、
+//                 R 檔 `snprintf` 直寫）⇒ 一條 build flag 做 A/B，唔使改代碼。
+//      ⚠ 本開關**唔改變任何寫入節奏**：60 ms 節流、`& ~1` 偶數格、gov 降檔閘、
+//        `navi_*` 讀回比較、底色層 `& ~0x1F`＋200 ms 全部照舊 ⇒
+//        `g_navi_fullinv[]` 同 `[FLUSH_STAT]` 嘅計數口徑兩邊可直接對照。
+//      ⚠ 一律唔碰 FSD 光毯（§7 紅線 3）：`updateFsdGeometry`／插值／局部 memset
+//        冇讀呢個旗標，也永遠唔准讀。
+//
+//  HUD_UI_SMOOTH_ANIM（渲染優化 Batch 2／提議 #8）
+//      1（預設）：白名單內嘅**小 bbox** 物件改行 LVGL `lv_anim_t`
+//                 （檔位徽章縮放 48×44、溫度膠囊槽位 Y 位移 88×26）。
+//      0        ：兩處退回牆鐘手砌斜坡／一次性 align ⇒ A/B 基線。
+//      ⚠ 黑名單（§94 教訓，用家明令）：466×466 全屏層、大 `lv_arc`、canvas、
+//        大面積半透明漸變（`opa` 動畫）一律唔准用 `lv_anim`——合併推送之下
+//        每一拍都係一筆 434 KB QSPI。呢條禁令由 `hudAnimAdmit()` 喺
+//        `HUD_DEBUG_UI=1` 時**面積守門**（超格直接印 `!!` 並拒絕啟動）。
+#ifndef HUD_UI_SMOOTH
+#define HUD_UI_SMOOTH 1
+#endif
+
+#ifndef HUD_UI_SMOOTH_ANIM
+#define HUD_UI_SMOOTH_ANIM 1
+#endif
+
 #endif  // TITA_HUD_FEATURES_H

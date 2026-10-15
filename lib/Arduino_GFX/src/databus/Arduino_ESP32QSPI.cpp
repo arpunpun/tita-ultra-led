@@ -310,9 +310,75 @@ void Arduino_ESP32QSPI::writeRepeat(uint16_t p, uint32_t len)
   CS_HIGH();
 }
 
+// TITA §優化#1：RGB565 → DBI-2 QSPI 嘅位元組交換（面板讀 big-endian 16-bit）。
+// 抽成 helper 係為咗乒乓路徑可以「喺 DMA 重疊窗口內」同一段代码填另一塊buffer。
+static inline void qspi_swap_pixels(uint32_t *dst32, uint16_t *dst16,
+                                    const uint16_t *src, uint32_t l)
+{
+  const uint32_t l2 = l >> 1;
+  for (uint32_t i = 0; i < l2; ++i)
+  {
+    uint16_t p1 = *src++;
+    uint16_t p2 = *src++;
+    MSB_32_16_16_SET(dst32[i], p1, p2);
+  }
+  if (l & 1)
+  {
+    MSB_16_SET(dst16[l - 1], *src++);
+  }
+}
+
 void Arduino_ESP32QSPI::writePixels(uint16_t *data, uint32_t len)
 {
+#if HUD_QSPI_PINGPONG
+  // ─────────────────────────────────────────────────────────────────────────
+  // TITA §優化#1「乒乓重疊」（口徑同本檔 writeYCbCrPixels：填塊 k+1 喺塊 k 嘅
+  // DMA 進行中完成 ⇒ CPU 交换時間從推送總時間入面**消失**，只返最後一塊）。
+  //   為咗乜：全屏 217,156 px = 213 筆，舊寫法每筆「CPU 交换 → 全速等 DMA」串行。
+  //     源頭讀嘅係 PSRAM 陰影面板（§131 實測 PSRAM 讀寫 ~20 MB/s 級），所以交换
+  //     迴圈唔係零成本：2048 B/筆嘅逐字讀＋寫 ≈ 數十 µs，同傳輸本身同量級。
+  //   代價：零額外 RAM（`_2nd_buffer` 本來就分配咗）、零 LVGL 改動、零推送形態改動
+  //     （CS 仍然長開、cmd/addr 仍然只喺第一筆帶、每筆長度同 chunk 大小一字冇改
+  //      ⇒ §106d 偶數對齊／§106h 全寬 Y-band／`full_refresh` 紅線全部喺改動範圍之外）。
+  //   ⚠ 嚴格約束（唔准放寬）：`queue_size = 1` ⇒ 任何時刻最多一筆 in-flight，
+  //     而 `_spi_tran` 係**唯一**交易物件 ⇒ 改 `.base.*` 一律要喺 `POLL_END()` 之後。
+  // ─────────────────────────────────────────────────────────────────────────
+  if (len == 0) return;
+  CS_LOW();
+  uint32_t *fill = _buffer32;      // 依家要填嘅塊（填完就係下一筆要推嘅）
+  uint32_t *busy = _2nd_buffer32;  // 上筆仲喺 DMA 入面嘅塊
+  uint32_t l = (len > ESP32QSPI_MAX_PIXELS_AT_ONCE) ? ESP32QSPI_MAX_PIXELS_AT_ONCE : len;
 
+  // 起手：第一塊冇得重疊（亦係唯一帶 cmd/addr 嘅一筆）
+  qspi_swap_pixels(fill, (uint16_t *)fill, data, l);
+  data += l;
+  len -= l;
+  _spi_tran_ext.base.flags = SPI_TRANS_MODE_QIO;
+  _spi_tran_ext.base.cmd = 0x32;
+  _spi_tran_ext.base.addr = 0x003C00;
+  _spi_tran_ext.base.tx_buffer = fill;
+  _spi_tran_ext.base.length = l << 4;
+  POLL_START();
+
+  while (len)
+  {
+    l = (len > ESP32QSPI_MAX_PIXELS_AT_ONCE) ? ESP32QSPI_MAX_PIXELS_AT_ONCE : len;
+    qspi_swap_pixels(busy, (uint16_t *)busy, data, l);   // ★ 同上一筆 DMA 重疊
+    data += l;
+    len -= l;
+
+    POLL_END();                                          // 先收上面嗰筆
+    _spi_tran_ext.base.flags = SPI_TRANS_MODE_QIO | SPI_TRANS_VARIABLE_CMD |
+                               SPI_TRANS_VARIABLE_ADDR | SPI_TRANS_VARIABLE_DUMMY;
+    _spi_tran_ext.base.tx_buffer = busy;
+    _spi_tran_ext.base.length = l << 4;
+    POLL_START();
+
+    uint32_t *t = fill; fill = busy; busy = t;           // 翻邊
+  }
+  POLL_END();
+  CS_HIGH();
+#else
   CS_LOW();
   uint32_t l, l2;
   uint16_t p1, p2;
@@ -355,6 +421,7 @@ void Arduino_ESP32QSPI::writePixels(uint16_t *data, uint32_t len)
     len -= l;
   }
   CS_HIGH();
+#endif
 }
 
 void Arduino_ESP32QSPI::batchOperation(const uint8_t *operations, size_t len)

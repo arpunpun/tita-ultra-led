@@ -845,7 +845,17 @@ void TeslaSerial::connectNimBleTarget(const void* devPtr) {
         s_titaNimbleClient->disconnect();
     }
 
+    // §優化#7 耗時取證：`connect()` 同「服務／特徵列舉＋subscribe」雨條都係**阻塞**呼叫
+    //   （前者等 GAP 應答、後者逐條等 ATT 回應），而本函式由 taskReadSerial
+    //   （Core 1／pri 5）呼叫 ⇒ 佢塞住嘅每一毫秒都係渲染任務（pri 4）俾搶走嘅時間。
+    //   呢度唔改任何語意，只係把兩段阻塞實名量低：判詞見 `[BLEBLOCK]`。
+    const uint32_t t_conn0_us = micros();
+    // `conn_us` 要喺 `if` **之外**宣告：失敗結尾（else 分支）都要印到呢個數，
+    //   唔准只量成功路徑。
+    uint32_t conn_us = 0;
     if (s_titaNimbleClient->connect(targetAddr, false)) {
+        conn_us = micros() - t_conn0_us;
+        const uint32_t t_disc0_us = micros();
         Serial.println("[TeslaBleHost] Connected! Discovering V1.70 (4fafc201...) service...");
         // 只認 4fafc201 服務與 beb5483e 特徵（76-byte raw76 嘅正牌載體）；
         //   掃唔到就先喺本服務搵第一條可 notify／indicate 嘅特徵，再 fallback 去
@@ -892,6 +902,16 @@ void TeslaSerial::connectNimBleTarget(const void* devPtr) {
                 Serial.printf("[TeslaBleHost] LINK OK! Subscribed: svc=%s chr=%s\n",
                               pSvc ? pSvc->getUUID().toString().c_str() : "(none)",
                               pChr->getUUID().toString().c_str());
+                // §優化#7 取證行：邊個任務、塞咗幾耐。連上之後本行每輪只印一次
+                //   （重連最快 2 s 一輪）⇒ 唔係刷屏源，唔使閘。
+                Serial.printf("[BLEBLOCK] conn=%uus disc_sub=%uus task=%s core=%d\n",
+                              (unsigned)conn_us,
+                              (unsigned)(micros() - t_disc0_us),
+                              pcTaskGetName(nullptr), (int)xPortGetCoreID());
+                flightLogPrintf("[BLEBLOCK] conn=%uus disc_sub=%uus task=%s core=%d",
+                                (unsigned)conn_us,
+                                (unsigned)(micros() - t_disc0_us),
+                                pcTaskGetName(nullptr), (int)xPortGetCoreID());
                 s_nimbleClientConnected = true;
                 s_nimbleClientConnecting = false;
                 s_car.isLinked = true;
@@ -902,16 +922,27 @@ void TeslaSerial::connectNimBleTarget(const void* devPtr) {
                 return;
             }
         }
+        // §優化#7 取證： subscribe 失敗 ⇒ 成段阻塞都係白食咗嘅渲染時間，照樣實名計。
+        Serial.printf("[BLEBLOCK] conn=%uus disc_sub=%uus (subscribe FAILED) task=%s core=%d\n",
+                      (unsigned)conn_us, (unsigned)(micros() - t_disc0_us),
+                      pcTaskGetName(nullptr), (int)xPortGetCoreID());
         Serial.println("[TeslaBleHost] Failed to subscribe to characteristic.");
     } else {
+        // 連線都無效 ⇒ 只有 conn 一段；下面嘅結尾 `disconnect()` 都係阻塞呼叫，
+        //   一併計低（呢條係「最壞情況塞咗幾耐」嘅完整帳，唔准只量成功路徑）。
+        Serial.printf("[BLEBLOCK] connect FAILED after %uus task=%s core=%d\n",
+                      (unsigned)conn_us, pcTaskGetName(nullptr), (int)xPortGetCoreID());
         Serial.println("[TeslaBleHost] Connect failed.");
     }
 
     // 失敗結尾一律釋放物理連接先返 FAILED——發射器只容一個 central，
     //   掛住舊 link 會令下一輪掃描連新目標都即刻 busy。
+    const uint32_t t_release0_us = micros();
     if (s_titaNimbleClient && s_titaNimbleClient->isConnected()) {
         s_titaNimbleClient->disconnect();
     }
+    Serial.printf("[BLEBLOCK] release_disconnect=%uus\n",
+                  (unsigned)(micros() - t_release0_us));
     s_nimbleClientConnected = false;
     s_nimbleClientConnecting = false;
     diagSetState(BLE_FAILED, BLE_ERR_CONN_REJECT);

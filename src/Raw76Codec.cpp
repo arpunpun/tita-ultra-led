@@ -520,13 +520,37 @@ void raw76ApplyTo(TeslaCarStatus& car, const Raw76Snapshot& s) {
     //    0=車內 raw/10−40 °C、1=車外 raw/2−40 °C、2/3=高壓電池包溫度（慢充時升溫至 30°C+）、
     //    6=冷氣壓縮機/蒸發器溫度（充電散熱時降至 2°C）。
     //    raw==0 或 2047（11-bit SNA）= 無效，保留舊值。——
+    //  §140b⑥ 收口（2026-10-15）：喺上面「0／2047」之外多加一條**表示得落與否**嘅閘。
+    //    理由唔係「猜車嘅物理上限」，而係兩條結構事實：
+    //      · 唯一消費者 `NaviUI.cpp:4249-4250` 將 °C `lroundf()` 之後 cast 做 `int8_t`
+    //        ⇒ 任何 °C > 127 會二補數回繞，把「+181 °C」變成「−75 °C」呢種**睇落合法
+    //        嘅錯數**（用家相片實測；idx1 raw 442 ⇒ 442/2−40 = 181.0）。
+    //      · 而渲染層用 `INT8_MIN`(−128) 做「冇效」sentinel ⇒ 回繞仲可以撞入「呢個數
+    //        代表冇數據」嗰個域，令膠囊永遠唔更新（第二個独立缺陷，同 lines 域）。
+    //    閘放喺**寫入端**唔放喺渲染端：本檔係 `insideTempC/outsideTempC` 嘅唯一寫入者
+    //    （`TeslaSerial.h:250-253` 只有宣告），收喺呢度之後
+    //    `*TempValid ⇒ |°C| ≤ 127` 先成為不變量，渲染層可以直接信（真相只有一份）。
+    //    下界唔入閘：`raw ≥ 1 ⇒ °C ≥ −39.9`，構造上不可能 <-128 ⇒ 唔寫死碼。
+    //    唔合理值嘅處理沿用本檔 mux 既有語義：**唔寫、保留舊值**（同 0/2047、同 TPMS
+    //    `raw<200` 一條路）；唔做 clamp 到 127 —— 嗰種寫法會喺感知器出錯時畫出一個
+    //    「好似真」嘅 127 °C，HUD 口徑寧缺勿誤。
+    //  ⚠ 本閘唔影響下面嘅內容靜默 `k.tIn/k.tOut`（:607-608，0.5 °C 步進嘅 int8 ⇒
+    //    ±63.5 °C 以外照樣回繞）：嗰邊只決定「有冇內容變更」，失配方向係「漏計」，
+    //    而已立例嘅 fail-safe 係「漏計 ⇒ 熄屏後一有變即返來」⇒ 唔屬於顯示錯誤，
+    //    改佢等於郁熄屏政策，本批唔碰。
     if (s.temperatureRaw != 0 && s.temperatureRaw != 2047u) {
         if (s.tempIdx == 0) {
-            car.insideTempC = float(s.temperatureRaw) / 10.0f - 40.0f;
-            car.insideTempValid = true;
+            const float c = float(s.temperatureRaw) / 10.0f - 40.0f;
+            if (c <= 127.0f) {              // >127 ⇒ int8 表示唔到，寧願保留舊值
+                car.insideTempC = c;
+                car.insideTempValid = true;
+            }
         } else if (s.tempIdx == 1) {
-            car.outsideTempC = float(s.temperatureRaw) / 2.0f - 40.0f;
-            car.outsideTempValid = true;
+            const float c = float(s.temperatureRaw) / 2.0f - 40.0f;
+            if (c <= 127.0f) {
+                car.outsideTempC = c;
+                car.outsideTempValid = true;
+            }
         }
     }
 
