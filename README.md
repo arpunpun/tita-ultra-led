@@ -575,6 +575,53 @@ Build／檢查：`pio run -e esp32-s3-devkitc-1` SUCCESS，RAM **145,728**／Fla
 
 
 
+## 24. §S3 批次（2026-10-16：`feat/ams-gmeter-hud-brief` 三大功能拆機——得返「動態 G 值球」入 master；未燒）
+
+用家指令：「取消所有 `feat/ams-gmeter-hud-brief` 的 change…只保留 g force 合併回 master 中」⇒ **功能一**（AMS 黑膠＋播歌膠囊）同**功能三**（上車自動報天氣／行程）連埋佢哋嘅全部依賴一齊唔帶：`NaviANCS.*`、`lv_font_cjk_*` 千字庫、`~MEDIA=`／`~NAVA=`／`~HUDB=` 注入通道、幽靈雷達（`RadarUI.*`／`HudRadar.*`／`-radar` env）、`-navi`／`-navi-radar` env、同埋 4278eda 嗰份 README §23 入面依賴呢啲功能嘅燒錄紀錄。得返 **§S3 G 值球**一條。分支處置（拍板「只刪本地分支」）：刪本地 `feat/ams-gmeter-hud-brief`，`origin` 嗰份照留 ⇒ ①③ 兩條功能嘅碼仍然可取回（`4278eda`）。⚠ **master 未 push**（用家冇授權 push）。未燒入嘅 LED 修復另起一條 commit（見 §25）。
+
+### ① 邊度改（一條功能 × 兩端）
+
+| 固件錨點 | 枱架鏡像（紅線 8） | 數據入口 |
+|---|---|---|
+| 旗標 `src/HudFeatures.h:108-109`（`HUD_GMETER` **出廠 1**）；常數 `src/NaviUI.h:126-149`；draw cb `src/NaviUI.cpp:683-744`；建立 `src/NaviUI.cpp:3088-3111`；update `src/NaviUI.cpp:4819-4945`（閘門 `:4850-4852`）；取證 `:4933-4942` | 新檔 [tools/hud_web/lib/hud/sim/gmeter.ts](file:///Users/arpunpun/Project/tita_ultra_led/tools/hud_web/lib/hud/sim/gmeter.ts)（常數 L13-25／`gmeterOn()` L82／閘門 L89-97／`gmeterStep()` L100／`renderGmeter()` L173），掛點 `sim/render.ts`；胎壓判據 `sim/overlay.ts::tpmsCapShown()` L392-394 | **冇新通道**：全部由 raw76 推導（整數車速＋舵角），冇 IMU、冇 0–100 計時器 |
+
+⚠ 提取時**冇拖入新依賴**：跟隨器 `HudFollow`／`hudFollowDt`（`NaviUI.cpp:918-936`／`:941-947`）係 §143 #6 已經喺 master 嘅現成碼，G 球係第一個複用者；`FSD_STEER_CEIL_DEG`（`:803`）照舊只**讀**，唔碰光毯幾何本體（紅線 3）。
+
+### ② 「除 G 球之外零 footprint」——兩層證明（唔係估算，全部本次實跑）
+
+| 層 | 判詞 | 實數 |
+|---|---|---|
+| 符號層 | default ELF `nm` ⇒ `gmeter` **1 粒**；`naviansc`／`lv_font_cjk`／`radarui`／`vinyl`／`mediapill`／`briefcard`／`hudradar` **0 粒** | 工具：`~/.platformio/packages/toolchain-xtensa-esp32s3/bin/xtensa-esp32s3-elf-nm` |
+| 體積層 | `pio run -e esp32-s3-devkitc-1` SUCCESS **RAM 145,800／Flash 2,687,441**，對 §23 登記嘅 baseline **145,728／2,685,161** ⇒ ΔRAM **+72 B**／ΔFlash **+2,280 B** | G 球真係入咗出貨映像（`HUD_GMETER` 出廠 1） |
+| A/B 閘 | 一次性 `PLATFORMIO_BUILD_FLAGS="-DHUD_GMETER=0"` ⇒ **145,728／2,685,161**，同 baseline **逐位相同** | 條閘冪等 ⇒ 增量全部來自 G 球本身，冇「關咗閘仲留低嘅靜態／符號」 |
+
+⚠ 口徑：講嘅係「體積逐位相同＋符號冇」，**唔係 byte-identical** 嘅聲稱。
+
+### ③ 偏離 `4278eda` 三處（提取時刻意改，唔係抄錯）
+
+| 項 | 分支寫法 | master 寫法 | 理由 |
+|---|---|---|---|
+| `gmeter_draw_cb` | 冇包 `#if HUD_GMETER` | 包咗（`:683-744`） | 閘 0 時佢變 unused static function ⇒ `-DHUD_GMETER=0` 呢條 A/B 路徑構造上就編唔clean；包好先量到「逐位相同」 |
+| 胎壓判據 | `tpmsCapShown()` 內抄一份 `low/high/valid`，`renderTpms` 再抄一份 | 收做 `tpmsState()`（L380-390）**一份**，`tpmsCapShown()` 只做 `.shown` 包裝 | G 球閘門直接食胎壓膠囊可見性 ⇒ 門檻字面量（2.5／3.2 Bar）有兩份就係紅線 8 講嘅分岔點 |
+| `overlay.ts` 檔頭行號 | 「TPMS 膠囊 L3884-3973」（§116 對過嘅舊版） | 重新核對做 **L4735-4817**，其餘區間白寫「未逐條重量」 | 本批新增行嘅引用必須指緊真碼；把 §143 之後成檔陳帳一齊改寫唔屬本批範圍 |
+
+### ④ 紅線逐條（證據，唔係宣稱）
+
+- 紅線 1（唔准遮車速／光毯）：盒 72×72 @CENTER(−101,+119) ⇒ **x96..167／y316..387**，喺車速 Tile 區之外；四條閘 `D ∧ speed>25 ∧ s_fsd_opa==0 ∧ s_tpms_cap[2] HIDDEN`（RL 胎壓 82×28 @CENTER(−115,+125) ⇒ x77..158／y344..371）逐條讓位。⚠ `s_fsd_opa` 食**上一幀**值（淡出段喺本段之後，`:4834-4835`），同 `gov_tick()`（呼叫點 `:3584`）同一個口徑 ⇒ 淡出尾巴最多慢一幀，唔係永久重疊。
+- 紅線 2（渲染／記憶體預算）：`LV_MEM_SIZE 48 KB` 冇郁、冇新增 canvas；本段除唯讀運算外只有**一個**可能寫入＝點嘅整數位置，`px/py` 未跨格 ⇒ 零寫入；72×72 <`HUD_ANIM_MAX_SIDE 128` 但**冇接 `lv_anim`**（佢唔係狀態切換動畫，係連續量，逐幀食 `HudFollow`）。
+- 紅線 3（光毯）：FSD 幾何／插值／局部 memset 一字冇郁，只*讀* `FSD_STEER_CEIL_DEG`。
+- 紅線 4（核心分工）：G 球全程喺渲染任務內做算術，冇跨核、冇 BLE、冇新任務。
+
+### ⑤ 兩條未收口（都唔准喺 sim 度偷偷修正）
+
+1. **舵角刻度**：固件按 `car.steeringAngle` 係 **1°/tic** 嚟食（同 `NaviUI.cpp` 渲染層現行口徑一致），未同實車 app 嘅度對過數 ⇒ 換算錯只係「橫向 G 成比例唔啱」，唔會錯符號。
+2. **符號口徑**：枱架只能證「舵角＋ ⇒ 點向右」；實車方向未對調取證（§117⑦ 羅盤同款地雷）。sim 照抄固件口徑，唔准自己擰反。
+
+### ⑥ 驗證與未燒判詞
+
+Build／檢查：`pio run -e esp32-s3-devkitc-1` SUCCESS、`-DHUD_GMETER=0` A/B SUCCESS、`npx tsc --noEmit` exit 0、`gmeter.ts` 26 條行號引用逐條 `grep`／`awk` 核對過（全部指緊 master 而家嘅碼）。⚠ 本批屬渲染／數據閘路徑 ⇒ 照「先改代碼不燒錄」，**未燒未枱架**。返板判詞（`-rdiag` 或 `HUD_DEBUG_UI=1`）：① D 檔 speed>25 先見靶心，收返 25 以下即時 HIDDEN；② 急加速／煞車 ⇒ 點由中心向上／向下偏，400 ms 半衰期返中；③ 掃舵 ⇒ 點橫向郁（**符號待證**，見⑤）；④ 光毯喺屏／RL 胎壓膠囊喺屏 ⇒ 球唔准出現；⑤ `[GM] glon= glat= px= py= steer= v= dt=` 1 Hz，同实际 g 感對帳；⑥ `[MEM] max_used` 行車 10 分鐘仍然 <32 KB（§21 閘照守）。
+
+
 ## 3. 點樣編譯同燒錄
 
 1. 裝 [VS Code](https://code.visualstudio.com/) + PlatformIO 擴充功能。

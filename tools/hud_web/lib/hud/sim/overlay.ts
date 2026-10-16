@@ -397,7 +397,7 @@ function renderTpms(ctx: CanvasRenderingContext2D, s: SimCtx): void {
   const m = s.model;
   const now = s.now;
   const blinkPhase = blinkHoldStep(sTpmsHold, true, 500, now) ? 0 : 1; // 四輪共用呼吸相位
-  // 檔位閘（L3921 只限 D 檔）已收喺 `tpmsCapShown()`，呢度唔准再判一次。
+  // 檔位閘（L4765）已收喺 `tpmsState()`，呢度唔准再判一次。
   // §116⑥ 用家指令：非 D→D 邊沿重起計時，入檔頭 5000 ms 四粒全顯（有實測值先上屏），
   //  窗口過咗回復「只報異常」；喺 D 檔長期行駛唔會循環重放（L3928-3934）。
   if (m.gear !== tpmsGearLast) {
@@ -407,17 +407,13 @@ function renderTpms(ctx: CanvasRenderingContext2D, s: SimCtx): void {
   const f = s.fonts;
 
   for (let i = 0; i < 4; i++) {
-    // valid（L3938-3939）：收過實測值＋0 < v ≤ 5（絕唔顯示 0／佔位值）
-    const v = m.tpms[i];
-    const valid = m.tpmsReceived[i] && v > 0.0 && v <= 5.0;
-    if (!tpmsCapShown(i, m, now)) continue; // L3969-3971（判詞抽喺上面，兩端共食）
-    // low/high 判據（L3896-3899；Bar 原值比較，PSI 只係顯示換算）
-    const low = m.tpmsReceived[i] && (m.tpms[i] < 2.5 || m.tpmsWarning[i]);
-    const high = m.tpmsReceived[i] && m.tpms[i] > 3.2;
+    // 判據（valid／low／high／shown）全部出自 `tpmsState()`，呢度只負責畫
+    const { v, low, high, valid, shown } = tpmsState(i, m, now);
+    if (!shown) continue; // L4813-4815
 
-    const psi = valid ? Math.floor(v * 14.503774 + 0.5) : -1; // L3940：PSI = Bar×14.503774 四捨五入
-    const valTxt = valid ? `${psi}` : "--"; // L3944-3945
-    const band = valid ? (low ? 1 : high ? 2 : 0) : -1; // L3948：0 正常／1 過低／2 過高
+    const psi = valid ? Math.floor(v * 14.503774 + 0.5) : -1; // L4784：PSI = Bar×14.503774 四捨五入
+    const valTxt = valid ? `${psi}` : "--"; // L4785-4789
+    const band = valid ? (low ? 1 : high ? 2 : 0) : -1; // L4792：0 正常／1 過低／2 過高
 
     // 樣式（L3951-3955）
     const bg = band === 1 ? 0x780810 : 0x0c0e12;
