@@ -95,4 +95,18 @@
 #define HUD_UI_SMOOTH_ANIM 1
 #endif
 
+//
+//  HUD_GMETER（D 檔動態 G 值球；純 raw76 推導，冇 IMU）
+//      1（預設）：車速 >25 km/h 嘅 D 檔、且光毯唔喺屏、且左後胎壓膠囊唔喺屏 ⇒
+//                 左下角 72×72 靶心（靜態兩圈＋十字）＋ 8×8 點（唯一動態物件）。
+//      0        ：成段唔編譯 ⇒ 版面同 §143 逐位相同。
+//      ⚠ 用家明文「唔准 0–100 計時器」：縱向 G 由整數車速差分得出，天生係階梯 ⇒
+//        一次樣本只當「衝量」，新鮮期過咗 target 歸零、由 HudFollow 決定幾快返中。
+//      ⚠ 讓路紅線（任務書紅線 1）：`s_fsd_opa != 0` 或 `s_tpms_cap[2]` 可見 ⇒ 唔准上屏；
+//        球體建立喺 s_speed_box 之前 ⇒ 車速數字永遠贏 z 序。
+//
+#ifndef HUD_GMETER
+#define HUD_GMETER 1
+#endif
+
 #endif  // TITA_HUD_FEATURES_H

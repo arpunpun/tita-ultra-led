@@ -680,6 +680,69 @@ static void r_corner_arrow_draw_cb(lv_event_t* e)
     lv_draw_polygon(draw_ctx, &dsc, pts, 3);
 }
 
+#if HUD_GMETER
+// ============================================================================
+// §S3 D 檔 G 值球：靜態靶心（兩圈＋十字）自繪
+// ----------------------------------------------------------------------------
+// 口徑：Sport Chrono 嗰種「圓形靶心＋一個跟 G 向量跑嘅點」——1.0 G 外圈／0.5 G 內圈
+//   係**純刻度**，唔係數據；點先係動態（update 段算，寫入閘見嗰度）。
+// 效能：全部圖元喺一個 72×72 物件嘅 DRAW_MAIN 一次畫完 ⇒ 失效面積恆 72×72，
+//   唔碰 466 級物件／唔開 lv_arc／唔食 lv_anim（§94 黑名單＋§143 #8 白名單口徑）。
+//   球體只喺閘門成立時先 visible，閒時整粒 HIDDEN ⇒ 零繪製成本。
+// ============================================================================
+static void gmeter_draw_cb(lv_event_t* e)
+{
+    lv_obj_t* obj = lv_event_get_target(e);
+    lv_draw_ctx_t* draw_ctx = lv_event_get_draw_ctx(e);
+    if (!draw_ctx || !obj) return;
+
+    lv_area_t a;
+    lv_obj_get_coords(obj, &a);
+    const lv_coord_t cx = a.x1 + lv_area_get_width(&a) / 2;
+    const lv_coord_t cy = a.y1 + lv_area_get_height(&a) / 2;
+
+    // 1. 碟面：AMOLED 嘅「黑」係唔發光，純黑底圓形睇唔到邊 ⇒ 用低亮度深灰＋半透明，
+    //    令佢睇落係「壓喺 pedal 漸層上面嘅一片玻璃」而唔係一塊新面板。
+    lv_draw_rect_dsc_t disc;
+    lv_draw_rect_dsc_init(&disc);
+    disc.bg_color = lv_color_make(12, 14, 18);
+    disc.bg_opa = LV_OPA_60;
+    disc.radius = LV_RADIUS_CIRCLE;
+    disc.border_width = 0;
+    lv_draw_rect(draw_ctx, &disc, &a);
+
+    // 2. 1.0 G 外圈（實線）＋ 0.5 G 內圈（更暗）：邊框圈＝bg 透明＋border。
+    lv_draw_rect_dsc_t ring;
+    lv_draw_rect_dsc_init(&ring);
+    ring.bg_opa = LV_OPA_TRANSP;
+    ring.radius = LV_RADIUS_CIRCLE;
+    ring.border_width = 1;
+    ring.border_opa = LV_OPA_70;
+    ring.border_color = lv_color_make(90, 98, 110);
+    const lv_coord_t r100 = (GM_BOX_SIZE - 1) / 2;          // 35 ⇒ 圈外緣貼住盒緣
+    lv_area_t o100 = { (lv_coord_t)(cx - r100), (lv_coord_t)(cy - r100),
+                       (lv_coord_t)(cx + r100), (lv_coord_t)(cy + r100) };
+    lv_draw_rect(draw_ctx, &ring, &o100);
+
+    const lv_coord_t r050 = (lv_coord_t)GM_RING_PX / 2;     // 14 ⇒ 0.5 G ↔ GM_RING_PX px
+    ring.border_opa = LV_OPA_40;
+    lv_area_t o050 = { (lv_coord_t)(cx - r050), (lv_coord_t)(cy - r050),
+                       (lv_coord_t)(cx + r050), (lv_coord_t)(cy + r050) };
+    lv_draw_rect(draw_ctx, &ring, &o050);
+
+    // 3. 十字準線：只畫到圈內（30 px），唔准出盒 ⇒ DRAW_MAIN 被 clip 都唔會截短。
+    lv_draw_line_dsc_t cross;
+    lv_draw_line_dsc_init(&cross);
+    cross.width = 1;
+    cross.color = lv_color_make(70, 78, 90);
+    cross.opa = LV_OPA_50;
+    const lv_point_t h1 = { (lv_coord_t)(cx - 30), cy }, h2 = { (lv_coord_t)(cx + 30), cy };
+    const lv_point_t v1 = { cx, (lv_coord_t)(cy - 30) }, v2 = { cx, (lv_coord_t)(cy + 30) };
+    lv_draw_line(draw_ctx, &cross, &h1, &h2);
+    lv_draw_line(draw_ctx, &cross, &v1, &v2);
+}
+#endif  // HUD_GMETER
+
 // ⚠ 本檔嘅 `create_r_corner_arrow()` 排喺 `make_clean_box()` 之後（LVGL 盒工具段）
 
 // 交還給 label（N 檔「N」字／P／R／條件不满足時；只在 tile 模式是真的工作）
@@ -1332,6 +1395,13 @@ static lv_obj_t* s_tpms_cap[4]    = {nullptr, nullptr, nullptr, nullptr};  // �
 static lv_obj_t* s_tpms_code[4]   = {nullptr, nullptr, nullptr, nullptr};  // FL/FR/RL/RR
 static lv_obj_t* s_tpms_val[4]    = {nullptr, nullptr, nullptr, nullptr};  // PSI 數值
 static lv_obj_t* s_tpms_unit[4]   = {nullptr, nullptr, nullptr, nullptr};  // "PSI"
+
+#if HUD_GMETER
+// §S3 G 值球：box＝靜態靶心（draw cb 畫圈＋十字，72×72 固定失效面積），
+//  dot＝唯一動態物件（8×8，只喺整數像素位移變化時寫）。
+static lv_obj_t* s_gm_box = nullptr;
+static lv_obj_t* s_gm_dot = nullptr;
+#endif  // HUD_GMETER
 
 // 限速牌＋超速閃爍＋車內外溫度（raw76 有解碼，TeslaSerial.h 欄位齊）。
 //  擺位：頂部中軸真空區——四角胎壓膠囊（dx ±115／dy −138、+125）之間 x±90 無物件，
@@ -3014,6 +3084,31 @@ void NaviUI::init() {
                   (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 
 
+
+    // ================= §S3 D 檔：動態 G 值球（`HUD_GMETER`）=================
+    // z 序：建立喺 s_speed_box **之前** ⇒ 車速數字永遠蓋喺球上面（球同三位數極端墨跡
+    //   有約 12 px 角部摩擦，邊際摩擦由「數字優先」承擔，唔靠座標再挪）。
+    // 預設 HIDDEN：閘門（D ∧ speed>25 ∧ 光毯收 ∧ 左後胎壓膠囊收）成立先上屏。
+#if HUD_GMETER
+    s_gm_box = lv_obj_create(s_drive_layer);
+    lv_obj_set_size(s_gm_box, GM_BOX_SIZE, GM_BOX_SIZE);
+    make_clean_box(s_gm_box);
+    lv_obj_set_style_bg_opa(s_gm_box, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_gm_box, 0, 0);
+    lv_obj_add_event_cb(s_gm_box, gmeter_draw_cb, LV_EVENT_DRAW_MAIN, NULL);
+    lv_obj_align(s_gm_box, LV_ALIGN_CENTER, GM_BOX_DX, GM_BOX_DY);
+    lv_obj_add_flag(s_gm_box, LV_OBJ_FLAG_HIDDEN);
+
+    s_gm_dot = lv_obj_create(s_gm_box);
+    lv_obj_set_size(s_gm_dot, GM_DOT_SIZE, GM_DOT_SIZE);
+    make_clean_box(s_gm_dot);
+    lv_obj_set_style_radius(s_gm_dot, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(s_gm_dot, lv_color_make(0x4D, 0xD0, 0xE1), 0);
+    lv_obj_set_style_bg_opa(s_gm_dot, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_gm_dot, 0, 0);
+    // 起手喺靶心原點（用 navi_set_pos ⇒ 同 update 段同一個讀回域：lv_obj_get_x/y）。
+    navi_set_pos(s_gm_dot, (GM_BOX_SIZE - GM_DOT_SIZE) / 2, (GM_BOX_SIZE - GM_DOT_SIZE) / 2);
+#endif  // HUD_GMETER
 
     // ================= D 檔：時速上下左右絕對幾何置中 (168px / 108px HOLD)=================
     s_speed_box = lv_obj_create(s_drive_layer);
@@ -4720,6 +4815,134 @@ void NaviUI::update(const TeslaCarStatus& car) {
             else lv_obj_add_flag(cap, LV_OBJ_FLAG_HIDDEN);
         }
     }
+
+#if HUD_GMETER
+    // ================= §S3 D 檔動態 G 值球 =================
+    // 數據口徑：全部由 raw76 推導，冇 IMU、冇 0–100 計時器（用家明文）。
+    //   縱向 G_lon = Δv(m/s) / (Δt · 9.81)：v 係**整數 km/h** ⇒ 導數天生係階梯，
+    //     所以一次樣本只當「衝量」，新鮮期（GM_SAMPLE_HOLD_MS）之後 target 歸零，
+    //     點返唔返到中靠 HudFollow 半衰期決定，同幀距無關（§143 #6 口徑）。
+    //     Δt 用「見到整數車速變化嘅拍」做 timestamp：兩邊都係同一個 wall-clock，
+    //     唔使信車機 ts；但鉗 50..500 ms ⇒ 低於 50 算唔到導數、高於 500 係熄屏／
+    //     長停頓嘅陳舊對，當「急加速」講就係假數據。
+    //   橫向 G_lat = v² · tan(δ_front) / (L · 9.81)，δ_front = 舵角/齒比：連續量，
+    //     每幀算、半衰期 250 ms 跟手。舵角上限複用 FSD_STEER_CEIL_DEG（訊號衛生，
+    //     同一條規矩唔砌第二份），唔碰光毯幾何本體（紅線 3）。
+    //   合成：|G|>1 時**整條向量等比縮落圓上**——鉗分量會畫出「斜但唔減速」嘅假角。
+    // 閘門（紅線 1「唔准遮車速／光毯」）：D 檔 ∧ speed>25 ∧ s_fsd_opa==0 ∧
+    //   左後胎壓膠囊（s_tpms_cap[2]，x77..159／y344..372）隱藏。
+    //   ⚠ `s_fsd_opa` 呢度食嘅係**上一幀**值（光毯淡出段喺本段之後先跑），同
+    //     gov_tick(:3496) 同一個口徑；淡出尾巴最多慢一幀讓位，唔係永久重疊。
+    // 寫入紀律（紅線 2）：唯讀運算之外，本段只有一個可能嘅寫入＝點的整數位置；
+    //   px/py 未跨整數格 ⇒ 一個 bit 都冇寫 ⇒ 球喺穩態行車時唔增加失效來源。
+    {
+        static HudFollow s_gm_lon;
+        static HudFollow s_gm_lat;
+        static uint32_t  s_gm_follow_prev_ms = 0;
+        static int       s_gm_v_prev = -1;
+        static uint32_t  s_gm_v_seen_ms = 0;
+        static float     s_gm_lon_raw = 0.0f;
+        static uint32_t  s_gm_lon_raw_ms = 0;
+        static int       s_gm_px = 0;
+        static int       s_gm_py = 0;
+        static bool      s_gm_on = false;
+
+        const bool gm_gate = (car.gear == 'D') && (car.speed > 25) &&
+                             (s_fsd_opa == 0) &&
+                             lv_obj_has_flag(s_tpms_cap[2], LV_OBJ_FLAG_HIDDEN);
+
+        if (!gm_gate) {
+            if (s_gm_on) {
+                s_gm_on = false;
+                lv_obj_add_flag(s_gm_box, LV_OBJ_FLAG_HIDDEN);
+            }
+            // 全部歸零＋釋放跟隨器：下次入場由「直接對齊」起手，唔准帶住舊行程嘅偏移
+            s_gm_lon.release();
+            s_gm_lat.release();
+            s_gm_follow_prev_ms = 0;
+            s_gm_v_prev = -1;
+            s_gm_v_seen_ms = 0;
+            s_gm_lon_raw = 0.0f;
+            s_gm_lon_raw_ms = 0;
+            s_gm_px = 0;
+            s_gm_py = 0;
+        } else {
+            const lv_coord_t gm_home = (GM_BOX_SIZE - GM_DOT_SIZE) / 2;
+            if (!s_gm_on) {
+                s_gm_on = true;
+                navi_show(s_gm_box);
+                navi_set_pos(s_gm_dot, gm_home, gm_home);
+                s_gm_px = 0;
+                s_gm_py = 0;
+            }
+
+            // ---- 縱向：只喺整數車速變化嗰一刻取樣 ----
+            if (car.speed != s_gm_v_prev) {
+                if (s_gm_v_prev >= 0 && s_gm_v_seen_ms != 0) {
+                    const uint32_t dt = (uint32_t)(now - s_gm_v_seen_ms);
+                    if (dt >= GM_MIN_DT_MS && dt <= GM_MAX_DT_MS) {
+                        const float dv = (float)(car.speed - s_gm_v_prev) / 3.6f;  // m/s
+                        float g = dv / (((float)dt / 1000.0f) * 9.81f);
+                        if (g > 1.0f) g = 1.0f;
+                        else if (g < -1.0f) g = -1.0f;
+                        s_gm_lon_raw = g;
+                        s_gm_lon_raw_ms = now;
+                    } else if (dt > GM_MAX_DT_MS) {
+                        s_gm_lon_raw_ms = 0;    // 陳舊對：寧可當冇數據，唔造一個假 G
+                    }
+                }
+                s_gm_v_prev = car.speed;
+                s_gm_v_seen_ms = now;
+            }
+            const bool lon_fresh = (s_gm_lon_raw_ms != 0) &&
+                ((uint32_t)(now - s_gm_lon_raw_ms) < GM_SAMPLE_HOLD_MS);
+
+            const uint32_t dtf = hudFollowDt(now, s_gm_follow_prev_ms, 250u);
+            s_gm_lon.step(lon_fresh ? s_gm_lon_raw : 0.0f, dtf, GM_LON_HALF_MS);
+
+            // ---- 橫向：連續量，每幀算 ----
+            float steer = (float)car.steeringAngle;                 // 1°/tic（刻度未收口，見 NaviUI.h §S3）
+            if (steer > FSD_STEER_CEIL_DEG) steer = FSD_STEER_CEIL_DEG;
+            else if (steer < -FSD_STEER_CEIL_DEG) steer = -FSD_STEER_CEIL_DEG;
+            const float v_mps = (float)car.speed / 3.6f;
+            // ⚠ 符號口徑待實車對調：枱架只能證「舵角＋⇒ 點向右」，實車先至證
+            //   raw76 舵角符號係咪同駕駛員視角一致（§117⑦ 羅盤就係呢類翻轉取證）。
+            const float delta_front = steer / GM_STEER_RATIO;       // 前輪角（度）
+            float g_lat = (v_mps * v_mps) *
+                          tanf(delta_front * 0.01745329252f) / (GM_WHEELBASE_M * 9.81f);
+            if (g_lat > 1.0f) g_lat = 1.0f;
+            else if (g_lat < -1.0f) g_lat = -1.0f;
+            s_gm_lat.step(g_lat, dtf, GM_LAT_HALF_MS);
+
+            // ---- 合成＋投影落圓 ----
+            float gx = s_gm_lat.v;
+            float gy = -s_gm_lon.v;            // 加速＝向前＝畫面上方
+            const float mag = sqrtf(gx * gx + gy * gy);
+            if (mag > 1.0f) {
+                const float k = 1.0f / mag;
+                gx *= k;
+                gy *= k;
+            }
+            const int px = (int)lroundf(gx * (float)GM_RING_PX);
+            const int py = (int)lroundf(gy * (float)GM_RING_PX);
+            if (px != s_gm_px || py != s_gm_py) {
+                s_gm_px = px;
+                s_gm_py = py;
+                navi_set_pos(s_gm_dot, (lv_coord_t)(gm_home + px), (lv_coord_t)(gm_home + py));
+            }
+#if HUD_DEBUG_UI
+            // 1 Hz 取證：判「球郁唔郁／方向啱唔啱」唔靠眼，靠呢行同 g 值對帳。
+            static uint32_t s_gm_log_ms = 0;
+            if (s_gm_log_ms == 0 || (uint32_t)(now - s_gm_log_ms) >= 1000u) {
+                s_gm_log_ms = now;
+                Serial.printf("[GM] glon=%d glat=%d px=%d py=%d steer=%d v=%d dt=%u\n",
+                              (int)(s_gm_lon.v * 100.0f), (int)(s_gm_lat.v * 100.0f),
+                              px, py, (int)car.steeringAngle, car.speed, (unsigned)dtf);
+            }
+#endif  // HUD_DEBUG_UI
+        }
+    }
+#endif  // HUD_GMETER
 
 
     // 此處冇任何文字膠囊：安全警示／AP 狀態全部用視覺承載 ——

@@ -1,7 +1,9 @@
 // 疊加層：AP 頂帶／AEB／交通燈圓／腳踏功率層／TPMS 膠囊／哨兵閃。
 // 逐行照抄 src/NaviUI.cpp（行號以而家源碼為準；§116 落完之後本檔全部重新核對）：
 //  AP 頂帶 L4816-4851／AEB L4853-4884／交通燈圓 L3295-3443／
-//  腳踏功率層 L3228-3294／TPMS 膠囊 L3884-3973／哨兵閃 L3444-3493。
+//  腳踏功率層 L3228-3294／TPMS 膠囊 L4735-4817／哨兵閃 L3444-3493。
+// ⚠ 上面嗰串行號係 §116 對過嘅版本，只有「TPMS 膠囊」喺 §S3 呢批重新核對過（G 球閘門
+//   直接食胎壓膠囊嘅可見性，唔准引用錯行）；其餘區間仍未逐條重量，睺嗰啲之前先 grep 確認。
 // 模組內次序 = 韌體 z-order（render.ts 註解 §0）：aeb → pedal → traffic_light →
 //  ap_warning_box →（rim／drive 層喺 render.ts 先後呼叫）→ TPMS → … → lv_layer_top（哨兵閃）。
 // ⚠ §128 起：閃爍相位**唔再**由 s.now 牆鐘推算，一律經 geom.ts 嘅 blinkHoldStep
@@ -9,6 +11,7 @@
 //   sim 每 16 ms 一幀永遠重現唔到 ⇒ 雙端要食同一份語義先對得住帳。
 import { CX, CY, R_PANEL, SCREEN, hexColor, roundRectPath, blinkHoldStep, newBlinkHold } from "./geom";
 import { fsdOpa } from "./fsd";
+import type { PanelModel } from "../raw76/apply";
 import type { SimCtx } from "./viewctx";
 
 // ---- LVGL opa → 0..255（lv_style.h LV_OPA_* 定點值，唔係百分比字面量）----
@@ -368,29 +371,49 @@ let tpmsDEnterMs = 0;         // s_tpms_d_enter_ms
 // §128：四角共用一個最小保持狀態機（同 NaviUI.cpp s_tpms_hold；每次翻相仍然只有一波寫入）
 const sTpmsHold = newBlinkHold();
 
+/** 四角胎壓逐粒嘅分級＋可見性（`low`/`high`/`valid` 判據同 `navi_show(cap)` 閘）。
+ *  一份判據、兩個消費者：`renderTpms` 攞埋 `low/high/valid` 畫色帶，`gmeter.ts` 只食
+ *  `shown` ⇒ 門檻字面量（2.5／3.2 Bar）全檔得返一份，唔准再抄第二份（紅線 8）。
+ *  ⚠ §S3 G 值球閘門直接食呢個 `shown`（韌體嗰邊係 `lv_obj_has_flag(s_tpms_cap[2], HIDDEN)`）。
+ *  ⚠ 本函式**零狀態寫入**（得讀 selfCheck）⇒ 邊個先叫都一樣；檔位邊沿計時仍然
+ *   只由 `renderTpms` 每幀推一次（推雨次會令 5 s 窗口計錯）。 */
+function tpmsState(i: number, m: PanelModel, now: number) {
+  const gearOk = m.gear === "D"; // L4765
+  const selfCheck = gearOk && tpmsDEnterMs !== 0 && (now - tpmsDEnterMs) < 5000; // L4776-4778
+  const v = m.tpms[i];
+  const low = m.tpmsReceived[i] && (v < 2.5 || m.tpmsWarning[i]); // L4738
+  const high = m.tpmsReceived[i] && v > 3.2; // L4739
+  const valid = m.tpmsReceived[i] && v > 0.0 && v <= 5.0; // L4782-4783
+  const shown = valid && gearOk && (selfCheck || low || high); // L4813-4814
+  return { v, low, high, valid, shown };
+}
+
+/** 某一角胎壓膠囊今幀有冇上屏＝NaviUI.cpp 嗰條 `navi_show(cap)` 閘（判據見 `tpmsState`）。 */
+export function tpmsCapShown(i: number, m: PanelModel, now: number): boolean {
+  return tpmsState(i, m, now).shown;
+}
+
 function renderTpms(ctx: CanvasRenderingContext2D, s: SimCtx): void {
   const m = s.model;
   const now = s.now;
   const blinkPhase = blinkHoldStep(sTpmsHold, true, 500, now) ? 0 : 1; // 四輪共用呼吸相位
-  const gearOk = m.gear === "D"; // L3921 只限 D 檔（R/N/P 一律隱藏）
+  // 檔位閘（L3921 只限 D 檔）已收喺 `tpmsCapShown()`，呢度唔准再判一次。
   // §116⑥ 用家指令：非 D→D 邊沿重起計時，入檔頭 5000 ms 四粒全顯（有實測值先上屏），
   //  窗口過咗回復「只報異常」；喺 D 檔長期行駛唔會循環重放（L3928-3934）。
   if (m.gear !== tpmsGearLast) {
     tpmsGearLast = m.gear;
     if (m.gear === "D") tpmsDEnterMs = now;
   }
-  const selfCheck =
-    gearOk && tpmsDEnterMs !== 0 && (now - tpmsDEnterMs) < 5000; // L3932-3934
   const f = s.fonts;
 
   for (let i = 0; i < 4; i++) {
-    // low/high 判據（L3896-3899；Bar 原值比較，PSI 只係顯示換算）
-    const low = m.tpmsReceived[i] && (m.tpms[i] < 2.5 || m.tpmsWarning[i]);
-    const high = m.tpmsReceived[i] && m.tpms[i] > 3.2;
     // valid（L3938-3939）：收過實測值＋0 < v ≤ 5（絕唔顯示 0／佔位值）
     const v = m.tpms[i];
     const valid = m.tpmsReceived[i] && v > 0.0 && v <= 5.0;
-    if (!(valid && gearOk && (selfCheck || low || high))) continue; // L3969-3971
+    if (!tpmsCapShown(i, m, now)) continue; // L3969-3971（判詞抽喺上面，兩端共食）
+    // low/high 判據（L3896-3899；Bar 原值比較，PSI 只係顯示換算）
+    const low = m.tpmsReceived[i] && (m.tpms[i] < 2.5 || m.tpmsWarning[i]);
+    const high = m.tpmsReceived[i] && m.tpms[i] > 3.2;
 
     const psi = valid ? Math.floor(v * 14.503774 + 0.5) : -1; // L3940：PSI = Bar×14.503774 四捨五入
     const valTxt = valid ? `${psi}` : "--"; // L3944-3945

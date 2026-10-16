@@ -7,7 +7,10 @@
 //
 // 圖層 z-order（spec §0，由底到頂）：
 //   bg → bg_car(P) → aeb → pedal → traffic_light → ap_warning_box → rim（大燈/煞車/AP/BSM/轉向/車門）
-//   → drive（speed_box/fsd/loading/charging）→ TPMS → limit/temp → 門弧 → lv_layer_top（gear/heading/sentry）
+//   → drive（speed_box/fsd/loading/charging → §S3 G 球）→ TPMS → limit/temp → 門弧
+//   → lv_layer_top（gear/heading/sentry）。
+// ⚠ G 球段排喺 TPMS 之前，因為佢食嘅 `s_fsd_opa` 同韌體一樣係「上一幀值」（光毯淡出段
+//   喺 G 球之後先跑，NaviUI.cpp §S3 update 段檔頭明文）。
 import { CX, CY, R_PANEL, SCREEN } from "./geom";
 import { chargeViewActive, renderChargeView } from "./charge";
 import { renderLoadingView } from "./loading";
@@ -15,6 +18,7 @@ import { renderDrive, renderGearBadge, renderGearBg, noteNonReverseGear, renderN
 import { renderRims } from "./rims";
 import { renderOverlayTop, renderOverlayUnderlay } from "./overlay";
 import { renderFsd } from "./fsd";
+import { gmeterStep, renderGmeter } from "./gmeter";
 import type { SimCtx } from "./viewctx";
 
 /** canvas 實體像素倍率：466 邏輯 × K = 932（Retina 銳利；非 Retina 亦無害）。 */
@@ -29,6 +33,9 @@ export function renderDisplay(ctx: CanvasRenderingContext2D, s: SimCtx): void {
 
   // s_has_ever_linked（NaviUI.cpp L4211-4213）：isLinked ≈ 工具連線狀態
   if (s.connected || m.batterySoc > 0) s.state.hasEverLinked = true;
+
+  // §S3 G 球狀態機（先算後畫；閘門食上一幀 fsdOpa ＋上一幀 TPMS 邊沿，同韌體 update 段一致）
+  gmeterStep(s);
 
   // 黑底 + 圓形裁剪（面板係圓屏；圓外 = 工具底色，唔畫）
   ctx.clearRect(0, 0, SCREEN, SCREEN);
@@ -70,6 +77,9 @@ export function renderDisplay(ctx: CanvasRenderingContext2D, s: SimCtx): void {
   renderOverlayUnderlay(ctx, s);
   renderRims(ctx, s);
   renderFsd(ctx, s);
+  // §S3 G 球：drive 層之內、`s_speed_box` 之前 ⇒ 車速數字永遠贏 z 序（紅線 1）。
+  //   閘門（D ∧ speed>25 ∧ 光毯收 ∧ 左後胎壓膠囊收）已喺 `gmeterStep()` 算好。
+  renderGmeter(ctx);
   if (m.gear === "R") renderReverse(ctx, s);
   else if (m.gear === "N") renderNeutral(ctx, s);
   else renderDrive(ctx, s);
