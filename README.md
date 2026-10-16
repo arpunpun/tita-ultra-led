@@ -51,7 +51,7 @@ ESP32-S3 + 466×466 圓形 AMOLED，經藍牙接收「TITA CAN 藍牙發射器�
 
 | # | 問題 | 根因同落地（代碼證據） | 枱架實測 |
 |---|---|---|---|
-| ① | **倒車會 hang 機** | 唔係光毯：`LedLink`（LED 燈帶 client）嘅 `s_client->connect()` 同 10 s active scan 掛喺 `taskReadSerial`（main.cpp:313），而 **connect 係阻塞呼叫** ⇒ 期內 `g_TeslaSerial.update()`／`xQueueOverwrite()` 一次都跑唔到 ⇒ 顯示佇列冇新數據 ⇒ 畫面凍喺最後一幀（倒車正好係最要求即時嘅情境）。修法：新增**行車連線門** `ledLinkSetDriveGate()`（`isLinked && (R／D／車速>0)` ⇒ 唔准**发起**掃描／連線，已連線嘅燈帶照推送效果／亮度）；入門即時 `scan->stop()`；`connect()` 8 s → **2.5 s** 封住最壞凍結窗口 | 燈帶推送路徑不變；P 檔泊定先重連（`[LED] 行車門解除` 一行落串口） |
+| ① | **倒車會 hang 機** | 唔係光毯：`LedLink`（LED 燈帶 client）嘅 `s_client->connect()` 同 10 s active scan 掛喺 `taskReadSerial`（main.cpp:313），而 **connect 係阻塞呼叫** ⇒ 期內 `g_TeslaSerial.update()`／`xQueueOverwrite()` 一次都跑唔到 ⇒ 顯示佇列冇新數據 ⇒ 畫面凍喺最後一幀（倒車正好係最要求即時嘅情境）。修法：新增**行車連線門** `ledLinkSetDriveGate()`（`isLinked && (R／D／車速>0)` ⇒ 唔准**發起**掃描／連線，已連線嘅燈帶照推送效果／亮度）；入門即時 `scan->stop()`；`connect()` 8 s → **2.5 s** 封住最壞凍結窗口 | 燈帶推送路徑不變；P 檔泊定先重連（`[LED] 行車門解除` 一行落串口） |
 | ② | 光毯「跟手」同「唔霸住成個畫面」有衝突 | §85④ 把死區由 10° 收到 **1°** ⇒ 等於用 3° 級距換返嚟：§43 早已取證實車舵角抖動令 `abs(差)>=1` 幾乎每幀成立 ⇒ R 檔就算揸住唔郁都**每拍重繪光毯**。而家將死區当**噪音閘**用（`FSD_ANGLE_DEADBAND_DEG = 3`，NaviUI.cpp），配 `\|Δ\|<=4°` 一次到位（snap，消除舊 step 下限留低嘅永久偏差）；另外把**節拍目標**同**退避門檻**分家：`FSD_MIN_UPDATE_MS_BASE 300→150`（跟手）、`FSD_BACKOFF_GAP_MS = 300`（§75l 紅線：門檻唔准低於光毯幾何幀自身地板成本，否則 cad 釘死 600/1200） | `carpet_noise_r`（±1° 抖動 12 s）⇒ `[FSD86] cb=0`、`[UI] f=255 p=16` ⇒ **光毯喺螢幕上但零重繪**，幀距由 ~245 ms 變 16 ms（= loop tick）。`carpet_slowturn_d`（每幀 +1°）⇒ `cb=7/2s` ⇒ 慢扭照跟（3 幀跨一次 3°，同設計吻合） |
 | ③ | 「光毯重繪 143–227 ms」呢個數一直係**歸因錯** | 新增繪製成本直測面 `[FSD86]`：`fsd_carpet_draw_cb` 將 20 梯形／40 邊線／20 中心線／5 標尺四組圖元逐組 `micros()` 累加，main.cpp 2 s 窗口讀出清零（NaviUI.cpp §86③、main.cpp:1064） | 實測 `ms/cb=24–37`（quad 16–24／edge 4–6／ctr 2／rul 1–3）⇒ 光毯本體**唔係**大頭；一幀 85–120 ms 係 `full_refresh=1` 成屏光柵＋434 KB 推送嘅地板成本。教訓：削段數／削圓帽最多賺返 ~20 ms，方向要改先至有意义 |
 | ④ | `[UI]` 行長期冇得 `lag=/c=/f=/p=/q=/w=` | 根因唔係「冇延遲」係**量測面自己壞咗**：`NaviUI.h` 用 `#if HUD_DEBUG_UI` 閂宣告，但一直冇 include `HudFeatures.h` ⇒ 凡只 include `NaviUI.h` 嘅 TU（= **main.cpp**）睇到嘅 `HUD_DEBUG_UI` 係**未定義 ⇒ 靜靜當 0**（HudFeatures.h 檔頭寫明咗呢個陷阱）。即 §75k 以後 main.cpp 嗰段延遲儀表從未被編譯入映像。修法：`NaviUI.h` 補 `#include "HudFeatures.h"`，由頭檔自己負責 | 改後 `[UI]` 行即出 `c=150 f=255 p=16`（Flash +848 B，RAM 不變） |
@@ -622,6 +622,47 @@ Build／檢查：`pio run -e esp32-s3-devkitc-1` SUCCESS，RAM **145,728**／Fla
 Build／檢查：`pio run -e esp32-s3-devkitc-1` SUCCESS、`-DHUD_GMETER=0` A/B SUCCESS、`npx tsc --noEmit` exit 0、`gmeter.ts` 26 條行號引用逐條 `grep`／`awk` 核對過（全部指緊 master 而家嘅碼）。⚠ 本批屬渲染／數據閘路徑 ⇒ 照「先改代碼不燒錄」，**未燒未枱架**。返板判詞（`-rdiag` 或 `HUD_DEBUG_UI=1`）：① D 檔 speed>25 先見靶心，收返 25 以下即時 HIDDEN；② 急加速／煞車 ⇒ 點由中心向上／向下偏，400 ms 半衰期返中；③ 掃舵 ⇒ 點橫向郁（**符號待證**，見⑤）；④ 光毯喺屏／RL 胎壓膠囊喺屏 ⇒ 球唔准出現；⑤ `[GM] glon= glat= px= py= steer= v= dt=` 1 Hz，同实际 g 感對帳；⑥ `[MEM] max_used` 行車 10 分鐘仍然 <32 KB（§21 閘照守）。
 
 
+## 25. §S-LED 批次（2026-10-16：燈帶「連唔上」四條結構性根因逐條收口；未燒）
+
+用家指令「解決LED燈連接的問題」。先講清楚邊個部分**唔係固件能修**：`docs/ZENGGE_IOTBT_PROTOCOL.md` §12 嘅「命令有 ack、燈珠從未顯示要求嘅顏色」屬**像素層**，一錘定音要做嘅係**用家手機嘅廠商 App A/B**（App 都出唔到純色 ⇒ 燈珠 IC 時序唔匹配，固件點改都修唔好；App 出到 ⇒ 我哋命令集唔齊）。本批只動**連線層**，判詞一律係鏈路事實（`st=`／`ready=`／`onAir=`／`tx/drop`／`notify: power=`），唔准用佢哋宣稱顏色啱咗。
+
+### ① 「連唔上」嘅四條根因（逐條有實測，唔係猜）
+
+| # | 根因 | 舊行為點解必然失敗 | 本批收口 |
+|---|---|---|---|
+| 1 | **掃描被無限讓路** | `ledScanYieldRequired()`（舊 `LedLink.cpp:379-391`）只要 `BleDiagnostics.state ∈ {BLE_SCANNING, BLE_CONNECT_SCAN}` 就永遠 return true ⇒ 枱架冇車時車機鏈每輪重掃、狀態恆「掃描中」，燈帶構造上永遠入唔到掃描分支（2026-10-12 枱架實測：串口一行 `[LED]` 都出唔到）。 | 閘分**兩層**：①`scan->isScanning()`（射頻**真**俾人佔）⇒ 硬讓，唔准同車況鏈搶同一粒 NimBLEScan 單例；②淨係車機**策略**喺掃描迴圈入面 ⇒ 讓，但最多讓 `LED_SCAN_YIELD_MAX_MS 12000`，逾時放行**一窗**（每次放行重新計時＝一窗一窗，唔係永久霸佔），而且 `d.scanHit` 有值（車機搵緊 TITA）時**唔准放行**——車況優先於燈帶呢條紅線冇郁。 |
+| 2 | **燈帶使自己起掃描 ⇒ 一定搶唔過車機鏈** | NimBLEScan 係單例，誰 `start()` 誰佔住 callback／interval／window；燈帶嗰輪 10 s 掃描直接拖慢車況鏈重連，而佢又俾①閂住 ⇒ 雨邊唔 work。 | 改做**搭車機掃描嘅順風車**：`TeslaSerial.cpp` 每條 scan result 轉交 `ledLinkNoteAdvertised(name, addr, rssi, advertisesLedService)`，判據（名前綴 `IOTBT`／`TITA-LED`／`LED-` ＋ `0000FFFF-…` 服務）全倉只有一份（`ledNameHit()`，自己掃描同順風車食同一個），命中就 `ledAdoptTarget()` 入直連隊。新常數 `LedLink.h::LED_LINK_SERVICE_UUID`。 |
+| 3 | **失敗自癒把啱嘅 MAC 刪走** | 舊寫法直連輸 2 次就 `prefs.remove("mac")`——而失敗原因根本唔係 MAC 過期（燈帶用 public 位址，`08:65:f0:20:8c:d0` 固定唔變），係 **BLE 點對點俾 Mac 搶連**；刪咅 NVS 之後只剩掃描返嚟，而掃描又係①。兩條互鎖 ⇒ 越錯越深。 | 自動刪 NVS **整條移除**，清 NVS 只准人手 `~LED=clr`。失敗 4 次（`LED_CONNECT_GIVEUP`）只放低 **RAM 入面嘅目標**、返去等掃描重新命中，並喺 `s_seenOnAir`（本次開機見過燈帶廣播）時直接喺嗰行講明「好大機會係俾人搶連，唔係 MAC 錯」。 |
+| 4 | **FF02 通知偏移寫死 ⇒ 取證面本身係錯嘅** | 舊 `ledNotifyCallback` 讀 `data[9..11]` 當 HSV、`data[12]` 當 LED 數——但 FF02 俾我哋嘅係**成條 envelope**（前 8 byte `00 seq 80 00 00 len-1 len marker`），docs §5 張表嘅 `+0..+12` 係**由設備標識 `01 00 AD` 開始數** ⇒ 印出嚟嘅「hsv=」永遠係錯位元組，足以把「其實跟咗命令」誤讀成「燈帶冇變色」。 | 改做**錨定**：掃 `01 00 AD` 位置 `a`，讀 `a+4`（power `23`/`24`）、`a+9..+11`（HSV）、`a+12`（LED 數）；錨唔到就印 hex dump（前 16 byte）而唔係假裝識。同一份錨定邏輯 Mac 側已驗證（`tools/led_strip_proto_ab.py` 嘅 `parse_status`）。⚠ 照 docs §5：report 係 **report-on-change** ⇒ 「冇 notify」永遠唔准讀做「命令冇實作」。 |
+
+### ② 本批加料（提取返 master 時重新審出嘅兩條，唔係分支原有）
+
+- **連線唔准喺「射頻真俾人掃緊」嗰一刻發生**（`LED_CONNECTING`，`LedLink.cpp:500-510`）：`connect()` 同車機鏈嘅 `scan->start()` 食同一粒單例，搶輸嗰邊會拖慢車況鏈。⚠ 呢度刻意**唔食** ①嗰個兩層閘（佢第二層係「策略空轉」）——目標係順風車俾出嚟嘅，要等「策略唔忙」先至連就變返根因 1 嘅第二版死鎖；所以只閂「物理上掃緊」一條。⚠ 更重要：**閂住嘅時候唔准更新 `s_lastConnectAttemptMs`** ⇒ 佢語義係「而家未輪到」唔係「呢次嘗試用咗」；否則每次射頻忙都食掉 30 s 節拍，**忙得越密越連唔到**（反向 throttling）。
+- **目標釋放唔分來源**（直連失敗 4 次嗰段）：舊條件 `!s_addrFromScan && …` 令**順風車 adopted 嘅 MAC 永遠唔會放低**——`s_targetAddrStr` 唔空 ⇒ `LED_IDLE` 直行 CONNECTING，掃描分支構造上永遠行唔到 ⇒ 根因 1 先修好，root cause 又以另一種形式翻生。現行：放低 RAM 目標＋`s_addrFromScan=false`＋`s_found=false`，NVS 照留（人手 `~LED=clr` 先刪）。
+- ⚠ 順手修咗一處**引用錯名**：連線段註解講 `ledLinkUpdate()`，全倉冇呢個函式，真正呼叫點係 `ledLinkTick()` 由 `main.cpp:1405` 喺 **taskReadSerial（Core 1／pri 5）** 入面叫 ⇒ 即係「阻塞 `connect(2500)` 壓住車況 RX 同渲染任務」嗰條路徑。語義冇改，名改返對（`[BLEBLOCK] led_connect=` 計時行照留，枱架先至量得到代價）。
+- ⚠ **UUID 字面量歸一**（`LedLink.cpp:204-207`）：`LED_SVC_FFFF`（本檔私有）同 `LED_LINK_SERVICE_UUID`（header 公開、俾 TeslaSerial 順風車用）舊寫法各自寫過一次同一串 `0000FFFF-…` ⇒ 私有名而家係公開名嘅**別名**。呢條同 §24 嗰個「胎壓門檻兩份」係同一類缺陷：改咗一邊，「自己掃描嘅判據」同「順風車嘅判據」就會靜靜分岔，而分岔嘅症狀係「有時連到、有時連唔到」——最難取證嗰種。
+
+### ③ `~LED` 取證／控制面（`HUD_DEBUG_UI` 類指令，`~` 鏈入口喺 `TeslaSerial.cpp`）
+
+`~LED`（或 `~LED=?`）⇒ 一行講清點解連唔到：`st=<名>(<停留 ms>) tgt= ready= sub= gate= onAir= fromScan= fails= tx= drop= yield=<ms>`；`~LED=scan` 略過讓路閘**一次**強制開一窗（用家明確要求先至可以插隊）；`~LED=<mac>` 釘住直連（校驗 `xx:xx:xx:xx:xx:xx`，大寫化之後先 LOWER，MAC 輸入大小寫唔敏感）；`~LED=on|off` 用**固件自己條推送路徑**試開熄（唔靠 Mac 接管 ⇒ 同時證「連住＋寫得入」）；`~LED=clr` 清 NVS。known 清單已經帶埋呢五條。
+
+### ④ 邊度改＋體積（全部本次 `pio run` 實跑）
+
+`src/LedLink.cpp`（閘／順風車／notify／`~LED`／狀態機兩處）、`src/LedLink.h`（`LED_LINK_SERVICE_UUID`＋兩個新出口宣告）、`src/TeslaSerial.cpp`（include 帶 `#ifdef ENABLE_LED_LINK`、scan result 轉交、`~LED` 分支、known 清單）。
+- `esp32-s3-devkitc-1`（`-DENABLE_LED_LINK=1`）SUCCESS **RAM 145,808／Flash 2,689,157** ⇒ 對 §24 嗰對數（145,800／2,687,441）＝ **ΔRAM +80 B／ΔFlash +1,716 B**。
+- `esp32-s3-devkitc-1-lean`（**冇** `-DENABLE_LED_LINK`）SUCCESS 137,344／2,220,533 ⇒ `#ifdef` 兩邊都編得過，出廠「拿走燈帶」呢條路（`platformio.ini:98`／`:120` 嘅承諾）冇俾本批打爛。
+- ⚠ 本批**唔帶** 4278eda 嗰份 §23「已燒 `-navi-radar`」紀錄同 `[env:…-navi-radar]`：佢哋依賴已取消嘅 ANCS／幽靈雷達功能，master 構造上冇呢兩條旗標。
+
+### ⑤ 未燒判詞（返板照呢個順序做，唔准跳）
+
+1. **獨佔串口**：`lsof` 確認冇第二把 handle 食住 port（_simulator_ 開住就唔使殺，但判「命令有冇入到板」之前一定要知邊個讀緊）。
+2. 開機第一件事 `~LED` ⇒ 預期 `st=IDLE`、`tgt=(未定)` 或 NVS 嗰條、`gate=0`、`onAir=0`、`yield=0`。
+3. **拆穿「俾人搶連」呢條**：Mac 藍牙開住＋`led_strip_*` 任何腳本跑緊 ⇒ `onAir` 可能照樣 0（燈帶被連住就唔廣播），呢個唔係固件錯；判別方法係**閂晒 Mac 側一切連線**再送 `~LED=scan`，睺 `st=` 有冇行過 `SCANNING`＋串口有冇 `[LED] 候選燈帶: IOTBTCD0 (08:65:f0:20:8c:d0 …)`。
+4. 冇車環境（枱架）：`~LED=scan` 應該**即刻**入掃描窗（佢略過讓路閘一次）；唔使用 `~LED` 得 `st=IDLE` 當「閘冇修好」——睺 `yield=` 有冇喺 12 s 之後自己放行一窗。
+5. 連著之後：`ready=1 sub=1`＋`~LED=on` ⇒ `tx=` 遞增、`drop=0`，板回 `[LED] notify: power=on hsv=… led=140`。**呢五個全部係鏈路事實**；顏色啱唔啱要等①開頭嗰條廠商 App A/B，唔准用 `notify:` 嘅 HSV echo 當「燈珠變咗色」（docs §12 就係咁錯過一次）。
+6. ⚠ 照「先改代碼不燒錄」⇒ 本批全部屬 BLE／通訊路徑，**未燒未枱架**；上板之前，①～⑤ 任何一條都唔准當已驗證。
+
+
 ## 3. 點樣編譯同燒錄
 
 1. 裝 [VS Code](https://code.visualstudio.com/) + PlatformIO 擴充功能。
@@ -708,7 +749,7 @@ ms/cb=<光毯單次成本> quad/edge/ctr/rul/arr=<五組圖元 ms>；§90 刪咗
 11. LED 燈帶（IOTBTCD0）→ 打燈跟閃、大燈著熄跟車機、車機熄屏 ⇒ 燈帶 STOP＋亮度歸零、車機調光 ⇒ 燈帶同步明暗（§85⑨）
 12. 光毯 → 轉方向盤應連續掃過，**唔再一格一格**；左右邊線同標尺遠端遞淡（§85④⑤）。⚠ §90 起**中線已冇**（中心引導線刪除），遠端唔再淡到消失（100%→50%）
 13. 开车門／BSM／AP 警示 → 確認**冇任何文字膠囊彈出**，資訊全部由弧／帶／膠囊承載（§85①）
-14. **倒車唔好再 hang**：R／D／行車期間燈帶**唔會发起**掃描／連線（§86① 行車門）；泊返 P 之後串口見 `[LED] 行車門解除 → 允許掃描/重連`，燈帶先至重連
+14. **倒車唔好再 hang**：R／D／行車期間燈帶**唔會發起**掃描／連線（§86① 行車門）；泊返 P 之後串口見 `[LED] 行車門解除 → 允許掃描/重連`，燈帶先至重連
 15. **直線倒車應該好順**：§86① 噪音閘生效時 `[UI]` 嘅 `p=` 應該返落到 ~16–30 ms、`[FSD86] cb=0`（枱架 `carpet_noise_r` 已係咁）；若實車 `cb` 唔趨零，即實測舵角抖動峰對峰 >3°，要照 §86① 嘅取捨再校死區
 16. **§87 版面（用 `p_full` 回放對相）**：P 檔四行由上到下 PARKED 膠囊 →「95」→ 12 格能量條 →「16:43 - 612 km」，**四行之間要見到縫**，特別係：数字頂唔准再俾 FL/FR 膠囊黐住、副行頭尾唔准再俾 RL/RR 食咗。⚠ §91③ 之後呢一屏多咗**背景車身圖**（y 200..329），佢正正壓喺「95」同能量條後面 ⇒ 呢條判詞而家要連背景一齊睇（你只說過充電版面要重排，未批准對 P 正常視圖動手；拍板位置 §5.16）
 17. **§87⑧／§90① 充電版面**：呢條已**自動收口**——胎壓膠囊 §90 起只在 D 檔顯示，P／充電版面由頭就唔會出膠囊（舊「充電時揀邊個讓位」嘅問題唔存在咗，見 §5.9）

@@ -181,13 +181,17 @@ enum Event : uint8_t {
 #ifdef ENABLE_LED_LINK
 #include "TeslaSerial.h"   // TeslaCarStatus（映射層入參）
 
+// 燈帶廣播內嘅主命令服務 UUID（IOTBT／LEDnetWF 家族共用）。判「呢條係唔係燈帶」
+//   嘅第二條據，由車機掃描嗰邊帶返嚟（見 ledLinkNoteAdvertised）。
+constexpr const char* LED_LINK_SERVICE_UUID = "0000FFFF-0000-1000-8000-00805F9B34FB";
+
 // ------------------------------------------------------------------------------
 // BLE GATT Client（HUD → 燈帶）。預設關閉；-DENABLE_LED_LINK=1 開啟。
 // 非阻塞：tick() 由 taskReadSerial（Core 1, 10 ms 週期）呼叫。
 // ------------------------------------------------------------------------------
 void ledLinkBegin();                 // 需在 NimBLEDevice::init() 之後（hudBleServerBegin 內）
 void ledLinkTick();                  // 狀態機推進一步，不阻塞
-/** 行車／倒車連線門。true ⇒ 唔准发起掃描／連線（阻塞呼叫會釘住遙測主鏈），
+/** 行車／倒車連線門。true ⇒ 唔准發起掃描／連線（阻塞呼叫會釘住遙測主鏈），
  *  只准「已連線 ⇒ 推送效果」。由 taskReadSerial 依車況每 10 ms 覆寫。 */
 void ledLinkSetDriveGate(bool busy);
 /** 車況 → 燈效仲裁＋去抖發送（同 tick 一起在 taskReadSerial 呼叫）。 */
@@ -202,5 +206,14 @@ bool ledLinkPlayEffect(uint8_t effectId, uint8_t zoneOverride = 0xFF,
 bool ledLinkStopAll();
 uint32_t ledLinkTxCount();
 uint32_t ledLinkTxDropped();
+
+/** 搭車機掃描嘅順風車：由 TeslaSerial 每次 scan result 呼叫，唔使燈帶自己抢射頻。
+ *  命中（名稱前綴／FFFF 服務）⇒ 記低目標，狀態機下一拍直行「直連」分支。 */
+void ledLinkNoteAdvertised(const char* name, const char* addr, int rssi,
+                           bool advertisesLedService);
+
+/** `~LED…` 串口取證／控制入口（`?` 狀態dump｜`=<mac>` 釘住目標｜`=scan` 即刻掃
+ *  ｜`=clear` 清 NVS）。`arg` 係 `~LED` 之後嗰段（已由呼叫端大寫化）。 */
+void ledLinkDebugCommand(const char* arg);
 
 #endif  // ENABLE_LED_LINK

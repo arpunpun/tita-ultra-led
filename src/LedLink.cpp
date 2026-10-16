@@ -191,6 +191,9 @@ size_t encodeEffectPreset(uint8_t* buf, size_t cap, uint8_t seq, uint8_t effectI
 #include <Arduino.h>
 #include <NimBLEDevice.h>
 #include <Preferences.h>
+#include <ctype.h>       // ~LED=<mac> 校驗：isxdigit／tolower
+#include <stdio.h>       // snprintf（notify hex dump）
+#include <string.h>
 #include "FlightLog.h"
 #include "TeslaSerial.h"
 
@@ -199,7 +202,10 @@ size_t encodeEffectPreset(uint8_t* buf, size_t cap, uint8_t seq, uint8_t effectI
 #endif
 
 // Zengge IOTBT BLE UUID
-#define LED_SVC_FFFF  "0000FFFF-0000-1000-8000-00805F9B34FB"
+// ⚠ 字面量只准有一份：本檔私有名 `LED_SVC_FFFF` 而家是 header 公開名嘅**別名**。
+//   舊寫法兩邊各寫一次同一串 UUID ⇒ 邊日改咗其中一邊，「自己掃描嘅判據」同
+//   「順風車帶返嚟嘅判據」就會靜靜分岔（同 §24 胎壓門檻兩份係一類缺陷）。
+#define LED_SVC_FFFF  LED_LINK_SERVICE_UUID
 #define LED_CHR_FF01  "0000FF01-0000-1000-8000-00805F9B34FB"  // write
 #define LED_CHR_FF02  "0000FF02-0000-1000-8000-00805F9B34FB"  // notify
 
@@ -210,6 +216,10 @@ static constexpr uint32_t LED_CONNECT_THROTTLE  = 30000;
 static constexpr uint32_t LED_BACKOFF_INIT_MS   = 5000;
 static constexpr uint32_t LED_BACKOFF_MAX_MS    = 60000;
 static constexpr uint32_t LED_PING_INTERVAL_MS  = 5000;
+// 俾車機掃描讓路嘅**上限**（冇上限＝枱架無車時燈帶結構性永不發起掃描，見 ledScanYieldRequired）
+static constexpr uint32_t LED_SCAN_YIELD_MAX_MS = 12000;
+// 直連連續幾多先放低 RAM 入面嘅目標、返去等掃描結果（NVS 一律唔自動刪）
+static constexpr uint8_t  LED_CONNECT_GIVEUP    = 4;
 
 enum LedState : uint8_t { LED_OFF = 0, LED_IDLE, LED_SCANNING, LED_CONNECTING,
                           LED_READY, LED_BACKOFF, LED_REST };
@@ -230,6 +240,9 @@ static bool     s_found = false;
 static NimBLEAddress s_targetAddr;
 static std::string s_targetAddrStr;
 static bool     s_addrFromScan = false;
+static bool     s_seenOnAir = false;      // 本次開機有冇喺空氣中見過燈帶（區分「MAC 過期」vs「俾人搶連」）
+static uint32_t s_yieldSinceMs = 0;       // 連續俾車機掃描閂喺 IDLE 嘅起點（0＝而家唔使讓）
+static bool     s_forceScanOnce = false;  // `~LED=scan`：略過讓路閘一次（枱架取證用）
 static uint8_t  s_connectFails = 0;
 static bool     s_driveGate = false;
 static bool     s_notifySubscribed = false;
@@ -261,40 +274,71 @@ static void ledSetState(LedState st) {
 
 // ---- 掃描候選判定 -------------------------------------------------------------
 
+// 候選判據只有呢一份：名前綴＋FFFF 服務。自己掃描同「搭車機掃描嘅順風車」
+//   （ledLinkNoteAdvertised）都要食同一個判據，唔准分岔做第二份。
+static bool ledNameHit(const char* name) {
+    static const char* kPrefixes[] = {"IOTBT", "TITA-LED", "LED-"};
+    if (!name || !*name) return false;
+    const size_t nlen = strlen(name);
+    for (const char* p : kPrefixes) {
+        const size_t plen = strlen(p);
+        if (nlen >= plen && strncmp(name, p, plen) == 0) return true;
+    }
+    return false;
+}
+
+// 記低目標 → 下一拍直行「直連」分支（唔使自己起掃描）。
+static void ledAdoptTarget(const char* name, const std::string& addrStr, int rssi) {
+    s_targetAddr    = NimBLEAddress(addrStr);
+    s_targetAddrStr = addrStr;
+    s_addrFromScan  = true;
+    s_seenOnAir     = true;
+    s_found         = true;
+    Serial.printf("[LED] 候選燈帶: %s (%s rssi=%d)\n",
+                  (name && *name) ? name : "(noname)", s_targetAddrStr.c_str(), rssi);
+}
+
 class LedScanCallbacks : public NimBLEAdvertisedDeviceCallbacks {
     void onResult(NimBLEAdvertisedDevice* dev) override {
         if (s_found) return;
         const std::string name = dev->getName();
-        bool hit = false;
         // 燈帶廣播名稱前綴 IOTBT（實物 IOTBTCD0）
-        static const char* kPrefixes[] = {"IOTBT", "TITA-LED", "LED-"};
-        for (const char* p : kPrefixes) {
-            if (name.size() >= strlen(p) && name.compare(0, strlen(p), p) == 0) { hit = true; break; }
-        }
+        bool hit = ledNameHit(name.c_str());
         // 或廣播內含 FFFF 服務 UUID
-        if (!hit) {
-            hit = dev->isAdvertisingService(NimBLEUUID(LED_SVC_FFFF));
-        }
+        if (!hit) hit = dev->isAdvertisingService(NimBLEUUID(LED_SVC_FFFF));
         if (!hit) return;
-        s_targetAddr     = dev->getAddress();
-        s_targetAddrStr  = dev->getAddress().toString();
-        s_addrFromScan   = true;
-        s_found          = true;
-        Serial.printf("[LED] 候選燈帶: %s (%s rssi=%d)\n", name.c_str(),
-                      s_targetAddrStr.c_str(), dev->getRSSI());
+        ledAdoptTarget(name.c_str(), dev->getAddress().toString(), dev->getRSSI());
     }
 };
 
 static LedScanCallbacks s_ledScanCb;
 
-// ---- FF02 通知回調（設備狀態回報，暫時只打印）--------------------------------
+// ---- FF02 通知回調（設備狀態回報）--------------------------------------------
+// ⚠ 偏移一定要錨定，唔准寫死：FF02 俾我哋嘅係**成條 envelope**（前 8 byte 係
+//   `00 xx 80 00 00 len-1 len marker`），docs §5 張表嘅 +0..+12 係**由設備標識
+//   `01 00 AD` 開始數**。舊寫法 `data[9..11]` 直接當 payload 起點 ⇒ 印出嚟嘅
+//   「hsv=」永遠係錯位元組（枱架取證會誤導成「燈帶冇跟命令變色」）。
+//   同一份錨定邏輯 Mac 側已驗證（tools/led_strip_proto_ab.py parse_status）。
+// ⚠ report 係 **report-on-change**：冇 notify ≠ 命令冇實作（docs §5／§12）。
 static void ledNotifyCallback(NimBLERemoteCharacteristic* chr, uint8_t* data, size_t len, bool isNotify) {
-    // 狀態回報格式見 docs/ZENGGE_IOTBT_PROTOCOL.md §5
-    // +9..+11 = HSV（滯後一條命令）
-    if (len >= 12) {
-        Serial.printf("[LED] notify: hsv=%02x %02x %02x led=%d\n",
-                      data[9], data[10], data[11], data[12]);
+    static const uint8_t kAnchor[3] = {0x01, 0x00, 0xAD};
+    size_t a = 0;
+    bool found = false;
+    for (; a + 3 <= len; ++a) {
+        if (data[a] == kAnchor[0] && data[a+1] == kAnchor[1] && data[a+2] == kAnchor[2]) { found = true; break; }
     }
+    if (!found) {
+        char hx[3 * 16 + 1] = {0};
+        const size_t show = len < 16 ? len : 16;
+        for (size_t i = 0; i < show; ++i) snprintf(hx + i * 3, 4, "%02x ", data[i]);
+        Serial.printf("[LED] notify（未識格式 %zu B）: %s\n", len, hx);
+        return;
+    }
+    if (a + 12 > len) { Serial.println("[LED] notify（錨定命中但太短）"); return; }
+    const uint8_t power = data[a + 4];
+    Serial.printf("[LED] notify: power=%s hsv=%02x %02x %02x led=%u\n",
+                  power == 0x23 ? "on" : (power == 0x24 ? "off" : "?"),
+                  data[a + 9], data[a + 10], data[a + 11], data[a + 12]);
 }
 
 // ---- 連線後探索可寫特徵 + 訂閱 FF02 ------------------------------------------
@@ -379,12 +423,32 @@ uint32_t ledLinkTxDropped()  { return s_txDropped; }
 bool     ledLinkIsReady()    { return s_state == LED_READY && s_writeChr != nullptr; }
 
 // ---- 掃描資源禮讓 -------------------------------------------------------------
+// 呢條閘原本係**無限**讓路 ⇒ 结构性死鎖：枱架冇車（linked=0）時車機鏈每 2 s 重掃、
+//   BleDiagnostics.state 恆 BLE_SCANNING，燈帶就永遠唔准發起掃描，串口連一行
+//   `[LED]` 都出唔到（2026-10-12 枱架實測）。而家分兩層：
+//   ①射頻**真的**俾人掃緊（isScanning）⇒ 硬讓（唔准搶同一粒 NimBLEScan 嘅 callback）；
+//   ②只係車機**策略**喺掃描迴圈入面（射頻其實空閒）⇒ 讓，但最多讓 LED_SCAN_YIELD_MAX_MS，
+//     逾時放行一個掃描窗，而且只准喺「車機本輪冇命中目標」時放行——
+//     車機搵到緊 TITA ⇒ 讓路照守，唔准同車況鏈搶射頻（紅線：車況優先於燈帶）。
 static bool ledScanYieldRequired() {
-    const BleDiagnostics d = g_TeslaSerial.getBleDiag();
-    if (d.state == BLE_SCANNING || d.state == BLE_CONNECT_SCAN) return true;
     NimBLEScan* scan = NimBLEDevice::getScan();
-    if (scan && scan->isScanning()) return true;
-    return false;
+    if (scan && scan->isScanning()) {
+        s_yieldSinceMs = 0;             // 射頻真俾人佔，唔計飢餓時長
+        return true;
+    }
+    const BleDiagnostics d = g_TeslaSerial.getBleDiag();
+    const bool policyBusy = (d.state == BLE_SCANNING || d.state == BLE_CONNECT_SCAN);
+    if (!policyBusy) { s_yieldSinceMs = 0; return false; }
+    const uint32_t now = millis();
+    if (!s_yieldSinceMs) { s_yieldSinceMs = now; return true; }
+    if (d.scanHit) { s_yieldSinceMs = now; return true; }   // 車機有目標要連 ⇒ 唔准放行
+    if (now - s_yieldSinceMs >= LED_SCAN_YIELD_MAX_MS) {
+        s_yieldSinceMs = now;           // 每次放行重新計時：係「一窗一窗」唔係永久霸佔
+        Serial.printf("[LED] 車鏈空轉逾 %lu ms 未命中 → 放行燈帶掃描一窗\n",
+                      (unsigned long)LED_SCAN_YIELD_MAX_MS);
+        return false;
+    }
+    return true;
 }
 
 // ---- 狀態機 -------------------------------------------------------------------
@@ -395,10 +459,11 @@ static void ledClientTick() {
     switch (s_state) {
     case LED_IDLE:
         if (s_driveGate) {
-            // 行車中唔发起連線
+            // 行車中唔發起連線
         } else if (!s_targetAddrStr.empty()) {
             ledSetState(LED_CONNECTING);
-        } else if (!ledScanYieldRequired()) {
+        } else if (s_forceScanOnce || !ledScanYieldRequired()) {
+            s_forceScanOnce = false;    // 一次性：用家明確要求先至可以略過讓路
             NimBLEScan* scan = NimBLEDevice::getScan();
             scan->setAdvertisedDeviceCallbacks(&s_ledScanCb, false);
             scan->setActiveScan(true);
@@ -432,6 +497,17 @@ static void ledClientTick() {
             ledSetState(LED_BACKOFF);
             break;
         }
+        // 唔准喺「射頻而家真俾人掃緊」嗰一刻發起連線：`connect()` 同車機鏈嘅
+        //   `scan->start()` 食同一粒 NimBLEScan 單例，搶輸嗰邊會拖慢車況鏈重連。
+        //   ⚠ 呢度**唔食** `ledScanYieldRequired()`（佢第二層係「車機策略空轉」）：
+        //   燈帶目標而家係搭車機掃描嘅順風車俾出嚟嘅，要等「策略唔忙」先至連，
+        //   就係本批修之前嗰個死鎖嘅第二版。所以只閂「物理上掃緊」呢一條。
+        //   ⚠ 閂住嘅時候**唔准更新節拍戳**：唔係「呢次嘗試用咗」係「而家未輪到」，
+        //   否則每次射頻忙都食掉 30 s 節拍 ⇒ 忙得越密越連唔到（反向 throttling）。
+        {
+            NimBLEScan* scan = NimBLEDevice::getScan();
+            if (scan && scan->isScanning()) break;
+        }
         if (s_lastConnectAttemptMs && now - s_lastConnectAttemptMs < LED_CONNECT_THROTTLE) break;
         s_lastConnectAttemptMs = now;
         if (s_client) {
@@ -450,8 +526,8 @@ static void ledClientTick() {
             break;
         }
         // §優化#7 取證：燈帶連線同發光一樣係**阻塞**呼叫（`connect(2500)` 上限 2.5 s）。
-        //   本檔邊個任務叫就係邊個任務俾塞（§115 口徑：`ledLinkUpdate()` 喺
-        //   taskReadSerial ⇒ Core 1／pri 5，壓住渲染任務），所以呢度一定要留實數，
+        //   本檔邊個任務叫就係邊個任務俾塞（§115 口徑：`ledLinkTick()` 由
+        //   taskReadSerial 呼叫 ⇒ Core 1／pri 5，壓住車況 RX 同渲染任務），所以呢度一定要留實數，
         //   唔准再靠「應該唔會中」嘅推測。語意零改動，只係計時＋一行取證。
         const uint32_t t_led_conn0_us = micros();
         const bool led_conn_ok = s_client->connect(2500);
@@ -465,16 +541,25 @@ static void ledClientTick() {
             s_writeChr = nullptr;
             s_notifyChr = nullptr;
             s_notifySubscribed = false;
-            // NVS 嘅 MAC 當「提示」唔當「事實」：連唔著就快啲返轉頭按名掃描。
-            //   注意：失敗原因唔係 MAC 過期——燈帶用 public 位址（2026-10-12 NimBLE 掃描實測
-            //   IOTBTCD0 = 08:65:f0:20:8c:d0，固定唔變）；真正原因係 BLE 點對點，Mac 同 ESP
-            //   搶邊個連到。節流 30 s＋退避 5..60 s 令舊版 4 次先自癒 ⇒ 枱架 3 分鐘出唔到掃描。
-            if (!s_addrFromScan && ++s_connectFails >= 2) {
-                Serial.println("[LED] 直連連續失敗 → 清除 NVS MAC，改回掃描");
-                s_targetAddrStr.clear();
+            // NVS 嘅 MAC 當「提示」唔當「事實」：連唔著就放低直連捷徑、返去等掃描結果。
+            //   ⚠ 但**唔准自動刪 NVS**：失敗原因唔係 MAC 過期——燈帶用 public 位址
+            //   （2026-10-12 NimBLE 掃描實測 IOTBTCD0 = 08:65:f0:20:8c:d0，固定唔變）；
+            //   真正原因係 BLE 點對點，Mac 同 ESP 邊個先連住就連唔到（舊版連輸 2 次
+            //   就把啱嘅 MAC 刪走 ⇒ 間接令佢只能靠掃描返嚟，而掃描又俾讓路閘閂住）。
+            //   清 NVS 而家係人手明確指令 `~LED=clear`，唔再係失敗自癒嘅副產品。
+            if (++s_connectFails >= LED_CONNECT_GIVEUP) {
                 s_connectFails = 0;
-                Preferences prefs;
-                if (prefs.begin("ledlink", false)) { prefs.remove("mac"); prefs.end(); }
+                // 放低嘅係 **RAM 入面嘅目標**，唔分佢嚟自 NVS 定掃描：兩邊都要放得走，
+                //   否則本批修好嘅「掃描飢餓」會以第二種形式翻生——順風車 adopted 嘅
+                //   MAC 一旦連唔著就永遠俾唔返機會（`s_targetAddrStr` 唔空 ⇒ IDLE 直行
+                //   CONNECTING，掃描分支構造上永遠行唔到）。NVS 照留，刪只准人手 `~LED=clr`。
+                s_targetAddrStr.clear();
+                s_addrFromScan = false;
+                s_found = false;
+                Serial.printf("[LED] 直連連續 %u 次失敗 → 放低目標（NVS 保留，等掃描重新命中）%s\n",
+                              (unsigned)LED_CONNECT_GIVEUP,
+                              s_seenOnAir ? "／注意：本次開機見過燈帶廣播 ⇒ 好大機會係俾人搶連，唔係 MAC 錯"
+                                          : "");
             }
             ledSetState(LED_BACKOFF);
             break;
@@ -559,6 +644,95 @@ void ledLinkSetDriveGate(bool busy) {
     if (was && !busy && s_state != LED_READY) {
         Serial.println("[LED] 行車門解除 → 允許掃描/重連（P 檔泊定）");
     }
+}
+
+// ---- 搭車機掃描嘅順風車（枱架／無車時嘅唯一可行發現路）--------------------------
+// 為咗唔使起第二個掃描：NimBLEScan 係**單例**，誰 start() 誰就佔住 callback＋interval/
+//   window（HudRadar／NaviANCS／車機鏈全部自己每輪重設，習惯咗搶）。燈帶再起一輪
+//   10 s 掃描＝直接拖慢車況鏈重連。於是改由車機嗰邊將**每一條** scan result 轉交
+//   過嚟判一次：判據同一份（ledNameHit／FFFF 服務），命中就入直連隊。
+void ledLinkNoteAdvertised(const char* name, const char* addr, int rssi,
+                           bool advertisesLedService) {
+    if (!addr || !*addr) return;
+    if (!ledNameHit(name) && !advertisesLedService) return;
+    s_seenOnAir = true;        // 見過燈帶廣播 ⇒ 連唔到嘅時候屬「俾人搶連」，唔係 MAC 錯
+    if (s_state == LED_READY || s_found) return;
+    if (s_targetAddrStr != addr) ledAdoptTarget(name, addr, rssi);
+}
+
+// ---- `~LED` 串口取證／控制 ------------------------------------------------------
+static char ledLowerMac(const char* src, char* out, size_t cap) {
+    size_t j = 0;
+    for (const char* p = src; *p && j + 1 < cap; ++p) out[j++] = (char)tolower((unsigned char)*p);
+    out[j] = '\0';
+    return out[j];
+}
+
+static bool ledMacLooksValid(const char* s) {
+    for (int i = 0; i < 17; ++i) {
+        const char c = s[i];
+        if (i % 3 == 2) { if (c != ':') return false; }
+        else if (!isxdigit((unsigned char)c)) return false;
+    }
+    return s[17] == '\0';
+}
+
+void ledLinkDebugCommand(const char* arg) {
+    // `~LED`／`~LED?`／`~LED=?` ⇒ 一行講清點解連唔到（成日係閘，唔係協議）
+    if (!arg || !*arg || strcmp(arg, "?") == 0) {
+        Serial.printf("[LED] st=%s(%lu ms) tgt=%s ready=%d sub=%d gate=%d "
+                      "onAir=%d fromScan=%d fails=%u tx=%u drop=%u yield=%lu ms\n",
+                      ledStateName(s_state), (unsigned long)(millis() - s_stateMs),
+                      s_targetAddrStr.empty() ? "(未定)" : s_targetAddrStr.c_str(),
+                      ledLinkIsReady() ? 1 : 0, s_notifySubscribed ? 1 : 0,
+                      s_driveGate ? 1 : 0, s_seenOnAir ? 1 : 0, s_addrFromScan ? 1 : 0,
+                      (unsigned)s_connectFails, (unsigned)s_txCount, (unsigned)s_txDropped,
+                      s_yieldSinceMs ? (unsigned long)(millis() - s_yieldSinceMs) : 0UL);
+        return;
+    }
+    if (strcmp(arg, "SCAN") == 0) {
+        s_targetAddrStr.clear();
+        s_addrFromScan = false;
+        s_found = false;
+        s_forceScanOnce = true;
+        ledSetState(LED_IDLE);
+        Serial.println("[LED] cmd: ~LED=scan → 下一次 IDLE 強制開一窗掃描（略過讓路閘一次）");
+        return;
+    }
+    if (strcmp(arg, "CLR") == 0) {
+        Preferences prefs;
+        if (prefs.begin("ledlink", false)) { prefs.remove("mac"); prefs.end(); }
+        s_targetAddrStr.clear();
+        s_addrFromScan = false;
+        ledSetState(LED_IDLE);
+        Serial.println("[LED] cmd: ~LED=clr → 已刪 NVS MAC（人手明確指令先至刪）");
+        return;
+    }
+    if (strcmp(arg, "ON") == 0 || strcmp(arg, "OFF") == 0) {
+        // 用固件自己條推送路徑試開熄燈（唔靠 Mac 接管 ⇒ 同時證「連住＋寫得入」）
+        uint8_t buf[led::MAX_FRAME];
+        const size_t n = (arg[0] == 'O')
+            ? led::encodePowerOn(buf, sizeof(buf), s_seq++, 0x32)
+            : led::encodePowerOff(buf, sizeof(buf), s_seq++);
+        const bool ok = n && ledLinkSend(buf, n);
+        Serial.printf("[LED] cmd: ~LED=%s → %s（ready=%d tx=%u drop=%u）\n", arg,
+                      ok ? "已入環" : "丟棄（未連線／環滿）",
+                      ledLinkIsReady() ? 1 : 0,
+                      (unsigned)s_txCount, (unsigned)s_txDropped);
+        return;
+    }
+    char mac[20];
+    ledLowerMac(arg, mac, sizeof(mac));
+    if (!ledMacLooksValid(mac)) {
+        Serial.printf("[LED] cmd: 格式 ~LED(=?|scan|clr|on|off|<xx:xx:xx:xx:xx:xx>)，收到 '~LED=%s'\n", arg);
+        return;
+    }
+    s_targetAddrStr = mac;
+    s_targetAddr = NimBLEAddress(s_targetAddrStr);
+    s_addrFromScan = false;
+    s_connectFails = 0;
+    ledSetState(LED_IDLE);
+    Serial.printf("[LED] cmd: ~LED=%s → 釘住目標直連（下次節拍即試，射頻空閒先至連得到）\n", mac);
 }
 
 // ------------------------------------------------------------------------------

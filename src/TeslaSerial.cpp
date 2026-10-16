@@ -4,6 +4,9 @@
 #include "NaviUI.h"        // ~SEAM 撕裂光學探針（實作喺 main.cpp，喺渲染迴圈度行）
 #include "HudPortal.h"     // §124 ~CFG／~SWC：枱架直接入 config mode＋偽造方向盤鍵
 #include "HudConfig.h"     // §124 ~CFGSET：按 NVS key 改單項設定（模擬器唔使靠手機）
+#ifdef ENABLE_LED_LINK
+#include "LedLink.h"       // §S-LED 燈帶搭車機掃描嘅順風車＋~LED 取證指令
+#endif
 #include <esp_system.h>    // §124 ~RST：配置只喺開機套用 ⇒ 枱架要一條重啟路
 #include <time.h>
 #include <ctype.h>         // toupper()：除錯指令大小寫不拘
@@ -107,6 +110,15 @@ class TITAAdvertisedDeviceCallbacks : public NimBLEAdvertisedDeviceCallbacks {
         //   若以 FFE0 作判據會抢先 MATCH FOUND 鎖死錯目標（搶走真 TITA 嘅連線窗口）。
 
         g_TeslaSerial.addScanDiag(name.c_str(), addr.c_str(), (int16_t)rssi, isHit);
+
+#ifdef ENABLE_LED_LINK
+        // 燈帶唔使自己起掃描：NimBLEScan 係單例，兩份 callback／interval 互搶等於
+        //   拖慢車況鏈重連（而且車鏈喺枱架一直掃 ⇒ 燈帶嗰邊俾讓路閘閂死，2026-10-12
+        //   實測串口一行 [LED] 都出唔到）。呢度將每條 scan result 轉交 LedLink 判一次，
+        //   判據（名前綴／FFFF 服務）留喺 LedLink 度，只有一份。
+        ledLinkNoteAdvertised(name.c_str(), addr.c_str(), rssi,
+                              dev->isAdvertisingService(NimBLEUUID(LED_LINK_SERVICE_UUID)));
+#endif
 
         if (isHit && !s_nimbleClientConnected && !s_nimbleClientConnecting && !s_pendingNimbleConnect) {
             Serial.printf("[TeslaBleHost] MATCH FOUND: %s (%s, RSSI: %d dBm)\n",
@@ -390,6 +402,13 @@ static bool teslaHandleCommandChar(uint8_t c) {
                 //   熄屏判定一行冇改；5 秒之後政策照原樣接管（該熄就熄、該亮就亮）。
                 hudFarewellPreview();
                 Serial.println("[TeslaSerial] cmd: ~BYE → 告別圖 5 秒預覽（唔改熄屏判定）");
+#ifdef ENABLE_LED_LINK
+            } else if (strcmp(name, "LED") == 0 || strncmp(name, "LED=", 4) == 0) {
+                // 燈帶取證／控制：`~LED` dump 狀態、`~LED=scan` 強制開一窗掃描、
+                //   `~LED=<mac>` 釘住直連、`~LED=on|off` 用固件推送路徑試開熄、
+                //   `~LED=clr` 清 NVS（唯一刪 MAC 嘅路，失敗自癒唔准自己刪）。
+                ledLinkDebugCommand(name[3] == '=' ? name + 4 : "");
+#endif
 #if HUD_WIFI_CONFIG
             } else if (strcmp(name, "CFG") == 0) {
                 // §124 枱架入口：即刻請求入 config mode（跳過方向盤長按偵測，
@@ -470,7 +489,11 @@ static bool teslaHandleCommandChar(uint8_t c) {
                               "(known: ~R, ~D, ~L, ~C, ~F[=GO], "
                               "~SEAM[=<秒>|=OFF], ~RG=<0|1|2|3>, ~SL=<0|1>, ~SLF=<h>,<a>,<d>[,<dcs>], "
                               "~SENT, ~BYE, ~CFG, ~SWC=<l>/<ls>/<r>/<rs>, "
-                              "~CFGSET=<key>=<值>, ~RST)\n", name);
+                              "~CFGSET=<key>=<值>, ~RST"
+#ifdef ENABLE_LED_LINK
+                              ", ~LED（取證）/ ~LED=scan / ~LED=<mac> / ~LED=on|off / ~LED=clr"
+#endif
+                              ")\n", name);
             }
             s_cmdLen = 0;
             return true;
