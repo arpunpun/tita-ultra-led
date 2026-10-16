@@ -55,6 +55,7 @@ import sys
 import time
 import json
 import math
+import queue
 import threading
 from pathlib import Path
 
@@ -478,6 +479,119 @@ LED_EFFECT_PRESETS = {
     "off":          ("全部熄",   {"gear": 1, "uiSpeed": 0}),
 }
 
+# ------------------------------------------------- 燈帶連線取證（README §25／§26）
+# 呢度只解**鏈路事實**（st=／ready=／sub=／gate=／onAir=／tx／drop／yield／notify），
+#   唔判顏色亦唔判燈珠：docs/ZENGGE_IOTBT_PROTOCOL.md §12 嗰條「命令有 ack、燈珠從未
+#   顯示要求嘅顏色」屬**像素層**，一錘定音係用家手機廠商 App 嘅 A/B ⇒ 本工具永遠唔准
+#   拿 `notify: hsv=` 嘅 echo 當「燈珠變咗色」（呢個誤讀 §12 已犯過一次）。
+# ⚠ 正則逐條照 `src/LedLink.cpp` 嘅 Serial 輸出抄（行號喺每條上面），固件改字就要跟住改；
+#   判據只准有一份，唔准喺工具度發明第二套「好似連得上」嘅條件。
+LED_SNAPSHOT_RE = re.compile(                       # LedLink.cpp:683（~LED 快照行）
+    r"^\[LED\] st=(\S+)\((\d+) ms\) tgt=(\S+) ready=(\d) sub=(\d) gate=(\d) "
+    r"onAir=(\d) fromScan=(\d) fails=(\d+) tx=(\d+) drop=(\d+) yield=(\d+) ms$")
+LED_STATE_RE = re.compile(r"^\[LED\] 狀態 (\S+) → (\S+)$")          # :269
+LED_CAND_RE = re.compile(r"^\[LED\] 候選燈帶: (\S+) \((\S+) rssi=(-?\d+)\)$")  # :297
+LED_CONN_TRY_RE = re.compile(r"^\[LED\] 連線燈帶 (\S+)\.\.\.$")      # :521
+LED_BLOCK_RE = re.compile(                                          # :534
+    r"^\[BLEBLOCK\] led_connect=(\d+)us ok=(\d) task=(\S+) core=(\d+)$")
+LED_SUB_OK_RE = re.compile(r"^\[LED\] FF02 訂閱成功$")               # :365
+LED_SUB_BAD_RE = re.compile(r"^\[LED\] FF02 訂閱失敗")               # :367
+LED_READY_RE = re.compile(r"^\[LED\] 就緒 svc=(\S+) chr=(\S+)$")     # :373
+LED_NOCHR_RE = re.compile(r"^\[LED\] 找不到")                        # :348/355/370/578
+LED_NOTIFY_RE = re.compile(                                          # :339
+    r"^\[LED\] notify: power=(\S+) hsv=([0-9a-fA-F]{2}) ([0-9a-fA-F]{2}) "
+    r"([0-9a-fA-F]{2}) led=(\d+)$")
+LED_NOTIFY_UNKNOWN_RE = re.compile(r"^\[LED\] notify（未識格式 (\d+) B）")  # :334（全形括號）
+LED_CREATEFAIL_RE = re.compile(r"^\[LED\] createClient 失敗")  # :524（NimBLE 未就緒／DRAM 唔夠）
+LED_CMD_RE = re.compile(r"^\[LED\] cmd: ~LED=(\S+) → (.+)$")         # :699/708/718/735
+LED_BADCMD_RE = re.compile(r"^\[LED\] cmd: 格式 ")                    # :727
+LED_YIELD_RE = re.compile(r"^\[LED\] 車鏈空轉逾 (\d+) ms 未命中 → 放行燈帶掃描一窗$")  # :447
+LED_GIVEUP_RE = re.compile(r"^\[LED\] 直連連續 (\d+) 次失敗 → 放低目標")   # :559
+LED_GATE_OFF_RE = re.compile(r"^\[LED\] 行車門解除")                  # :645
+
+
+class LedLinkProbe:
+    """把板上 `[LED]`／`[BLEBLOCK]` 行攞成結構化鏈路事實＋事件計數。
+
+    ⚠ 計數係**單調事件數**，唔係「而家嘅狀態」：狀態以 `snap`（最新 `~LED` 快照）為準，
+      事件以計數為準（例：`ev["scan"]` 係「見過入 SCANNING 幾多次」）。測試序列靠「進入
+      本步時嘅計數 → 而家嘅計數」嘅增量判有冇新證據，唔准拿歷史計數當本次成功。"""
+
+    def __init__(self):
+        self.snap = {}           # 最新快照欄位（st/tgt/ready/…）
+        self.snap_line = ""      # 原文（貼喺判詞後面做證據）
+        self.snap_at = ""
+        self.ev = {"snap": 0, "scan": 0, "cand": 0, "conn": 0, "ok1": 0, "ok0": 0,
+                   "ready": 0, "subok": 0, "subbad": 0, "nochr": 0, "notify": 0,
+                   "cmd": 0, "badcmd": 0, "connfail": 0, "yield": 0, "giveup": 0, "gateoff": 0,
+                   "unknown_fmt": 0}
+        self.lines = []          # [(stamp, text)] 全部 LED 相關原文（上限 400）
+        self.max_lines = 400
+        self.last_block_us = None
+        self.last_notify = ""
+        self.last_cmd = ""
+        self.skipped = 0         # buffer 截頭而睇唔到嘅行數（判詞要承認）
+
+    def feed(self, stamp, text):
+        m = LED_SNAPSHOT_RE.match(text)
+        if m:
+            k = ("st", "held_ms", "tgt", "ready", "sub", "gate", "onAir",
+                 "fromScan", "fails", "tx", "drop", "yield_ms")
+            self.snap = dict(zip(k, m.groups()))
+            self.snap_line, self.snap_at = text, stamp
+            self.ev["snap"] += 1
+            self._keep(stamp, text)
+            return
+        m = LED_STATE_RE.match(text)
+        if m:
+            if m.group(2) == "SCANNING":
+                self.ev["scan"] += 1
+        elif LED_CAND_RE.match(text):
+            self.ev["cand"] += 1
+        elif LED_CONN_TRY_RE.match(text):
+            self.ev["conn"] += 1
+        elif LED_BLOCK_RE.match(text):
+            b = LED_BLOCK_RE.match(text)
+            self.last_block_us = int(b.group(1))
+            self.ev["ok1" if b.group(2) == "1" else "ok0"] += 1
+        elif LED_SUB_OK_RE.match(text):
+            self.ev["subok"] += 1
+        elif LED_SUB_BAD_RE.match(text):
+            self.ev["subbad"] += 1
+        elif LED_READY_RE.match(text):
+            self.ev["ready"] += 1
+        elif LED_NOTIFY_RE.match(text):
+            self.ev["notify"] += 1
+            self.last_notify = text
+        elif LED_NOTIFY_UNKNOWN_RE.match(text):
+            self.ev["unknown_fmt"] += 1
+        elif LED_CMD_RE.match(text):
+            self.ev["cmd"] += 1
+            self.last_cmd = text
+        elif LED_BADCMD_RE.match(text):
+            self.ev["badcmd"] += 1   # 拒絕行：唔准覆寫 last_cmd（⑧ 判「已入環」會食錯證）
+        elif LED_YIELD_RE.match(text):
+            self.ev["yield"] += 1
+        elif LED_GIVEUP_RE.match(text):
+            self.ev["giveup"] += 1
+        elif LED_GATE_OFF_RE.match(text):
+            self.ev["gateoff"] += 1
+        elif LED_CREATEFAIL_RE.match(text):
+            self.ev["connfail"] += 1
+        elif LED_NOCHR_RE.match(text):
+            self.ev["nochr"] += 1
+        if "[LED]" in text or "[BLEBLOCK]" in text:
+            self._keep(stamp, text)
+
+    def _keep(self, stamp, text):
+        self.lines.append((stamp, text))
+        if len(self.lines) > self.max_lines:
+            del self.lines[:len(self.lines) - self.max_lines]
+
+    def live_lines(self):
+        return "\n".join(f"[{st}] {tx}" for st, tx in self.lines)
+
+
 # ---------------------------------------------------------------- 默認车况
 DEFAULTS = {
     "protocolVer": 0, "messageType": 0, "isFastFrame": 0,
@@ -817,14 +931,32 @@ class Sender(threading.Thread):
         self.last_wire_frame = b""
         self.last_wire_state = {}
         self.last_wire_at = 0.0
+        self._cmd_q = queue.Queue()     # '~' 命令只排唔寫（見 send_cmd 檔頭）
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
 
     def send_cmd(self, text):
         """'~' 文字命令（TeslaSerial.cpp teslaHandleCommandChar）：~SENT 哨兵閃動、
-        ~BYE 告別圖預覽、~D BLE 診斷。⚠ 只喺 HUD_DEBUG_UI=1 映像生效。"""
-        with self._wlock:
-            self.ser.write((text.strip() + "\n").encode("ascii"))
+        ~BYE 告別圖預覽、~D BLE 診斷、~LED 燈帶連線取證。⚠ 只喺 HUD_DEBUG_UI=1 映像生效。
+
+        ⚠ 只排入佇列，唔喺呼叫線程直接 `ser.write()`：幀同命令食同一個 fd，而
+        USB-CDC 有背壓時一次 write 可以停幾秒 ⇒ 主線程（Tk button callback）自己寫入
+        就係成個 GUI 凍死、要 Ctrl-C 先切到（實測 traceback 釘喺 `with self._wlock:`
+        ＝ 佢等緊鎖，唔係写緊嘢）。真正落線由 `run()` 喺同一把鎖之內跟住幀清佇列
+        ⇒ 最長延遲一個注入週期（10 Hz＝100 ms），幀／命令嘅落線順序仍然由鎖保證，
+        唔會拼出半條命令。"""
+        if self.stop_evt.is_set():
+            raise RuntimeError("發送線程已收工 ⇒ 命令唔會落線")
+        self._cmd_q.put((text.strip() + "\n").encode("ascii"))
+
+    def _flush_cmds(self):
+        """喺**已持有 `_wlock`** 嘅前提清佇列（唔准自己再 acquire ⇒ 同一把鎖重入即自鎖）。"""
+        while True:
+            try:
+                data = self._cmd_q.get_nowait()
+            except queue.Empty:
+                return
+            self.ser.write(data)
 
     def _read_loop(self):
         buf = b""
@@ -928,6 +1060,7 @@ class Sender(threading.Thread):
                     frame = pack_frame(wire)
                     with self._wlock:
                         self.ser.write(ENVELOPE + frame)
+                        self._flush_cmds()   # 命令喺同一把鎖之內跟幀落線（唔准喺呢度以外寫）
                     # 取證面要睇嘅係**實際落線嘅幀**（含 TPMS/溫度 mux 覆寫），
                     #   唔係面板 dict——两者唔同先係 mux 類 bug 嘅現場。
                     self.last_wire_frame = frame
@@ -970,6 +1103,11 @@ class App:
         # §124 配置頁：[CFG] 增量水位＋「上次套用落板嘅一組值」（diff 用）
         self._cfg_seen = 0
         self._cfg_applied = None
+        # §26 燈帶連線測試：probe 由取證 buffer 餵食（唔另開串口、唔抄第二份判據）
+        self.probe = LedLinkProbe()
+        self._ltx_seen = 0        # 已餵入 probe 嘅絕對序號水位（log_total 口徑）
+        self._ltx_lines_seen = 0  # 已畫入判詞 Text 嘅行數水位
+        self._ltx = None          # 進行中嘅序列（None＝未跑／已跑完／已停）
 
         top = ttk.Frame(root); top.pack(fill="x", padx=8, pady=6)
         ttk.Label(top, text="串口:").pack(side="left")
@@ -1031,10 +1169,12 @@ class App:
         apf = ttk.Frame(nb); nb.add(apf, text="AP / 警示燈效")
         misc = ttk.Frame(nb); nb.add(misc, text="充電 / 其他")
         ledtab = ttk.Frame(nb); nb.add(ledtab, text="LED 燈帶")
+        ledtest = ttk.Frame(nb); nb.add(ledtest, text="LED 連線測試")
         logtab = ttk.Frame(nb); nb.add(logtab, text="串口取證 log")
         frmtab = ttk.Frame(nb); nb.add(frmtab, text="幀解碼對帳")
         cfgtab = ttk.Frame(nb); nb.add(cfgtab, text="§124 配置 / WiFi config")
         self.build_config_tab(cfgtab)
+        self.build_led_test_tab(ledtest)
 
         # ================================================== 行車 / 顯示
         gf = ttk.Frame(drive); gf.pack(anchor="w", pady=2)
@@ -1422,13 +1562,16 @@ class App:
 
     # ---------------- 收集 & 發送 ----------------
     def send_text_cmd(self, cmd):
-        """主線程送 '~' 文字命令到板上（未連接就提示，唔會抛）。"""
+        """主線程排入 '~' 文字命令（未連接就提示，唔會抛）。
+
+        ⚠ 「已排入」≠「已落線」：真正寫入喺發送線程入面，判「命令有冇入到板」只准
+        睇串口有冇板自己嘅 echo／回讀行，唔准拿呢個 label 當證據。"""
         if self.sender:
             try:
                 self.sender.send_cmd(cmd)
-                self.stat_lbl.configure(text=f"已送 {cmd}（睇串口 log）")
+                self.stat_lbl.configure(text=f"已排入 {cmd}（等落線，睇串口回讀）")
             except Exception as e:
-                self.stat_lbl.configure(text=f"送 {cmd} 失敗: {e}")
+                self.stat_lbl.configure(text=f"排 {cmd} 失敗: {e}")
         else:
             self.stat_lbl.configure(text="先 Connect 串口")
 
@@ -1614,6 +1757,280 @@ class App:
         else:
             self.led_status_lbl.configure(text="未連接串口", foreground="#888")
         self.root.after(500, self._led_log_poll)
+
+    # ---------------- §26 燈帶連線測試 ----------------
+    def build_led_test_tab(self, tab):
+        ttk.Label(tab, foreground="#555", justify="left", text=(
+            "呢度只測**連線層**（NimBLE 掃描／連線／探索特徵／訂閱／入環），判詞全部係板自己講嘅鏈路事實。\n"
+            "⚠ 「燈珠有冇變色」永遠唔喺本測試嘅範圍：docs/ZENGGE_IOTBT_PROTOCOL.md §12 嗰條「命令有 ack、\n"
+            "燈珠從未顯示要求嘅顏色」屬**像素層**，一錘定音係用家手機廠商 App 嘅 A/B（App 出唔到純色 ⇒ 燈珠\n"
+            "IC 時序唔匹配；App 出到 ⇒ 我哋命令集唔齊）。⚠ `~LED` 系指令只喺 HUD_DEBUG_UI=1 嘅映像存在。"
+        )).pack(anchor="w", padx=4, pady=(6, 2))
+
+        r = ttk.Frame(tab); r.pack(fill="x", padx=4)
+        for cmd, label in (("~LED", "快照 ~LED"),
+                           ("~LED=scan", "~LED=scan 插隊開一窗"),
+                           ("~LED=on", "~LED=on"),
+                           ("~LED=off", "~LED=off"),
+                           ("~LED=clr", "~LED=clr 清 NVS")):
+            ttk.Button(r, text=label,
+                       command=lambda c=cmd: self.send_text_cmd(c)).pack(side="left", padx=2, pady=2)
+        ttk.Label(r, text="釘住 MAC:").pack(side="left", padx=(10, 2))
+        self.ltx_mac_var = tk.StringVar(value="08:65:F0:20:8C:D0")
+        ttk.Entry(r, textvariable=self.ltx_mac_var, width=20).pack(side="left")
+        ttk.Button(r, text="~LED=<mac>",
+                   command=lambda: self.send_text_cmd(
+                       "~LED=" + self.ltx_mac_var.get().strip())).pack(side="left", padx=2)
+
+        r2 = ttk.Frame(tab); r2.pack(fill="x", padx=4, pady=(4, 2))
+        self.ltx_run_btn = ttk.Button(r2, text="跑連線測試序列", command=self.led_test_run)
+        self.ltx_run_btn.pack(side="left")
+        ttk.Button(r2, text="停", command=self.led_test_stop).pack(side="left", padx=4)
+        ttk.Button(r2, text="清判詞", command=self.led_test_clear).pack(side="left")
+        self.ltx_state_lbl = ttk.Label(r2, text="未跑", foreground="#888")
+        self.ltx_state_lbl.pack(side="left", padx=10)
+
+        self.ltx_snap_lbl = ttk.Label(tab, justify="left", foreground="#333", text="快照：（未收）")
+        self.ltx_snap_lbl.pack(anchor="w", padx=6, pady=(6, 0))
+
+        ff = ttk.Frame(tab); ff.pack(fill="both", expand=True, padx=4, pady=4)
+        self.ltx_out = tk.Text(ff, height=22, font=("Menlo", 10), wrap="word",
+                               state="disabled", bg="#111", fg="#ddd")
+        sb = ttk.Scrollbar(ff, command=self.ltx_out.yview)
+        self.ltx_out.configure(yscrollcommand=sb.set)
+        self.ltx_out.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        for tag, colour in (("PASS", "#3f6"), ("WARN", "#fc3"),
+                            ("FAIL", "#f55"), ("INFO", "#8ad"), ("EVID", "#999")):
+            self.ltx_out.tag_configure(tag, foreground=colour)
+        ttk.Label(tab, foreground="#666", justify="left", text=(
+            "判詞口徑：PASS＝板講嘅鏈路事實符合預期；WARN＝符合但有意義嘅限制（例：行車門鎖住）；\n"
+            "FAIL＝不符合（要返串口原文取證）；INFO＝**構造上判唔到**（例：notify 係 report-on-change，\n"
+            "冇 notify ≠ 命令冇實作 ⇒ 唔准當 FAIL）。每步進入時拍事件計數做基準 ⇒ 判「本次有冇新證據」，\n"
+            "唔准拿之前開機嘅歷史計數當本次成功。"
+        )).pack(anchor="w", padx=6, pady=(0, 6))
+        self._ltx_poll()
+
+    def _ltx_write(self, kind, text):
+        self.ltx_out.configure(state="normal")
+        self.ltx_out.insert("end", f"{kind:>4}  {text}\n", kind)
+        n = int(self.ltx_out.index("end-1c").split(".")[0]) - 1
+        if n > 400:
+            self.ltx_out.delete("1.0", f"{n - 300}.0")
+        self.ltx_out.see("end")
+        self.ltx_out.configure(state="disabled")
+
+    def _ltx_evidence(self, n=3):
+        """貼最近 n 行 LED／BLEBLOCK 原文做證據（判詞一定要指到板上講過嘅嘢）。"""
+        for st, tx in self.probe.lines[-n:]:
+            self._ltx_write("EVID", f"      [{st}] {tx}")
+
+    def led_test_clear(self):
+        self.ltx_out.configure(state="normal")
+        self.ltx_out.delete("1.0", "end")
+        self.ltx_out.configure(state="disabled")
+
+    def led_test_stop(self):
+        if self._ltx:
+            self._ltx_write("INFO", "序列已人手中止（已判咗嘅步照留）")
+        self._ltx = None
+        self.ltx_state_lbl.configure(text="未跑", foreground="#888")
+        self.ltx_run_btn.configure(state="normal")
+
+    def led_test_run(self):
+        if not self.sender:
+            self._ltx_write("FAIL", "未連接串口 ⇒ 冇嘢可測（Connect 先）")
+            return
+        p = self.probe
+        steps = [
+            dict(name="① 命令入到板未（基線快照）", key="snap", cmd="~LED", tmo=5.0,
+                 judge=lambda a: ("PASS", f"板自己印咗快照：{p.snap_line}")
+                     if p.ev["snap"] > a["base"]["snap"] else None,
+                 tmo_v=("FAIL", "5 s 內冇 [LED] st= 快照行 ⇒ 命令根本未入到板。"
+                               "先核：① 燒緊嘅映像有冇 HUD_DEBUG_UI=1（~LED 系指令出廠唔存在）；"
+                               "② 串口有冇第二把 handle（lsof）；③ 命令係 ASCII＋\\n。"),
+                 note="呢步係其後所有判詞嘅前提：連快照都攞唔到，後面全部唔准當已驗證。"),
+            dict(name="② 行車門（§86①：R／D／行車期間構造上唔准掃描）", tmo=0.0,
+                 judge=lambda a: ("INFO", "① 未過 ⇒ 冇本次快照，本步判唔到（唔准食開機時嘅舊快照當 PASS）。")
+                     if "snap" not in a["pass"] else
+                     (("PASS", "gate=0 ⇒ 未俾行車門鎖住，可以繼續")
+                      if p.snap.get("gate") == "0" else
+                      ("WARN", "gate=1 ⇒ 行車／倒車門鎖住（呢個係**設計**，唔係 bug）。"
+                               "返 P 泊定，串口見 `[LED] 行車門解除` 先至重跑。")),
+                 tmo_v=("INFO", "冇快照 ⇒ 判唔到（①已 FAIL，本步無效）")),
+            dict(name="③ 目標來源（NVS／順風車 adopted／人手釘）", tmo=0.0,
+                 judge=lambda a: ("INFO", "① 未過 ⇒ 冇本次快照，本步判唔到")
+                     if "snap" not in a["pass"] else
+                     (("PASS", f"tgt={p.snap.get('tgt','—')} fromScan={p.snap.get('fromScan','—')} "
+                               f"fails={p.snap.get('fails','—')}")
+                      if p.snap.get("tgt") not in (None, "", "(未定)") else
+                      ("INFO", "tgt=(未定) ⇒ 未有任何目標；要靠 ④ 掃描窗或 ~LED=<mac> 釘住。")),
+                 tmo_v=("INFO", "冇快照 ⇒ 判唔到")),
+            dict(name="④ 掃描窗開唔到？（根因 1：讓路閘）", cmd="~LED=scan", tmo=25.0,
+                 judge=lambda a: ("PASS", "掃描窗開咗（見過 狀態 → SCANNING／候選燈帶／放行一窗 三者之一）")
+                     if (p.ev["scan"] > a["base"]["scan"] or p.ev["cand"] > a["base"]["cand"]
+                         or p.ev["yield"] > a["base"]["yield"]) else None,
+                 tmo_v=("FAIL", "25 s 內未見過入 SCANNING／候選／放行 ⇒ 讓路閘仍然食住。"
+                               "判別：`yield=` 有冇喺 LED_SCAN_YIELD_MAX_MS(12 s) 之後自己歸零放行一窗；"
+                               "若車況鏈正在搵 TITA（d.scanHit）則**應該**唔放行（紅線：車況優先）。"),
+                 note="~LED=scan 係**略過讓路閘一次**嘅插隊（用家明確要求先至可以做），所以本步判嘅係「插隊之後開唔開到窗」，唔係「自動放行」。"),
+            dict(name="⑤ 連線嘗試＋阻塞實數（[BLEBLOCK]）", tmo=35.0,
+                 judge=lambda a: ("PASS", f"connect ok=1（led_connect={p.last_block_us} us）")
+                     if p.ev["ok1"] > a["base"]["ok1"] else
+                     (("FAIL", f"connect ok=0（led_connect={p.last_block_us} us）；onAir={p.snap.get('onAir','—')} "
+                               f"fails={p.snap.get('fails','—')} ⇒ onAir=0 時最可能係俾 Mac 搶連"
+                               "（BLE 點對點），唔係 MAC 錯；閂晒 Mac 側連線再跑。")
+                      if p.ev["ok0"] > a["base"]["ok0"] else None),
+                 tmo_v=("FAIL", "35 s 內未見過 [LED] 連線燈帶…／led_connect= ⇒ 根本未進入連線分支。"
+                               "睺 ④ 有冇開到窗、tgt 有冇來源、gate 有冇鎖。"),
+                 note="⚠ 呢條呼叫喺 taskReadSerial（Core 1／pri 5），`connect(2500)` 上限 2.5 s 係**阻塞**；led_connect 接近 2.5 s 就係壓住車況 RX 嘅證據。"),
+            dict(name="⑥ 服務／特徵探索（FFFF＋FF01 可寫）", tmo=12.0,
+                 judge=lambda a: ("FAIL", f"createClient 失敗（{p.ev['connfail']} 行）⇒ NimBLE 未就緒／"
+                                         "內部 DRAM 唔夠（同 §124 WiFi／OTA 搶同一舊 DRAM 就係呢類症狀）。")
+                     if p.ev["connfail"] > a["base"]["connfail"] else
+                     (("PASS", "就緒行出現（搵到 FFFF 服務＋FF01 可寫特徵）")
+                      if p.ev["ready"] > a["base"]["ready"] else
+                      (("FAIL", f"找不到服務／可寫特徵（新增 {p.ev['nochr'] - a['base']['nochr']} 行）"
+                                "⇒ 連到嘅唔係 Zengge IOTBT，或者佢唔喺可寫狀態。")
+                       if p.ev["nochr"] > a["base"]["nochr"] else None)),
+                 tmo_v=("FAIL", "12 s 內冇 就緒 svc= 亦冇 找不到／createClient ⇒ 連線未完成（睺 ⑤）")),
+            dict(name="⑦ FF02 訂閱（設備先至會接受命令）", tmo=10.0,
+                 judge=lambda a: ("PASS", "FF02 訂閱成功")
+                     if p.ev["subok"] > a["base"]["subok"] else
+                     (("WARN", "FF02 訂閱失敗 ⇒ 寫得入但設備可能唔接受命令（docs §5：要先訂閱）。")
+                      if p.ev["subbad"] > a["base"]["subbad"] else None),
+                 tmo_v=("INFO", "冇見到訂閱成敗行 ⇒ 可能喺 ⑥ 之前已斷；唔當 FAIL，亦唔當已證。")),
+            dict(name="⑧ 推送路徑寫入（固件自己條環，唔靠 Mac 接管）", cmd="~LED=on", tmo=8.0,
+                 judge=lambda a: ("FAIL", f"板回『格式 ~LED(...)』⇒ 呢條命令喺**本映像**入面唔存在／唔認得"
+                                          f"（新增 {p.ev['badcmd'] - a['base']['badcmd']} 行拒絕）。")
+                     if p.ev["badcmd"] > a["base"]["badcmd"] else
+                     (("PASS", f"已入環：{p.last_cmd}")
+                      if (p.ev["cmd"] > a["base"]["cmd"] and "已入環" in p.last_cmd) else
+                      (("FAIL", f"環丟咗：{p.last_cmd}（ready=0 ⇒ 未連線；drop= 有升 ⇒ 環滿／寫失敗）")
+                       if (p.ev["cmd"] > a["base"]["cmd"] and "丟棄" in p.last_cmd) else None)),
+                 tmo_v=("FAIL", "8 s 內冇 [LED] cmd: ~LED= 回讀 ⇒ 命令未入板（同 ① 同一條根因）。"),
+                 note="⚠ 「已入環」＝排入固件 8 格環（LedLink.cpp:395 ledLinkSend），唔係 GATT 寫成功；真正寫結果反映喺 tx=／drop= 兩欄（tx++ 喺 writeValue 成功嗰一刻，:383）。"),
+            dict(name="⑨ 回報（notify: power=／hsv=）", tmo=12.0,
+                 judge=lambda a: ("PASS", f"{p.last_notify}（錨定 01 00 AD 先至讀得啱偏移）")
+                     if p.ev["notify"] > a["base"]["notify"] else
+                     (("INFO", f"收到 notify 但格式未識（新增 {p.ev['unknown_fmt'] - a['base']['unknown_fmt']} 行）"
+                               "⇒ 板已印 hex dump，唔准假裝讀懂，亦唔准當冇回。")
+                      if p.ev["unknown_fmt"] > a["base"]["unknown_fmt"] else None),
+                 tmo_v=("INFO", "冇 notify ⇒ **唔可以**判 FAIL：docs §5 講明 report 係 report-on-change，"
+                                "冇變化就唔會吐行。想强制變化就送 ~LED=off 再跑本步。"),
+                 note="⚠ HSV echo 只係「鏈路雙向」嘅證據，**唔係**「燈珠變咗色」嘅證據（docs §12 就係咁錯過一次）。"),
+            dict(name="⑩ 像素層邊界（明確唔測）", tmo=0.0,
+                 judge=lambda a: ("INFO", "顏色／燈珠屬像素層：本測試**永遠唔判**，判詞只准嚟自用家手機廠商 App 嘅 A/B（docs §12）。"),
+                 tmo_v=("INFO", "—")),
+        ]
+        self._ltx = {"steps": steps, "i": -1, "deadline": 0.0,
+                     "base": dict(p.ev), "sent": False, "pass": set(),
+                     "tally": {"PASS": 0, "WARN": 0, "FAIL": 0, "INFO": 0}}
+        self.led_test_clear()
+        self._ltx_write("INFO", f"序列開始（probe 已有事件：snap={p.ev['snap']} ok1={p.ev['ok1']} "
+                               f"notify={p.ev['notify']}）⇒ 以下只認**新增**證據")
+        if p.skipped:
+            self._ltx_write("WARN", f"取證 buffer 曾截頭：{p.skipped} 行未餵入 probe ⇒ "
+                                    "本序列嘅『未見過』可能係睇唔到而唔係板上冇講")
+        self._ltx_advance()
+        self.ltx_run_btn.configure(state="disabled")
+
+    def _ltx_advance(self):
+        st = self._ltx
+        if not st:
+            return
+        st["i"] += 1
+        if st["i"] >= len(st["steps"]):
+            self._ltx_summary()
+            return
+        step = st["steps"][st["i"]]
+        st["base"] = dict(self.probe.ev)   # 基準拍喺進入本步嗰一刻（唔准食歷史計數）
+        st["deadline"] = time.time() + step.get("tmo", 0.0)
+        st["sent"] = False
+        self._ltx_write("INFO", f"— {step['name']}")
+        if step.get("note"):
+            self._ltx_write("INFO", f"      {step['note']}")
+        self.ltx_state_lbl.configure(
+            text=f"第 {st['i'] + 1}/{len(st['steps'])} 步", foreground="#0af")
+
+    def _ltx_verdict(self, st, step, res):
+        """判詞落盤＋計數：PASS 先至會俾 ②／③ 呢類「食上一步證據」嘅步引用。"""
+        kind, text = res
+        self._ltx_write(kind, text)
+        self._ltx_evidence()
+        st["tally"][kind] = st["tally"].get(kind, 0) + 1
+        if kind == "PASS" and step.get("key"):
+            st["pass"].add(step["key"])
+
+    def _ltx_tick(self):
+        st = self._ltx
+        if not st:
+            return
+        step = st["steps"][st["i"]]
+        if step.get("cmd") and not st["sent"]:
+            self.send_text_cmd(step["cmd"])
+            st["sent"] = True
+        res = None
+        try:
+            res = step["judge"](st)
+        except Exception as e:                      # 判詞本身抛錯 ⇒ 當 INFO 講出嚟，唔准靜吞
+            res = ("INFO", f"判詞評估抛錯: {e}（唔當已證）")
+        if res is None:
+            if time.time() >= st["deadline"]:
+                res = step["tmo_v"]
+                if res:
+                    self._ltx_verdict(st, step, res)
+                    self._ltx_advance()
+            return
+        self._ltx_verdict(st, step, res)
+        self._ltx_advance()
+
+    def _ltx_summary(self):
+        n = self._ltx["tally"]
+        self._ltx_write("INFO", f"序列完：PASS {n.get('PASS', 0)}／WARN {n.get('WARN', 0)}／"
+                               f"FAIL {n.get('FAIL', 0)}／INFO {n.get('INFO', 0)}"
+                               f"（只計判詞行，唔計步驟標題）｜"
+                               "鏈路層以外（顏色／燈珠）一律未判")
+        self._ltx = None
+        self.ltx_state_lbl.configure(text="已跑完", foreground="#3f6")
+        self.ltx_run_btn.configure(state="normal")
+
+    def _ltx_poll(self):
+        """250 ms：由取證 buffer 增量餵 probe（唔另開串口），再推序列一步。"""
+        s = self.sender
+        if s:
+            total, base = s.log_total, s.log_base
+            if total < self._ltx_seen:
+                # 新 Sender ⇒ log_total/log_base 一齊歸零：重新起錨，**唔計**丟行（唔係截頭）
+                self._ltx_seen = base
+            elif base > self._ltx_seen:
+                # 截頭：`[base-1]` 之前嘅行已經俾 ring 丟走 ⇒ 老實登記幾多行睇唔到，
+                #   再由 base 繼續食留存行（舊寫法呢度連留存行都唔餵 ⇒ 判詞會誤報「板上冇講」）
+                self.probe.skipped += base - self._ltx_seen
+                self._ltx_seen = base
+            new = total - self._ltx_seen
+            if new > 0:
+                held = len(s.log_lines)
+                if new > held:
+                    # base 冇移動但一次過少咗好多行（GUI 卡死期間 ring 溢出）⇒ 食晒留存行＋登記
+                    self.probe.skipped += new - held
+                    rows = s.log_lines
+                else:
+                    rows = s.log_lines[self._ltx_seen - base:]
+                for st, tx in rows:
+                    if "[LED]" in tx or "[BLEBLOCK]" in tx:
+                        self.probe.feed(st, tx)
+                self._ltx_seen = total
+            if self.probe.snap:
+                sp = self.probe.snap
+                self.ltx_snap_lbl.configure(
+                    text=(f"最新快照 @{self.probe.snap_at}｜st={sp['st']}({sp['held_ms']}ms) "
+                          f"tgt={sp['tgt']} ready={sp['ready']} sub={sp['sub']} gate={sp['gate']} "
+                          f"onAir={sp['onAir']} fromScan={sp['fromScan']} fails={sp['fails']} "
+                          f"tx={sp['tx']} drop={sp['drop']} yield={sp['yield_ms']}ms"))
+        if self._ltx:
+            self._ltx_tick()
+        self.root.after(250, self._ltx_poll)
 
     def toggle_conn(self):
         if self.sender:
@@ -2472,7 +2889,192 @@ class App:
         self._apply_state(base)
 
 
+def _ltx_selfcheck() -> int:
+    """§26 連線測試序列本身嘅回歸測試：唔開 Tk、唔開串口，逐格餵**固件原文**（逐條
+    照抄 `src/LedLink.cpp` 嘅 Serial 輸出），再斷言每一步嘅判詞類別。
+
+    ⚠ 點解要寫喺本檔而唔係外部腳本：判詞 lambdas 全部係 `led_test_run()` 入面嘅 closure
+      （佢哋食同一個 `p = self.probe`），外面抄一份就係紅線 8 講嘅第二份真相。
+    ⚠ 時序全部靠 deadline 歸零強制到期 ⇒ 呢度唔 sleep、唔食牆鐘，結果必須可重現。
+    ⚠ 本 selfcheck 只證「判詞分類啱」，唔證「板嘅行為啱」；未燒之前一切仍以串口實數為準。
+    """
+    class Out:
+        def __init__(self): self.rows = []
+        def configure(self, **k): pass
+        def insert(self, pos, text, tags=None): self.rows.append((tags, text))
+        def index(self, pos): return f"{len(self.rows) + 1}.0"
+        def delete(self, a, b): pass
+        def see(self, pos): pass
+        def tag_configure(self, *a, **k): pass
+
+    class W:
+        def configure(self, **k): pass
+
+    class Sender:
+        def __init__(self):
+            self.stop_evt = threading.Event()
+
+    def verdicts(out):
+        got = []
+        for kind, text in out.rows:
+            if kind not in ("PASS", "WARN", "FAIL", "INFO"):
+                continue
+            # `_ltx_write` 落盤格式係 f"{kind:>4}  {text}" ⇒ 首 6 字係標籤＋間距，要剝走先至判得到
+            body = text[6:] if len(text) > 6 else text
+            if body.startswith("— ") or body.startswith("      "):
+                continue      # 步驟標題／註解行唔係判詞
+            if "序列開始" in body or "序列完" in body or "取證 buffer" in body:
+                continue
+            got.append((kind, body))
+        return got
+
+    cases = [
+        ("A 全程順利（掃描→連線→訂閱→入環→notify）",
+         [
+             ["[LED] st=IDLE(120 ms) tgt=(未定) ready=0 sub=0 gate=0 onAir=0 "
+              "fromScan=0 fails=0 tx=0 drop=0 yield=0 ms"],
+             [],          # ② gate=0 ⇒ PASS（食 ① 嗰份快照）
+             [],          # ③ tgt=(未定) ⇒ INFO
+             ["[LED] cmd: ~LED=scan → 下一次 IDLE 強制開一窗掃描（略過讓路閘一次）",
+              "[LED] 狀態 IDLE → SCANNING",
+              "[LED] 候選燈帶: IOTBTCD0 (08:65:F0:20:8C:D0 rssi=-71)"],
+             ["[LED] 連線燈帶 08:65:F0:20:8C:D0...",
+              "[BLEBLOCK] led_connect=2499876us ok=1 task=taskReadSerial core=1"],
+             ["[LED] 就緒 svc=0000FFFF-0000-1000-8000-00805F9B34FB "
+              "chr=0000FF01-0000-1000-8000-00805F9B34FB"],
+             ["[LED] FF02 訂閱成功", "[LED] 狀態 SCANNING → READY"],
+             ["[LED] cmd: ~LED=ON → 已入環（ready=1 tx=3 drop=0）"],
+             ["[LED] notify: power=on hsv=0a ff 80 led=140"],
+             [],
+         ],
+         ["PASS", "PASS", "INFO", "PASS", "PASS", "PASS", "PASS", "PASS", "PASS", "INFO"]),
+        ("B 命令根本未入板（映像冇 HUD_DEBUG_UI）",
+         [[], [], [], [], [], [], [], [], [], []],
+         ["FAIL", "INFO", "INFO", "FAIL", "FAIL", "FAIL", "INFO", "FAIL", "INFO", "INFO"]),
+        ("C 俾 Mac 搶連（gate=0、onAir=0、connect ok=0）",
+         [
+             ["[LED] st=IDLE(840 ms) tgt=08:65:F0:20:8C:D0 ready=0 sub=0 gate=0 onAir=0 "
+              "fromScan=1 fails=2 tx=0 drop=0 yield=0 ms"],
+             [], [],
+             ["[LED] cmd: ~LED=scan → 下一次 IDLE 強制開一窗掃描（略過讓路閘一次）",
+              "[LED] 狀態 IDLE → SCANNING"],
+             ["[LED] 連線燈帶 08:65:F0:20:8C:D0...",
+              "[BLEBLOCK] led_connect=2500001us ok=0 task=taskReadSerial core=1"],
+             [], [],
+             ["[LED] cmd: ~LED=ON → 丟棄（未連線／環滿）（ready=0 tx=0 drop=0）"],
+             [], [],
+         ],
+         # ⑥ FAIL＝ok=0 之後根本冇探索特徵；⑦ INFO＝構造上判唔到；⑧ FAIL＝板自己講 ready=0
+         ["PASS", "PASS", "PASS", "PASS", "FAIL", "FAIL", "INFO", "FAIL", "INFO", "INFO"]),
+        ("D 連到但唔係 Zengge（找不到服務）／冇 notify（report-on-change）",
+         [
+             ["[LED] st=IDLE(50 ms) tgt=(未定) ready=0 sub=0 gate=1 onAir=1 "
+              "fromScan=0 fails=0 tx=0 drop=0 yield=0 ms"],
+             [], [],
+             ["[LED] 狀態 IDLE → SCANNING"],
+             ["[LED] 連線燈帶 08:65:F0:20:8C:D0...",
+              "[BLEBLOCK] led_connect=120000us ok=1 task=taskReadSerial core=1"],
+             ["[LED] 找不到可寫特徵（不是 Zengge IOTBT 燈帶？）"],
+             [],
+             ["[LED] cmd: ~LED=ON → 丟棄（未連線／環滿）（ready=0 tx=0 drop=0）"],
+             [], [],
+         ],
+         ["PASS", "WARN", "INFO", "PASS", "PASS", "FAIL", "INFO", "FAIL", "INFO", "INFO"]),
+    ]
+
+    bad = 0
+    for name, script, expect in cases:
+        app = App.__new__(App)
+        app.sender = Sender()
+        app.probe = LedLinkProbe()
+        app._ltx_seen = 0
+        app._ltx = None
+        app.ltx_out = Out()
+        app.ltx_state_lbl = W()
+        app.ltx_run_btn = W()
+        app.ltx_snap_lbl = W()
+        app.ltx_mac_var = W()
+        app.sent = []
+        app.send_text_cmd = lambda c: app.sent.append(c)
+        app.root = W()
+        app.led_test_run()
+        for lines in script:
+            for i, tx in enumerate(lines):
+                app.probe.feed(f"00:00:0{i}.500", tx)
+            before = len(app.ltx_out.rows)
+            app._ltx_tick()
+            if len(app.ltx_out.rows) == before:      # 本步 judge 未回 ⇒ 用時鐘到期收口
+                app._ltx["deadline"] = 0.0
+                app._ltx_tick()
+        got = [k for k, _ in verdicts(app.ltx_out)]
+        ok = got == expect
+        print(f"[ltx] {name}: {'OK' if ok else 'MISMATCH'} got={got} expect={expect}")
+        if not ok:
+            bad += 1
+
+    # —— 餵食水位（`_ltx_poll`）：呢度錯嘅話判詞會「板上講過但工具冇見過」，最難取證 ——
+    class _Null:
+        def configure(self, **k): pass
+        def after(self, ms, fn): pass
+    class Ring:
+        def __init__(self):
+            self.log_lines = []
+            self.log_total = 0
+            self.log_base = 0
+            self.log_max = 3000      # 同 Sender.log_max_lines 同一口徑（截頭會移 base）
+            self.stop_evt = threading.Event()
+        def push(self, text):
+            self.log_lines.append(("00:00:00.000", text))
+            self.log_total += 1
+            over = len(self.log_lines) - self.log_max
+            if over > 0:
+                del self.log_lines[:over]
+                self.log_base += over
+    ring = Ring()
+    app = App.__new__(App)
+    app.sender = ring
+    app.probe = LedLinkProbe()
+    app._ltx_seen = 0
+    app._ltx = None
+    app.ltx_snap_lbl = _Null()
+    app.root = _Null()
+    ring.push("[RAW76] 唔關事嘅行")
+    ring.push("[LED] 狀態 IDLE → SCANNING")
+    ring.push("[LED] notify: power=on hsv=0a ff 80 led=140")
+    app._ltx_poll()
+    ok = (app.probe.ev["scan"] == 1 and app.probe.ev["notify"] == 1 and app._ltx_seen == 3)
+    print(f"[ltx] 餵食增量: {'OK' if ok else 'MISMATCH'} ev={app.probe.ev['scan']},"
+          f"{app.probe.ev['notify']} seen={app._ltx_seen}")
+    bad += 0 if ok else 1
+    # 截頭（ring 溢出）⇒ 要承認睇唔到幾多行，並照食留存行，唔准假裝「板上冇講」
+    ring.log_max = 2
+    for i, tx in enumerate(("[LED] 車鏈空轉逾 12000 ms 未命中 → 放行燈帶掃描一窗",
+                            "[LED] createClient 失敗（NimBLE 未就绪／內部 RAM 唔夠）",
+                            "[LED] FF02 訂閱成功")):
+        ring.push(tx)                 # 序號 3,4,5；留存 [4,5]、base=4 ⇒ 第 3 行真係睇唔到
+    app._ltx_poll()
+    ok2 = (app.probe.skipped == 1 and app.probe.ev["connfail"] == 1
+           and app.probe.ev["subok"] == 1 and app._ltx_seen == 6)
+    print(f"[ltx] 截頭承認: {'OK' if ok2 else 'MISMATCH'} skipped={app.probe.skipped} "
+          f"connfail={app.probe.ev['connfail']} subok={app.probe.ev['subok']} "
+          f"seen={app._ltx_seen}")
+    bad += 0 if ok2 else 1
+    # 新 Sender（計數歸零）唔准計入 skipped
+    ring.log_lines = [("00:00:09.000", "[LED] 狀態 IDLE → SCANNING")]
+    ring.log_total = 1
+    ring.log_base = 0
+    app._ltx_seen = 6
+    app._ltx_poll()
+    ok3 = (app.probe.skipped == 1 and app.probe.ev["scan"] == 2 and app._ltx_seen == 1)
+    print(f"[ltx] 新會話起錨: {'OK' if ok3 else 'MISMATCH'} skipped={app.probe.skipped} "
+          f"scan={app.probe.ev['scan']} seen={app._ltx_seen}")
+    bad += 0 if ok3 else 1
+    return bad
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--selfcheck":
+        sys.exit(1 if _ltx_selfcheck() else 0)
     root = tk.Tk()
     App(root)
     root.mainloop()
