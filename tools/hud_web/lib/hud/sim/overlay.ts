@@ -9,6 +9,7 @@
 //   sim 每 16 ms 一幀永遠重現唔到 ⇒ 雙端要食同一份語義先對得住帳。
 import { CX, CY, R_PANEL, SCREEN, hexColor, roundRectPath, blinkHoldStep, newBlinkHold } from "./geom";
 import { fsdOpa } from "./fsd";
+import type { PanelModel } from "../raw76/apply";
 import type { SimCtx } from "./viewctx";
 
 // ---- LVGL opa → 0..255（lv_style.h LV_OPA_* 定點值，唔係百分比字面量）----
@@ -290,20 +291,34 @@ const AP_FADE_END = 16;   // 底段色 = col × 16/255（舊 AP_BAND_FADE 尾段
 // §128：接管級 250 ms 脈動經狀態機（同 NaviUI.cpp s_apband_hold）
 const sApBandHold = newBlinkHold();
 
-function renderApBand(ctx: CanvasRenderingContext2D, s: SimCtx): void {
-  const m = s.model;
-  // AP 分級閘：apMainState 係衍生欄 = apAttention ? 3 : 0（Raw76Codec.cpp）
+/** AP 頂帶分級：0＝收帶／1＝即退出（琥珀常亮）／2＝接管（紅＋脈動）。
+ *  判據源頭＝NaviUI.cpp `navi_set_ap_band` 段；§S5 歌名膠囊（L5310-5311）同 §S6 簡報
+ *  單行（L5234-5235）都要食「帶喺屏 ⇒ 提示贏」呢個事實 ⇒ 判詞收埋喺呢度，唔准喺
+ *  brief.ts／media.ts 各砌一份（紅線 8）。 */
+function apBandLevel(m: PanelModel): 0 | 1 | 2 {
+  // apMainState 係衍生欄 = apAttention ? 3 : 0（Raw76Codec.cpp）
   // `: number` 係故意嘅：韌體欄位係 uint8，日後衍生值可能係 6/7，唔畀 TS 窄化咗個比較
   const apMainState: number = m.apAttention ? 3 : 0;
   const apQuitSoon = m.apHandsOnCode >= 5 || m.apStateCode === 8 || apMainState === 6;
   const apTakeOver = m.apStateCode === 14 || apMainState === 7;
-  // band_on：接管／即退出 其中一個＋D 檔
-  if (!(apTakeOver || apQuitSoon) || m.gear !== "D") {
+  if (!(apTakeOver || apQuitSoon) || m.gear !== "D") return 0; // band_on：接管／即退出＋D 檔
+  return apTakeOver ? 2 : 1;
+}
+
+/** `s_ap_warning_box` 有冇喺屏（= 未 HIDDEN）。 */
+export function apBandOn(m: PanelModel): boolean {
+  return apBandLevel(m) !== 0;
+}
+
+function renderApBand(ctx: CanvasRenderingContext2D, s: SimCtx): void {
+  const m = s.model;
+  const level = apBandLevel(m);
+  if (level === 0) {
     sApBandHold.wasActive = false;   // 收帶：下次開帶重錨定，第一拍必亮
     return;
   }
-
-  const col = apQuitSoon ? 0xff9500 : 0xff1e38; // 1=琥珀(255,149,0)／0=紅(255,30,56)
+  const apTakeOver = level === 2;
+  const col = level === 1 ? 0xff9500 : 0xff1e38; // 1=琥珀(255,149,0)／0=紅(255,30,56)
   // base：接管級 250 ms 脈動 OPA_90↔OPA_40；琥珀檔常亮 OPA_50
   let base: number;
   if (apTakeOver) {
@@ -368,19 +383,32 @@ let tpmsDEnterMs = 0;         // s_tpms_d_enter_ms
 // §128：四角共用一個最小保持狀態機（同 NaviUI.cpp s_tpms_hold；每次翻相仍然只有一波寫入）
 const sTpmsHold = newBlinkHold();
 
+/** 某一角胎壓膠囊今幀有冇上屏＝NaviUI.cpp L5074-5077 嗰條 `navi_show(cap)` 閘。
+ *  ⚠ §S3 G 值球閘門直接食呢個判詞（韌體嗰邊係 `lv_obj_has_flag(s_tpms_cap[2], HIDDEN)`）：
+ *   判據只有一份，唔准喺 gmeter.ts 砌第二條「好似胎壓」嘅條件（紅線 8）。
+ *  ⚠ 本函式**零狀態寫入**（得讀 selfCheck）⇒ 邊個先叫都一樣；檔位邊沿計時仍然
+ *   只由 `renderTpms` 每幀推一次（推雨次會令 5 s 窗口計錯）。 */
+export function tpmsCapShown(i: number, m: PanelModel, now: number): boolean {
+  const gearOk = m.gear === "D"; // L3921
+  const selfCheck = gearOk && tpmsDEnterMs !== 0 && (now - tpmsDEnterMs) < 5000; // L3932-3934
+  const low = m.tpmsReceived[i] && (m.tpms[i] < 2.5 || m.tpmsWarning[i]); // L3896-3899
+  const high = m.tpmsReceived[i] && m.tpms[i] > 3.2; // L3899
+  const v = m.tpms[i];
+  const valid = m.tpmsReceived[i] && v > 0.0 && v <= 5.0; // L3938-3939
+  return valid && gearOk && (selfCheck || low || high); // L3969-3971
+}
+
 function renderTpms(ctx: CanvasRenderingContext2D, s: SimCtx): void {
   const m = s.model;
   const now = s.now;
   const blinkPhase = blinkHoldStep(sTpmsHold, true, 500, now) ? 0 : 1; // 四輪共用呼吸相位
-  const gearOk = m.gear === "D"; // L3921 只限 D 檔（R/N/P 一律隱藏）
+  // 檔位閘（L3921 只限 D 檔）已收喺 `tpmsCapShown()`，呢度唔准再判一次。
   // §116⑥ 用家指令：非 D→D 邊沿重起計時，入檔頭 5000 ms 四粒全顯（有實測值先上屏），
   //  窗口過咗回復「只報異常」；喺 D 檔長期行駛唔會循環重放（L3928-3934）。
   if (m.gear !== tpmsGearLast) {
     tpmsGearLast = m.gear;
     if (m.gear === "D") tpmsDEnterMs = now;
   }
-  const selfCheck =
-    gearOk && tpmsDEnterMs !== 0 && (now - tpmsDEnterMs) < 5000; // L3932-3934
   const f = s.fonts;
 
   for (let i = 0; i < 4; i++) {
@@ -390,7 +418,7 @@ function renderTpms(ctx: CanvasRenderingContext2D, s: SimCtx): void {
     // valid（L3938-3939）：收過實測值＋0 < v ≤ 5（絕唔顯示 0／佔位值）
     const v = m.tpms[i];
     const valid = m.tpmsReceived[i] && v > 0.0 && v <= 5.0;
-    if (!(valid && gearOk && (selfCheck || low || high))) continue; // L3969-3971
+    if (!tpmsCapShown(i, m, now)) continue; // L3969-3971（判詞抽喺上面，兩端共食）
 
     const psi = valid ? Math.floor(v * 14.503774 + 0.5) : -1; // L3940：PSI = Bar×14.503774 四捨五入
     const valTxt = valid ? `${psi}` : "--"; // L3944-3945
@@ -455,7 +483,7 @@ const sSentryHold = newBlinkHold();   // §128：s_sentry_hold
 let sSentryOffs = 0;                  // s_sentry_offs（已上屏嘅暗拍下數）
 let sSentryLastOn = false;            // s_sentry_last_on（false＝本輪未寫過亮拍）
 
-/** naviui_sentry_flash_request()（NaviUI.cpp L1954-1957）——畀測試台將來觸發用。 */
+/** naviui_sentry_flash_request()（NaviUI.cpp L2756-2758）——畀測試台將來觸發用。 */
 export function sentryFlashRequest(): void {
   s_sentryFlashReq = true;
 }

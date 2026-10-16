@@ -11,10 +11,10 @@
 | 項目 | 值 | 來源 |
 |---|---|---|
 | MCU / 面板 | ESP32-S3（8MB flash, PSRAM）＋ **466×466 圓形 CO5300 QSPI AMOLED**，行距 466，col offset 6 / row offset 0 | `src/main.cpp:69-88` |
-| GUI 框架 | **LVGL 8.3.11**，`LV_COLOR_DEPTH 16`（RGB565），`LV_DISP_DEF_REFR_PERIOD 16 ms` | `src/lv_conf.h:4,147` |
+| GUI 框架 | **LVGL 8.3.11**，`LV_COLOR_DEPTH 16`（RGB565），`LV_DISP_DEF_REFR_PERIOD` §143#3 起 **5 ms**（舊 16 ms 同 `HUD_TICK_DRIVE_MS 16` 同頻 ⇒ 節拍撞齒；真正幀率上限仍係任務 tick） | `src/lv_conf.h:4,213`、`src/main.cpp:475` |
 | 數據源 | Tesla 發射器 → raw76 二進位 envelope（`0xA5 0xA5 0x5A` + 76 byte），608 bit 手解码 | `src/TeslaSerial.h:21,409`、`src/Raw76Codec.cpp` |
 | 渲染執行緒 | §115 起：`TaskDisplay` = **Core 1, prio 4**；`taskReadSerial` = Core 1, **prio 5**（壓過渲染，保證佇列餵食點）；NimBLE host = **Core 0**（prio 21，獨佔）⇒ BLE 活動唔再 preempt 渲染。`src/main.cpp` task 建立段 | `src/main.cpp:2576-2596` |
-| 動畫機制 | **完全冇 `lv_anim`／`lv_timer`** —— 全部時間行為用 `millis()/lv_tick` 手動積分喺 `NaviUI::update()` 度做 | `src/NaviUI.cpp:183-186` |
+| 動畫機制 | 除 **§143#8 白名單兩項**（檔位徽章 zoom、溫度膠囊換槽 Y 位移）之外**冇 `lv_anim`／`lv_timer`** —— 其餘時間行為用 `millis()/lv_tick` 手動積分喺 `NaviUI::update()` 度做；白名單由 `hudAnimAdmit()` 用**實際尺寸做啟動前硬閘**（`HUD_ANIM_MAX_SIDE 128`，超格即回 false ⇒ 呼叫端退回一次性寫入） | `src/NaviUI.cpp:1091-1123`（閘＋啟動）、`:4665`（膠囊）、`:6444`（徽章） |
 | 外部燈帶 | Zengge IOTBT BLE 燈帶，140 LED，**唔分區** | `src/LedLink.cpp` |
 
 ### 0b. §124：本檔以下數值已由 `#define` 升做 **NVS 可調**（預設＝本檔數字）
@@ -48,6 +48,12 @@ lv_scr_act:
      → s_brake_light_arc :2174 → s_arc_ap :2186 → s_bsm_arc_l/r :2204 → s_bsm_band_l/r :2221
      → s_turn_l/r_box :2225
   8  s_drive_layer       466×466 容器：光毯 canvas／s_speed_box／P 面板／R 面板 :2249
+     └ §S 新物件全部喺 drive 層**之內**，建立次序＝z 序（後建者蓋前）：
+        s_gm_box :3239（72×72 靶心，子 s_gm_dot :3248）→ s_media_pill :3265（170×22，子 label :3277）
+        → s_vinyl_disc :3289（136×136，子 s_vinyl_arc :3298／s_vinyl_dot :3316）
+        → s_vinyl_title :3330 → s_vinyl_artist :3341 → s_brief_card :3358（280×72，子 :3374/:3385）
+        ⇒ 簡報卡天然蓋喺最上（優先序「簡報 > 黑膠 > 膠囊」由 z 序＋旗標雙重成立）；
+          ⚠ §S5/§S6 全部只喺 `HUD_NAV_ANCS=1` 建立 ⇒ 出貨映像無呢批節點。
   9  s_rim_layer         466×466 容器（:2266）—— 下面 10 全部 reparent 入面，
      ⇒ 永遠蓋喺光毯之上（§101⑥），提示弧贏過充電環（用家紅線）
  10  §116① rim[] reparent 陣列順序 = **由底到頂**（:2279-2285）：
@@ -198,6 +204,34 @@ lv_layer_top:
 ### 2.4 Loading（从未 link）
 
 環 464×464：MAIN w8 `(20,30,45)` ＋ INDICATOR w8 `#00E676` 0..360 全環呼吸；「CONNECTING」ms28 白 @CENTER(0,−128)；「WAITING FOR VEHICLE」ms16 `(140,170,205)` @ (0,−100)。`NaviUI.cpp:2439-2474`
+
+### 2.5 【§S5】P 檔黑膠唱片（有歌就上盤，**取代車身底圖**）
+
+⚠ **存在前提**：本節全部物件只喺 `HUD_NAV_ANCS=1`（`-navi` env）編入；出廠預設 0 ⇒ 呢度嘅嘢喺出貨映像入面**一個符號都冇**（`nm` 實測，見 README §23）。數據源＝`naviAmsLast()` 靜態快照（Core 0 的 BLE 回調寫、Core 1 讀，冇 queue、冇新任務）。`NaviANCS.cpp:306+`、`NaviUI.cpp:1511-1540`
+
+| 件 | 幾何 | 寫入／成本口徑 |
+|---|---|---|
+| 碟面 `s_vinyl_disc` | **136×136** @CENTER(0, +2) ⇒ 盒 x165..301／y167..303（正正坐喺 §115 車身剪影墨帶 y166..304），盤心 (233,235)；`vinyl_draw_cb` 一次 `DRAW_MAIN` 畫完碟面＋3 條溝紋＋r26 圓標（§121 純黃 `LV_OPA_20`）＋r3 中心孔 | **純靜態**：換歌唔會重畫碟面 ⇒ 失效只嚟自顯隱邊沿；136 px 唔入 466 級黑名單，但 **>128 ⇒ `hudAnimAdmit()` 構造上唔准 `lv_anim`**（紅線 2），整盤亦唔准旋轉（逐幀轉＝整區重繪） |
+| 進度弧 `s_vinyl_arc` | 盒 **130**、`VINYL_ARC_W 6` ⇒ 筆畫帶 [59,65] 喺盤盒之內；`VINYL_ROT_DEG 270` ⇒ 0% 起點 12 點鐘（同充電環 `CHARGE_RING_ROT` 一個口徑） | 角度＝`elapsed/duration` 千分比 ×360；duration 冇資料（−1）⇒ 當 **0%，唔准猜** |
+| 唱針點 `s_vinyl_dot` | 8×8，軌道半徑 `VINYL_NEEDLE_R 62` ＝弧筆畫中心線；圓心一律食 `VINYL_DISC_C = VINYL_BOX_SIZE/2` ⇒ `vinyl_draw_cb` 嘅 `cx`（136/2＝68）同 `lv_arc.c:777-790 get_center()`（弧置中後 x1＝盒內+3，3+65＝**68**）**同一個點**，針頭永遠黐住弧尾 | 同弧共用**進度 key**（`s_vinyl_prog_done`）⇒ 一行資料最多一次 `lv_arc_set_angles`＋一次 `navi_set_pos`；入場 `= -1` 強制重寫一次（唔准帶住上程歌嘅進度）。⚠ 舊寫法食 67 ⇒ 針同弧中心線差 1 px，枱架睇到係「針冇插喺弧嗰度」 |
+| 歌名 `s_vinyl_title` | 200×19 @CENTER(0, **+82**) ⇒ 盒 x133..333／y305..323，**`lv_font_cjk_16`**（§S7 千字庫，自帶 ASCII＋tabular 數字 ⇒「26°C 多雲」混排唔使鏈字體） | `navi_label_set_text` 讀回比較；`vinyl_put_text()` 由 **seq 邊沿**驅動（`:5399-5402`），唔靠「有冇新 Progress」猜 ⇒ 泊車切歌盤冇收過都要換字，唔會留陳舊歌名 |
+| 歌手 `s_vinyl_artist` | 200×15 @CENTER(0, **+101**) ⇒ y326..340，`lv_font_cjk_12` | 空欄 ⇒ 空字串＋HIDDEN（`brief_put_line`），唔准留一粒空 label 佔失效面積 |
+| 暫停態 | `md.status==2` ⇒ 弧 `arc_opa`＋點 `bg_opa` 一次寫 **`LV_OPA_40`**，恢復 `LV_OPA_COVER` | bool 快取住邊沿 ⇒ 唔係逐幀寫 |
+| 優先序 | **簡報卡 > 黑膠 > 車身底圖**（三者食同一條 y 帶 ⇒ `s_brief_card_on`／`s_vinyl_on` 任一為真即 `bg_car_on=false`） | `:5763`（`bg_car_on` 一段必須喺媒體段**之後**，佢食本幀算出嘅兩個旗標）；無 ANCS 環境時兩旗標恆 false ⇒ 逐位等舊行為 |
+| 成本上限 | 1 Hz 一次 130×130 失效 ≈ 全屏 **3.8%** ⇒ 屬既有 TPMS/胎壓膠囊同級事件成本，**唔准升做逐幀**（iOS 側本來就 1 Hz 推 Progress，冇推就一個 bit 都冇寫） | `:5319-5445` |
+
+**讓路（紅線 1）**：黑膠同車身剪影同區互斥 ⇒ 結構上唔可能疊字；車速／光毯路徑一字冇改。
+
+### 2.6 【§S6】P 檔車主簡報卡（上車自動報天氣／行程）
+
+* 卡 **280×72** @CENTER(0, +2) ⇒ x93..372／y199..270，圓心帶；兩行本地 y `BRIEF_LINE1_Y 10`（天氣）／`BRIEF_LINE2_Y 36`（行程），一律 `lv_font_cjk_16`，內文字闊 `BRIEF_TEXT_W 256`。
+* 視窗 `BRIEF_HOLD_MS **12000**`；倒數錨點＝`naviAncsBriefUpdateMs()`（Core 0 **落信箱嗰一刻**嘅 millis），UI 唔准自己攞「第一次睺到」嘅時間 ⇒ 跨檔位重入時唔會報舊聞。
+* 冇「檔位邊沿」旗標：可見性由「視窗 ∧ 當前檔位」每幀重算 ⇒ P→D 換檔卡自動退、單行自動入（多一份狀態就多一份會漂的可能）。
+* 優先序：**簡報 > 黑膠/膠囊 > 車圖**，加上「AP 頂帶／安全提示贏」同 §S5 膠囊一條規；280>128 ⇒ **唔准 `lv_anim`**，收起即整卡 HIDDEN，唔准「淡出半成品」。
+* 成本：12 s 視窗只係整數比較 ⇒ 穩態（冇新報）每幀成本＝零。
+* 數據源＝`naviAncsBrief()` mailbox＋`naviAncsBriefSeq()`／`naviAncsBriefUpdateMs()`；解析器 `NaviText.h:199-274`（`【HUD】`／`[HUD]` 前綴、天氣／行程兩段，任一段缺 ⇒ 只寫有嘅嗰段）。
+* 取證行（`HUD_DEBUG_UI`）：`[BRIEF] seq= age= card= line= weather="…" schedule="…"`，只喺 seq 邊沿印。
+`NaviUI.cpp:794-806`（`brief_put_line`）、`:3352-3395`（建立）、`:5240-5317`（update）
 
 ---
 
@@ -367,6 +401,29 @@ lv_layer_top:
 車內粒**藍漸變** `#2A6EA6→#0E2E45`（邊框 `#8CC6F0`、風扇圖標）、車外粒**橙漸變** `#4A2A08→#B96A16`（邊框 `#F0B267`、太陽圖標），膠囊 **88×26（§125 加長，舊 72）**；數字色帶照 §112（>25 柔和紅 `#E85C5C`／18..25 白／<18 冰藍 `#6FB6FF`）。槽位：**P 檔常駐** @CENTER(**∓48**,+92)（y 312..337）；**R／N 頂槽** y 60..86；**D 檔一律隱藏**（§117④，取代 §116④d「AP 頂帶 active 先收」——用家：行車中無意義）。write-only-on-change：整數 °C 冇變 ⇒ 零寫入；成組顯隱記於 `s_temp_grp_hidden`。`NaviUI.cpp:2352-2392,3545-3608`
 **限速牌**：`ms16 @CENTER(0,−158)`，超_speed 閃 `250 ms 紅 #FF3038 ↔ 白` 嘅碼保留但**硬 disabled（`lim=-1`）** ⇒ 而家唔會上屏。
 
+### 5.15 【§S3】動態 G 值球（Sport Chrono 式靶心，`HUD_GMETER=1` **預設開**）
+
+* 盒 **72×72** @CENTER(**−101**, **+119**)（= 圓幕左下 C 位，壓喺 pedal 漸變帶之上）；`gmeter_draw_cb` 一次 `DRAW_MAIN` 畫完兩圈＋十字 ⇒ 失效面積恆 72×72，**唔碰 466 級物件／唔開 `lv_arc`／唔食 `lv_anim`**；閒時整粒 HIDDEN ⇒ 零繪製成本。`NaviUI.cpp:661-720`、`:3234-3257`
+* 動態物件得返一粒 **8×8** 點（`s_gm_dot`），`GM_RING_PX 28` ⇒ 1.0 G ↔ 28 px（28+4=32 < 36 ⇒ 點構造上永遠唔出圈）；1.0/0.5 圈係**純刻度唔係數據**。
+* 數據口徑（**全部由 raw76 推導，冇 IMU、冇 0–100 計時器**——用家明文）：
+  * 縱向 `G_lon = Δv(m/s) / (Δt · 9.81)`：v 係**整數 km/h** ⇒ 導數天生係階梯，所以一次樣本只當「衝量」，新鮮期 `GM_SAMPLE_HOLD_MS 400` 之後 target 歸零，點返唔返到中由 `HudFollow` 半衰期（`GM_LON_HALF_MS 400`）決定，**同幀距無關**（§143 #6 口徑）。
+  * Δt 取「見到整數車速變化嘅拍」做 timestamp，鉗 `GM_MIN_DT_MS 50 .. GM_MAX_DT_MS 500`：低於 50 算唔到導數、高於 500 係熄屏／長停頓嘅陳舊對 ⇒ **歸零當冇數據，唔造一個假 G**。
+  * 橫向 `G_lat = v²·tan(δ_front)/(L·9.81)`，`δ_front = 舵角/GM_STEER_RATIO 10.3`、`GM_WHEELBASE_M 2.875`（Model 3/Y）；連續量、每幀算、半衰期 250 ms 跟手。舵角上限**複用 `FSD_STEER_CEIL_DEG`**（同一條訊號衛生規矩，唔砌第二份），唔碰光毯幾何本體。
+  * 合成：`|G|>1` 時**整條向量等比縮落圓上**（鉗分量會畫出「斜但唔減速」嘅假角）；`gy = −G_lon` ⇒ 加速畫面上方。
+* 閘門（紅線 1「唔准遮車速／光毯」）：`gear=='D'` ∧ `speed>25` ∧ `s_fsd_opa==0` ∧ 左後胎壓膠囊 `s_tpms_cap[2]`（x77..159／y344..372）隱藏。⚠ `s_fsd_opa` 呢度食嘅係**上一幀**值（光毯淡出段喺本段之後先跑），同 `gov_tick()` 同一個口徑 ⇒ 淡出尾巴最多慢一幀讓位，唔係永久重疊。
+* 寫入紀律（紅線 2）：除唯讀運算外，本段唯一可能嘅寫入＝點嘅**整數**位置；`px/py` 未跨整數格 ⇒ 一個 bit 都冇寫 ⇒ 穩態行車唔增加失效來源。
+* ⚠ **兩條未收口**：① 舵角**刻度**（1°/tic）未同實車對帳；② **符號口徑待實車對調**——枱架只能證「舵角＋ ⇒ 點向右」，實車先至證 raw76 舵角符號係咪同駕駛員視角一致（§117⑦ 羅盤就係呢類翻轉取證）。
+* 取證行（`HUD_DEBUG_UI`）：1 Hz `[GM] glon= glat= px= py= steer= v= dt=` ⇒ 判「球郁唔郁／方向啱唔啱」唔靠眼。`:5226-5235`
+
+### 5.16 【§S5／§S6】D／N 一行膠囊：歌名 5 s 全收起、簡報借同一格
+
+⚠ 只喺 `HUD_NAV_ANCS=1` 存在（同 §2.5／§2.6）。`NaviUI.cpp:1511-1551`、`:3259-3351`、`:5319-5445`
+
+* 膠囊 **170×22** @BOTTOM_MID(**+30**, **−88**) ⇒ 盒 x178..348／y356..377，內文字闊 `MEDIA_PILL_TEXT_W 154`（170−兩側 pad 8），`lv_font_cjk_16`。⚠ **對拍板稿嘅公開偏離**：拍板時嘅 224×22 @ (0,−88)（x121..345）同 §5.15 G 球（x96..167／y316..387）**重疊 47×22**——嗰份座標寫喺「G 球 54×54 側翼」方案仲存活嘅時候，用家拍板③改 C 位之後冇人重量過；本批揀「**縮膠囊、唔郁球**」（球係行車動態主資訊，膠囊 5 s 自動收起屬次要資訊，代價由後者付）。帶表：344..372 下排胎壓／361..377 能耗條死位／378..422 檔位徽章 ⇒ 膠囊企能耗條死位、下緣距徽章 1 px；圓幕右下角 (115,144) r≈184 <213 ✓。
+* 觸發＝**變號先露面**（`mseq != s_pill_seq_last` ∧ D/N ∧ 有曲 ∧ AP 頂帶唔活躍 ∧ 簡報冇借位），`MEDIA_PILL_HOLD_MS 5000` 後**全收起**（拍板④：唔准縮細、唔准留半成品）。170>128 ⇒ 唔准 `lv_anim`。
+* ⚠ 「變咗號但唔准露面」照記號數（`:5359-5363`）：冇呢一行會造出「返到車道先彈出半舊嘅歌」——舊內容唔應該有露面權。
+* 簡報 D/N 單行**借同一格**（底＋label 都共用，唔起第三個物件）：`天氣 · 行程`（`BRIEF_JOIN " · "` 係 ASCII ⇒ 唔食 CJK 字庫），超 154 px 由 `LV_LABEL_LONG_DOT` 截（唔准縮字級、唔准自砌第二條帶）；`s_brief_line_on` 喺度 ＝「呢個帶已經俾人借走」⇒ §S5 只准記號數、唔准寫字唔准露面。
+
 ---
 
 ## 6. 跨檔位／全屏效果
@@ -421,8 +478,10 @@ lv_layer_top:
 
 * `~R` 立即重連｜`~D` 一次性 BLE 診斷｜`~L` dump FlightLog｜`~C` 清 log｜`~F[=GO]` report/format｜`~SEAM[=sec|OFF]`｜`~RG=0..3`｜`~SL=0/1`｜`~SLF=<hex>,<0..6>,<0..16>[,<dcs>]`｜`~SENT`｜`~BYE`。全部 `#if HUD_DEBUG_UI`，23 字行緩衝、CR/LF 結尾、大小寫归一。`TeslaSerial.cpp:262-398`
 * 数据注入：`0xA5 0xA5 0x5A` + 76 byte raw76（`tools/inject_scenarios.py`，含 `charge`／`charge_door` preset 自動 11 kW、`pedal_ramp` 用真功率全行程 0→135→−81→0）。
-* 取證行：`[UI]`（2 s，含 `rg=`/`pu=`/`slg=`/`f=`/`q=`/`lag=`）、`[FLUSH_STAT]`（1 s，`n/full/px_sum/t_max/reg/rows/all/src=bg,show,flash,arc`）、`[FR_FRAME]`（`r/push/px/bus/gap_max`，merged 模式下 `gap_max` 必須恆 0 = 無撕裂正证据）、`[FSD86]`（`quad/edge/ctr/rul/arr/clip` ＋ `bb/bbpx`）、`[DISP]`、`[FREEZE]`、`[RXSTALL]`、`[MEM]`、`[CHGRING]`（環 LUT 幾何自校）、`[SEAM]`、`[FAREWELL]`、`[SLGATE]`/`[SLRD]`。
+* 【§S】ANCS／AMS 注入（**只喺 `-navi` env 存在**，`#if HUD_NAV_ANCS` ⇒ 出廠鏈零符號）：`~NAVA=<通知文本>`（導航信箱）、`~HUDB=[HUD] 26°C 多雲 | 15:30 專案會議`（天氣／行程簡報）、`~MEDIA=<歌名>|<歌手>|<時長秒>|<狀態 0..3>[|<已播秒>]`。⚠ 三條都食 `s_cmdRaw`（toupper **前**副本）⇒ 歌名大細寫唔會俾砌爆；⚠ `~MEDIA=` 五欄**一律** `|` 分隔（`naviAmsInjectTest` 只逐 `|` 切，寫 `,` 會連歌名尾一齊變 status 欄）；⚠ **偏移**：`~HUDB=` 連 `~` 6 字節、`~MEDIA=` 連 `~` **7** 字節（`TeslaSerial.cpp:420,423-431`）；行長 >95 B 成條丟掉（`TeslaSerial.cpp:570`「too long, discarded」，唔係截短）⇒ 緩衝係 `#if HUD_NAV_ANCS ? 96 : 32`（`:290-294`），日常映像照食 32，唔憑白多 64 B。
+* 取證行：`[UI]`（2 s，含 `rg=`/`pu=`/`slg=`/`f=`/`q=`/`lag=`）、`[FLUSH_STAT]`（1 s，`n/full/px_sum/t_max/reg/rows/all/src=bg,show,flash,arc`）、`[FR_FRAME]`（`r/push/px/bus/gap_max`，merged 模式下 `gap_max` 必須恆 0 = 無撕裂正證據）、`[FSD86]`（`quad/edge/ctr/rul/arr/clip` ＋ `bb/bbpx`）、`[DISP]`、`[FREEZE]`、`[RXSTALL]`、`[MEM]`、`[CHGRING]`（環 LUT 幾何自校）、`[SEAM]`、`[FAREWELL]`、`[SLGATE]`/`[SLRD]`；【§S】新增 `[GM]`（1 Hz，`glon= glat= px= py= steer= v= dt=`）、`[MEDIA]`（seq 邊沿，`st= rate= el= du= cut= pill= vinyl= title= artist=`）、`[BRIEF]`（seq 邊沿，`seq= age= card= line= weather= schedule=`）、`[ANCS]`／`[AMS]`／`[AMS?]`（解析唔到嘅 payload 印前 32 B hex 後**原樣返回**，快照一個 bit 冇改）。
 * 編譯閘：預設 env `HUD_DEBUG_UI=1`、**`HUD_AUX_BADGES=0`**（能耗條＋C/S 徽章唔建立）、`HUD_MERGED_FLUSH=1`、`HUD_FULL_REFRESH=1`（降級路）、`HUD_INV_VERIFY=0`、**FLIGHTLOG 未定義** ⇒ flash 取證 historically 冇 mount。量測 env：`-lean`（debug 面全關）、`-mf`（顯式 merged）。`platformio.ini:18-152`、`HudFeatures.h:36-42`
+* 【§S】功能閘：**`HUD_NAV_ANCS` 出廠 0**（`HudFeatures.h:108-110`）⇒ §2.5／§2.6／§5.16 全部（黑膠＋膠囊＋簡報卡＋`lv_font_cjk_*`＋`NaviANCS.cpp` AMS 段＋三條注入命令）喺出貨映像**零符號**；只有 `[env:esp32-s3-devkitc-1-navi]`（`platformio.ini:439`）用 `-DHUD_NAV_ANCS=1` 開。⚠ 反觀 **`HUD_GMETER` 出廠 1**（`HudFeatures.h:122-124`）⇒ §5.15 個球係出貨功能，default 映像 RAM 由 §143 嘅 145,736 變 **145,808**（+72 B）屬預期，唔係回歸。
 
 ---
 
@@ -444,7 +503,7 @@ lv_layer_top:
 | 踏板帶「深度階」 | §94④ 否決：端色恆全飽和，功率只用高度 |
 | SOC 低電量跳色／白↔灰 500 ms 脈動 | §101②／§110① 已取消，**淨環色承載分級** |
 | 转向弧黑框外底弧 | §100① 已删（佢留咗 6 px 黑框） |
-| LVGL 原生 `lv_anim`／`lv_timer` | 项目完全冇用，全部手動積分 |
+| LVGL 原生 `lv_anim`／`lv_timer` | §143#8 起得返**白名單兩項**（檔位徽章＋溫度膠囊，`hudAnimAdmit()` ≤128 px 硬閘）；其餘一律手動積分。⚠ §S 三件新元素（膠囊 170／卡 280／盤 136）全部超格 ⇒ **構造上唔准接 `lv_anim`**，失敗方向係退回一次性寫入 |
 
 ---
 
@@ -453,3 +512,6 @@ lv_layer_top:
 * 每一項固件充電/版面改動必須鏡像入 `tools/hud_web/lib/hud/sim/*.ts`（紅線：「所有數值／色值／字串照抄源碼，唔准憑感覺調」）＋ `tools/hud_simulator.py`。§111③ 已同步（`charge.ts:133-143`）。
 * 燈帶字节必須三邊一致：固件 `LedLink.cpp` ＝ `tools/hud_simulator.py:104-259` ＝ `tools/hud_web/lib/hud/zengge/{encode,mapping}.ts`（`test_zengge_consistency.py` 係閂）。
 * 已知三方唔一致：`tools/test_3ba1_colors.py`／`test_all_effects_v2.py` 用 BLUE `0xAA`（純藍），固件/網頁用 `0x95`（色相 217°）⇒ **以固件為準**。
+* 【§S】**字庫三份源必須同步**（順序唔可逆，反方向就係假字庫）：`tools/build_cjk_set.py`（DOMAIN_WORDS＋本倉語料高頻榜 ⇒ 唯一輸入）→ `tools/cjk_chars.txt`（1317 字清單）→ `tools/gen_font_universal.py` 烘焙 `src/lv_font_cjk_16.c`／`_12.c`（**兩粒 .c 檔頭有 `Opts:` 逐字記低烘焙指令**，含 `--gate-macro HUD_NAV_ANCS`）→ 枱架兩端：`tools/hud_web/lib/hud/sim/lvfont.ts`（**同一份 LVGL glyph bitmap**，唔係另砌一份度量表）＋ `tools/hud_web/components/hud/display/DisplayTab.tsx` 面板讀 `src/lv_font_cjk_16.c` actual glyphCount。改字集＝要重跑烘焙＋`tools/check_lv_font_cjk.py` 覆核（嚴升序／gid 連續／bitmap 唔越界），淨改 .c 唔改清單＝下一批烘焙會覆寫返。
+* 【§S】缺字（fallback）口徑：**未入庫嘅 CJK ⇒ LVGL 用文字色畫 1 px 空心方**（`LV_USE_FONT_PLACEHOLDER` 默認 1，§140 已實名過呢個地雷）⇒ 歌名／歌手／天氣／行程任何專有名詞都可能食方框；判詞面＝面板列「未命中碼位清單」（`check_lv_font_cjk.py` 輸出），唔准靠「睇落怪怪」收口。已知殘留缺字示例：孤(U+5B64)／勇(U+52C7)／奕／迅（人名用字，語料冇）。
+* 【§S】三件新元素嘅 sim 鏡像：`sim/gmeter.ts`（靶心幾何＋`gmeterOn()` 四條閘逐位抄 `NaviUI.cpp:5143-5145`）、`sim/media.ts`（膠囊 5 s／黑膠進度 key／seq 邊沿）、`sim/brief.ts`（12 s 窗＋借位）；常量**逐粒落喺自己嗰檔**（`GM_BOX_DX -101`＝gmeter.ts:14、`MEDIA_PILL_W 170`／`VINYL_BOX_SIZE 136`／`VINYL_DISC_C`＝media.ts:14/21/23、`BRIEF_CARD_W 280`＝brief.ts:12），每條都註明源頭 `NaviUI.h L###` ⇒ 改固件常數要逐處跟，唔使改 `geom.ts`；⚠ 呢三粒只喺 `HUD_NAV_ANCS`／`HUD_GMETER` 對應面渲染，出貨 env 面本檔 §0.1 已註明無 §S 節點。

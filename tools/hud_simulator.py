@@ -38,6 +38,12 @@ HUD 離車調試介面 — 唔使落車，喺桌面直接模擬 76-byte raw76 �
     語義同舊版逐 byte 相同（舊單滑桿照行）；打勾先每幀交替 idx，並即時顯示
     int8_t 表示閘（§140b⑥ 收口）⇒ raw 442／idx 1（+181.0°C）會寫明「>127 ⇒ 固件唔寫入
     ⇒ 膠囊維持舊值」；舊版預測「板畫 −75°C」嘅口徑已隨固件閘失效，呢度跟住改。
+  * 「雷達 / BLE 觀測面」（`-radar` 映像）：雷達**唔食 raw76 欄**（設備表喺板入面
+    NimBLE 掃描回調產生）⇒ 幀解碼對帳結構上永遠見唔到佢，呢頁就係佢嘅事實面。
+    命令 `~RD=1|0`／`~RD`／`~RDB[=<ms>]` 全部即時從 `src/TeslaSerial.cpp` 掃分支確認；
+    格仔＋自動判詞只食板自己印嘅 `[RADAR]`／`[RADARUI]` 行（`adv_rej=` 係
+    `radarAdvCompanyGuard()` 硬閘有冇響嘅證據 ⇒ 呢度冇、亦唔會有任何注入他人身份嘅入口）。
+    ⚠ 圓盤版面（104 px）本工具唔渲染、亦未鏡像去 `tools/hud_web` ⇒ 版面判詞只能用板。
 
 用法（⚠ 必須用 brew python：系統 /usr/bin/python3 嘅 Tk 8.5 喺新版 macOS
      係出了名嘅「空白窗」bug；brew python 先要 `brew install python-tk@3.14`）：
@@ -56,6 +62,7 @@ import time
 import json
 import math
 import threading
+from functools import lru_cache
 from pathlib import Path
 
 try:
@@ -179,6 +186,151 @@ TAG_IN_LINE_RE = re.compile(r'\[([A-Z][A-Z0-9_]{2,15})\]')
 LOG_CRASH_RE = re.compile(
     r'Guru Meditation|abort\(\)|panic|Stack canary|__assert_func|Invalid image block|'
     r"can't boot|boot:0x0 \(DOWNLOAD|Rx timeout|download mode")
+
+
+def ms_stamp(now=None):
+    """`HH:MM:SS.mmm`：取證 buffer 全部用呢一份時間戳（幀距／節流判詞秒級量唔到）。"""
+    if now is None:
+        now = time.time()
+    return (f"{time.strftime('%H:%M:%S', time.localtime(now))}"
+            f".{int((now % 1) * 1000):03d}")
+
+# ============================================================================
+# §S7/S8 CJK 字庫覆蓋：由 `src/lv_font_cjk_16.c` 即時讀 unicode_list，唔準抄一份字集
+# ----------------------------------------------------------------------------
+# 點解要讀烘焙後嘅 `.c` 而唔讀 `tools/cjk_chars.txt`：後者係**生成前**嘅輸入清單，
+#   前者先係板入面嘅真相。生成腳本嘅 `--check-notdef` 會踢走 Noto Sans TC 冇字形嘅字
+#   （§S7 實測踢走「对帧开当扫数旧时来档进远」等簡體殘留），所以讀輸入清單會得出
+#   「呢個字有字庫、板上畫到」嘅**假判詞** ⇒ 判詞必讀落板嗰份。
+# 查表算式同 LVGL 一致（`lv_font_fmt_txt.c:209` SPARSE_TINY）：
+#   `rcp = ord(ch) − range_start`，`rcp > range_length` ⇒ miss；否則喺 uint16 **升序**
+#   `unicode_list` 二分 ⇒ 命中先有字形。呢度直接用 set 等價（升序性由
+#   `tools/check_lv_font_cjk.py` 另行覆核，兩支腳本職責唔同：嗰支證結構，呢支證覆蓋）。
+# ⚠ 檔唔喺度 ⇒ 回傳 None，判詞要老實講「字庫未生成」，唔准当「全部字都冇」
+#   （前者係工具鏈狀態，後者會誤導用家以為渲染壞咗）。
+# ⚠ 用 16 px 嗰份做判詞對 12 px 一樣成立：兩粒字庫由**同一份字集**生成 ⇒ 實測
+#   `set(16) == set(12)`（各 1305 粒）。若日後的字庫唔再同源，就要逐檔查。
+# ============================================================================
+FONT_CJK_16 = SRC_DIR / "lv_font_cjk_16.c"
+_FONT_RANGE_RE = re.compile(r"\.range_start = (\d+)")
+_FONT_UNI_RE = re.compile(r"0x([0-9A-Fa-f]{4})")
+
+
+@lru_cache(maxsize=1)
+def load_cjk_glyphs(path: Path = FONT_CJK_16):
+    """回傳 (codepoint set, range_start)；檔唔存在／未生成 ⇒ (None, None)。"""
+    try:
+        txt = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None, None
+    m = _FONT_RANGE_RE.search(txt)
+    head = txt.find("unicode_list_0[] = {")
+    if not m or head < 0:
+        return None, None            # 結構唔對 ⇒ 唔猜，交呼叫端講「未生成」
+    tail = txt[head:]
+    tail = tail[:tail.find("};")]
+    range_start = int(m.group(1))
+    return {range_start + int(h, 16) for h in _FONT_UNI_RE.findall(tail)}, range_start
+
+
+def cjk_missing(text, glyphs):
+    """逐字查：回傳未命中字符（去重、按 U+ 排序）。空格永遠算命中。"""
+    if glyphs is None or not text:
+        return []
+    return sorted({ch for ch in text if ch != " " and ord(ch) >= 0x20
+                   and ord(ch) not in glyphs}, key=ord)
+
+
+def cjk_missing_note(text, glyphs):
+    """一行判詞：命中情況＋缺字清單（帶 U+XXXX，因為肉眼分唔出「囗」同「口」）。"""
+    if glyphs is None:
+        return "⚠ 未搵到 src/lv_font_cjk_16.c ⇒ 先跑 tools/gen_font_universal.py（未生成唔代表板上缺字）"
+    miss = cjk_missing(text, glyphs)
+    checked = len([ch for ch in text if ch != " " and ord(ch) >= 0x20])
+    if not text:
+        return f"字庫 {len(glyphs)} 粒；未輸入文字"
+    if not miss:
+        return f"字庫 {len(glyphs)} 粒；{checked} 字全部有字形 ✓"
+    return (f"字庫 {len(glyphs)} 粒；{checked} 字 ⇒ 缺 {len(set(miss))} 粒（板上會食空心方框）："
+            + " ".join(f"{ch}(U+{ord(ch):04X})" for ch in miss))
+
+# ============================================================================
+# 雷達 / BLE 觀測面取證（`[RADAR]`／`[RADARUI]`／`cmd: ~RD*`）
+# ----------------------------------------------------------------------------
+# 點解要喺度解析行：雷達**冇 raw76 欄**（設備表全部喺板入面嘅 NimBLE 掃描回調產生，
+#   冇經車況鏈）。所以「幀解碼對帳」嗰條路結構上永遠見唔到佢 ⇒ 唯一事實面係串口行。
+#   判詞（幾時算未收口／幾時算硬閘響咗）一律由**板自己講出嚟嘅數**推；cap／blips／
+#   ceil／cool 呢啲常數直接讀 `觀測面就緒` 嗰行，改咗固件常數呢度自動跟，唔抄第二份。
+# ⚠ 呢度**冇**亦唔會有任何「注入他人身份」嘅入口：板上 `radarAdvCompanyGuard()` 係
+#   構造性硬閘（非自家 company id 一律唔准上 air），`adv_rej=` 就係佢有冇擋過嘅證據
+#   （正常行車應恆零）。面板只係報告呢個計數，唔係提供繞過佢嘅按鈕。
+# ============================================================================
+RADAR_LINE_RE = re.compile(r"\[(RADAR|RADARUI)\]|\[TeslaSerial\] cmd: ~RD")
+# 值限 ASCII 欄：`done=3）` 呢類尾隨全形括號唔可以入值（否則計數變字串）
+_RADAR_KV_RE = re.compile(r"\b([a-z][a-z0-9_]*)=([A-Za-z0-9_.:+/\-]+)")
+_RADAR_SEQ_RE = re.compile(r"burst #(\d+)")
+_RADAR_MS_RE = re.compile(r"(\d+)\s*ms")
+_RADAR_HEX_RE = re.compile(r"(?:hex=|last_adv=)([0-9A-Fa-f][0-9A-Fa-f ]*)$")
+
+
+def radar_line_kind(text):
+    """行 → 類別（只俾 GUI 揀色／計數，唔改變判詞內容）。"""
+    if "cmd: ~RD" in text:
+        return "cmd"
+    if "[RADARUI]" in text:
+        if "armed=" in text:
+            return "dump"
+        if "last_adv=" in text:
+            return "adv"
+        return "note"
+    if "觀測面就緒" in text:
+        return "ready"
+    if "拒絕" in text or "失敗" in text or "負載" in text:
+        return "reject"
+    if "結束" in text:
+        return "burst_end"          # 要先過「結束」先至輪到 `burst #`
+    if "burst #" in text:
+        return "burst_start"
+    if "st=" in text:
+        return "hb"
+    return "note"
+
+
+def radar_parse(text):
+    """拆欄位。`hex=`／`last_adv=` 中間有空格 ⇒ 另行用 `_RADAR_HEX_RE` 食成串。"""
+    out = dict(_RADAR_KV_RE.findall(text))
+    m = _RADAR_HEX_RE.search(text)
+    if m:
+        out["adv_hex"] = m.group(1).strip()
+        # 通用 KV 掃會將 `hex=FF 00 …` 只食到第一粒 ⇒ 留低一個殘缺值會誤導對帳，刪走
+        out.pop("hex", None)
+        out.pop("last_adv", None)
+    m = _RADAR_SEQ_RE.search(text)
+    if m:
+        out["burst_seq"] = m.group(1)
+    m = _RADAR_MS_RE.search(text)
+    if m:
+        out["burst_ms"] = m.group(1)
+    return out
+
+
+def load_radar_cmds(path):
+    """掃 `src/TeslaSerial.cpp` 睇板上而家得唔得有 `~RD*` 分支 ⇒ 回傳實際指令名集合。
+    點解要掃：按鈕清單如果係抄嘅，固件改名／移除分支之後，枱架會照樣發一條板睇唔到
+      嘅命令，然後用家花時間研究「點解冇反應」。掃出嚟先至可以即時講「呢條分支冇」。"""
+    cmds = set()
+    try:
+        txt = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return cmds
+    for m in re.finditer(r'(?:strcmp|strncmp)\(\s*name\s*,\s*"(RDB?=?[01]?)"', txt):
+        key = m.group(1)
+        cmds.add(key.rstrip("=") if key.endswith("=") else key)
+        cmds.add(key)
+    return cmds
+
+
+RADAR_CMDS = load_radar_cmds(SRC_DIR / "TeslaSerial.cpp")
 
 # ============================================================================
 # §124 用家配置（NVS）鏡像：欄位定義由 src/HudConfig.cpp 嘅 kCfgFields 即時解析
@@ -812,11 +964,24 @@ class Sender(threading.Thread):
         self.log_total = 0
         self.log_base = 0           # log_lines[0] 嘅絕對序號（截頭會移位，GUI 水位靠佢）
         self.log_crash = 0          # 命中 LOG_CRASH_RE 嘅行數（由來全計，唔受過濾影響）
-        self.log_tags = {}          # tag -> 累计行数（只統計 [TAG] 開頭嗰種）
+        self.log_tags = {}          # tag -> 累計行數（只統計 [TAG] 開頭嗰種）
         # 實際落線嘅最後一幀（76B payload）＋嗰幀嘅 mux 後狀態，俾 inspector 對帳
         self.last_wire_frame = b""
         self.last_wire_state = {}
         self.last_wire_at = 0.0
+        # —— 雷達觀測面（`[RADAR]`／`[RADARUI]`／`cmd: ~RD*`）：板上唯一事實面係串口行，
+        #   呢度只係把行拆成欄位留底，唔喺工具度重劃一份規則（常數讀 `觀測面就緒` 嗰行）。
+        #   ⚠ 雷達唔食 raw76 欄 ⇒ 呢度嘅數字同「幀解碼對帳」tab 完全無關，兩邊唔准互推。
+        self.radar_lines = []          # [(stamp, kind, text)]
+        self.radar_max_lines = 400
+        self.radar_total = 0
+        self.radar_live = {}           # 欄名 → 最新值（板自己講嘅數）
+        self.radar_live_at = {}        # 欄名 → 寫入嗰下 time.time()（判陳舊）
+        self.radar_burst = {"start": 0, "end": 0, "reject": 0}
+        self.radar_last_reject = ""
+        self.radar_caps = ""
+        self.radar_adv_hex = ""
+        self.radar_cmd_echo_at = 0.0   # monotonic：板最後一次 echo `cmd: ~RD*` 嘅時刻
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
 
@@ -859,14 +1024,18 @@ class Sender(threading.Thread):
                     self.cfg_total += 1
                     if len(self.cfg_lines) > self.cfg_max_lines:
                         self.cfg_lines = self.cfg_lines[-self.cfg_max_lines:]
+                elif RADAR_LINE_RE.search(text):
+                    # 雷達觀測面：`[RADAR]` 心跳／burst 起訖，`[RADARUI]` 快照，
+                    #   同埋 `cmd: ~RD*` 回讀（`~RDB=300` 呢類**只**出 TeslaSerial 行，
+                    #   冇 [RADAR] 行 ⇒ 唔收埋就變咗「掗咗冇反應」嘅盲點）。
+                    self._push_radar(text)
 
     def _push_log(self, text: str):
         """取證 console 嘅寫入點：帶毫秒時間戳＋tag 計數。
         ⚠ 截頭會令索引移位 ⇒ buffer 用 `log_base`（第 0 格嘅絕對序號）做基準，
           GUI 嗰邊個水位先至可以一直用絕對序號比对，唔會因為溢出而错畫／漏畫。"""
         now = time.time()
-        stamp = f"{time.strftime('%H:%M:%S', time.localtime(now))}" \
-                f".{int((now % 1) * 1000):03d}"
+        stamp = ms_stamp(now)
         self.log_lines.append((stamp, text))
         self.log_total += 1
         if LOG_CRASH_RE.search(text):
@@ -879,6 +1048,57 @@ class Sender(threading.Thread):
         if overflow > 0:
             del self.log_lines[:overflow]
             self.log_base += overflow
+
+    def _push_radar(self, text: str):
+        """雷達行嘅寫入點：留行＋逐欄合併成「板最新講過嘅數」。
+        ⚠ 合併係**逐欄覆寫**唔係整塊重置：心跳行無 `armed=`，快照行先有 ⇒ 用「邊格最
+          後喺邊行改過」交俾 GUI 判陳舊（`radar_live_at`），唔好攞半舊數當現況。"""
+        kind = radar_line_kind(text)
+        fields = radar_parse(text)
+        if kind == "dump" and "st" in fields:
+            # 快照行嘅 `st=%u` 係枚舉序號，心跳行 `st=SCAN|REST|OFF` 先係名。
+            #   兩份唔可以入同一格（邊行先到就睇到邊種），亦唔準喺呢度抄一份枚舉對照表
+            #   ⇒ 快照嗰粒另存 `st_u`，名嗰份永遠由心跳行提供。
+            fields["st_u"] = fields.pop("st")
+        if kind != "burst_start":
+            # 「剩 1840 ms」「ceil=250ms」「100 ms 自家身份」呢類都俾 `_RADAR_MS_RE` 搵到
+            #   ⇒ burst 時長／序號只准嚟自 `burst #N 自家身份 <ms>ms` 一行，否則格仔會顯示
+            #   一個板從未打算發咗嘅時長。
+            fields.pop("burst_ms", None)
+            fields.pop("burst_seq", None)
+        now = time.time()
+        if kind != "ready":
+            # `觀測面就緒` 行帶 `blips=12`（＝配置上限），同快照行嘅 `blips=7`（＝而家落屏
+            #   幾多粒）同名異義 ⇒ 嗰行整塊唔入 live，只留喺 `radar_caps` 原文俾用家睇。
+            for k, v in fields.items():
+                self.radar_live[k] = v
+                self.radar_live_at[k] = now
+        if kind == "burst_start":
+            self.radar_burst["start"] += 1
+        elif kind == "burst_end":
+            self.radar_burst["end"] += 1
+        elif kind == "reject":
+            # `cmd:` 層嘅拒絕（例：`~RDB=300` 上限、格式唔啱）**只會**出 TeslaSerial 行，
+            #   板上根本唔會行到 `hudRadarBurstRequest()` ⇒ 唔計就係「拒咗但枱架唔知」。
+            self.radar_burst["reject"] += 1
+            self.radar_last_reject = text
+        elif kind == "cmd" and "拒絕" in text:
+            self.radar_burst["reject"] += 1
+            self.radar_last_reject = text
+        if kind == "cmd":
+            # 板有冇將呢條命令當「認識嘅命令」接落去，係「命令有冇入到板」嘅唯一證據。
+            #   用 monotonic 記「最後一次 echo」而唔係「buffer 有冇 cmd 行」：後者會被
+            #   之前成功嘅 echo 滿足 ⇒ 一條送錯咗嘅命令照樣顯示正常。
+            self.radar_cmd_echo_at = time.monotonic()
+        elif kind == "ready":
+            self.radar_caps = text.split("[RADAR]", 1)[-1].strip()
+        if fields.get("adv_hex") and kind in ("adv", "burst_start"):
+            self.radar_adv_hex = fields["adv_hex"]
+        self.radar_lines.append((ms_stamp(now), kind, text))
+        self.radar_total += 1
+        over = len(self.radar_lines) - self.radar_max_lines
+        if over > 0:
+            del self.radar_lines[:over]
 
     def set_ramp(self, field, to_val, dur=0.5):
         """本幀起對 field 做 dur 秒線性斜坡到 to_val（未連接就唔好 call）。"""
@@ -1025,6 +1245,7 @@ class App:
                    command=lambda: self.send_seam(False)).pack(side="left", padx=3)
 
         nb = ttk.Notebook(root); nb.pack(fill="both", expand=True, padx=8, pady=4)
+        self.nb = nb
         drive = ttk.Frame(nb); nb.add(drive, text="行車 / 顯示光暗")
         lights = ttk.Frame(nb); nb.add(lights, text="燈光 / 車門")
         tpmsf = ttk.Frame(nb); nb.add(tpmsf, text="胎壓 TPMS")
@@ -1032,9 +1253,14 @@ class App:
         misc = ttk.Frame(nb); nb.add(misc, text="充電 / 其他")
         ledtab = ttk.Frame(nb); nb.add(ledtab, text="LED 燈帶")
         logtab = ttk.Frame(nb); nb.add(logtab, text="串口取證 log")
+        self.log_tab_frame = logtab
         frmtab = ttk.Frame(nb); nb.add(frmtab, text="幀解碼對帳")
+        navitab = ttk.Frame(nb); nb.add(navitab, text="ANCS 注入（媒體/簡報）")
         cfgtab = ttk.Frame(nb); nb.add(cfgtab, text="§124 配置 / WiFi config")
+        radartab = ttk.Frame(nb); nb.add(radartab, text="雷達 / BLE 觀測面")
+        self.build_navi_tab(navitab)
         self.build_config_tab(cfgtab)
+        self.build_radar_tab(radartab)
 
         # ================================================== 行車 / 顯示
         gf = ttk.Frame(drive); gf.pack(anchor="w", pady=2)
@@ -1171,7 +1397,7 @@ class App:
         ttk.Label(misc, text="—— 溫度（tempIdx 係 mux：一幀只報一個感測器）——").pack(anchor="w", pady=(8, 0))
         ttk.Label(misc, foreground="#555", justify="left", text=(
             "固件 Raw76Codec.cpp:519-531：temperature 係**單一感知器讀數**，tempIdx 先話佢係邊個——\n"
-            "  0=車內 raw/10−40 °C、1=車外 raw/2−40 °C、2/3=電池包、6=壓縮機（後两者唔落 car 溫度模型）。\n"
+            "  0=車內 raw/10−40 °C、1=車外 raw/2−40 °C、2/3=電池包、6=壓縮機（後兩者唔落 car 溫度模型）。\n"
             "  raw 0／2047＝SNA ⇒ 唔寫入、膠囊維持舊值。\n"
             "⚠ 舊版只有「單 slider＋單 idx」⇒ 每幀淨係餵到一邊，「車內」膠囊喺枱架結構上永遠攞唔到數\n"
             "   （README §140b⑥ 登記緊呢條缺口）。要兩邊都有數就打落面嘅「輪替發送」。"
@@ -1315,6 +1541,7 @@ class App:
         self.build_log_tab(logtab)
         self.build_frame_tab(frmtab)
         self._log_poll()
+        self._radar_poll()
         self.push()
 
     # ---------------- 控件 helpers ----------------
@@ -1662,11 +1889,213 @@ class App:
     # ------------------------------------------------------------------
     # 點解要呢一頁：配置嘅**真相喺板入面嘅 NVS**，燒錄／OTA 唔會清；要改就經
     #   手機熱點網頁。枱架冇手機 ⇒ 固件留咗 `~CFGSET=<key>=<值>`（逐項）＋`~RST`
-    #   （配置只喺開機套用），呢頁就係围绕嗰兩條指令做「編輯 → 落板 → 重啟 →
+    #   （配置只喺開機套用），呢頁就係圍繞嗰兩條指令做「編輯 → 落板 → 重啟 →
     #   讀返 [CFG] 逐字對帳」呢個閉環。
     # 欄位定義唔抄第二份：全部由 `src/HudConfig.cpp` 嘅 kCfgFields 即時解析
     #   （CFG_ROWS）⇒ 固件加一個設定項，呢頁自動多一行，唔會漏改模擬器。
     # ==================================================================
+    # ==================================================================
+    # §S8 ANCS 注入（~MEDIA=／~HUDB=／~NAVA=）
+    # ------------------------------------------------------------------
+    # 點解要專門一頁：呢三條命令嘅 payload 係 UTF-8 文字，人手打一行要同時睺住三件事，
+    #   而三件全部喺**送出去之前**就計算得到 ⇒ 枱架唔使靠「睇板猜」：
+    #   ① 整條線嘅 byte 數：板上 `s_cmdBuf[96]`（TeslaSerial.cpp:287）超閾值係**成條丟掉**
+    #      ＋印 "too long, discarded"（:516-521），唔係截尾 ⇒ 睺落「無反應」其實係冇送；
+    #   ② 欄位分隔符：`~MEDIA` 五欄**一律** `|`（NaviANCS.cpp 分段迴圈只認 `|`），
+    #      寫 `,` 會令「時長／狀態」整欄讀錯；
+    #   ③ 板上畫唔畫到呢粒字：`src/lv_font_cjk_16.c` 係 Noto Sans TC **子集**，缺字食
+    #      LVGL 空心方框（§140 角標同款機制）⇒ 缺字要喺呢度先講完，唔使上板先知。
+    # ⚠ 只喺 `-navi` 映像有意義：三條入口包喺 `#if HUD_NAV_ANCS`（TeslaSerial.cpp:411-424），
+    #   日常映像連命令名都唔識（食 unknown）；`[AMS]`／`[BRIEF]` 回讀行另外要 `HUD_DEBUG_UI=1`。
+    # ⚠ 冇「熄歌」注入：`~MEDIA=` 冇歌名 ⇒ 固件整條丟掉、唔造空白快照（NaviANCS.cpp:746），
+    #   所以媒體收起只能靠 §S5 嘅 5 s 膠囊窗／換檔位，呢度刻意唔做「清空」按鈕（做了就係
+    #   一個板上永遠不會發生嘅狀態）。
+    # ==================================================================
+    def build_navi_tab(self, tab):
+        self._cjk_glyphs, _ = load_cjk_glyphs()
+
+        ttk.Label(tab, foreground="#555", justify="left", text=(
+            "只喺 **`-navi` 映像**有意義（`#if HUD_NAV_ANCS`）；回讀行 `[AMS]`/`[BRIEF]` 另外要 `HUD_DEBUG_UI=1`。\n"
+            "線超 95 byte ⇒ 板上**成條丟掉**（唔係截尾）；歌名/簡報缺字 ⇒ 板上食空心方框。兩樣喺呢度即時計好。\n"
+            "⚠ 行上限 95 B ＝歌名欄上限 95 B ⇒ 枱架**注入唔到**「歌名過長被 UTF-8 邊界截斷」呢條路（"
+            "線會先比板丟）；嗰條只有真 BLE EPM 至測到。"
+        )).pack(anchor="w", padx=6, pady=(4, 2))
+
+        self.navi_font_lbl = ttk.Label(tab, foreground="#333", font=("Menlo", 9))
+        self.navi_font_lbl.pack(anchor="w", padx=6)
+        glyphs = self._cjk_glyphs
+        self.navi_font_lbl.configure(text=(
+            f"CJK 字庫：{len(glyphs)} 粒（讀自 src/lv_font_cjk_16.c，唔係 cjk_chars.txt 嗰份輸入清單）"
+            if glyphs is not None else
+            "⚠ 未搵到 src/lv_font_cjk_16.c ⇒ 先跑 tools/build_cjk_set.py ＋ gen_font_universal.py"))
+
+        # ---------------- ~MEDIA= ----------------
+        mf = ttk.LabelFrame(tab, text="§S5 播歌狀態（~MEDIA=歌名|歌手|時長秒|狀態|已播秒）")
+        mf.pack(fill="x", padx=6, pady=6)
+        r1 = ttk.Frame(mf); r1.pack(anchor="w", pady=2)
+        ttk.Label(r1, text="歌名:").pack(side="left")
+        self.media_title_var = tk.StringVar(value="初雪")
+        self._navi_entry(r1, self.media_title_var, 30).pack(side="left", padx=(2, 10))
+        ttk.Label(r1, text="歌手:").pack(side="left")
+        self.media_artist_var = tk.StringVar(value="Yirumi")
+        self._navi_entry(r1, self.media_artist_var, 24).pack(side="left", padx=2)
+
+        r2 = ttk.Frame(mf); r2.pack(anchor="w", pady=2)
+        ttk.Label(r2, text="時長秒:").pack(side="left")
+        self.media_dur_var = tk.IntVar(value=240)
+        ttk.Spinbox(r2, from_=0, to=3600, textvariable=self.media_dur_var, width=6,
+                    command=self._navi_refresh).pack(side="left", padx=2)
+        ttk.Label(r2, text="狀態:").pack(side="left", padx=(10, 0))
+        self.media_status_cb = ttk.Combobox(r2, width=10, state="readonly",
+                                            values=["1 播放", "2 暫停", "3 停止", "0 未知"])
+        self.media_status_cb.set("1 播放")
+        self.media_status_cb.bind("<<ComboboxSelected>>", lambda _e: self._navi_refresh())
+        self.media_status_cb.pack(side="left", padx=2)
+        ttk.Label(r2, text="已播秒(_blank=唔送):").pack(side="left", padx=(10, 0))
+        self.media_elapsed_var = tk.IntVar(value=60)
+        self.media_elapsed_on = tk.BooleanVar(value=True)
+        ttk.Checkbutton(r2, text="帶", variable=self.media_elapsed_on,
+                        command=self._navi_refresh).pack(side="left")
+        ttk.Spinbox(r2, from_=0, to=3600, textvariable=self.media_elapsed_var, width=6,
+                    command=self._navi_refresh).pack(side="left", padx=2)
+
+        self.media_line_lbl = ttk.Label(mf, foreground="#333", font=("Menlo", 9),
+                                        wraplength=1060, justify="left")
+        self.media_line_lbl.pack(anchor="w", padx=4, pady=(4, 0))
+        self.media_miss_lbl = ttk.Label(mf, foreground="#b00020", font=("Menlo", 9),
+                                        wraplength=1060, justify="left")
+        self.media_miss_lbl.pack(anchor="w", padx=4)
+        br = ttk.Frame(mf); br.pack(anchor="w", pady=4)
+        ttk.Button(br, text="發送 ~MEDIA=", width=16,
+                   command=lambda: self.send_text_cmd(self._navi_media_line())).pack(side="left")
+        for txt, (t, a) in [("全中文（字庫內）", ("知足", "五月天")),
+                            ("冇歌手（空段照留）", ("Bohemian Rhapsody", "")),
+                            ("缺字示範（板上食方框）", ("孤勇者", "陳奕迅")),
+                            ("超 95 B（板上成條丟）", ("月亮代表我的心" * 5, "五月天"))]:
+            ttk.Button(br, text=txt, width=22,
+                       command=lambda t=t, a=a: self._navi_media_fill(t, a)).pack(side="left", padx=4)
+
+        # ---------------- ~HUDB= ----------------
+        bf = ttk.LabelFrame(tab, text="§S6 車主簡報（~HUDB=[HUD] 天氣 | 行程）")
+        bf.pack(fill="x", padx=6, pady=6)
+        r3 = ttk.Frame(bf); r3.pack(anchor="w", pady=2)
+        ttk.Label(r3, text="天氣:").pack(side="left")
+        self.brief_weather_var = tk.StringVar(value="26°C 多雲")
+        self._navi_entry(r3, self.brief_weather_var, 26).pack(side="left", padx=(2, 10))
+        ttk.Label(r3, text="行程:").pack(side="left")
+        self.brief_schedule_var = tk.StringVar(value="15:30 專案會議")
+        self._navi_entry(r3, self.brief_schedule_var, 26).pack(side="left", padx=2)
+        r4 = ttk.Frame(bf); r4.pack(anchor="w", pady=2)
+        self.brief_prefixed_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(r4, text="我打嘅係整行（含 [HUD] 前綴／全形【HUD】）⇒ 唔再自動砌",
+                        variable=self.brief_prefixed_var,
+                        command=self._navi_refresh).pack(side="left")
+        self.brief_line_lbl = ttk.Label(bf, foreground="#333", font=("Menlo", 9),
+                                        wraplength=1060, justify="left")
+        self.brief_line_lbl.pack(anchor="w", padx=4, pady=(4, 0))
+        self.brief_miss_lbl = ttk.Label(bf, foreground="#b00020", font=("Menlo", 9),
+                                        wraplength=1060, justify="left")
+        self.brief_miss_lbl.pack(anchor="w", padx=4)
+        br4 = ttk.Frame(bf); br4.pack(anchor="w", pady=4)
+        ttk.Button(br4, text="發送 ~HUDB=", width=16,
+                   command=lambda: self.send_text_cmd(self._navi_brief_line())).pack(side="left")
+        ttk.Button(br4, text="得天氣（驗單行置中）", width=20,
+                   command=lambda: (self.brief_schedule_var.set(""),
+                                    self._navi_refresh())).pack(side="left", padx=4)
+        ttk.Button(br4, text="得行程", width=12,
+                   command=lambda: (self.brief_weather_var.set(""),
+                                    self._navi_refresh())).pack(side="left", padx=4)
+
+        # ---------------- ~NAVA= ----------------
+        nf = ttk.LabelFrame(tab, text="§48 高德導航文字（~NAVA=<原文，行前綴由固件判）")
+        nf.pack(fill="x", padx=6, pady=6)
+        r5 = ttk.Frame(nf); r5.pack(anchor="w", pady=2)
+        ttk.Label(r5, text="文字:").pack(side="left")
+        self.navi_text_var = tk.StringVar(value="前方500公尺右轉,進入自由路")
+        self._navi_entry(r5, self.navi_text_var, 60).pack(side="left", padx=2)
+        self.navi_line_lbl = ttk.Label(nf, foreground="#333", font=("Menlo", 9),
+                                       wraplength=1060, justify="left")
+        self.navi_line_lbl.pack(anchor="w", padx=4, pady=(4, 0))
+        self.navi_miss_lbl = ttk.Label(nf, foreground="#b00020", font=("Menlo", 9),
+                                       wraplength=1060, justify="left")
+        self.navi_miss_lbl.pack(anchor="w", padx=4)
+        ttk.Button(nf, text="發送 ~NAVA=", width=16,
+                   command=lambda: self.send_text_cmd("~NAVA=" + self.navi_text_var.get())
+                   ).pack(anchor="w", padx=4, pady=4)
+
+        # ---------------- 示範（一句搞掂版面＋兩條注入）----------------
+        pf2 = ttk.LabelFrame(tab, text="一鍵示範（改檔位＋送media/brief）")
+        pf2.pack(fill="x", padx=6, pady=6)
+        ttk.Button(pf2, text="P 檔：黑膠＋簡報卡（§S5/§S6 主判詞）", width=36,
+                   command=self._navi_demo_p).pack(side="left", padx=4, pady=4)
+        ttk.Button(pf2, text="D 檔：音樂膠囊＋簡報單行（借同一格）", width=36,
+                   command=self._navi_demo_d).pack(side="left", padx=4, pady=4)
+        ttk.Label(pf2, foreground="#555", text=(
+            "優先序「簡報 > 黑膠/膠囊 > 車圖」— P 檔示範會先送 media 再送 brief，"
+            "12 s 內睇到簡報蓋住黑膠；收起之後黑膠自動返嚟。")).pack(side="left", padx=6)
+
+        self._navi_refresh()
+
+    def _navi_entry(self, parent, var, width):
+        e = ttk.Entry(parent, textvariable=var, width=width)
+        e.bind("<KeyRelease>", lambda _ev: self._navi_refresh())
+        return e
+
+    def _navi_media_line(self):
+        """`~MEDIA=歌名|歌手|時長|狀態[|已播]` — 五欄一律 `|`（分隔符同固件分段迴圈對帳）。"""
+        status = (self.media_status_cb.get() or "1 播放").split()[0]
+        parts = [self.media_title_var.get(), self.media_artist_var.get(),
+                 str(self.media_dur_var.get()), status]
+        if self.media_elapsed_on.get():
+            parts.append(str(self.media_elapsed_var.get()))
+        return "~MEDIA=" + "|".join(parts)
+
+    def _navi_brief_line(self):
+        if self.brief_prefixed_var.get():
+            return "~HUDB=" + self.brief_weather_var.get()
+        return ("~HUDB=[HUD] %s | %s" % (self.brief_weather_var.get(),
+                                         self.brief_schedule_var.get()))
+
+    def _navi_media_fill(self, title, artist):
+        self.media_title_var.set(title)
+        self.media_artist_var.set(artist)
+        self._navi_refresh()
+
+    def _navi_refresh(self, *_ev):
+        """預覽三條線：位元組數（板 95 B 上限）＋缺字判詞，全部喺送之前算。"""
+        for var_lbl, miss_lbl, line, body in (
+                (self.media_line_lbl, self.media_miss_lbl,
+                 self._navi_media_line(), self.media_title_var.get() + self.media_artist_var.get()),
+                (self.brief_line_lbl, self.brief_miss_lbl,
+                 self._navi_brief_line(),
+                 self.brief_weather_var.get() + self.brief_schedule_var.get()),
+                (self.navi_line_lbl, self.navi_miss_lbl,
+                 "~NAVA=" + self.navi_text_var.get(), self.navi_text_var.get())):
+            n = len(line.encode("utf-8"))
+            warn = ""
+            if n > 95:
+                warn = "  !! 超 95 B ⇒ 板上成條丟掉（too long, discarded）"
+            var_lbl.configure(text=f"{line}   [{n} B]{warn}"
+                              if n <= 95 else f"{line}   [{n} B]{warn}")
+            var_lbl.configure(foreground="#b00020" if n > 95 else "#333")
+            miss_lbl.configure(text=cjk_missing_note(body, self._cjk_glyphs))
+
+    def _navi_demo_p(self):
+        self.gear_var.set("P")
+        self.push()
+        self.send_text_cmd(self._navi_media_line())
+        self.send_text_cmd(self._navi_brief_line())
+
+    def _navi_demo_d(self):
+        """D 檔示範：膠囊／簡報單行都要 speed>0 先至有對話空間（泊定時 §S5 唔出膠囊）。"""
+        self.gear_var.set("D")
+        hit = self.vars.get("uiSpeed")
+        if hit:
+            hit[0].set(40)
+        self.push()
+        self.send_text_cmd(self._navi_media_line())
+        self.send_text_cmd(self._navi_brief_line())
+
     def build_config_tab(self, tab):
         ttk.Label(tab, justify="left", text=(
             "§124 用家配置｜生效值喺板 NVS(namespace hudcfg)，OTA／重新燒錄唔會清\n"
@@ -2013,11 +2442,320 @@ class App:
         self.root.after(500, self._cfg_log_poll)
 
     # ==================================================================
+    # 雷達 / BLE 觀測面（`HUD_GHOST_RADAR` 映像嘅控制＋取證）
+    # ------------------------------------------------------------------
+    # 呢頁存在嘅理由：雷達**完全唔經 raw76**（設備表喺板入面嘅 NimBLE 掃描回調產生），
+    #   所以「幀解碼對帳」結構上睇唔到佢，而「串口取證 log」得返逐行原文 ⇒ 用家要自己
+    #   喺 3000 行入面搵 `adv_rej=`。呢度把 `[RADAR]`／`[RADARUI]` 行攞返做即時格仔＋
+    #   自動判詞，判詞根據全部寫明係邊一行。
+    # 兩條刻意嘅邊界：
+    #   ① 呢度**冇**任何注入他人身份（Apple 0x004C 之類）嘅入口，只提供 `adv_rej=` 呢個
+    #      「硬閘有冇響」嘅證據面；繞過 `radarAdvCompanyGuard()` 唔係工具嘅功能。
+    #   ② 畫面（104 px 圓盤幾何）呢度唔渲染，亦**未**鏡像去 `tools/hud_web` ⇒ 目視判詞
+    #      只能用板；呢度只講得出數嘅嗰一半。
+    # ==================================================================
+    def build_radar_tab(self, tab):
+        branch_ok = "RD" in RADAR_CMDS and "RDB" in RADAR_CMDS
+        ttk.Label(tab, foreground="#555", justify="left", text=(
+            "只喺 **`-radar` 映像**有意義（`HUD_GHOST_RADAR=1` 配 `HUD_DEBUG_UI=1`；命令面全部喺 `#if HUD_DEBUG_UI` 內）。\n"
+            + ("⚠ 而家呢份 `src/TeslaSerial.cpp` 掃唔到 `~RD`／`~RDB` 分支 ⇒ 按鈕發落去板只會回 unknown command"
+               if not branch_ok else
+               "命令分支：`src/TeslaSerial.cpp` 即時掃到 "
+               + "／".join(sorted(k for k in RADAR_CMDS if k in ("RD", "RDB", "RD=", "RDB=")))
+               + "（唔抄清單，掃唔到就即刻講）")
+            + "\n"
+            "雷達唔食 raw76 欄 ⇒ 呢度所有數淨係嚟自板自己印嘅 `[RADAR]`／`[RADARUI]` 行；"
+            "「幀解碼對帳」永遠冇雷達欄，兩邊唔准互推。\n"
+            "⚠ 圓盤畫面（104 px）本工具唔渲染，而家亦未鏡像去 `tools/hud_web` ⇒ 版面判詞要用板；"
+            "呢度得返「講得出數」嗰一半。\n"
+            "⚠ burst 只切換**自家身份**（company id 0xFFFF）。冇注入他人身份嘅掣："
+            "`radarAdvCompanyGuard()` 係構造性硬閘，`adv_rej=` 就係佢擋過嘅證據。"
+        )).pack(anchor="w", padx=6, pady=(4, 4))
+
+        # ---------------- 命令列 ----------------
+        cf = ttk.LabelFrame(tab, text="命令（`~` 文字通道，同 raw76 幀共用串口）")
+        cf.pack(fill="x", padx=6, pady=4)
+        r1 = ttk.Frame(cf); r1.pack(anchor="w", pady=2)
+        for label, cmd in [("武裝 ~RD=1", "~RD=1"), ("解除 ~RD=0", "~RD=0"),
+                           ("取證快照 ~RD", "~RD")]:
+            ttk.Button(r1, text=label, width=16,
+                       command=lambda c=cmd: self._radar_send(c)).pack(side="left", padx=2)
+        r1b = ttk.Frame(cf); r1b.pack(anchor="w", pady=2)
+        ttk.Label(r1b, text="burst 時長 ms:").pack(side="left")
+        self.radar_ms_var = tk.IntVar(value=100)
+        self.radar_ms_on = tk.BooleanVar(value=False)
+        ttk.Checkbutton(r1b, text="帶參（~RDB=<ms>）", variable=self.radar_ms_on,
+                        command=self._radar_refresh_cmd).pack(side="left", padx=4)
+        # 上限 250 係固件 `RADAR_BURST_CEIL_MS`；spin 畀到 251 就係為咗驗證「超界即拒、
+        #   唔准鉗住照發」呢條口徑真係喺板上生效（工具唔代板鉗位）。
+        ttk.Spinbox(r1b, from_=1, to=251, increment=50, textvariable=self.radar_ms_var,
+                    width=6, command=self._radar_refresh_cmd).pack(side="left")
+        self.radar_cmd_lbl = ttk.Label(r1b, foreground="#333", font=("Menlo", 10))
+        self.radar_cmd_lbl.pack(side="left", padx=8)
+        ttk.Button(r1b, text="發起 ~RDB", width=14,
+                   command=self._radar_burst).pack(side="left", padx=2)
+        ttk.Button(r1b, text="試 251（板應拒）", width=16,
+                   command=lambda: self._radar_send("~RDB=251")).pack(side="left", padx=2)
+        r2 = ttk.Frame(cf); r2.pack(anchor="w", pady=2)
+        ttk.Button(r2, text="開閘：P＋速 0", width=16,
+                   command=lambda: self._radar_park(True)).pack(side="left", padx=2)
+        ttk.Button(r2, text="收閘：D＋速 30", width=16,
+                   command=lambda: self._radar_park(False)).pack(side="left", padx=2)
+        self.radar_gate_lbl = ttk.Label(r2, foreground="#555", text="閘：未設（默認 P＋速 0 先至開）")
+        self.radar_gate_lbl.pack(side="left", padx=8)
+
+        # ---------------- 即時格仔 ----------------
+        self.radar_grid = [
+            ("st", "掃描態"), ("ios", "iOS 數"), ("other", "其他數"),
+            ("blips", "落屏點"), ("burst", "burst 相位"), ("prox", "PROX"),
+            ("armed", "武裝"), ("on", "可見"), ("seen", "累計見過"),
+            ("drop", "表滿 drop"), ("malform", "malform"),
+            ("adv_rej", "硬閘 adv_rej"), ("ang10", "掃描角 0.1°"),
+            ("st_u", "快照 st（數值）"),
+        ]
+        gf = ttk.LabelFrame(tab, text="板上講過嘅數（「—」＝該欄從未出現；唔准當 0）")
+        gf.pack(fill="x", padx=6, pady=4)
+        self.radar_cell_lbl = {}
+        for row in range(0, len(self.radar_grid), 5):
+            fr = ttk.Frame(gf); fr.pack(fill="x", padx=4, pady=1)
+            for key, label in self.radar_grid[row:row + 5]:
+                cell = ttk.LabelFrame(fr, text=label)
+                cell.pack(side="left", padx=3, pady=1)
+                lbl = ttk.Label(cell, text="—", width=9, font=("Menlo", 11), anchor="center")
+                lbl.pack(fill="x", padx=3)
+                self.radar_cell_lbl[key] = lbl
+
+        lf = ttk.Frame(gf); lf.pack(fill="x", padx=4, pady=2)
+        self.radar_caps_lbl = ttk.Label(lf, foreground="#333", font=("Menlo", 9),
+                                        wraplength=1080, justify="left")
+        self.radar_caps_lbl.pack(anchor="w")
+        self.radar_adv_lbl = ttk.Label(lf, foreground="#333", font=("Menlo", 9),
+                                       wraplength=1080, justify="left")
+        self.radar_adv_lbl.pack(anchor="w")
+
+        # ---------------- 判詞 ----------------
+        vf = ttk.LabelFrame(tab, text="自動判詞（每條根據邊一行都寫喺度）")
+        vf.pack(fill="x", padx=6, pady=4)
+        self.radar_verdict = tk.Text(vf, height=7, font=("Menlo", 10), state="disabled",
+                                     bg="#141418", fg="#e0e0e0", wrap="word",
+                                     insertbackground="white")
+        self.radar_verdict.pack(fill="x", padx=4, pady=2)
+
+        # ---------------- 雷達行原文 ----------------
+        rf = ttk.LabelFrame(tab, text="[RADAR]／[RADARUI]／cmd:~RD 原文（全行過濾，唔再靠人肉喺 3000 行度搵）")
+        rf.pack(fill="both", expand=True, padx=6, pady=4)
+        bfr = ttk.Frame(rf); bfr.pack(fill="x", pady=2)
+        ttk.Button(bfr, text="清除", width=10, command=self._radar_clear_log).pack(side="left", padx=2)
+        ttk.Button(bfr, text="去「串口取證 log」睇晒全部行", width=30,
+                   command=lambda: self.nb.select(self.log_tab_frame)).pack(side="left", padx=2)
+        self.radar_stat_lbl = ttk.Label(bfr, text="未連接串口", foreground="#888")
+        self.radar_stat_lbl.pack(side="left", padx=8)
+        inner = ttk.Frame(rf); inner.pack(fill="both", expand=True)
+        self.radar_log = tk.Text(inner, height=10, font=("Menlo", 10), state="disabled",
+                                 bg="#14141f", fg="#e0e0e0", wrap="none",
+                                 insertbackground="white")
+        sb = ttk.Scrollbar(inner, command=self.radar_log.yview)
+        self.radar_log.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.radar_log.pack(side="left", fill="both", expand=True)
+        for kind, color in (("hb", "#9fd89f"), ("dump", "#8fd0ff"), ("burst_start", "#ffd479"),
+                            ("burst_end", "#b8f0b8"), ("reject", "#ff6b6b"),
+                            ("ready", "#c9c9ff"), ("cmd", "#d0d0d0"),
+                            ("adv", "#ffe08a"), ("note", "#a0a0a0")):
+            self.radar_log.tag_configure(kind, foreground=color)
+
+        self._radar_seen = self.sender.radar_total if self.sender else 0
+        self._radar_sent_at = 0.0
+        self._radar_last_cmd = ""
+        self._radar_ver_cache = None
+        self._radar_refresh_cmd()
+
+    def _radar_burst_cmd(self):
+        """將要落線嗰條命令（同 ~MEDIA= 一樣：送之前睇清送咗乜）。"""
+        if self.radar_ms_on.get():
+            try:
+                ms = int(self.radar_ms_var.get())
+            except (tk.TclError, ValueError):
+                ms = 100
+            return f"~RDB={ms}"
+        return "~RDB"
+
+    def _radar_refresh_cmd(self, *_ev):
+        cmd = self._radar_burst_cmd()
+        if cmd == "~RDB":
+            note = "默認 100 ms（板端 `RADAR_BURST_DEF_MS`）"
+        elif int(cmd.split("=")[1]) > 250:
+            note = "⚠ >250 ⇒ 板應該拒（唔准鉗住照發）"
+        else:
+            note = "顯式時長"
+        try:
+            self.radar_cmd_lbl.configure(text=f"{cmd}    （{note}）")
+        except (AttributeError, ValueError):
+            pass
+
+    def _radar_burst(self):
+        self._radar_send(self._radar_burst_cmd())
+
+    def _radar_send(self, cmd):
+        """送 `~RD*` 命令＋記低「嗰下送過」（武裝類命令板唔會回心跳行，冇呢個記低就
+        分唔清『指令冇入到板』定『板收到但閘未開』）。"""
+        self._radar_sent_at = time.monotonic()
+        self._radar_last_cmd = cmd
+        self.send_text_cmd(cmd)
+
+    def _radar_park(self, want_park):
+        """開／收泊車閘：`radarUiUpdate()` 要求 gear==P **且** speed==0 ⇒ 淨揵檔位唔夠。"""
+        self.gear_var.set("P" if want_park else "D")
+        spec = self.vars.get("uiSpeed")
+        if spec is not None:
+            spec[0].set(0 if want_park else 30)
+        self.push()
+        self.radar_gate_lbl.configure(
+            text=("已設 P＋速 0 ⇒ 泊車閘應該開（等下一行 [RADAR] 心跳）" if want_park
+                  else "已設 D＋速 30 ⇒ 泊車閘應收（之後唔准再有 [RADAR] 心跳）"),
+            foreground="#333")
+
+    def _radar_clear_log(self):
+        self.radar_log.configure(state="normal")
+        self.radar_log.delete("1.0", "end")
+        self.radar_log.configure(state="disabled")
+        if self.sender:
+            self.sender.radar_lines.clear()
+            self._radar_seen = self.sender.radar_total
+
+    @staticmethod
+    def _radar_set(lbl, text):
+        """Label 只喺文字真係改咗先 configure（每 500 ms 無條件重設係白花 Tk 開銷）。"""
+        if lbl.cget("text") != text:
+            lbl.configure(text=text)
+
+    def _radar_num(self, key):
+        """板上講過嘅欄位 → int；冇值／唔係數 ⇒ None（唔准當 0，兩者判詞唔同）。"""
+        raw = (self.sender.radar_live.get(key) if self.sender else None)
+        try:
+            return int(re.sub(r"[A-Za-z]+$", "", raw))
+        except (TypeError, ValueError):
+            return None
+
+    def _radar_age(self, key):
+        at = (self.sender.radar_live_at.get(key) if self.sender else None)
+        return None if at is None else time.time() - at
+
+    def _radar_verdicts(self):
+        """判詞：每條都要講明根據邊一行；板冇講嘅嘅就報「未收返」，唔準猜。"""
+        s = self.sender
+        out = []
+        if s is None:
+            return [("未連接串口 ⇒ 以下全部『未收返』（呢度嘅數只信板自己講嘅行）", "#888")]
+        rej = self._radar_num("adv_rej")
+        if rej is None:
+            out.append(("adv_rej：未收返（板從未印 [RADAR] 心跳 ⇒ 雷達未起／映像冇旗標）", "#888"))
+        elif rej:
+            out.append((f"⚠ adv_rej={rej}：硬閘曾擋下非自家 company id（0x004C 之類）嘅嘗試 "
+                        f"⇒ 呢啲包結構上唔會上 air", "#c00"))
+        else:
+            out.append(("adv_rej=0：硬閘未響過（正常口徑：呢格應該恆零）", "#0a0"))
+        st, end = s.radar_burst["start"], s.radar_burst["end"]
+        if st > end:
+            out.append((f"⚠ burst 有 {st} 次『自家身份』起、得 {end} 次「結束」行 ⇒ deadline "
+                        f"未過／板未再 tick（正常：每次 ~RDB 都應該跟一條結束）", "#c00"))
+        elif st:
+            out.append((f"burst：{st} 起 / {st} 結束（全部已還原正常廣播；done 欄以板講嘅數為準）",
+                        "#0a0"))
+        else:
+            out.append(("burst：本輪未發起過", "#888"))
+        if s.radar_burst["reject"]:
+            out.append((f"⚠ 板曾拒絕（共 {s.radar_burst['reject']} 次）：{s.radar_last_reject}", "#c00"))
+        armed, on = self._radar_num("armed"), self._radar_num("on")
+        hb_age = self._radar_age("st")
+        if armed == 1:
+            if hb_age is None or hb_age > 10.0:
+                out.append(("⚠ 已武裝但 10 s 內冇 [RADAR] 心跳 ⇒ 泊車閘未開（P＋速 0＋車況鏈）"
+                            "／定映像冇 HUD_GHOST_RADAR", "#e08000"))
+            elif on == 0:
+                out.append(("⚠ armed=1 而 on=0：盒仍 HIDDEN ⇒ 而家唔係 P＋泊定"
+                            "（武裝≠可見，可見閘喺 radarUiUpdate）", "#e08000"))
+            else:
+                out.append((f"armed=1 on=1：雷達盤可見，心跳 {hb_age:.1f} s 前", "#0a0"))
+        elif armed == 0:
+            out.append(("armed=0：未武裝（~RD=1 先武裝；武裝後仍要泊車閘先至睇到）", "#888"))
+        else:
+            out.append(("armed／on：未收返 ⇒ 送一次 ~RD 攞 [RADARUI] 快照", "#888"))
+        if self._radar_sent_at:
+            gap = time.monotonic() - self._radar_sent_at
+            if gap > 3.0 and s.radar_cmd_echo_at < self._radar_sent_at:
+                out.append((f"⚠ 送咗 {self._radar_last_cmd}，3 s 後仍冇 [TeslaSerial] cmd: ~RD 回讀 "
+                            f"⇒ 命令可能冇入到板（未接對串口／映像冇分支／`HUD_DEBUG_UI=0`）", "#e08000"))
+            elif gap > 3.0:
+                out.append((f"最後一次送 {self._radar_last_cmd}（{gap - 3.0:.1f} s 前），板有回讀 ✓",
+                            "#888"))
+        if self._radar_num("ios") == 0 and self._radar_num("other") == 0 \
+                and (self._radar_num("seen") or 0) > 0:
+            out.append(("見過嘢但當前 0/0 ⇒ 全部已過 RADAR_STALE_MS（雷達窗冇活潑設備）", "#888"))
+        return out
+
+    def _radar_poll(self):
+        """500 ms：先推格仔＋判詞（必做），再按水位增量畫行（有新增行先碰 Text）。"""
+        try:
+            s = self.sender
+            for key, _label in self.radar_grid:
+                val = (s.radar_live.get(key) if s else None) or "—"
+                if key == "adv_rej" and val != "—" and val != "0":
+                    val = f"{val} !!"
+                lbl = self.radar_cell_lbl[key]
+                if lbl.cget("text") != val:      # write-only-on-change（本倉一貫口徑）
+                    lbl.configure(text=val)
+            if s:
+                self._radar_set(self.radar_caps_lbl,
+                                "板自報參數：" + (s.radar_caps
+                                                 or "未見『觀測面就緒』行 ⇒ 雷達未起／映像冇旗標"))
+                self._radar_set(self.radar_adv_lbl,
+                                "自家 marker 字節（唔係空中完整負載）："
+                                + (s.radar_adv_hex or "未發起過 burst"))
+                self.radar_stat_lbl.configure(
+                    text=f"[RADAR*] 行累計 {s.radar_total}｜buffer {len(s.radar_lines)}"
+                         f"｜起={s.radar_burst['start']} 結束={s.radar_burst['end']}"
+                         f"｜拒={s.radar_burst['reject']}｜tx_frames={s.tx_frames}")
+                total = s.radar_total
+                if total != self._radar_seen:
+                    new = total - self._radar_seen
+                    lines = s.radar_lines
+                    self.radar_log.configure(state="normal")
+                    if 0 < new <= len(lines):
+                        for st, kind, text in lines[-new:]:
+                            self.radar_log.insert("end", f"{st}  {text}\n", kind)
+                    else:
+                        self.radar_log.delete("1.0", "end")
+                        for st, kind, text in lines:
+                            self.radar_log.insert("end", f"{st}  {text}\n", kind)
+                    shown = int(self.radar_log.index("end-1c").split(".")[0]) - 1
+                    if shown > 200:
+                        self.radar_log.delete("1.0", f"{shown - 150 + 1}.0")
+                    self.radar_log.see("end")
+                    self.radar_log.configure(state="disabled")
+                    self._radar_seen = total
+            else:
+                self.radar_stat_lbl.configure(text="未連接串口", foreground="#888")
+            rows = self._radar_verdicts()
+            if self._radar_ver_cache != rows:
+                self._radar_ver_cache = rows
+                self.radar_verdict.configure(state="normal")
+                self.radar_verdict.delete("1.0", "end")
+                for i, (text, color) in enumerate(rows):
+                    tag = f"v{i}"          # 逐行獨立 tag：共用一個 tag 會俾最後一色蓋晒
+                    self.radar_verdict.tag_config(tag, foreground=color)
+                    self.radar_verdict.insert("end", "• " + text + "\n", tag)
+                self.radar_verdict.configure(state="disabled")
+        except tk.TclError:
+            return
+        self.root.after(500, self._radar_poll)
+
+    # ==================================================================
     # 串口取證 console
     # ------------------------------------------------------------------
     # 舊版 `_read_loop()` 只摘 [LED]／[CFG]，其餘板吐嘅行全部掉咗 ⇒ 想睇
     #   [RAW76]／[FSD86]／[S134G]／[FLUSH_SEG]／[INVCHK] 呢類取證行，一定要殺咗
-    #   GUI 先開到 port（串口只認一個使用者），即「注入面」同「取證面」永遠唔能够時
+    #   GUI 先開到 port（串口只認一個使用者），即「注入面」同「取證面」永遠唔能夠時
     #   喺同一個窗口。呢頁就係收呢條缺口：全行留底＋過濾＋計數＋導出。
     # tag 下拉由 `load_log_tags()` 喺 src/ 掃出（唔抄第二份清單）；佢只做建議，
     #   過濾閘係「包含先畫」，冇「唔識就丟」呢種盲點。
@@ -2373,7 +3111,7 @@ class App:
     def poll_stat(self, bound=None):
         """統計行更新。⚠ 必須行喺 Tk 主線程：之前用背景線程直接 configure/讀
         TkVar，macOS Tk 會隨機 crash／卡死。
-        bound 綁紧開鏈時嘅 Sender：只認「自己嗰條鏈」— 否則 Disconnect 後 500 ms
+        bound 綁緊開鏈時嘅 Sender：只認「自己嗰條鏈」— 否則 Disconnect 後 500 ms
         內速再 Connect，舊鏈見到新 sender 會續跑，每 toggle 一次疊多一條 after 鏈。"""
         s = self.sender
         if not s or (bound is not None and s is not bound):
@@ -2406,7 +3144,7 @@ class App:
             #   非零 chargingPowerKw：kW 標籤亮、彗星掃速 3000/2.1≈1.4 s/圈）。
             self.sim_kw_var.set(11.0)
         elif name == "charge_door":
-            # §106 讓位仲裁：頂層外環帶（ARC_BAND 232 車門弧）可见 ⇒ 充電彗星環
+            # §106 讓位仲裁：頂層外環帶（ARC_BAND 232 車門弧）可見 ⇒ 充電彗星環
             #   該幀退回 canvas 弄污路徑（提示弧永遠贏過充電環，用家紅線）。
             #   呢粒掣一鍵重現「充電中開 FL 門」，唔使手動拗五個控件。
             base.update(gear=1, uiSpeed=0, chargeStatus=3, uSOE=60,

@@ -4,6 +4,13 @@
 #include "NaviUI.h"        // ~SEAM 撕裂光學探針（實作喺 main.cpp，喺渲染迴圈度行）
 #include "HudPortal.h"     // §124 ~CFG／~SWC：枱架直接入 config mode＋偽造方向盤鍵
 #include "HudConfig.h"     // §124 ~CFGSET：按 NVS key 改單項設定（模擬器唔使靠手機）
+#if HUD_NAV_ANCS
+#include "NaviANCS.h"        // ~NAVA=／~HUDB= 枱架注入（走生產同一路徑的解析器）
+#endif
+#if HUD_GHOST_RADAR
+#include "HudRadar.h"        // ~RDB：觸發一次「自家身份」廣播 burst
+#include "RadarUI.h"         // ~RD／~RD=／~RD?：觀測面武裝＋狀態取證
+#endif
 #include <esp_system.h>    // §124 ~RST：配置只喺開機套用 ⇒ 枱架要一條重啟路
 #include <time.h>
 #include <ctype.h>         // toupper()：除錯指令大小寫不拘
@@ -277,7 +284,14 @@ static bool teslaHandleCommandChar(uint8_t c) {
 #else
     // §124：24 → 32。`~CFGSET=ring_sweep=20000`（最長 key 10 + 4 位值）連 '~' 已 24 字，
     //   舊尺寸會**靜截尾** ⇒ 值變一半、key 唔識，難查。多 8 byte 靜態 RAM 換掉呢類坑。
+    // 功能三：32 → 96 **只喺 -navi**。`~HUDB=[HUD] 26°C 多雲 | 15:30 專案會議` 連 '~'
+    //   約 51 B（UTF-8 中文每字 3 B），32 位一定截尾 ⇒ 簡報欄切剩半句、判詞失真。
+    //   日常映像冇呢兩條命令 ⇒ 照食 32，唔憑白多 64 B。
+#if HUD_NAV_ANCS
+    static char s_cmdBuf[96];
+#else
     static char s_cmdBuf[32];
+#endif
     static uint8_t s_cmdLen = 0;
     if (s_cmdLen == 0 && c == '~') {
         s_cmdBuf[s_cmdLen++] = (char)c;
@@ -286,6 +300,14 @@ static bool teslaHandleCommandChar(uint8_t c) {
     if (s_cmdLen > 0) {
         if (c == '\n' || c == '\r') {
             s_cmdBuf[s_cmdLen] = '\0';
+            // ⚠ raw 副本必搶喺 toupper **之前**：全鏈目視命令名大細唔敏感係靠 toupper，
+            //   但 ~NAVA=/~HUDB= 嘅 payload 係 UTF-8 文字（歌名/簡報），逐字節大寫會將
+            //   「abc」變「ABC」＝注入內容失真。派發用 name（大寫），inject 食 s_cmdRaw。
+            //   副本本身閘喺 HUD_NAV_ANCS ⇒ 日常映像連呢 96 B 都唔使食。
+#if HUD_NAV_ANCS
+            static char s_cmdRaw[96];
+            memcpy(s_cmdRaw, s_cmdBuf, s_cmdLen + 1);
+#endif
             char* name = s_cmdBuf + 1;
             for (char* p = name; *p; ++p) *p = (char)toupper((unsigned char)*p);
 
@@ -390,6 +412,65 @@ static bool teslaHandleCommandChar(uint8_t c) {
                 //   熄屏判定一行冇改；5 秒之後政策照原樣接管（該熄就熄、該亮就亮）。
                 hudFarewellPreview();
                 Serial.println("[TeslaSerial] cmd: ~BYE → 告別圖 5 秒預覽（唔改熄屏判定）");
+#if HUD_NAV_ANCS
+            } else if (strncmp(name, "NAVA=", 5) == 0) {
+                // 功能一／三枱架注入：呢三條只喺 -navi env 存在（出廠鏈零符號）。
+                //   payload 食 s_cmdRaw（toupper 前副本）⇒ 歌名／簡報大細寫唔會俾砌爆。
+                naviAncsInjectTestText(s_cmdRaw + 6);
+            } else if (strncmp(name, "HUDB=", 5) == 0) {
+                // `~HUDB=[HUD] 26°C 多雲 | 15:30 專案會議` ⇒ 同 ANCS 入口同一條解析路
+                naviAncsInjectBriefTest(s_cmdRaw + 6);
+            } else if (strncmp(name, "MEDIA=", 6) == 0) {
+                // `~MEDIA=<歌名>|<歌手>|<時長秒>|<狀態 0..3>[|<已播秒>]` ⇒ 同 AMS notify 入口
+                //   同一個落快照函式（唔准喺度自己寫第二份 media 結構體）。
+                //   ⚠ 五欄**一律** `|` 分隔，冇第二種分隔符：`naviAmsInjectTest` 只逐 `|`
+                //     切（見 NaviANCS.cpp 分段迴圈），寫成 `,` 會連歌名尾一齊變 status 欄。
+                //   ⚠ 偏移係 +7 唔係 +6：`~MEDIA=` 連 '~' 係 7 個字節。
+                naviAmsInjectTest(s_cmdRaw + 7);
+#endif
+#if HUD_GHOST_RADAR
+            } else if (strcmp(name, "RD") == 0) {
+                // 觀測面取證：一行講清「武冇武、睇唔睇到、掃到幾多、有冇被硬閘擋過」。
+                radarUiDump();
+            } else if (strncmp(name, "RD=", 3) == 0) {
+                // `~RD=1` 武裝雷達面／`~RD=0` 解除。武裝≠可見：可見仍要 P 檔＋速 0
+                //   （閘喺 radarUiUpdate 度，唔喺度再講一次規則）。
+                const char* v = name + 3;
+                if (v[0] == '1' && !v[1]) {
+                    radarUiArm(true);
+                    Serial.println("[TeslaSerial] cmd: ~RD=1 → 雷達面武裝（等 P 檔閘）");
+                } else if (v[0] == '0' && !v[1]) {
+                    radarUiArm(false);
+                    Serial.println("[TeslaSerial] cmd: ~RD=0 → 雷達面解除");
+                } else {
+                    Serial.println("[TeslaSerial] cmd: 格式 ~RD=0 或 ~RD=1");
+                }
+            } else if (strcmp(name, "RDB") == 0 || strncmp(name, "RDB=", 4) == 0) {
+                // 觸發一次「自家身份」廣播 burst（默認 100 ms）。呢條就係任務書講嘅
+                //   「觸發信號」入口；時長／冷卻／單次語義／company id 硬閘全部喺
+                //   HudRadar.cpp，呢度只轉發意圖，唔喺度自己實作第二份策略。
+                // ⚠ 包內容一律係 TITA 自己（company id 0xFFFF＝實驗段）。冒充 Apple
+                //   近場配對提示會喺車外每一部陌生手機彈系統級視窗——無授權、無邊界，
+                //   本倉唔准實作，亦唔准用環境變數繞過（radarAdvCompanyGuard）。
+                unsigned long ms = 0;      // 0 ⇒ HudRadar 落默認 100 ms
+                if (name[3] == '=') {
+                    char* e = nullptr;
+                    ms = strtoul(name + 4, &e, 10);
+                    if (e == name + 4 || (e && *e)) {
+                        Serial.println("[TeslaSerial] cmd: 格式 ~RDB 或 ~RDB=<ms>（只准十進）");
+                    } else if (ms > 250) {
+                        Serial.println("[TeslaSerial] cmd: ~RDB=<ms> 上限 250 ms（超界即拒，唔准鉗住照發）");
+                    } else {
+                        const bool ok = hudRadarBurstRequest((uint16_t)ms);
+                        Serial.printf("[TeslaSerial] cmd: ~RDB=%lu → %s\n", ms,
+                                      ok ? "已發起" : "拒絕（原因見上一行）");
+                    }
+                } else {
+                    const bool ok = hudRadarBurstRequest(0);
+                    Serial.printf("[TeslaSerial] cmd: ~RDB → %s\n",
+                                  ok ? "已發起（100 ms 自家身份）" : "拒絕（原因見上一行）");
+                }
+#endif
 #if HUD_WIFI_CONFIG
             } else if (strcmp(name, "CFG") == 0) {
                 // §124 枱架入口：即刻請求入 config mode（跳過方向盤長按偵測，
@@ -470,7 +551,14 @@ static bool teslaHandleCommandChar(uint8_t c) {
                               "(known: ~R, ~D, ~L, ~C, ~F[=GO], "
                               "~SEAM[=<秒>|=OFF], ~RG=<0|1|2|3>, ~SL=<0|1>, ~SLF=<h>,<a>,<d>[,<dcs>], "
                               "~SENT, ~BYE, ~CFG, ~SWC=<l>/<ls>/<r>/<rs>, "
-                              "~CFGSET=<key>=<值>, ~RST)\n", name);
+                              "~CFGSET=<key>=<值>, ~RST"
+#if HUD_NAV_ANCS
+                              ", ~NAVA=<文字>, ~HUDB=<[HUD] 文字>, ~MEDIA=<歌名>|<歌手>|<秒>|<狀態0-3>[|<已播秒>]"
+#endif
+#if HUD_GHOST_RADAR
+                              ", ~RD（取證）, ~RD=<0|1>（武裝）, ~RDB[=<ms>]（單次自家身份廣播）"
+#endif
+                              ")\n", name);
             }
             s_cmdLen = 0;
             return true;

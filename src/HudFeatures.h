@@ -95,4 +95,52 @@
 #define HUD_UI_SMOOTH_ANIM 1
 #endif
 
+//
+//  HUD_NAV_ANCS（iPhone ANCS 導航接收＋AMS 媒體；只經 NaviANCS 一條 BLE 鏈）
+//      0（預設）：`NaviANCS.cpp` 成段唔編譯 ⇒ 零符號零體積，日常映像一個 bit 冇改。
+//      1          ：HUD 做 BLE central 掃＋連 iPhone，訂閱 ANCS；本批起 AMS
+//                   （Now Playing）照樣複用**同一條 s_client**，唔准另起 scan/connect。
+//      ⚠ 只喺 `env:esp32-s3-devkitc-1-navi` 開。落日常 env 的先決條件同 §71(d)：
+//        iPhone 端到端證據（state=READY＋NOTIF 有文案／媒體有曲）＋30 分鐘雙角色壓測。
+//      ⚠ scan/connect 掛 taskReadSerial 且 connect() 阻塞 ⇒ 必須食行車閘＋讓路，
+//        否則釘住車況餵食點＝畫面凍喺最後一幀（NaviANCS.cpp 檔頭有完整原因）。
+//
+#ifndef HUD_NAV_ANCS
+#define HUD_NAV_ANCS 0        // 出廠預設關；只有 navi env 用 -D 開
+#endif
+
+//
+//  HUD_GMETER（D 檔動態 G 值球；純 raw76 推導，冇 IMU）
+//      1（預設）：車速 >25 km/h 嘅 D 檔、且光毯唔喺屏、且左後胎壓膠囊唔喺屏 ⇒
+//                 左下角 72×72 靶心（靜態兩圈＋十字）＋ 8×8 點（唯一動態物件）。
+//      0        ：成段唔編譯 ⇒ 版面同 §143 逐位相同。
+//      ⚠ 用家明文「唔准 0–100 計時器」：縱向 G 由整數車速差分得出，天生係階梯 ⇒
+//        一次樣本只當「衝量」，新鮮期過咗 target 歸零、由 HudFollow 決定幾快返中。
+//      ⚠ 讓路紅線（任務書紅線 1）：`s_fsd_opa != 0` 或 `s_tpms_cap[2]` 可見 ⇒ 唔准上屏；
+//        球體建立喺 s_speed_box 之前 ⇒ 車速數字永遠贏 z 序。
+//
+#ifndef HUD_GMETER
+#define HUD_GMETER 1
+#endif
+
+//
+//  HUD_GHOST_RADAR（P 檔近場 BLE 觀測面＋自家身份單次廣播 burst）
+//      0（預設）：`HudRadar.cpp`／`RadarUI.cpp` 成段唔編譯 ⇒ 零符號零體積。
+//      1          ：第四個 `NimBLEScan` 消費者上場（泊車閘開先郁 radio），
+//                   左上角 104×104 雷達面由 `~RD=1` 武裝。
+//      ⚠ 掃描回調喺 nimble_host（core0）、排程 tick 喺 taskReadSerial（core1）、
+//        渲染喺 TaskDisplay（core1）：三者之間只有 `hudRadarSnapshot()` 一條微秒級
+//        臨界區通道 ⇒ 渲染路徑冇任何 NimBLE 呼叫（§優化#7 紅線）。
+//      ⚠ 必須同 `HUD_DEBUG_UI=1` 一齊開：指令通道（`~`）同廣播單例都喺度嗰邊，
+//        出廠映像（HUD_DEBUG_UI=0）開住呢個旗標等於「冇入口但有 radio 行為」。
+//      ⚠ burst 得「自家身份、單次、≤250 ms、冷卻 2 s」四重閘，並且構造上拒收
+//        任何非自家 company id（HudRadar.cpp `radarAdvCompanyGuard()`）。
+//        冒充他方近場配對提示＝對車外陌生手機彈系統級視窗，本倉唔准實作。
+//      ⚠ 得 `env:esp32-s3-devkitc-1-radar` 開；唔落日常 env（同 §71(d) 口徑：
+//        冇實機證據唔准把 radio 行為帶入出貨映像）。
+//
+#ifndef HUD_GHOST_RADAR
+#define HUD_GHOST_RADAR 0
+#endif
+
 #endif  // TITA_HUD_FEATURES_H

@@ -21,6 +21,11 @@
 #include "lv_icon_lightning_16.h"  // 充電閃電圖標 16x16
 #include "lv_icon_lightning_32.h"  // 充電閃電圖標 32x32
 #include "lv_icon_lightning_64.h"  // 充電閃電圖標 64x64
+#if HUD_NAV_ANCS
+#include "NaviANCS.h"              // §S5 媒體快照（AMS 複用 ANCS 嗰條已加密 s_client）
+#include "lv_font_cjk_16.h"        // §S7 中文庫 16 px（歌名／簡報）
+#include "lv_font_cjk_12.h"        // §S7 中文庫 12 px（歌手行）
+#endif
 #include "draw/lv_draw_triangle.h"
 #include "draw/lv_draw_line.h"
 #include "draw/lv_draw_arc.h"
@@ -145,6 +150,13 @@ static inline void navi_label_set_text(lv_obj_t* obj, const char* text)
 // 生產／調試面開關：HUD_DEBUG_UI（調試面）、HUD_AUX_BADGES（F6/F7 版面取捨）
 //  旗標本體同預設值喺 src/HudFeatures.h。
 #include "HudFeatures.h"
+
+#if HUD_GHOST_RADAR
+// ⚠ 呢條 include 一定要喺 HudFeatures.h **之後**：未定義巨集喺 `#if` 係靜靜當 0
+//   （HudFeatures.h 檔頭立嘅陷阱），放前面會變成「頭唔到、但 3755 嗰度照-call」
+//   ⇒ undefined reference。
+#include "RadarUI.h"             // P 檔近場雷達角落儀表（自節流＋DRAW_MAIN 自繪）
+#endif
 
 NaviUI g_NaviUI;
 uint32_t g_navi_fullinv[NAVI_FULLINV_N] = {};
@@ -644,6 +656,154 @@ static void heading_triangle_draw_cb(lv_event_t* e)
 
     lv_draw_polygon(draw_ctx, &tri_dsc, tri_points, 3);
 }
+
+// ============================================================================
+// §S3 D 檔 G 值球：靜態靶心（兩圈＋十字）自繪
+// ----------------------------------------------------------------------------
+// 口徑：Sport Chrono 嗰種「圓形靶心＋一個跟 G 向量跑嘅點」——1.0 G 外圈／0.5 G 內圈
+//   係**純刻度**，唔係數據；點先係動態（update 段算，寫入閘見嗰度）。
+// 效能：全部圖元喺一個 72×72 物件嘅 DRAW_MAIN 一次畫完 ⇒ 失效面積恆 72×72，
+//   唔碰 466 級物件／唔開 lv_arc／唔食 lv_anim（§94 黑名單＋§143 #8 白名單口徑）。
+//   球體只喺閘門成立時先 visible，閒時整粒 HIDDEN ⇒ 零繪製成本。
+// ============================================================================
+static void gmeter_draw_cb(lv_event_t* e)
+{
+    lv_obj_t* obj = lv_event_get_target(e);
+    lv_draw_ctx_t* draw_ctx = lv_event_get_draw_ctx(e);
+    if (!draw_ctx || !obj) return;
+
+    lv_area_t a;
+    lv_obj_get_coords(obj, &a);
+    const lv_coord_t cx = a.x1 + lv_area_get_width(&a) / 2;
+    const lv_coord_t cy = a.y1 + lv_area_get_height(&a) / 2;
+
+    // 1. 碟面：AMOLED 嘅「黑」係唔發光，純黑底圓形睇唔到邊 ⇒ 用低亮度深灰＋半透明，
+    //    令佢睇落係「壓喺 pedal 漸層上面嘅一片玻璃」而唔係一塊新面板。
+    lv_draw_rect_dsc_t disc;
+    lv_draw_rect_dsc_init(&disc);
+    disc.bg_color = lv_color_make(12, 14, 18);
+    disc.bg_opa = LV_OPA_60;
+    disc.radius = LV_RADIUS_CIRCLE;
+    disc.border_width = 0;
+    lv_draw_rect(draw_ctx, &disc, &a);
+
+    // 2. 1.0 G 外圈（實線）＋ 0.5 G 內圈（更暗）：邊框圈＝bg 透明＋border。
+    lv_draw_rect_dsc_t ring;
+    lv_draw_rect_dsc_init(&ring);
+    ring.bg_opa = LV_OPA_TRANSP;
+    ring.radius = LV_RADIUS_CIRCLE;
+    ring.border_width = 1;
+    ring.border_opa = LV_OPA_70;
+    ring.border_color = lv_color_make(90, 98, 110);
+    const lv_coord_t r100 = (GM_BOX_SIZE - 1) / 2;          // 35 ⇒ 圈外緣貼住盒緣
+    lv_area_t o100 = { (lv_coord_t)(cx - r100), (lv_coord_t)(cy - r100),
+                       (lv_coord_t)(cx + r100), (lv_coord_t)(cy + r100) };
+    lv_draw_rect(draw_ctx, &ring, &o100);
+
+    const lv_coord_t r050 = (lv_coord_t)GM_RING_PX / 2;     // 14 ⇒ 0.5 G ↔ GM_RING_PX px
+    ring.border_opa = LV_OPA_40;
+    lv_area_t o050 = { (lv_coord_t)(cx - r050), (lv_coord_t)(cy - r050),
+                       (lv_coord_t)(cx + r050), (lv_coord_t)(cy + r050) };
+    lv_draw_rect(draw_ctx, &ring, &o050);
+
+    // 3. 十字準線：只畫到圈內（30 px），唔准出盒 ⇒ DRAW_MAIN 被 clip 都唔會截短。
+    lv_draw_line_dsc_t cross;
+    lv_draw_line_dsc_init(&cross);
+    cross.width = 1;
+    cross.color = lv_color_make(70, 78, 90);
+    cross.opa = LV_OPA_50;
+    const lv_point_t h1 = { (lv_coord_t)(cx - 30), cy }, h2 = { (lv_coord_t)(cx + 30), cy };
+    const lv_point_t v1 = { cx, (lv_coord_t)(cy - 30) }, v2 = { cx, (lv_coord_t)(cy + 30) };
+    lv_draw_line(draw_ctx, &cross, &h1, &h2);
+    lv_draw_line(draw_ctx, &cross, &v1, &v2);
+}
+
+#if HUD_NAV_ANCS
+// ============================================================================
+// §S5 P 檔黑膠：碟面＋溝紋＋圓標（一次 DRAW_MAIN 畫完）
+// ----------------------------------------------------------------------------
+// 口徑：呢粒物件係**純靜態**——每次失效只可能嚟自顯隱邊沿（換歌唔會重畫碟面，
+//   進度同文字各由自己嗰幾粒小物件承載）。所以本函式零數據依賴。
+// 效能：136×136 固定面積（唔開 canvas、唔逐幀 raster）；AMOLED 嘅黑＝唔發光，
+//   故碟面用低亮度深灰＋溝紋暗環，靠反差睇到邊，唔再畫一圈亮邊。
+// ============================================================================
+static void vinyl_draw_cb(lv_event_t* e)
+{
+    lv_obj_t* obj = lv_event_get_target(e);
+    lv_draw_ctx_t* draw_ctx = lv_event_get_draw_ctx(e);
+    if (!draw_ctx || !obj) return;
+
+    lv_area_t a;
+    lv_obj_get_coords(obj, &a);
+    const lv_coord_t cx = a.x1 + lv_area_get_width(&a) / 2;
+    const lv_coord_t cy = a.y1 + lv_area_get_height(&a) / 2;
+
+    // 1. 碟面
+    lv_draw_rect_dsc_t disc;
+    lv_draw_rect_dsc_init(&disc);
+    disc.bg_color = lv_color_make(10, 11, 14);
+    disc.bg_opa = LV_OPA_COVER;
+    disc.radius = LV_RADIUS_CIRCLE;
+    disc.border_width = 0;
+    lv_draw_rect(draw_ctx, &disc, &a);
+
+    // 2. 溝紋：三條同圓心暗環（border 圈＝bg 透明）。呢啲係「係一張唱片」嘅
+    //    視覺證據，唔係數據 ⇒ 永遠唔會因為數據而重新無效。
+    lv_draw_rect_dsc_t groove;
+    lv_draw_rect_dsc_init(&groove);
+    groove.bg_opa = LV_OPA_TRANSP;
+    groove.radius = LV_RADIUS_CIRCLE;
+    groove.border_width = 1;
+    groove.border_color = lv_color_make(30, 33, 40);
+    groove.border_opa = LV_OPA_COVER;
+    static const lv_coord_t kGrooveDia[3] = { 116, 96, 76 };
+    for (int i = 0; i < 3; ++i) {
+        const lv_coord_t r = kGrooveDia[i] / 2;
+        lv_area_t g = { (lv_coord_t)(cx - r), (lv_coord_t)(cy - r),
+                        (lv_coord_t)(cx + r), (lv_coord_t)(cy + r) };
+        lv_draw_rect(draw_ctx, &groove, &g);
+    }
+
+    // 3. 圓標（r=26 區）：唱片標籤位——**唔放字**（52 px 放唔到歌名，理由見
+    //    NaviUI.h §S5；文字喺盤底兩行）。顏色用 §121 純黃，同 BSM 琥珀分清。
+    lv_draw_rect_dsc_t lab;
+    lv_draw_rect_dsc_init(&lab);
+    lab.bg_color = lv_color_make(255, 220, 0);
+    lab.bg_opa = LV_OPA_20;
+    lab.radius = LV_RADIUS_CIRCLE;
+    lab.border_width = 1;
+    lab.border_color = lv_color_make(255, 220, 0);
+    lab.border_opa = LV_OPA_60;
+    const lv_coord_t lr = 26;
+    lv_area_t la = { (lv_coord_t)(cx - lr), (lv_coord_t)(cy - lr),
+                     (lv_coord_t)(cx + lr), (lv_coord_t)(cy + lr) };
+    lv_draw_rect(draw_ctx, &lab, &la);
+
+    // 4. 中心孔：黑點（圓幕上睇落先似真嘅一轉盤）
+    lv_draw_rect_dsc_t hole;
+    lv_draw_rect_dsc_init(&hole);
+    hole.bg_color = lv_color_black();
+    hole.bg_opa = LV_OPA_COVER;
+    hole.radius = LV_RADIUS_CIRCLE;
+    hole.border_width = 0;
+    lv_area_t ha = { (lv_coord_t)(cx - 3), (lv_coord_t)(cy - 3),
+                     (lv_coord_t)(cx + 3), (lv_coord_t)(cy + 3) };
+    lv_draw_rect(draw_ctx, &hole, &ha);
+}
+
+// §S6 卡內一行寫入：冇內容 ⇒ HIDDEN（唔准留空字串喺度佔失效面積）。
+// ⚠ 呢度必須自己閂 add_flag：LVGL 8 嘅 `lv_obj_add_flag` 對 HIDDEN **冇變更偵測**
+//   （佢每次都要 `lv_obj_mark_layout_as_dirty`＋invalidate），每幀照加即逐幀重繪。
+static void brief_put_line(lv_obj_t* lbl, const char* txt) {
+    const bool has = (txt != nullptr && txt[0] != '\0');
+    navi_label_set_text(lbl, has ? txt : "");
+    if (has) {
+        navi_show(lbl);
+    } else if (!lv_obj_has_flag(lbl, LV_OBJ_FLAG_HIDDEN)) {
+        lv_obj_add_flag(lbl, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+#endif  // HUD_NAV_ANCS
 
 // ============================================================================
 // §140 R 檔左右角標：實心三角（取代「◀／▶」文字）
@@ -1340,6 +1500,55 @@ static lv_obj_t* s_tpms_cap[4]    = {nullptr, nullptr, nullptr, nullptr};  // �
 static lv_obj_t* s_tpms_code[4]   = {nullptr, nullptr, nullptr, nullptr};  // FL/FR/RL/RR
 static lv_obj_t* s_tpms_val[4]    = {nullptr, nullptr, nullptr, nullptr};  // PSI 數值
 static lv_obj_t* s_tpms_unit[4]   = {nullptr, nullptr, nullptr, nullptr};  // "PSI"
+
+#if HUD_GMETER
+// §S3 G 值球：box＝靜態靶心（draw cb 畫圈＋十字，72×72 固定失效面積），
+//  dot＝唯一動態物件（8×8，只喺整數像素位移變化時寫）。
+static lv_obj_t* s_gm_box = nullptr;
+static lv_obj_t* s_gm_dot = nullptr;
+#endif  // HUD_GMETER
+
+#if HUD_NAV_ANCS
+// §S5 媒體面（功能一）：數據源只有一個＝`naviAmsLast()` 靜態快照（Core 0 寫、
+//  Core 1 讀），本節冇任何 queue、冇新任務、亦唔准喺渲染路徑叫 NimBLE。
+//  · D／N：一行歌名膠囊（5 s 全收起）
+//  · P：黑膠盤＋進度弧＋唱針點（1 Hz），互斥取代車身剪影
+// 全部 hidden 預設；每一次寫入都要過讀回比較閘門（紅線 2）。
+static lv_obj_t* s_media_pill      = nullptr;   // 膠囊底（170×22）
+static lv_obj_t* s_media_pill_lbl  = nullptr;   // 歌名一行
+static bool      s_media_pill_on   = false;
+
+static lv_obj_t* s_vinyl_disc      = nullptr;   // 碟面＋溝紋＋圓標（draw cb 自繪）
+static lv_obj_t* s_vinyl_arc       = nullptr;   // 進度弧（INDICATOR 掃角）
+static lv_obj_t* s_vinyl_dot       = nullptr;   // 唱針點 8×8
+static lv_obj_t* s_vinyl_title     = nullptr;
+static lv_obj_t* s_vinyl_artist    = nullptr;
+static bool      s_vinyl_on        = false;     // 更新段算，bg_car 互斥見 update 段 `bg_car_on`
+static int32_t   s_vinyl_prog_done = -1;        // 上次寫入嘅「弧＋針」key
+static uint32_t  s_vinyl_seq_done  = 0;         // 上次寫入嘅「歌名＋歌手」seq
+
+// §S5 盤底兩行寫入（歌名＋歌手）。呼叫時機有兩條，少㗎第二條就係本檔舊實碼嘅缺陷：
+//   ①入場（hide→show）；②泊緊車但 `mseq` 升咗（切歌／Progress 推新）——呢種情況下
+//   `vinyl_want` 由始至終係 true ⇒ 永遠路唔過 ①，舊歌名會留喺盤底。顯示嘅必須係
+//   「目前呢首」，所以本函式由 seq 邊沿驅動（寫入紀律照守：冇變號就一次寫入都冇）。
+//   歌手欄空 ⇒ 空字串＋HIDDEN，唔准留一粒空 label 佔失效面積（同 `brief_put_line`）。
+static void vinyl_put_text(const NaviMedia& md) {
+    navi_label_set_text(s_vinyl_title, md.title);
+    brief_put_line(s_vinyl_artist, md.artist);
+}
+
+// §S6 車主簡報（功能三）：數據源＝`naviAncsBrief()` mailbox（Core 0 寫、Core 1 讀），
+//   seq 變號＝有新簡報，UI 只讀 ⇒ 冇 queue、冇新任務。
+// · 優先序寫死 **簡報 > 黑膠/膠囊 > 車圖**（拍板稿）⇒ 本節兩個旗標係 §S5 媒體段
+//   同 bg_car 段嘅**入閘條件**，所以 S6 更新段必須喺 S5 之前跑。
+// · D／N 唔起第三個物件：借 §S5 膠囊同一格（底＋label 都共用）。同一條帶唔准兩條
+//   內容搶位 ⇒ 交接時舊主必須真正退場（見 update 段），唔准「隱形但仲於 flag」。
+static lv_obj_t* s_brief_card    = nullptr;   // P 檔卡底（280×72）
+static lv_obj_t* s_brief_line1   = nullptr;   // 天氣（卡內 y10..29）
+static lv_obj_t* s_brief_line2   = nullptr;   // 行程（卡內 y36..55）
+static bool      s_brief_card_on = false;     // P 卡於屏 ⇒ 黑膠／車圖讓位
+static bool      s_brief_line_on = false;     // D/N 借膠囊位 ⇒ 歌名讓位
+#endif  // HUD_NAV_ANCS
 
 // 限速牌＋超速閃爍＋車內外溫度（raw76 有解碼，TeslaSerial.h 欄位齊）。
 //  擺位：頂部中軸真空區——四角胎壓膠囊（dx ±115／dy −138、+125）之間 x±90 無物件，
@@ -3022,6 +3231,169 @@ void NaviUI::init() {
 
 
 
+    // ================= §S3 D 檔：動態 G 值球（`HUD_GMETER`）=================
+    // z 序：建立喺 s_speed_box **之前** ⇒ 車速數字永遠蓋喺球上面（球同三位數極端墨跡
+    //   有約 12 px 角部摩擦，邊際摩擦由「數字優先」承擔，唔靠座標再挪）。
+    // 預設 HIDDEN：閘門（D ∧ speed>25 ∧ 光毯收 ∧ 左後胎壓膠囊收）成立先上屏。
+#if HUD_GMETER
+    s_gm_box = lv_obj_create(s_drive_layer);
+    lv_obj_set_size(s_gm_box, GM_BOX_SIZE, GM_BOX_SIZE);
+    make_clean_box(s_gm_box);
+    lv_obj_set_style_bg_opa(s_gm_box, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_gm_box, 0, 0);
+    lv_obj_add_event_cb(s_gm_box, gmeter_draw_cb, LV_EVENT_DRAW_MAIN, NULL);
+    lv_obj_align(s_gm_box, LV_ALIGN_CENTER, GM_BOX_DX, GM_BOX_DY);
+    lv_obj_add_flag(s_gm_box, LV_OBJ_FLAG_HIDDEN);
+
+    s_gm_dot = lv_obj_create(s_gm_box);
+    lv_obj_set_size(s_gm_dot, GM_DOT_SIZE, GM_DOT_SIZE);
+    make_clean_box(s_gm_dot);
+    lv_obj_set_style_radius(s_gm_dot, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(s_gm_dot, lv_color_make(0x4D, 0xD0, 0xE1), 0);
+    lv_obj_set_style_bg_opa(s_gm_dot, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_gm_dot, 0, 0);
+    // 起手喺靶心原點（用 navi_set_pos ⇒ 同 update 段同一個讀回域：lv_obj_get_x/y）。
+    navi_set_pos(s_gm_dot, (GM_BOX_SIZE - GM_DOT_SIZE) / 2, (GM_BOX_SIZE - GM_DOT_SIZE) / 2);
+#endif  // HUD_GMETER
+
+#if HUD_NAV_ANCS
+    // ================= §S5 媒體面（D/N 膠囊＋P 檔黑膠）=================
+    // 建立位置喺 s_speed_box **之前** ⇒ 車速數字永遠贏 z 序（紅線 1）；全部 HIDDEN
+    //   起手、全部靜態定位（一次 align，update 段永不重寫座標）。
+    // ⚠ 呢度加嘅 8 粒物件全部係「隱藏待命」：LVGL 唔會為 HIDDEN 物件繪製，
+    //   所以穩態行車嘅每幀成本＝零（只有內容變更嗰一下先有寫入）。
+    s_media_pill = lv_obj_create(s_drive_layer);
+    lv_obj_set_size(s_media_pill, MEDIA_PILL_W, MEDIA_PILL_H);
+    make_clean_box(s_media_pill);
+    lv_obj_set_style_radius(s_media_pill, MEDIA_PILL_H / 2, 0);
+    lv_obj_set_style_bg_color(s_media_pill, lv_color_make(12, 14, 18), 0);
+    lv_obj_set_style_bg_opa(s_media_pill, LV_OPA_70, 0);
+    lv_obj_set_style_border_width(s_media_pill, 1, 0);
+    lv_obj_set_style_border_color(s_media_pill, lv_color_make(58, 64, 74), 0);
+    lv_obj_set_style_border_opa(s_media_pill, LV_OPA_70, 0);
+    lv_obj_align(s_media_pill, LV_ALIGN_BOTTOM_MID, MEDIA_PILL_DX, MEDIA_PILL_DY);
+    lv_obj_add_flag(s_media_pill, LV_OBJ_FLAG_HIDDEN);
+
+    s_media_pill_lbl = lv_label_create(s_media_pill);
+    lv_obj_set_size(s_media_pill_lbl, MEDIA_PILL_TEXT_W, MEDIA_PILL_H - 2);
+    make_clean_box(s_media_pill_lbl);
+    lv_label_set_long_mode(s_media_pill_lbl, LV_LABEL_LONG_DOT);
+    // §S7：歌名行食中文庫（本庫自帶 ASCII＋tabular 數字 ⇒「26°C 多雲」一行內混排唔使鏈）
+    lv_obj_set_style_text_font(s_media_pill_lbl, &lv_font_cjk_16, 0);
+    lv_obj_set_style_text_color(s_media_pill_lbl, lv_color_white(), 0);
+    lv_obj_set_style_text_align(s_media_pill_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    navi_set_pos(s_media_pill_lbl, (MEDIA_PILL_W - MEDIA_PILL_TEXT_W) / 2, 1);
+    lv_label_set_text(s_media_pill_lbl, "");
+
+    // ---- P 檔黑膠：盤盒（靜態自繪）＋進度弧＋唱針點＋兩行文字 ----
+    s_vinyl_disc = lv_obj_create(s_drive_layer);
+    lv_obj_set_size(s_vinyl_disc, VINYL_BOX_SIZE, VINYL_BOX_SIZE);
+    make_clean_box(s_vinyl_disc);
+    lv_obj_set_style_bg_opa(s_vinyl_disc, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_vinyl_disc, 0, 0);
+    lv_obj_add_event_cb(s_vinyl_disc, vinyl_draw_cb, LV_EVENT_DRAW_MAIN, NULL);
+    lv_obj_align(s_vinyl_disc, LV_ALIGN_CENTER, 0, VINYL_DY);
+    lv_obj_add_flag(s_vinyl_disc, LV_OBJ_FLAG_HIDDEN);
+
+    s_vinyl_arc = lv_arc_create(s_vinyl_disc);
+    lv_obj_set_size(s_vinyl_arc, VINYL_ARC_SIZE, VINYL_ARC_SIZE);
+    lv_obj_center(s_vinyl_arc);
+    // KNOB 係 lv_arc 內建嘅拖曳手柄，呢度唔係 control ⇒ 成粒 style 移除（唔准靠
+    //   「設透明」壓住，殘留 widget 仍會食失效面積）。
+    lv_obj_remove_style(s_vinyl_arc, NULL, LV_PART_KNOB);
+    lv_obj_clear_flag(s_vinyl_arc, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_opa(s_vinyl_arc, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_arc_set_bg_angles(s_vinyl_arc, 0, 360);
+    lv_arc_set_rotation(s_vinyl_arc, VINYL_ROT_DEG);   // 0% = 12 點鐘（同充電環口徑）
+    lv_arc_set_angles(s_vinyl_arc, 0, 0);
+    lv_obj_set_style_arc_width(s_vinyl_arc, VINYL_ARC_W, LV_PART_MAIN);
+    lv_obj_set_style_arc_color(s_vinyl_arc, lv_color_make(28, 32, 40), LV_PART_MAIN);
+    lv_obj_set_style_arc_width(s_vinyl_arc, VINYL_ARC_W, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(s_vinyl_arc, lv_color_make(0x4D, 0xD0, 0xE1), LV_PART_INDICATOR);
+    lv_obj_set_style_arc_rounded(s_vinyl_arc, true, LV_PART_INDICATOR);
+    lv_obj_add_flag(s_vinyl_arc, LV_OBJ_FLAG_HIDDEN);
+
+    s_vinyl_dot = lv_obj_create(s_vinyl_disc);
+    lv_obj_set_size(s_vinyl_dot, VINYL_DOT_SIZE, VINYL_DOT_SIZE);
+    make_clean_box(s_vinyl_dot);
+    lv_obj_set_style_radius(s_vinyl_dot, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(s_vinyl_dot, lv_color_make(0x4D, 0xD0, 0xE1), 0);
+    lv_obj_set_style_bg_opa(s_vinyl_dot, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_vinyl_dot, 0, 0);
+    // 起手喺 0%（12 點鐘）：圓心取 `VINYL_DISC_C`（盒本地 68，同 `vinyl_draw_cb` 嘅碟心
+    //   同 `lv_arc get_center()` 嘅弧心逐位一致）⇒ 針同弧頭永遠對得住，唔使等 update。
+    //   12 點鐘 ⇒ x 置中、y 上移一個軌道半徑（cos270=0、sin270=−1）。
+    navi_set_pos(s_vinyl_dot, VINYL_DISC_C - VINYL_DOT_SIZE / 2,
+                 VINYL_DISC_C - VINYL_NEEDLE_R - VINYL_DOT_SIZE / 2);
+    lv_obj_add_flag(s_vinyl_dot, LV_OBJ_FLAG_HIDDEN);
+
+    s_vinyl_title = lv_label_create(s_drive_layer);
+    lv_obj_set_size(s_vinyl_title, VINYL_TEXT_W, 19);   // lv_font_cjk_16 行高（§S7）
+    make_clean_box(s_vinyl_title);
+    lv_label_set_long_mode(s_vinyl_title, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_font(s_vinyl_title, &lv_font_cjk_16, 0);
+    lv_obj_set_style_text_color(s_vinyl_title, lv_color_white(), 0);
+    lv_obj_set_style_text_align(s_vinyl_title, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(s_vinyl_title, LV_ALIGN_CENTER, 0, VINYL_TITLE_DY);
+    lv_label_set_text(s_vinyl_title, "");
+    lv_obj_add_flag(s_vinyl_title, LV_OBJ_FLAG_HIDDEN);
+
+    s_vinyl_artist = lv_label_create(s_drive_layer);
+    lv_obj_set_size(s_vinyl_artist, VINYL_TEXT_W, 15);  // lv_font_cjk_12 行高（§S7）
+    make_clean_box(s_vinyl_artist);
+    lv_label_set_long_mode(s_vinyl_artist, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_font(s_vinyl_artist, &lv_font_cjk_12, 0);
+    lv_obj_set_style_text_color(s_vinyl_artist, lv_color_make(176, 186, 198), 0);
+    lv_obj_set_style_text_align(s_vinyl_artist, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(s_vinyl_artist, LV_ALIGN_CENTER, 0, VINYL_ARTIST_DY);
+    lv_label_set_text(s_vinyl_artist, "");
+    lv_obj_add_flag(s_vinyl_artist, LV_OBJ_FLAG_HIDDEN);
+
+    // ================= §S6 車主簡報卡（280×72 圓心帶，12 s 收起）=================
+    // 建立順序喺黑膠**之後**、s_speed_box **之前** ⇒ 同帶之內簡報贏 z 序（優先序
+    //   寫死喺 NaviUI.h §S6），而車速數字永遠再贏過簡報（紅線 1）。
+    // ⚠ 280>128 ⇒ 過唔到 `hudAnimAdmit()`：只准顯隱、唔准 lv_anim（紅線 2）。
+    // ⚠ 卡內兩行用**固定槽**（BRIEF_LINE1_Y／LINE2_Y）：得返一行時另一行 HIDDEN，
+    //   位置唔靠「得邊行」改座標 ⇒ 改座標就係第二份几何真相，會漂。
+    s_brief_card = lv_obj_create(s_drive_layer);
+    lv_obj_set_size(s_brief_card, BRIEF_CARD_W, BRIEF_CARD_H);
+    make_clean_box(s_brief_card);
+    lv_obj_set_style_radius(s_brief_card, 12, 0);
+    lv_obj_set_style_bg_color(s_brief_card, lv_color_make(10, 12, 16), 0);
+    lv_obj_set_style_bg_opa(s_brief_card, LV_OPA_80, 0);
+    lv_obj_set_style_border_width(s_brief_card, 1, 0);
+    lv_obj_set_style_border_color(s_brief_card, lv_color_make(58, 64, 74), 0);
+    lv_obj_set_style_border_opa(s_brief_card, LV_OPA_70, 0);
+    lv_obj_align(s_brief_card, LV_ALIGN_CENTER, 0, BRIEF_CARD_DY);
+    lv_obj_add_flag(s_brief_card, LV_OBJ_FLAG_HIDDEN);
+
+    // 兩行一律 `lv_font_cjk_16`（§S7 千字庫；同膠囊歌名同級別）：本庫**自帶** ASCII＋tabular
+    //   數字 ⇒「26°C 多雲」呢類混排一行食晒，唔靠 LVGL fallback 鏈（落鏈要有兩粒 font 同時喺度，
+    //   等於兩份行高真相，遲早分岔）。行高 19／base_line 5（montserrat_16 係 18／3）⇒ 成行墨跡
+    //   比舊稿低 1 px，卡內仍淨 17 px 縫 ⇒ 座標照舊唔郁。缺字先至食 `LV_USE_FONT_PLACEHOLDER`。
+    s_brief_line1 = lv_label_create(s_brief_card);
+    lv_obj_set_size(s_brief_line1, BRIEF_TEXT_W, 19);   // lv_font_cjk_16 行高
+    make_clean_box(s_brief_line1);
+    lv_label_set_long_mode(s_brief_line1, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_font(s_brief_line1, &lv_font_cjk_16, 0);
+    lv_obj_set_style_text_color(s_brief_line1, lv_color_white(), 0);
+    lv_obj_set_style_text_align(s_brief_line1, LV_TEXT_ALIGN_CENTER, 0);
+    navi_set_pos(s_brief_line1, (BRIEF_CARD_W - BRIEF_TEXT_W) / 2, BRIEF_LINE1_Y);
+    lv_label_set_text(s_brief_line1, "");
+    lv_obj_add_flag(s_brief_line1, LV_OBJ_FLAG_HIDDEN);
+
+    s_brief_line2 = lv_label_create(s_brief_card);
+    lv_obj_set_size(s_brief_line2, BRIEF_TEXT_W, 19);
+    make_clean_box(s_brief_line2);
+    lv_label_set_long_mode(s_brief_line2, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_font(s_brief_line2, &lv_font_cjk_16, 0);
+    lv_obj_set_style_text_color(s_brief_line2, lv_color_make(176, 186, 198), 0);
+    lv_obj_set_style_text_align(s_brief_line2, LV_TEXT_ALIGN_CENTER, 0);
+    navi_set_pos(s_brief_line2, (BRIEF_CARD_W - BRIEF_TEXT_W) / 2, BRIEF_LINE2_Y);
+    lv_label_set_text(s_brief_line2, "");
+    lv_obj_add_flag(s_brief_line2, LV_OBJ_FLAG_HIDDEN);
+#endif  // HUD_NAV_ANCS
+
     // ================= D 檔：時速上下左右絕對幾何置中 (168px / 108px HOLD)=================
     s_speed_box = lv_obj_create(s_drive_layer);
     lv_obj_set_size(s_speed_box, 466, 466);
@@ -3387,6 +3759,14 @@ void NaviUI::init() {
 
     s_arc_door_trunk_bg = create_arc_helper(70, 110, 16, lv_color_black());
     s_arc_door_trunk    = create_arc_helper(70, 110, 11, lv_color_make(255, 30, 56));
+
+#if HUD_GHOST_RADAR
+    // 雷達角落儀表：建喺 init 最尾。佢係 104×104 @CENTER(−118,−118)，內緣離螢幕心
+    // 166.9−52 = 114.9 px，而 P 檔 giant 車速字（uni_280）墨跡半寬約 100 px ⇒
+    // 「疊字」構造上唔會發生，所以唔使像 gmeter 那樣爭建立順序（RadarUI.h 檔頭有
+    // 完整幾何校驗）。預設 HIDDEN，未 `~RD=1` 武裝之前零繪製成本。
+    radarUiInit();
+#endif
 }
 
 // BLE 連線除錯面板的內容產生
@@ -3495,6 +3875,11 @@ void NaviUI::update(const TeslaCarStatus& car) {
     //  有寫過 ⇒ 呢兩項正正就係「本幀注定好貴」嘅證據。
     gov_tick(now, s_fsd_opa != 0 ||
                    (s_speed_digit_ms != 0u && (uint32_t)(now - s_speed_digit_ms) < 500u));
+#if HUD_GHOST_RADAR
+    // 雷達面自判 P 檔閘＋自節流（40 ms／未就緒 500 ms），唔食 gov 讓路：
+    // 佢失效面積恆 104×104，同光毯／車速數字冇重疊，讓路只會變成「掃到嘢睇唔到」。
+    radarUiUpdate(car);
+#endif
     // 即時優先閘門：上游積壓排空、車機 ts 跳頭追上即時的瞬間，
     //  resyncEpoch +1。此時所有數字滾動一律直接對齊最新值——被取代嘅歷史中間值
     //  已經喺 TeslaSerial 層丟棄，這裡再逐格「補播」一次就係使用者抱怨嘅
@@ -4724,6 +5109,341 @@ void NaviUI::update(const TeslaCarStatus& car) {
         }
     }
 
+#if HUD_GMETER
+    // ================= §S3 D 檔動態 G 值球 =================
+    // 數據口徑：全部由 raw76 推導，冇 IMU、冇 0–100 計時器（用家明文）。
+    //   縱向 G_lon = Δv(m/s) / (Δt · 9.81)：v 係**整數 km/h** ⇒ 導數天生係階梯，
+    //     所以一次樣本只當「衝量」，新鮮期（GM_SAMPLE_HOLD_MS）之後 target 歸零，
+    //     點返唔返到中靠 HudFollow 半衰期決定，同幀距無關（§143 #6 口徑）。
+    //     Δt 用「見到整數車速變化嘅拍」做 timestamp：兩邊都係同一個 wall-clock，
+    //     唔使信車機 ts；但鉗 50..500 ms ⇒ 低於 50 算唔到導數、高於 500 係熄屏／
+    //     長停頓嘅陳舊對，當「急加速」講就係假數據。
+    //   橫向 G_lat = v² · tan(δ_front) / (L · 9.81)，δ_front = 舵角/齒比：連續量，
+    //     每幀算、半衰期 250 ms 跟手。舵角上限複用 FSD_STEER_CEIL_DEG（訊號衛生，
+    //     同一條規矩唔砌第二份），唔碰光毯幾何本體（紅線 3）。
+    //   合成：|G|>1 時**整條向量等比縮落圓上**——鉗分量會畫出「斜但唔減速」嘅假角。
+    // 閘門（紅線 1「唔准遮車速／光毯」）：D 檔 ∧ speed>25 ∧ s_fsd_opa==0 ∧
+    //   左後胎壓膠囊（s_tpms_cap[2]，x77..159／y344..372）隱藏。
+    //   ⚠ `s_fsd_opa` 呢度食嘅係**上一幀**值（光毯淡出段喺本段之後先跑），同
+    //     gov_tick(:3496) 同一個口徑；淡出尾巴最多慢一幀讓位，唔係永久重疊。
+    // 寫入紀律（紅線 2）：唯讀運算之外，本段只有一個可能嘅寫入＝點的整數位置；
+    //   px/py 未跨整數格 ⇒ 一個 bit 都冇寫 ⇒ 球喺穩態行車時唔增加失效來源。
+    {
+        static HudFollow s_gm_lon;
+        static HudFollow s_gm_lat;
+        static uint32_t  s_gm_follow_prev_ms = 0;
+        static int       s_gm_v_prev = -1;
+        static uint32_t  s_gm_v_seen_ms = 0;
+        static float     s_gm_lon_raw = 0.0f;
+        static uint32_t  s_gm_lon_raw_ms = 0;
+        static int       s_gm_px = 0;
+        static int       s_gm_py = 0;
+        static bool      s_gm_on = false;
+
+        const bool gm_gate = (car.gear == 'D') && (car.speed > 25) &&
+                             (s_fsd_opa == 0) &&
+                             lv_obj_has_flag(s_tpms_cap[2], LV_OBJ_FLAG_HIDDEN);
+
+        if (!gm_gate) {
+            if (s_gm_on) {
+                s_gm_on = false;
+                lv_obj_add_flag(s_gm_box, LV_OBJ_FLAG_HIDDEN);
+            }
+            // 全部歸零＋釋放跟隨器：下次入場由「直接對齊」起手，唔准帶住舊行程嘅偏移
+            s_gm_lon.release();
+            s_gm_lat.release();
+            s_gm_follow_prev_ms = 0;
+            s_gm_v_prev = -1;
+            s_gm_v_seen_ms = 0;
+            s_gm_lon_raw = 0.0f;
+            s_gm_lon_raw_ms = 0;
+            s_gm_px = 0;
+            s_gm_py = 0;
+        } else {
+            const lv_coord_t gm_home = (GM_BOX_SIZE - GM_DOT_SIZE) / 2;
+            if (!s_gm_on) {
+                s_gm_on = true;
+                navi_show(s_gm_box);
+                navi_set_pos(s_gm_dot, gm_home, gm_home);
+                s_gm_px = 0;
+                s_gm_py = 0;
+            }
+
+            // ---- 縱向：只喺整數車速變化嗰一刻取樣 ----
+            if (car.speed != s_gm_v_prev) {
+                if (s_gm_v_prev >= 0 && s_gm_v_seen_ms != 0) {
+                    const uint32_t dt = (uint32_t)(now - s_gm_v_seen_ms);
+                    if (dt >= GM_MIN_DT_MS && dt <= GM_MAX_DT_MS) {
+                        const float dv = (float)(car.speed - s_gm_v_prev) / 3.6f;  // m/s
+                        float g = dv / (((float)dt / 1000.0f) * 9.81f);
+                        if (g > 1.0f) g = 1.0f;
+                        else if (g < -1.0f) g = -1.0f;
+                        s_gm_lon_raw = g;
+                        s_gm_lon_raw_ms = now;
+                    } else if (dt > GM_MAX_DT_MS) {
+                        s_gm_lon_raw_ms = 0;    // 陳舊對：寧可當冇數據，唔造一個假 G
+                    }
+                }
+                s_gm_v_prev = car.speed;
+                s_gm_v_seen_ms = now;
+            }
+            const bool lon_fresh = (s_gm_lon_raw_ms != 0) &&
+                ((uint32_t)(now - s_gm_lon_raw_ms) < GM_SAMPLE_HOLD_MS);
+
+            const uint32_t dtf = hudFollowDt(now, s_gm_follow_prev_ms, 250u);
+            s_gm_lon.step(lon_fresh ? s_gm_lon_raw : 0.0f, dtf, GM_LON_HALF_MS);
+
+            // ---- 橫向：連續量，每幀算 ----
+            float steer = (float)car.steeringAngle;                 // 1°/tic（刻度未收口，見 NaviUI.h §S3）
+            if (steer > FSD_STEER_CEIL_DEG) steer = FSD_STEER_CEIL_DEG;
+            else if (steer < -FSD_STEER_CEIL_DEG) steer = -FSD_STEER_CEIL_DEG;
+            const float v_mps = (float)car.speed / 3.6f;
+            // ⚠ 符號口徑待實車對調：枱架只能證「舵角＋⇒ 點向右」，實車先至證
+            //   raw76 舵角符號係咪同駕駛員視角一致（§117⑦ 羅盤就係呢類翻轉取證）。
+            const float delta_front = steer / GM_STEER_RATIO;       // 前輪角（度）
+            float g_lat = (v_mps * v_mps) *
+                          tanf(delta_front * 0.01745329252f) / (GM_WHEELBASE_M * 9.81f);
+            if (g_lat > 1.0f) g_lat = 1.0f;
+            else if (g_lat < -1.0f) g_lat = -1.0f;
+            s_gm_lat.step(g_lat, dtf, GM_LAT_HALF_MS);
+
+            // ---- 合成＋投影落圓 ----
+            float gx = s_gm_lat.v;
+            float gy = -s_gm_lon.v;            // 加速＝向前＝畫面上方
+            const float mag = sqrtf(gx * gx + gy * gy);
+            if (mag > 1.0f) {
+                const float k = 1.0f / mag;
+                gx *= k;
+                gy *= k;
+            }
+            const int px = (int)lroundf(gx * (float)GM_RING_PX);
+            const int py = (int)lroundf(gy * (float)GM_RING_PX);
+            if (px != s_gm_px || py != s_gm_py) {
+                s_gm_px = px;
+                s_gm_py = py;
+                navi_set_pos(s_gm_dot, (lv_coord_t)(gm_home + px), (lv_coord_t)(gm_home + py));
+            }
+#if HUD_DEBUG_UI
+            // 1 Hz 取證：判「球郁唔郁／方向啱唔啱」唔靠眼，靠呢行同 g 值對帳。
+            static uint32_t s_gm_log_ms = 0;
+            if (s_gm_log_ms == 0 || (uint32_t)(now - s_gm_log_ms) >= 1000u) {
+                s_gm_log_ms = now;
+                Serial.printf("[GM] glon=%d glat=%d px=%d py=%d steer=%d v=%d dt=%u\n",
+                              (int)(s_gm_lon.v * 100.0f), (int)(s_gm_lat.v * 100.0f),
+                              px, py, (int)car.steeringAngle, car.speed, (unsigned)dtf);
+            }
+#endif  // HUD_DEBUG_UI
+        }
+    }
+#endif  // HUD_GMETER
+
+#if HUD_NAV_ANCS
+    // ================= §S6 車主簡報（功能三：P 檔卡＋D/N 借膠囊位）=================
+    // 順序紅線：本段**必須喺 §S5 媒體段之前**——優先序「簡報 > 黑膠/膠囊 > 車圖」
+    //   要落地，S5 嗰段就要食本段本幀算出嘅 `s_brief_card_on`／`s_brief_line_on`。
+    // 成本口徑（紅線 2）：
+    //   · 12 s 視窗只係整數比較，冇寫入 ⇒ 穩態（冇新報）每幀成本＝零；
+    //   · 文字一律 `navi_label_set_text`（讀回比較）⇒ 內容冇變就一個 bit 都唔寫；
+    //   · 顯隱一律 bool 快取住邊沿（LVGL 8 `add_flag(HIDDEN)` 冇變更偵測）；
+    //   · 280>128 ⇒ 唔准 lv_anim（紅線 2），收起即整卡 HIDDEN，唔准「淡出半成品」。
+    // 計時口徑：倒數由 `naviAncsBriefUpdateMs()`（Core 0 落信箱嗰一刻嘅 millis）起算，
+    //   UI 唔准自己攞「第一次睺到」嘅時間——跨檔位重入時兩者差好遠，會報舊聞。
+    {
+        static uint32_t s_brief_seq_last = 0;
+
+        const NaviBrief& br = naviAncsBrief();
+        const uint32_t bseq = naviAncsBriefSeq();
+        const uint32_t bms  = naviAncsBriefUpdateMs();
+        const bool has_brief = (bseq != 0) && (br.weatherHit || br.scheduleHit);
+        const bool brief_new = (bseq != s_brief_seq_last);
+        if (brief_new) s_brief_seq_last = bseq;
+
+        // 冇「檔位邊沿」旗標：可見性由**視窗＋當前檔位**每次重算 ⇒ P→D 換檔時卡自動
+        //   退、單行自動入，唔使第三份狀態（多一份狀態就多一份會漂的可能）。
+        const bool alive = has_brief && ((int32_t)(now - (bms + BRIEF_HOLD_MS)) < 0);
+        // AP 頂帶活躍 ⇒ 安全提示贏（同 §S5 膠囊一條規）
+        const bool brief_ap_on = (s_ap_warning_box != nullptr) &&
+                                 !lv_obj_has_flag(s_ap_warning_box, LV_OBJ_FLAG_HIDDEN);
+        const bool card_want = alive && (car.gear == 'P');
+        const bool line_want = alive && !brief_ap_on &&
+                               (car.gear == 'D' || car.gear == 'N');
+
+        // ---- P 檔 280×72 圓心卡 ----
+        if (card_want != s_brief_card_on) {
+            s_brief_card_on = card_want;
+            if (card_want) {
+                brief_put_line(s_brief_line1, br.weatherHit ? br.weather : "");
+                brief_put_line(s_brief_line2, br.scheduleHit ? br.schedule : "");
+                navi_show(s_brief_card);
+            } else {
+                lv_obj_add_flag(s_brief_card, LV_OBJ_FLAG_HIDDEN);
+            }
+        } else if (card_want) {
+            // 卡喺度、內容又換咗（新報或得返一行）⇒ 只改字，座標一律唔郁。
+            brief_put_line(s_brief_line1, br.weatherHit ? br.weather : "");
+            brief_put_line(s_brief_line2, br.scheduleHit ? br.schedule : "");
+        }
+
+        // ---- D／N 借 §S5 膠囊同一格單行（底＋label 都係共用，唔起第三個物件）----
+        if (line_want) {
+            // 「天氣 · 行程」併一行的闊度上限係膠囊內文字 154 px：超出去由
+            //   `LV_LABEL_LONG_DOT` 截（唔准縮字級、唔准自砌第二條帶）。
+            static char join_buf[200];
+            join_buf[0] = '\0';
+            if (br.weatherHit && br.scheduleHit) {
+                snprintf(join_buf, sizeof(join_buf), "%s%s%s",
+                         br.weather, BRIEF_JOIN, br.schedule);
+            } else if (br.weatherHit) {
+                snprintf(join_buf, sizeof(join_buf), "%s", br.weather);
+            } else {
+                snprintf(join_buf, sizeof(join_buf), "%s", br.schedule);
+            }
+            navi_label_set_text(s_media_pill_lbl, join_buf);
+        }
+        if (line_want != s_brief_line_on) {
+            s_brief_line_on = line_want;
+            if (line_want) navi_show(s_media_pill);
+            else lv_obj_add_flag(s_media_pill, LV_OBJ_FLAG_HIDDEN);
+        }
+#if HUD_DEBUG_UI
+        if (brief_new && has_brief) {
+            Serial.printf("[BRIEF] seq=%lu age=%lums card=%d line=%d "
+                          "weather=\"%s\" schedule=\"%s\"\n",
+                          (unsigned long)bseq, (unsigned long)(now - bms),
+                          s_brief_card_on, s_brief_line_on,
+                          br.weather, br.schedule);
+        }
+#endif  // HUD_DEBUG_UI
+    }
+
+    // ================= §S5 媒體面（功能一：D/N 膠囊＋P 檔黑膠）=================
+    // 數據源只有一個＝`naviAmsLast()` 靜態快照（Core 0 的 BLE 回調寫、本段 Core 1 讀）
+    //   ⇒ 冇 queue、冇新任務、渲染路徑零阻塞（§143 #7 嗰類根唔准再犯）。
+    // 寫入紀律（紅線 2）：
+    //   · 文字一律 `navi_label_set_text`（讀回比較）；顯隱一律 bool 快取住邊沿；
+    //   · 弧角度＋唱針位置共用**同一個 key**（進度千分比）⇒ 一行資料最多一次
+    //     `lv_arc_set_angles` ＋一次 `navi_set_pos`，而 iOS 側本來就係 1 Hz 推 Progress，
+    //     冇推就一個 bit 都冇寫。1 Hz 一次 130×130 失效（≈全屏 3.8%）屬既有 TPMS/
+    //     胎壓膠囊同級事件成本，唔准升做逐幀（§106 嗰條「動畫繞過 LVGL」只係為
+    //     30 fps 彗星帶而設，呢度用唔著）。
+    // 讓路（紅線 1）：黑膠**取代**車身剪影（同區 y167..303 互斥，見 :5258 bg_car 段）；
+    //   膠囊坐 y356..377，車速墨底 334 ⇒ 几何上本就零重疊，加上 z 序輸畀速度。
+    {
+        static uint32_t s_pill_seq_last  = 0;
+        static char     s_pill_gear_last = '\0';
+        static uint32_t s_pill_off_ms    = 0;
+        static bool     s_vinyl_paused   = false;
+
+        const NaviMedia& md = naviAmsLast();
+        const uint32_t mseq = naviAmsSeq();
+        const bool has_media = (mseq != 0) && (md.title[0] != '\0');
+        // AP 頂帶活躍 ⇒ 提示贏（§106 立嘅同一條規），呢 5 s 唔准彈歌名
+        const bool ap_band_on = (s_ap_warning_box != nullptr) &&
+                                !lv_obj_has_flag(s_ap_warning_box, LV_OBJ_FLAG_HIDDEN);
+        const bool pill_gear = (car.gear == 'D' || car.gear == 'N');
+        const bool gear_edge = (car.gear != s_pill_gear_last);
+        if (gear_edge) s_pill_gear_last = car.gear;
+
+        // ---- D／N 一行歌名膠囊：變號先露面，5 s 全收起（拍板④）----
+        // §S6 入閘：簡報食同一條帶（優先序 簡報 > 膠囊）⇒ `s_brief_line_on` 喺度
+        //   等於「呢個帶已經俾人借走」，本段只准記號數、唔准寫字唔准露面。
+        if (pill_gear && has_media && !ap_band_on && !s_brief_line_on &&
+            (mseq != s_pill_seq_last || gear_edge)) {
+            s_pill_seq_last = mseq;
+            navi_label_set_text(s_media_pill_lbl, md.title);
+            if (!s_media_pill_on) {
+                s_media_pill_on = true;
+                navi_show(s_media_pill);
+            }
+            s_pill_off_ms = now + MEDIA_PILL_HOLD_MS;
+        } else if (mseq != s_pill_seq_last) {
+            // 變咗號但唔准露面（泊緊車切歌／AP 活躍／簡報借位／冇曲）⇒ 照記號數。
+            //   冇呢一行會造出「返到車道先彈出半舊嘅歌」：舊內容唔應該有露面權。
+            s_pill_seq_last = mseq;
+        }
+        const bool pill_expired = (s_pill_off_ms != 0) &&
+                                  ((int32_t)(now - s_pill_off_ms) >= 0);
+        if (s_media_pill_on &&
+            (!pill_gear || !has_media || ap_band_on || s_brief_line_on || pill_expired)) {
+            s_media_pill_on = false;
+            s_pill_off_ms = 0;
+            lv_obj_add_flag(s_media_pill, LV_OBJ_FLAG_HIDDEN);
+        }
+
+        // ---- P 檔黑膠：有曲就上盤 ----
+        // §S6 入閘：簡報卡（280×72 @ 圓心）同盤（136×136 @ 圓心）食同一個帶 ⇒
+        //   卡喺度就先讓位；卡收起（12 s 或換檔）即自動返嚟。
+        const bool vinyl_want = (car.gear == 'P') && has_media && !s_brief_card_on;
+        if (vinyl_want != s_vinyl_on) {
+            s_vinyl_on = vinyl_want;
+            if (vinyl_want) {
+                vinyl_put_text(md);
+                s_vinyl_seq_done = mseq;
+                navi_show(s_vinyl_disc);
+                navi_show(s_vinyl_arc);
+                navi_show(s_vinyl_dot);
+                navi_show(s_vinyl_title);
+                s_vinyl_prog_done = -1;    // 入場強制重寫一次弧＋針（唔准帶住上程歌嘅進度）
+                s_vinyl_paused = false;
+            } else {
+                lv_obj_add_flag(s_vinyl_disc, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_add_flag(s_vinyl_arc, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_add_flag(s_vinyl_dot, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_add_flag(s_vinyl_title, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_add_flag(s_vinyl_artist, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+        if (s_vinyl_on) {
+            // ②泊車切歌：盤冇收過 ⇒ 靠 seq 邊沿換字（見 `vinyl_put_text` 頭註）。
+            //   呢條閘同時涵蓋「歌手由冇變有／由有變冇」，唔使另起狀態。
+            if (mseq != s_vinyl_seq_done) {
+                s_vinyl_seq_done = mseq;
+                vinyl_put_text(md);
+            }
+            // 進度千分比：duration 冇資料（-1）或 elapsed 未到 ⇒ 當 0%，唔准猜。
+            int32_t key = -1;
+            if (md.durationSec > 0 && md.elapsedSec >= 0) {
+                int32_t frac = (int32_t)(((int64_t)md.elapsedSec * 1000) / (int64_t)md.durationSec);
+                if (frac > 1000) frac = 1000;
+                if (frac < 0) frac = 0;
+                key = frac;
+            }
+            if (key != s_vinyl_prog_done) {
+                s_vinyl_prog_done = key;
+                const int32_t angle = (key < 0) ? 0 : (int32_t)((key * 360) / 1000);
+                lv_arc_set_angles(s_vinyl_arc, 0, (uint16_t)angle);
+                // 唱針點跟弧頭：LVGL 8 角度映射（NaviUI.h 充電環段實名記低）
+                //   x = cos(a+rot)·r、y = sin(a+rot)·r，螢幕 y 向下 ⇒ 值遞增係順時針。
+                const float rad = (float)(VINYL_ROT_DEG + angle) * 0.01745329252f;
+                const lv_coord_t dx = (lv_coord_t)(VINYL_DISC_C + lroundf(cosf(rad) * (float)VINYL_NEEDLE_R)
+                                                   - VINYL_DOT_SIZE / 2);
+                const lv_coord_t dy = (lv_coord_t)(VINYL_DISC_C + lroundf(sinf(rad) * (float)VINYL_NEEDLE_R)
+                                                   - VINYL_DOT_SIZE / 2);
+                navi_set_pos(s_vinyl_dot, dx, dy);
+            }
+            // 暫停＝變暗（一次寫，唔係逐幀）：用 status 判，唔靠「有冇新 Progress」猜
+            const bool paused = (md.status == 2);
+            if (paused != s_vinyl_paused) {
+                s_vinyl_paused = paused;
+                const lv_opa_t opa = paused ? LV_OPA_40 : LV_OPA_COVER;
+                lv_obj_set_style_arc_opa(s_vinyl_arc, opa, LV_PART_INDICATOR);
+                lv_obj_set_style_bg_opa(s_vinyl_dot, paused ? LV_OPA_40 : LV_OPA_COVER, 0);
+            }
+#if HUD_DEBUG_UI
+            static uint32_t s_media_log_seq = 0;
+            if (has_media && mseq != s_media_log_seq) {
+                s_media_log_seq = mseq;
+                Serial.printf("[MEDIA] seq=%lu st=%u rate=%u el=%ld du=%ld cut=%d pill=%d vinyl=%d "
+                              "title=\"%s\" artist=\"%s\"\n",
+                              (unsigned long)mseq, (unsigned)md.status, (unsigned)md.rate,
+                              (long)md.elapsedSec, (long)md.durationSec, md.truncated,
+                              s_media_pill_on, s_vinyl_on, md.title, md.artist);
+            }
+#endif  // HUD_DEBUG_UI
+        }
+    }
+#endif  // HUD_NAV_ANCS
+
 
     // 此處冇任何文字膠囊：安全警示／AP 狀態全部用視覺承載 ——
     //  AP 分級語義由 s_arc_ap 圓框 ＋ s_ap_warning_box 頂帶 ＋ AEB 紅背景表達，
@@ -5035,7 +5755,15 @@ void NaviUI::update(const TeslaCarStatus& car) {
     // 295×225 物件 ⇒ 一次展現＝一次全幀推送（HUD_FULL_REFRESH=1），故用 bool
     // 快取，只喺檔位邊沿寫一次；唔准每幀 clear/add flag（／ 同一條紅線）。
     {
+#if HUD_NAV_ANCS
+        // §S5 拍板④「P 黑膠替車圖」＋§S6「簡報 > 黑膠 > 車圖」：黑膠同車身剪影**食同一個帶**
+        //   （y167..303）⇒ 有曲就上盤、車圖讓位；簡報卡（圓心 280×72）再蓋過盤，三者同帶
+        //   永唔重疊。本段必須喺媒體段之後（s_vinyl_on／s_brief_card_on 係嗰段本幀算出嘅
+        //   值）；無 ANCS 環境時兩個旗標恆 false ⇒ 逐位等舊行為。
+        const bool bg_car_on = (car.gear == 'P') && !s_vinyl_on && !s_brief_card_on;
+#else
         const bool bg_car_on = (car.gear == 'P');
+#endif
         if (bg_car_on != s_bg_car_on) {
             s_bg_car_on = bg_car_on;
             if (bg_car_on) navi_show(s_bg_car_img);

@@ -18,6 +18,16 @@ import type { TeslaDiag } from "./raw76/tesla";
 import type { LedStanding, LedTx } from "./zengge/mapping";
 import type { SceneRuntime } from "./scenes/types";
 import type { FirmwareTables } from "./fw/fields";
+import {
+  BRIEF_CMD_PREFIX,
+  briefPrefixLen,
+  emptyNaviFeed,
+  MEDIA_CMD_PREFIX,
+  parseBriefLine,
+  parseMediaLine,
+  stripCmdPrefix,
+  type NaviFeed,
+} from "./navi/feed";
 
 export const LOG_CAP = 2000;
 
@@ -85,12 +95,23 @@ export interface BootSlice {
   tables: FirmwareTables | null;
 }
 
+/** ANCS/AMS 信箱（功能一／三嘅數據源）。板上寫入者係 Core 0 嘅 NimBLE 回調
+ *  （src/NaviANCS.cpp），呢度係枱架等價物：同一個行格式、同一條解析規則（紅線 8）。
+ *  ⚠ `updateMs` 同顯示模擬器嘅 `now` 共用 `performance.now()` ⇒ 5 s／12 s 視窗先至同板同頻。 */
+export interface NaviSlice {
+  feed: NaviFeed;
+  /** 最近一次注入嘅判詞（'' = 未注入過）。丟線／截短／冇變更都要講得出數，
+   *  唔准靠 console——用家對住嘅係呢個面板。 */
+  verdict: string;
+}
+
 export interface HudState {
   boot: BootSlice;
   conn: ConnSlice;
   inject: InjectSlice;
   scene: SceneSlice;
   model: ModelSlice;
+  navi: NaviSlice;
   log: LogSlice;
   test: TestSlice;
 }
@@ -112,6 +133,7 @@ function initialState(): HudState {
       model: createPanelModel(), frame: new Uint8Array(76), frameIndex: 0,
       ledTx: [], ledStanding: null, fwDiag: null, fwDiagRaw: "", fwDiagSeq: -1,
     },
+    navi: { feed: emptyNaviFeed(), verdict: "" },
     log: { lines: [], total: 0 },
     test: { running: false, kind: "", progress: { done: 0, total: 0, label: "" }, selftest: null, scan: null },
   };
@@ -196,6 +218,45 @@ export class HudStore {
 
   setFwDiag(diag: TeslaDiag, raw: string, seq: number): void {
     this.set({ model: { ...this.state.model, fwDiag: diag, fwDiagRaw: raw, fwDiagSeq: seq } });
+  }
+
+  // ---- navi（§S5/§S6 信箱注入）----
+  /** `~MEDIA=<歌名>|<歌手>|<時長>|<狀態>[|<已播>]` ⇒ 同固件逐位解析（feed.ts）。
+   *  回傳判詞（面板直接顯示，唔靠 console）；冇歌名 ⇒ 固件整條丟掉、唔造空白快照。 */
+  injectMediaLine(line: string, now: number): string {
+    const feed = this.state.navi.feed;
+    const md = parseMediaLine(stripCmdPrefix(line, MEDIA_CMD_PREFIX), now, feed.media);
+    if (md === null) return this.naviVerdict(feed, "丟線：冇歌名 ⇒ 固件唔造空白快照（NaviANCS.cpp:746）");
+    const bumped = md.seq !== feed.media.seq;
+    // 判詞一律附上**解出來嘅信箱內容**：冇呢行，「歌名變做 `~MEDIA=初雪`」呢種前綴冇剝乾淨
+    //   嘅錯會一直活到肉眼睇到畫面先發現（板上交落解析器嗰一刻早已經剝走命令名）。
+    const box = `信箱歌名「${md.title}」歌手「${md.artist}」`;
+    const verdict = md.truncated
+      ? `截短到 cap（歌名 95 B／歌手 63 B，UTF-8 邊界）seq=${md.seq} · ${box}`
+      : bumped
+        ? `寫入信箱 seq=${md.seq}（膠囊重新計 5 s）· ${box}`
+        : `內容冇變 ⇒ seq 保 ${md.seq}（膠囊唔會再彈）· ${box}`;
+    return this.naviVerdict({ media: md, brief: feed.brief }, verdict);
+  }
+
+  /** `~HUDB=<[HUD] 天氣 | 行程>`：null 有兩條唔同路徑 ⇒ 判詞都要分。 */
+  injectBriefLine(text: string, now: number): string {
+    const feed = this.state.navi.feed;
+    const payload = stripCmdPrefix(text, BRIEF_CMD_PREFIX); // 板上交落 NaviText 嗰一刻已剝走 `~HUDB=`
+    if (briefPrefixLen(payload) === 0) return this.naviVerdict(feed, "丟線：冇 `[HUD]`／`【HUD】` 前綴 ⇒ 唔屬簡報路");
+    const br = parseBriefLine(payload, now, feed.brief);
+    if (br === null) return this.naviVerdict(feed, "得前綴冇內容 ⇒ `naviApplyBrief` 唔寫信箱、舊報保留");
+    const bumped = br.seq !== feed.brief.seq;
+    const box = `信箱天氣「${br.weather}」行程「${br.schedule}」`;
+    const verdict = bumped
+      ? `寫入信箱 seq=${br.seq}（12 s 窗由呢一刻起算）· ${box}`
+      : `內容冇變 ⇒ seq 保 ${br.seq} · ${box}`;
+    return this.naviVerdict({ media: feed.media, brief: br }, verdict);
+  }
+
+  private naviVerdict(feed: NaviFeed, verdict: string): string {
+    this.set({ navi: { feed, verdict } });
+    return verdict;
   }
 
   // ---- log ----

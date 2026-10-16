@@ -17,4 +17,11 @@
 //   LedLink（燈帶 client）同 TeslaSerial NimBLE 後備掃描嘅前提。
 void hudBleServerBegin();
 
+/** 本機廣播名稱（唯一來源）。
+ *  點解要暴露：`TeslaSerial.cpp` 嘅 `isStockTransmitterHit()` 靠名字裡的 "HUD-NAVI"
+ *  排除自己嘅廣播，而任何自己再上廣播嘅模組（HudRadar burst）都**必須**用同一份字面量
+ *  ——抄第二次就係漂移風險（改名 ⇒ HUD 把自己當原廠發射器，呢條警告喺
+ *  HudBleServer.cpp:18–20）。 */
+const char* hudBleServerName();
+
 #endif  // TITA_HUD_BLE_SERVER_H

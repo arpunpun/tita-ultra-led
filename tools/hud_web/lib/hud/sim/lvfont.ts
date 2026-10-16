@@ -63,6 +63,8 @@ export interface LvFont {
   readonly key: string;
   readonly lineHeight: number;
   readonly baseLine: number;
+  /** glyph 粒數（含 gid 0 空位）＝字型檔實際載入咗幾多塊 bitmap ⇒ 缺字判詞嘅分母。 */
+  readonly glyphCount: number;
   gidOf(cp: number): number;
   dscOf(gid: number): LvGlyphDsc | null;
   kernPx(l: number, r: number): number;
@@ -360,6 +362,17 @@ function wrapFont(f: ParsedFont): LvFont {
         if (cv && g) {
           ctx.drawImage(cv, pen + g.ofsX, glyphTop - g.boxH - g.ofsY, g.boxW, g.boxH);
         }
+      } else if (cps[i] >= 0x20 && cps[i] !== 0xf8ff && cps[i] !== 0x200c) {
+        // LV_USE_FONT_PLACEHOLDER（lv_draw_sw_letter.c:100-122）：缺字用**文字色 1 px 空心框**。
+        //   ⚠ 框嘅尺寸喺實機嚟自未初始化嘅 `lv_font_glyph_dsc_t g`（`lv_font_get_glyph_dsc_fmt_txt`
+        //   對 gid==0 直接 return false，冇碰 dsc_out）⇒ 尺寸無真相，枱架只能證「有框、佔零寬、
+        //   位置唔郁」呢三件；逐字缺邊要睺注入面板嘅缺字清單，唔准靠數呢啲框。
+        const asc = f.lineHeight - f.baseLine;
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(pen + 0.5, glyphTop - asc + 0.5, 8, asc);
+        ctx.restore();
       }
       if (adv > 0) pen += adv + letterSpace;
     }
@@ -388,6 +401,7 @@ function wrapFont(f: ParsedFont): LvFont {
     key: f.key,
     lineHeight: f.lineHeight,
     baseLine: f.baseLine,
+    glyphCount: f.glyphs.length,
     gidOf,
     dscOf: (gid) => f.glyphs[gid] ?? null,
     kernPx,

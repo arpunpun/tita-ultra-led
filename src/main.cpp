@@ -50,6 +50,12 @@
 #include "HudConfig.h"    // §124 用家設定（NVS）＋ config 頁資料源
 #include "HudPortal.h"    // §124 熱點 config＋OTA（HUD_WIFI_CONFIG=0 時成段唔編譯）
 #include "FlightLog.h"
+#if HUD_NAV_ANCS
+#include "NaviANCS.h"      // iPhone ANCS 導航接收＋AMS 媒體（複用同一條 BLE central 鏈）
+#endif
+#if HUD_GHOST_RADAR
+#include "HudRadar.h"      // P 檔近場 BLE 觀測面＋自家身份單次 burst（第四個 NimBLEScan 消費者）
+#endif
 #include "lv_bg_farewell.h"   // §96② 落車告別圖素材（§101③ 365×446 RGB565，crop 起點見此 .h）
 // 版本／建置編號：讀取映像內 app_desc.version（格式 `<version>+b<build>`，
 // 由建置程序寫入固定偏移 0x30）。見下方 setup() 的開機橫幅。
@@ -1381,9 +1387,9 @@ void taskReadSerial(void *pvParameters) {
         // LED 燈帶（TL$）：BLE client 狀態機＋信號→燈效映射。
         // 掛本任務而非開新任務：內部 SRAM 只剩 ~36 KB，再養一支 6 KB 棧嘅任務會
         // 擠迫 xTaskCreate；tick 本身非阻塞（connect 除外，低頻）。
-        // ⚠ connect／掃描喺本任務內係**阻塞**呼叫 ⇒ 一发起，上面嗰兩行
+        // ⚠ connect／掃描喺本任務內係**阻塞**呼叫 ⇒ 一發起，上面嗰兩行
         //   （update／xQueueOverwrite）就停擺，畫面凍喺最後一幀。行車／倒車期間
-        //   先把「发起權」閂咗（燈帶照推送，唔中斷）：只有 P 檔泊定
+        //   先把「發起權」閂咗（燈帶照推送，唔中斷）：只有 P 檔泊定
         //   （或未接到車況）先准扫描/重連。
         const bool led_drive_busy = currentStatus.isLinked &&
             (currentStatus.gear == 'R' || currentStatus.gear == 'D' ||
@@ -1408,6 +1414,59 @@ void taskReadSerial(void *pvParameters) {
         }
 #else
         const uint32_t t_led_us = 0;
+#endif
+
+#if HUD_NAV_ANCS
+        // ANCS（iPhone 導航通知）＋AMS（Now Playing）：同燈帶一樣掛本任務，唔開新任務
+        //   （內部 RAM 只剩 ~36 KB）。⚠ 同樣嘅痛點：佢嘅 scan/connect 喺本任務內係
+        //   **阻塞**呼叫 ⇒ 一發起，上面嗰兩行（update／xQueueOverwrite）就停擺，
+        //   畫面凍喺最後一幀。行車／倒車／有車況流期間把發起權閂咗，只准泊定先郁 radio。
+        //   判準自己算（唔借 `led_drive_busy`：嗰個住喺 ENABLE_LED_LINK 區塊內）。
+        //   ⚠ 第二條閘（結構性）：config mode 已 `NimBLEDevice::deinit()` ⇒ 唔准 tick。
+        uint32_t t_nav_us = 0;
+        const bool nav_enabled =
+#if HUD_WIFI_CONFIG
+            !hudPortalActive() &&
+#endif
+            true;
+        if (nav_enabled) {
+            const bool nav_drive_busy = currentStatus.isLinked &&
+                (currentStatus.gear == 'R' || currentStatus.gear == 'D' ||
+                 currentStatus.speed > 0);
+            naviAncsSetDriveGate(nav_drive_busy);
+            const uint32_t t_nav0 = micros();
+            naviAncsTick();
+            t_nav_us = micros() - t_nav0;
+        }
+        (void)t_nav_us;
+#else
+        const uint32_t t_nav_us = 0;
+        (void)t_nav_us;
+#endif
+
+#if HUD_GHOST_RADAR
+        // 近場觀測面：同樣掛本任務、同樣唔開新任務（HudRadar.h 檔頭有完整理由）。
+        //   閘係「泊車」而非「未連線」：本模組只**掃**唔**連**，所以同車況鏈冇搶
+        //   connection；唯一結構性衝突係那個全域 `NimBLEScan` 單例，已由
+        //   radarScanBusyByOthers() 每輪讓路（同 ANCS 一條規）。
+        //   ⚠ tick 內部全部非阻塞（無 connect()）⇒ 唔會造成 [RXSTALL]；萬一佢變咗，
+        //   呢度同 t_nav_us 一樣有計時欄位可以歸因。
+        uint32_t t_rad_us = 0;
+        {
+            const bool rad_park = (currentStatus.gear == 'P') && (currentStatus.speed == 0);
+            hudRadarGateSet(rad_park
+#if HUD_WIFI_CONFIG
+                            && !hudPortalActive()
+#endif
+                            );
+            const uint32_t t_rad0 = micros();
+            hudRadarTick();
+            t_rad_us = micros() - t_rad0;
+        }
+        (void)t_rad_us;
+#else
+        const uint32_t t_rad_us = 0;
+        (void)t_rad_us;
 #endif
 
         // ---- §98 [RXSTALL]：Core 1 有任何一步超過 HUD_RXSTALL_MS ⇒ 印一行 -------------
@@ -3416,6 +3475,12 @@ void setup() {
 
     // 8. 啟動藍牙骨幹（GATT server＋MTU 247＋廣播＋無線調試 BleDebug；骨幹住喺 HudBleServer）
     hudBleServerBegin();
+
+#if HUD_GHOST_RADAR
+    // 8b. 觀測面：必須喺 `NimBLEDevice::init()` 之後（佢自己唔 init，骨幹一律由
+    //     hudBleServerBegin 持有，同 LedLink／NaviANCS 同一條規）。
+    hudRadarBegin();
+#endif
 
     // 9. 建立雙核 FreeRTOS 任務
     //    ★ 內部堆余量喺呢度留一行取證：繪圖緩衝搬進內部 SRAM（-DHUD_DRAW_BUF_LINES）

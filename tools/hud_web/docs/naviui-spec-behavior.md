@@ -182,6 +182,30 @@ out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
   - `"scan: 0 devices\n"` 或 `"scan:%u dev%s\n"` + 最多 3 行 `" %s%.15s %ddBm%s\n"`（`*` 標記或 `"(noname)"`、rssi、命中尾綴 `" HIT"`）+ `" ...+%u more\n"`
 - state 名：IDLE/SCANNING/CONN_SCAN/LINKED/FAILED；失敗名：「"-"/"CONN no reply"/"CONN rejected"」（TeslaSerial.cpp L130-152）。
 
+### 2.12 【§S5】P 檔黑膠唱片（`HUD_NAV_ANCS=1` 先存在；建立 L3259-3351，update L5319-5445）
+
+- **存在前提**：全部物件只喺 `HUD_NAV_ANCS=1`（`-navi` env）編入 ⇒ 出貨映像 `nm` 零符號；枱架預設面唔准畫呢節任何嘢。
+- 數據源唯一：`naviAmsLast()` 靜態快照（Core 0 BLE 回調寫、Core 1 讀）＋ `naviAmsSeq()`／`naviAmsUpdateMs()`／`naviAmsReady()`。**冇 queue、冇新任務**（§143 #7 嗰類渲染路徑阻塞根唔准再犯）。
+- 幾何（`NaviUI.h:184-206`）：盤 136×136 @CENTER(0,+2) ⇒ x165..301／y167..303；弧 130、筆畫帶 [59,65]、`VINYL_ROT_DEG 270`（0% 喺 12 點鐘，同充電環同口徑）；唱針 8×8 喺 r=`VINYL_NEEDLE_R 62`；歌名 200×19 @CENTER(0,+82) ⇒ y305..323；歌手 200×15 @(0,+101) ⇒ y326..340。
+- **圓心三份必須同點**（本節最容易寫錯嘅一條）：`vinyl_draw_cb` 嘅 `cx = a.x1 + width/2 = 68`、`lv_arc.c:777-790 get_center() = coords.x1 + 130/2`（弧置中後 x1＝盒內 +3 ⇒ 3+65＝**68**）、針位 `VINYL_DISC_C = 136/2 = 68`。舊寫法食 67 ⇒ 針同弧中心線差 1 px（枱架睇到「針冇插喺弧嗰度」）。sim 鏡像 `media.ts:23`。
+- 寫入閘（canvas 要逐條還原）：
+  1. 露面＝`vinyl_want = (gear=='P') ∧ has_media ∧ !s_brief_card_on`（邊沿快取）；`has_media = (mseq!=0) ∧ (title[0]!='\0')`。
+  2. 文字：`vinyl_put_text()` 只喺 **seq 邊沿**呼叫（入場 `:5380` ＋ 在屏換號 `:5401`），唔靠「有冇新 Progress」猜 ⇒ 泊車切歌照換字，唔會留陳舊歌名。
+  3. 進度：`key = elapsed*1000/duration`（鉗 0..1000）；`durationSec<=0 ∨ elapsedSec<0` ⇒ **key=-1 當 0%，唔准猜**；`key != s_vinyl_prog_done` 先寫一次 `lv_arc_set_angles` ＋一次 `navi_set_pos`（**同一個 key 管兩件**）。入場 `s_vinyl_prog_done=-1` 強制重寫一次。
+  4. 暫停：`md.status==2` ⇒ 弧 `arc_opa`／針 `bg_opa` 一次寫 `LV_OPA_40`，否則 `LV_OPA_COVER`（bool 快取 `s_vinyl_paused`，唔係逐幀）。
+  5. 角度→針位：`rad = (270 + angle) · π/180`，`x = 68 + cos(rad)·62`、`y = 68 + sin(rad)·62`（螢幕 y 向下 ⇒ 值遞增係順時針）。
+- 優先序（寫死）：**簡報卡 > 黑膠 > 車身剪影**；`bg_car_on = (gear=='P') ∧ !s_vinyl_on ∧ !s_brief_card_on`（`:5763`，呢段必須喺媒體段之後）。
+- ⚠ **唔准 `lv_anim`／唔准整盤旋轉**：136>128 過唔到 `hudAnimAdmit()`；逐幀轉又係整區重繪。
+
+### 2.13 【§S6】P 檔車主簡報卡（建立 L3352-3395，update L5240-5317）
+
+- 盒 **280×72** @CENTER(0,+2) ⇒ x93..372／y199..270（同 §115 車身剪影帶同區 ⇒ 簡報係「蓋住車圖嘅一張卡」，唔係第三個位置）；卡內本地 y：天氣 `10..28`、行程 `36..54`，兩行一律 `lv_font_cjk_16`（行高 19），行闊 `BRIEF_TEXT_W 256`；border 1 px 內縮規則同 §3.25。
+- 數據：`naviAncsBrief()` mailbox ＋ `naviAncsBriefSeq()`／`naviAncsBriefUpdateMs()`；`has_brief = (bseq!=0) ∧ (weatherHit ∨ scheduleHit)`。
+- 倒數：`alive = has_brief ∧ (now < bms + BRIEF_HOLD_MS 12000)`，錨點＝**Core 0 落信箱嗰一刻**嘅 millis，唔係 UI「第一次睺到」嘅時間（跨檔位重入兩者差好遠 ⇒ 會報舊聞）。
+- 冇檔位邊沿旗標：`card_want = alive ∧ gear=='P'`、`line_want = alive ∧ !brief_ap_on ∧ (D ∨ N)` 每幀重算。
+- 一行寫入 `brief_put_line(lbl, txt)`（L797-806）：`navi_label_set_text`（讀回比較）＋ **冇內容即 HIDDEN**（LVGL 8 `add_flag(HIDDEN)` 冇變更偵測，每幀照加＝逐幀重繪，呢度必須自己閂）。得返一行時照置中：喺有嗰行先清 HIDDEN，位置唔靠「得邊行」改座標。
+- ⚠ 280>128 ⇒ 唔准 `lv_anim`；12 s 後整卡 HIDDEN，唔准留「淡出半成品」。
+
 ## 3. 主畫面（非 P）
 
 ### 3.1 開機自測（§130 已取消）
@@ -428,6 +452,27 @@ out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
 - 限速牌：`const int16_t lim = -1;` ⇒ 停用。
 - 警告文字膠囊：**源碼冇**（所有警示均為弧/帶/閃框視覺）。
 
+### 3.24 【§S3】D 檔動態 G 值球（`HUD_GMETER=1` **預設開**；建立 L3234-3257，update L5112-5238）
+
+- 靶心 72×72 @CENTER(−101,+119) ⇒ x96..167／y316..387（`gmeter_draw_cb` L669 一次 `DRAW_MAIN`：1.0 G 外圈／0.5 G 內圈／十字 ⇒ **純刻度唔係數據**）；動態只有 8×8 點。
+- 閘門（四條，逐位鏡像 L5143-5145）：`gear=='D'` ∧ `speed>25` ∧ `s_fsd_opa==0` ∧ `s_tpms_cap[2]`（RL 胎壓 x77..159／y344..372）HIDDEN。⚠ `s_fsd_opa` 食**上一幀**值（淡出段喺本段之後），同 `gov_tick()` 一口徑 ⇒ 最多慢一幀讓位。
+- 縱向：`G_lon = (Δkm/h ÷ 3.6) / ((Δt/1000) · 9.81)`，只喺**整數車速變化**嗰一刻取樣；Δt 鉗 `GM_MIN_DT_MS 50 .. GM_MAX_DT_MS 500`，`Δt>500` ⇒ `s_gm_lon_raw_ms=0`（陳舊對當冇數據，唔造假 G）；樣本新鮮期 `GM_SAMPLE_HOLD_MS 400`，過後 target 歸 0；`HudFollow` 半衰期 400 ms（**用實際 dt**，同 §143 #6 口徑 ⇒ 手感唔俾 93–153 ms 幀距改寫）。
+- 橫向：`δ_front = steer / GM_STEER_RATIO 10.3`，`G_lat = v²·tan(δ_front°)/(GM_WHEELBASE_M 2.875 · 9.81)`；每幀算、半衰期 250 ms；舵角上限複用 `FSD_STEER_CEIL_DEG`（唔砌第二份）。
+- 合成：`gx=G_lat`、`gy=−G_lon`（加速＝上）；`|G|>1` ⇒ **整條向量等比縮落圓上**（`k=1/mag`），唔准逐分量鉗（會畫出「斜但唔減速」嘅假角）；`px=round(gx·GM_RING_PX 28)`、`py=round(gy·28)`，`px/py` 未跨整數格 ⇒ **零寫入**。
+- 取證：1 Hz `[GM] glon= glat= px= py= steer= v= dt=`（`glon/glat` 係 ×100 整數）。
+- ⚠ 兩條未收口（都唔准喺 sim 度偷偷修正）：舵角**刻度** 1°/tic 未同實車對數；**符號口徑待實車對調**（枱架只能證「舵角＋ ⇒ 點向右」，見 §117⑦ 羅盤同款翻轉取證）。
+- sim 鏡像：`sim/gmeter.ts`（常量 L14-…、`gmeterOn()` L82＝四條閘、`gmeterStep()` L100＝物理、`renderGmeter()` L173＝靶心＋點）。
+
+### 3.25 【§S5／§S6】D／N 一行膠囊（歌名 5 s／簡報借位）
+
+- 膠囊 **170×22** @BOTTOM_MID(+30,−88) ⇒ x178..347／y356..377（`x178..348` 舊寫嘅 348 係 exclusive 上界；170 寬由 178 起 ⇒ 末欄 347），內文字闊 154，`lv_font_cjk_16`，`LV_LABEL_LONG_DOT`。
+- ⚠ **border 1 px 畫喺盒入面**（LVGL v8 語義）⇒ sim 嗰邊 `stroke` 一定要內縮 0.5，否則 canvas 嘅筆畫以路徑為中心會向外溢出半格，枱架睇落個盒比固件闊一格。呢條規本倉早就立喺 `sim/drive.ts:445`，§S 兩粒新盒（本膠囊＋§2.13 簡報卡）首版冇跟，由 `dev/offscreen-smoke.js` 嘅「外洩 ink 必須為 0」判詞抓到（實測 177,355..348,378 同 92,198..373,271 ⇒ 已修正，兩者外洩歸零）。⚠ 同一條判詞目前**只覆蓋 §S 兩粒盒**；`sim/overlay.ts:439-444`（胎壓膠囊）＋`sim/loading.ts:44-50` 照舊整數座標 stroke ⇒ 屬本批之前就存在嘅同類溢出，未一齊改（改佢哋要重跑 §116／§106 嗰啲版面取證，唔係本批範圍）。
+- 露面條件（L5350-5351）：`(D ∨ N) ∧ has_media ∧ !ap_band_on ∧ !s_brief_line_on ∧ (mseq != s_pill_seq_last ∨ gear_edge)`；`s_pill_off_ms = now + MEDIA_PILL_HOLD_MS 5000`。
+- ⚠ **「變咗號但唔准露面」照記 seq**（L5359-5363）：冇呢條就係「返到車道先彈出半舊嘅歌」——舊內容唔應該有露面權。
+- 收起（L5366-5371）：`!pill_gear ∨ !has_media ∨ ap_band_on ∨ s_brief_line_on ∨ pill_expired` 任一 ⇒ HIDDEN ＋ `s_pill_off_ms=0`（**全收起**，唔做縮短／濃縮＝拍板④）。
+- 簡報 D/N 單行**借同一格**（底＋label 共用，唔起第三個物件）：`br.weather ∧ br.schedule ⇒ "天氣 · 行程"`，只得其一 ⇒ 直接寫嗰段（`BRIEF_JOIN " · "` 係 ASCII，唔食 CJK 字庫）；12 s 窗同 §2.13。
+- ⚠ 170>128 ⇒ 唔准 `lv_anim`；同 RL/RR 胎壓膠囊（x307..348 一段）屬**已知共存**，胎壓警告贏 ⇒ 閘門照收膠囊。
+
 ## 4. NaviRoll 精確規格（NaviRoll.cpp 全文 L24-95）
 
 - `init(max_value, step_delay_ms, step_size)`：
@@ -460,6 +505,10 @@ out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
 - `apMainState`（衍生）= `apAttention ? 3 : 0`。
 - `turnLevelLeft/Right`：0 OFF / 1 dark / 2 bright（isTurn* 只在 phase 2 真）。
 - `mph 換算`：僅 render 端 ×0.621371 概念；主速數字**唔用**。
+- 【§S】**ANCS／AMS 信箱係跨任務靜態快照，唔准存指針跨任務**（`NaviANCS.h:71`）：Core 0（NimBLE 回調）寫、Core 1（`NaviUI::update`）讀；UI 側只准用 `naviAmsSeq()`／`naviAncsBriefSeq()` 邊沿＋`*UpdateMs()` 保鮮判，唔准自己起第三份計時。
+- 【§S】`NaviMedia` 欄位口徑：`status 0..3`（2＝暫停 ⇒ 盤變暗 `LV_OPA_40`）、`rate`、`elapsedSec`、`durationSec`（**−1＝冇資料 ⇒ 進度當 0%，唔准猜**）、`truncated`（歌名 95 B／歌手 63 B，UTF-8 邊界截斷）；`seq` 每次**內容變更**先 +1（內容冇變 ⇒ seq 保 ⇒ 膠囊唔會再彈）。
+- 【§S】`NaviBrief` 欄位口徑：`weather`／`schedule` 兩段獨立 `*Hit` ⇒ 得返一行照樣上卡（唔係「兩段齊先算有」）；`seq`／`updateMs` 同上。解析器 `NaviText.h:199-274`（`【HUD】`／`[HUD]` 前綴都認）。
+- 【§S】`s_cmdBuf` 尺寸 **`#if HUD_NAV_ANCS ? 96 : 32`**（`TeslaSerial.cpp:290-294`）⇒ 超長行成條丟掉（`:570`「too long, discarded」），sim 嘅注入欄要照呢條口徑出判詞，唔准假裝截短。
 
 ## 7. 源碼搵唔到 / 已停用嘅行為（無得模擬，須再查）
 
@@ -470,6 +519,9 @@ out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
 5. **限速牌**：`lim = -1` 停用。
 6. **能耗條 / 驅動模式徽章**：`HUD_AUX_BADGES 0` 唔編譯。
 7. **"CHARGING" 狀態字**：源碼冇此字串（只有 COMPLETE/STOPPED/HHMM LEFT）。
-8. **km↔mile 切換**：充電續航恆 "km"；主速恆 km/h；`unitIsMph` 只影響 FSD defer 啟發式（`eff_speed_75j`），唔影響顯示。
-9. **警告文字膠囊**、**HK 車牌/斑馬線**：源碼冇。
-10. **BMS 6 粒流水點**：註釋明文已取消（L3986）。
+8. 【§S】**歌名／歌手／天氣／行程嘅專有名詞缺字**：`lv_font_cjk_*` 係**千字子集**（`tools/build_cjk_set.py --max 1200` ⇒ 字集 1317 粒＝領域詞 345＋語料高頻 855＋ASCII／符號 117，本倉語料覆蓋 **98.90%**（tokens 212,910；coverage 隨語料變，引用前先 `--dry-run` 重量）⇒ 實際焗落 **1306 粒／面**，剩低 11 粒俾 `--check-notdef` 剔走：`帧开当扫数旧时来档进远`——全部係本倉註解混入嘅**簡體碼位**，Noto Sans TC 對呢啲碼位回 `.notdef` 方框 ⇒ 剔除係正確行為，唔係漏焗），唔係全字庫 ⇒ 人名／歌名生僻字結構上會食 LVGL placeholder（1 px 空心方，同 §140 嗰類）。⚠ **實測邊啲會食框**（`tools/check_lv_font_cjk.py` 逐詞查 `tools/cjk_chars.txt`，2026-10-16）：藝人名幾乎全中——`林俊傑`／`周杰倫`／`王菲`／`鄧麗君`／`阿信` 五粒**一字都冇**，`奕迅` 冇；相反最普通嘅粵語高頻字照樣有漏：`屋`（返屋企）、`國`（國道）、`堵`（壅堵）。⇒ 「98.90%」係**語料詞頻覆蓋**，唔係「歌名安全」；判詞一律用 `check_lv_font_cjk.py "成句"`，唔准用覆蓋率反推。**冇固件側 fallback 可模擬**：固件唔逐字探測，sim 要做嘅係「同一份 glyph bitmap ⇒ 缺字就照樣唔畫得出」；唯一合法改進方向＝擴字集重新烘焙（`tools/build_cjk_set.py --max`），唔准喺 sim 度用系統字體代打（嗰個係假覆蓋）。⚠ 烘焙屬**可重跑**：同一條命令（見 `src/lv_font_cjk_16.c` 檔頭 `Opts:`）重跑 ⇒ 輸出逐位相同（glyphs=1306／bitmap=153,450 B／12 px 87,573 B），所以「改咗字集但冇重焗」呢種分岔喺本檔構造上睇到。⚠ 框嘅**尺寸**無真相：`lv_font_get_glyph_dsc_fmt_txt` 對 gid==0 直接 return false 兼唔碰 `dsc_out` ⇒ 實機畫幾闊係未初始化結構體嘅價值，枱架只能證「有框、佔零寬、位置唔郁」（`lvfont.ts:365-375`），所以 `dev/offscreen-smoke.js` 嗰格缺字判詞得一樣嘢講得：「唔准整行消失」。
+9. 【§S】**G 球橫向符號／舵角刻度**：兩條都只有枱架證據（「舵角＋ ⇒ 點向右」），實車符號未對調取證 ⇒ sim 照抄固件口徑，唔准自己擰反（見 §3.24）。
+10. 【§S】**AMS 真機 payload 形態**：`[AMS]` TLV 解析按 Apple 公開表（entity 0/2、attr 0..3）落，訂閱成咗但對方推乜只有實機先量得到 ⇒ 枱架三條 `~NAVA=／~HUDB=／~MEDIA=` 係**繞過 BLE**直接入同一個落快照函式（`NaviANCS.cpp:734`），所以 sim 面證唔到「協議有冇食到」呢一格；判詞係 `[ANCS]`/`[AMS]` 有冇行，唔係畫面有冇字。
+11. **km↔mile 切換**：充電續航恆 "km"；主速恆 km/h；`unitIsMph` 只影響 FSD defer 啟發式（`eff_speed_75j`），唔影響顯示。
+12. **警告文字膠囊**、**HK 車牌/斑馬線**：源碼冇。
+13. **BMS 6 粒流水點**：註釋明文已取消（L3986）。

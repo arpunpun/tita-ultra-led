@@ -31,6 +31,10 @@ const FW_FILES: Record<string, string> = {
   "/firmware/lv_font_uni_270.c": "../../src/lv_font_uni_270.c",
   "/firmware/lv_font_uni_280.c": "../../src/lv_font_uni_280.c",
   "/firmware/lv_font_uni_297.c": "../../src/lv_font_uni_297.c",
+  // §S7 中文庫（HUD_NAV_ANCS 先入鏡像）：歌名／天氣／行程嘅 glyph 真相源，
+  //   前端照同一份 SPARSE_TINY cmap 反解 ⇒ 缺字喺枱架同實機一樣見佔位方框，唔准前端偷偷 fallback
+  "/firmware/lv_font_cjk_16.c": "../../src/lv_font_cjk_16.c",
+  "/firmware/lv_font_cjk_12.c": "../../src/lv_font_cjk_12.c",
   "/firmware/lv_font_montserrat_12.c": "../../.pio/libdeps/esp32-s3-devkitc-1/lvgl/src/font/lv_font_montserrat_12.c",
   "/firmware/lv_font_montserrat_16.c": "../../.pio/libdeps/esp32-s3-devkitc-1/lvgl/src/font/lv_font_montserrat_16.c",
   "/firmware/lv_font_montserrat_18.c": "../../.pio/libdeps/esp32-s3-devkitc-1/lvgl/src/font/lv_font_montserrat_18.c",

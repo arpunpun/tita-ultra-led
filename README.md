@@ -547,6 +547,179 @@ default 今批重跑確認：**SUCCESS，RAM 145,736 B（44.5%）／Flash 2,685,
 **未燒未枱架（本節追加部分照舊）**：`-rdiag-nopp` 同 §140b⑥ 兩樣都要上板先收口——① 乒乓 A/B：`-rdiag` vs `-rdiag-nopp` 行同一條行程（`tools/inject_scenarios.py`）各跑 60 s，判 `[FLUSH_STAT] t_sum=`／`t_max=` 同 `[FRAMESTAT] render p50=`，`t_max=` 冇跌而 `copy=` 冇變 ⇒ 乒乓冇益，default 嗰邊改返 0；② 溫度：枱架撳「車內/車外 輪替發送」＋車外滑桿拉去 raw 442，**板應該維持舊值／冇膠囊更新**，唔准再見到任何負得離譜嘅 °C（見 −75 °C 即代表個閘冇生效，要查燒錄嘅係咪本映像）。
 
 
+## 22. P 檔「車載幽靈近場雷達」＋自家身份單次 BLE burst（2026-10-16）
+
+用家任務書三件事：①Core 0 NimBLE 背景／主動掃描，按 Manufacturer Data 分類統計（Apple `0x004C` vs 其他）；②收到觸發訊號就動態切換廣播內容、100 ms 後自動停止並恢復正常；③466×466 LVGL 圓屏雷達面（同心距離環＋旋轉掃描光束＋按 `ios/other` 數生成嘅敵我目標點＋進入 burst 時轉警報紅＋狀態文字）。跟住一句「python simulator 都幫我改」。
+
+| 項 | 刀口 | 口徑／判詞 |
+|---|---|---|
+| 掃描引擎 | `src/HudRadar.h`（API＋`RadarSnapshot`＋`RadarKind`/`RadarState`）／`src/HudRadar.cpp`：`radarClassify()`（行 AD 結構）、`RadarScanCallbacks::onResult()`、`radarStartScan()`、排程 `hudRadarTick():339`、快照 `hudRadarSnapshot():402`；常數 `:33-49` | 本模組係第 **4** 個 `NimBLEScan` 單例消費者（其他三個：TeslaSerial NimBLE 後備掃描／LedLink／NaviANCS）⇒ **冇開新任務**：`nimble_host` 本來就係 Core 0／pri 21（`main.cpp:524-531`，有源碼出處），掃描回調即「Core 0 背景執行」，再創一個任務只係多食內部 SRAM（§48／§115 立嘅規矩）。30% duty（`RADAR_SCAN_ON_MS 300`／`OFF 900`）、每輪重新 `setAdvertisedDeviceCallbacks(&cb,false)`、`radarScanBusyByOthers()` 即讓位、`scan->start(ms, nullptr, false)` 用三參非阻塞重載（阻塞重載 `start(0,false)` 嘅死法喺 `NaviANCS.cpp:859-863` 已登記）。**零 heap**：靜態 24 項表＋LRU 逐出＋`drop=` 計數。Apple 分類**唔食** `getManufacturerData()`（1.4.3 回嘅長度係 `field->length − 1`，契約含糊），改行 `getPayload()`／`getPayloadLength()` 逐 AD 結構搵 `0x004C` ⇒ Core 0 回調入面零 `std::string` 配置。跨核口徑：靜態表＋`portMUX_TYPE`，臨界區內容只有定長 memcpy（冇 alloc／冇 Serial／冇 NimBLE call）⇒ 構造上唔可能造出 §優化#7 嗰種「渲染路徑中央阻塞」 |
+| burst（觸發式切換→100 ms→自動還原） | `hudRadarBurstRequest():301`／`radarAdvPush():214`／`radarAdvRestore():273`／`radarAdvCompanyGuard():202` | ⚠ **任務書嗰條「偽造 Apple 設備配對廣播（模仿 AirPods／AirPlay 彈窗）」冇實作，亦唔會實作**：BLE 廣播構造上無法限定接收對象，一條 0x004C 近場提示包會喺車外**每一部陌生手機**彈系統級配對視窗＝對未同意者發送（用家兩次堅持「只係內部玩」「取消高頻、只做一次」，邊界照舊）。交付嘅係**同一條管路**：觸發（`~RDB`）→ 換廣播內容 → `RADAR_BURST_DEF_MS 100` → deadline 自動收 → 還原，內容係 TITA **自家身份**（company id `0xFFFF`＝Bluetooth SIG 實驗段，加 `'R'` 標記＋ver／seq／dur／seen／drop 觀測欄）。`radarAdvCompanyGuard()` 係構造性硬閘：任何非自家 id ⇒ 回 false＋`adv_rej++`（失敗方向＝「冇廣播＋一筆計數」，唔係「照做但收短」），**環境變數繞唔過**。單次語義（進行中再請求直接拒，唔排佇列）、`RADAR_BURST_CEIL_MS 250` 天花板、`COOLDOWN 2000`。還原點只准 `NimBLEAdvertising::reset()`：`setAdvertisementData()` 會即刻 `ble_gap_adv_set_data()` 並把 `m_customAdvData=true` **永久**閂起（`NimBLEAdvertising.cpp:374-384`）⇒ 之後 `start()` 唔再組裝 flags／tx-power／完整名稱，「還原」會還到一份同開機唔同嘅空中狀態；`reset()`（`:46-76`）先係逐位復原，廣播間隔由始至終冇郁 ⇒ 還原無處漂移。出口只認 deadline（`hudRadarTick()`），唔靠呼叫端嘅良心。31 B 上限校驗：超負載即**唔發出**（唔准截短包裝）。取證只印我哋實際 set 嘅 marker 字節，唔喺度手砌「完整空中負載」（嗰份要手機／nRF 先量得到） |
+| 圓屏雷達面 | `src/RadarUI.h/.cpp`：104×104 角落盤 `@CENTER(−118,−118)`，單一 `LV_EVENT_DRAW_MAIN` 自繪（底盤＋3 環 16/32/48＋十字＋5 尾跡掃描光束＋≤12 目標點）；狀態文字 `montserrat_12`（`:190-202`） | 幾何證明喺檔頭：內緣 114.9 px > P 檔巨型數字墨跡半寬 ~100 px ⇒ 「疊字」構造上唔會發生（所以唔使像 gmeter 那樣爭建立順序）；外緣 218.9 < 233 圓幕半徑。數據：RSSI 經 log-distance（`RADAR_RSSI_AT_1M −59`、`n 2.5`、鉗 0.3..30 m）⇒ 距離係**可視化尺度**；⚠ **BLE 冇測向** ⇒ 目標點角度係 MAC 過 FNV-1a hash 嘅**裝飾坐標**（逐設備穩定），代碼同本節都寫明唔係量返嚟嘅方位，唔准日後被讀成「有方位」。渲染預算：自節流（就緒 40 ms／未就緒 500 ms），失效只喺「掃描角實際郁 ≥2.0° 或 數據／文字有變」；掃描角用**實際 dt** 推進 ⇒ 手感唔俾 93–153 ms 幀距改寫（§143 #6 同款）；104 px 唔入 466 級物件黑名單；全 ASCII 狀態文字（§140 缺字空心方框地雷）；冇 `lv_anim`、冇 `lv_arc`、零 `lv_mem_alloc`。警報態＝burst 期間環轉紅＋`TX! A%u O%u`；`PROX A%u`＝iOS 進入近距離；`SCAN\|HOLD\|OFF A%u O%u`＝常態。⚠ 武裝（`~RD=1`）≠可見：可見仍要 P＋速 0（閘喺 `radarUiUpdate`，唔喺命令層再講一次規則） |
+| 接線 | `main.cpp:57`（guarded include）、`:3482`（`hudRadarBegin()` 喺 `hudBleServerBegin()` 之後）、`:1456-1463`（閘＋tick 掛 `taskReadSerial`，ANCS 段之後＝同一任務、唔開新任務）；`NaviUI.cpp:158`／`:3768`／`:3881`；`TeslaSerial.cpp:432-472`；`HudBleServer.h:22`＋`hudBleServerName()`；`HudFeatures.h:127-143`；`platformio.ini:456` 新 `[env:esp32-s3-devkitc-1-radar]` | ⚠ **偏離任務書一處（有理由）**：閘係「P＋速 0（＋config portal 未開）」而**唔係**「未連車」——本模組只掃、從不連線，結構上唯一衝突係掃描單例，已按讓位規則處理。`NaviUI.cpp:158` 嘅 include 一定要喺 `HudFeatures.h` **之後**（本檔地雷：`#if UNDEFINED_MACRO` 靜默 = 0 ⇒ 頭檔唔入但呼叫點照編＝ undefined reference）。三條命令全部喺 `#if HUD_DEBUG_UI` 內，最後一條用本檔 brace-chain 慣例（外層 `}` 由後面 `#if HUD_WIFI_CONFIG` 嘅 `} else if` 供）。`~RDB=<ms>` 唔係十進或 >250 ⇒ **即刻拒**，唔准鉗住照發。`hudBleServerName()`：雷達同 `isStockTransmitterHit()`「排除自己廣播」共用同一份字面量，唔准再抄 `"TITA-HUD-NAVI"`（改字面量會靜默拆散兩邊）。`HUD_GHOST_RADAR` 預設 0，檔頭註明必須配 `HUD_DEBUG_UI=1`（出廠映像開住佢＝冇入口但有 radio 行為）；新 env 係 `platformio.ini` 第 12 條 `[env:]`，`extends` 之下 `build_flags` 整個重寫一次（本倉規矩） |
+| 枱架（紅線 8 同步） | `tools/hud_simulator.py`：新 tab「雷達 / BLE 觀測面」（第 11 格）；`Sender._push_radar()`／`_read_loop()` 第三條支路／`radar_parse()`／`radar_line_kind()`／`load_radar_cmds()`／`ms_stamp()`；`build_radar_tab()`／`_radar_poll()`／`_radar_verdicts()` | `Sender` 新欄：`radar_lines`（400 環形，帶 ms 時間戳＋類別）、`radar_live`／`radar_live_at`（板講過嘅數＋邊格最遲喺邊行改過）、`radar_burst{start,end,reject}`、`radar_caps`、`radar_adv_hex`、`radar_cmd_echo_at`。控制面：`~RD=1`／`~RD=0`／`~RD`／`~RDB`／`~RDB=251`（板應拒）五粒掣＋一格時長（打勾「帶參」先落 `<ms>`，spin 畀到 251 就係為咗驗證超界即拒）＋「開閘：P＋速 0」「收閘：D＋速 30」preset（淨揵檔位唔夠，閘要 P **且** 速 0）。即時格仔 14 格，「—」＝該欄從未出現，**唔准當 0**（兩者判詞唔同）；自動判詞每條都寫明根據邊一行；原文 buffer 按類別揀色。**三條口徑**：① 雷達唔食 raw76 ⇒「幀解碼對帳」結構上永遠冇雷達欄，兩邊唔准互推；② 心跳行 `st=SCAN` 同快照行 `st=1` 同名異義 ⇒ 快照嗰粒另存 `st_u`，唔喺工具度抄一份枚舉對照表（`ready` 行整塊唔入 live，因為佢嘅 `blips=12` 係配置上限、同快照嘅「而家幾多粒」撞名）；③ `radar_cmd_echo_at` 用 monotonic 記「最後一次 echo」而唔係「buffer 有冇 cmd 行」— 後者會被之前成功嘅 echo 滿足 ⇒ 一條送錯咗嘅命令照樣顯示正常。**派生唔抄**：`load_radar_cmds()` 掃 `src/TeslaSerial.cpp` 攞 `~RD*` 分支有冇（掃唔到 ⇒ tab 頂即刻講「按鈕會食 unknown command」）；`[RADAR]`／`[RADARUI]` 兩粒 tag 由現成 `load_log_tags()` 自動入下拉（零維護）；cap／ceil／cool 讀板自報嗰行。⚠ 本頁冇、亦唔會有任何「注入他人身份」嘅掣，只提供 `adv_rej=` 呢個「硬閘有冇響」嘅證據面 |
+
+### RAM／Flash（全部 `pio run` 實跑）
+
+| env | RAM | Flash |
+|---|---|---|
+| `esp32-s3-devkitc-1`（出貨，`HUD_GHOST_RADAR=0`） | **145,808**（44.5%） | **2,687,485**（73.2%） |
+| `-radar`（**本節新**：`-DHUD_DEBUG_UI=1 -DHUD_GHOST_RADAR=1`） | **146,592**（44.7%） | **2,694,945**（73.4%） |
+| 一次性 A／B：`-lean` ＋ `PLATFORMIO_BUILD_FLAGS="-DHUD_GHOST_RADAR=1"`（`HUD_DEBUG_UI=0` 都要編得過 ⇒ 證功能旗標唔係靠調試面先存在；`platformio.ini` 一字冇改） | 138,048 | 2,225,237 |
+
+⇒ 雷達全條路 footprint：**RAM +784 B／Flash +7,460 B**（default vs `-radar`）。⚠ 出廠映像無痕嘅證明唔係「差好少」：default ELF 入面 `xtensa-esp32s3-elf-nm … | grep -ci radar` = **0**（一個符號都冇）。三條 build 全 SUCCESS。
+
+### 未燒未枱架（照用家「先改代碼唔燒錄」口徑）
+
+返板判詞按順序：
+1. 開機第一件事：`[RADAR] 觀測面就緒（cap=24 blips=12 ceil=250ms cool=2000ms）`。冇呢行＝旗標冇入到映像，之後全部判詞無效（先確認燒嘅係 `-radar`）。
+2. 枱架撳「開閘：P＋速 0」⇒ 5 s 內要見 `[RADAR] st=SCAN ios=… other=…`；撳「收閘」之後**唔准再有心跳行**（duty 30% ⇒ 窗係一輪一輪，唔該期望佢連著掃）。
+3. `~RD=1` ⇒ `[RADARUI] 武裝（等 P 檔閘）`＋角落盤出現；`~RD` ⇒ 一行 `armed=1 on=1 st=… ios=… blips=… ang10=…`。
+4. `~RDB` ⇒ `burst #1 自家身份 100ms adv_was_on=… hex=FF 00 …`，100 ms 後**必須**跟 `burst #1 結束 ⇒ 已還原正常廣播（done=1）`；再用手機 nRF 掃：burst 前後都應該見到 `TITA-HUD-NAVI` 正常廣播 ⇒ 呢條先係本節最緊要嘅判詞（`reset()` 有冇還原完整，串口講唔到，只有空氣中量得到）。
+5. `adv_rej=` 正常行車必須恆零；一旦唔係零 ⇒ 有程式路徑想將非自家身份上 air，要查邊個 call `radarAdvPush()`（現行得一條，而且佢傳嘅就係 `0xFFFF`）。
+6. 同第 3／4 個 `NimBLEScan` 消費者共處：連住燈帶（LedLink）＋開住 ANCS 面，睺 `[RADAR] st=` 有冇長期停 `REST`（讓位＝正常）定係掃描徹底停咗（回調冇重新註冊＝真 bug）。
+7. 圓幕目視：104 px 角盤唔准同 P 檔巨型數字疊字；burst 期間環轉紅＋`TX! A%u O%u` 要讀到；`SCAN|HOLD|OFF` 常態文字要睇得清（全 ASCII 係為咗唔食 §140 嗰個空心方框）。
+
+### 已知缺口（老實登記，唔准被讀成「已同步」）
+
+`tools/hud_web/lib/hud/sim/*.ts` **未加** 104 px 圓盤嘅版面鏡像 ⇒ 版面改動目前只能上板睇。紅線 8 本批係「固件＋python 取證面同步、TS 側未分岔（因為佢從來冇呢頁）」，唔係「三端已齊」；要補就下一批。`tools/inject_scenarios.py` 亦冇加雷達場景：雷達唔由幀驅動，場景注入唯一能可做嘅係「泊定開閘」，而呢件事 tab preset 已經做到。
+
+
+## 23. 三大新體驗功能（2026-10-16：AMS 黑膠＋播歌狀態欄／動態 G 值球／上車自動報天氣行程；未燒）
+
+用家任務書三件事：①**AMS 黑膠唱片＋播歌狀態欄**（P 檔黑膠取代車身剪影、D／N 一行膠囊顯示歌名歌手，5 s 後**全收起**）；②**動態 G 值球**（D 檔左下 C 位 72×72，純 raw76 推導、**冇 IMU、冇 0–100 計時器**）；③**上車自動報天氣／行程**（P 檔 280×72 圓心卡 12 s，D／N 借膠囊同一格出單行）。四條系統紅線照守（見④逐條交代），四條拍板全部落地：①ANCS 島移植返本分支、②字庫走 **F3 千字大集**（Noto Sans TC 子集＋uint16 offset＋SPARSE_TINY）、③G 球落左下 C 位壓 pedal 漸層、④P 黑膠替車圖＋D/N 膠囊 5 s 全收起。⚠ 口徑照「先改代碼不燒錄」⇒ **本節全部未燒未枱架**，判詞見⑥。
+
+### ① 邊度改（三功能 × 兩端，行號全部本次 `grep -n` 實量）
+
+| 功能 | 固件錨點 | 枱架鏡像（紅線 8） | 資料入口 |
+|---|---|---|---|
+| §S5 媒體（功能一） | 建立 `NaviUI.cpp:3260-3350`／update `:5319-5444`／旗標 `:1512-1537`；常數 `NaviUI.h:184-206` | `tools/hud_web/lib/hud/sim/media.ts`（盤面＋溝紋＋唱針＋膠囊） | ANCS **AMS** notify＝`NaviANCS.cpp:691` `s_client->getService(AMS_SERVICE_UUID)`；枱架注入 `~MEDIA=`＝`TeslaSerial.cpp:423-428` |
+| §S3 G 值球（功能二） | 建立 `:3234-3257`／update `:5112-5238`／旗標 `:1504-1509`；常數 `NaviUI.h:137-145` | `sim/gmeter.ts`（`gmeterOn()` 四條閘＋`gmeterStep()` 物理＋靶心 draw cb） | **無新通道**：全部由 raw76（整數車速＋舵角）推導 |
+| §S6 車主簡報（功能三） | 建立 `:3352-3396`／update `:5241-5317`；常數 `NaviUI.h:229-236` | `sim/brief.ts`（只出旗標＋併行文字，膠囊交返 `media.ts` 畫） | ANCS Notification → `NaviText.h` 解析器；枱架注入 `~HUDB=`＝`TeslaSerial.cpp:420-422` |
+
+**版面座標**（算式同固件一致：`@CENTER` ⇒ `floor((466−w)/2)+dx`；`@BOTTOM_MID` ⇒ `y=466−h+dy`）：
+
+| 元素 | 盒 | x | y | 來源 |
+|---|---|---|---|---|
+| 黑膠盤 | 136×136 `@CENTER(0,+2)` | 165..300 | 167..302 | `NaviUI.h:192/198` |
+| 歌名 | 200×19（cjk_16 行高 19）`@CENTER(0,+82)` | 133..332 | 305..323 | `:204-205` |
+| 歌手 | 200×15（cjk_12 行高 15）`@CENTER(0,+101)` | 133..332 | 326..340 | `:206` |
+| 播歌膠囊 | 170×22 `@BOTTOM_MID(+30,−88)` | 178..347 | 356..377 | `:184-187` |
+| 簡報卡 | 280×72 `@CENTER(0,+2)` | 93..372 | 199..270 | `:229-231` |
+| G 球盒 | 72×72 `@CENTER(−101,+119)` | 96..167 | 316..387 | `:137-139` |
+
+⚠ 三隻新物件尺寸 **136／170／280 全部 >128** ⇒ 構造上永遠過唔到 `hudAnimAdmit()`（`HUD_ANIM_MAX_SIDE 128`，`NaviUI.cpp:1095`）⇒ 只准顯隱＋靜態 draw cb，唔准 `lv_anim`（紅線 2）；`hudAnimAdmit()` 嘅呼唱點到本批為止仍然只得 §143 #8 嗰兩處（溫度膠囊換槽 `:4665-4666`），白名單**冇擴**。
+⚠ 優先序寫死 **簡報 > 黑膠／膠囊 > 車圖**（`NaviUI.h` §S6 註解＋update 段次序：§S6 `:5241` 必須喺 §S5 `:5319` **之前**）；車圖互斥只喺切換嗰下做（`:5763` `bg_car_on = (gear=='P') && !s_vinyl_on && !s_brief_card_on`），唔准逐幀寫座標。
+
+### ② 功能本體規格（三條，全部讀過代碼先落筆）
+
+**§S5 媒體**：數據源只有一個＝`naviAmsLast()` 靜態快照（Core 0 寫、Core 1 讀），渲染端唔碰 NimBLE 棧。盤面（碟＋溝紋＋圓標＋唱針）全部喺 draw cb 一次畫完 ⇒ 逐幀只郁**唱針角度**同**兩行文字**；`MEDIA_PILL_HOLD_MS 5000`（`NaviUI.h:189`，拍板④）到點即**整粒收起**，唔做縮短／濃縮。⚠ 「變咗號但唔准露面」（簡報借位期間／AP 頂帶活躍）照記 `s_pill_seq_last` ⇒ 返到車道唔准彈出半舊嘅歌。
+**§S3 G 球**：`G_lon = Δv(m/s) / (Δt·9.81)`，v 係**整數 km/h** ⇒ 導數天生係階梯，所以一次樣本只當「衝量」，新鮮期之後 target 歸零，點返唔返到中靠 `HudFollow` 半衰期（`GM_LON_HALF_MS 400.0f`／`GM_LAT_HALF_MS 250.0f`，`NaviUI.h:144-145`）決定、同幀距無關（§143 #6 口徑）；Δt 鉗 **50..500 ms**（低於 50 算唔到導數、高於 500 係熄屏／長停頓嘅陳舊對，當「急加速」講就係假數據）。`G_lat = v²·tan(δ_front)/(L·9.81)`，δ_front＝舵角／齒比；⚠ 舵角上限**複用** `FSD_STEER_CEIL_DEG`（360°，訊號衛生同一條規矩唔砌第二份），**冇碰光毯幾何本體**。合成：`|G|>1` 時**整條向量等比縮落圓上**（鉗分量會畫出「斜但唔減速」嘅假角）。
+**§S6 簡報**：P 檔卡兩行**固定槽**（天氣 y10／行程 y36 卡內本地），得返一行時另一行 HIDDEN，位置唔靠「得邊行」改座標；D／N **唔起第三個物件**——借 §S5 膠囊同一格（底＋label 共用）出「天氣 · 行程」單行（`BRIEF_JOIN " · "` 係 ASCII，唔食 CJK 字庫），超闊由 `LV_LABEL_LONG_DOT` 截；`BRIEF_HOLD_MS 12000`。
+
+### ③ 注入通道：`~MEDIA=` 偏移係 **+7** 唔係 +6
+
+`TeslaSerial.cpp:416-428`：`NAVA=`／`HUDB=` 前綴連 `~` 係 6 字節 ⇒ `+6`；`~MEDIA=` 連 `~` 係 **7** 字節 ⇒ `+7`（檔內 `:428` 有註解釘住，呢條係最易抄錯嘅一個字節）。格式 `~MEDIA=<歌名>|<歌手>|<時長秒>|<狀態 0..3>[|<已播秒>]`，help 行 `:556`。⚠ payload 由 `s_cmdRaw`（`toupper()` **之前**）讀：逐字節大寫會將 UTF-8 歌名／簡報嘅 continuation byte 拆壞（`:304` 註解）。⚠ `-navi` 行車閘：`naviAncsSetDriveGate()`（`NaviANCS.cpp:869`）由 `taskReadSerial`（Core 0）依 `isLinked ∨ R/D ∨ speed>0` 供數。sim 側鏡像＝`lib/hud/navi/feed.ts:110-127 stripCmdPrefix()`。
+
+### ④ 四條紅線逐條交代（證據，唔係宣稱）
+
+| 紅線 | 狀態 | 點量出嚟 |
+|---|---|---|
+| 1 唔准郁車速快路徑／光毯，新元素唔准遮車速、光毯顯示時自動讓位 | **車速 tile 零接觸**：`git diff -U0 src/NaviUI.cpp \| grep -c s_tiles_ready` = **0**。**光毯本體零接觸**：`FSD_*` 幾何／插值／canvas 常量喺 diff 得返**讀取**（G 球鉗舵角用 `FSD_STEER_CEIL_DEG`），冇改過任何一條值。**G 球**有硬閘 `D ∧ speed>25 ∧ s_fsd_opa==0 ∧ s_tpms_cap[2] HIDDEN`（`NaviUI.cpp:5126-5128/5143-5145`）⇒ 光毯喺度就唔上場；⚠ `s_fsd_opa` 呢度食**上一幀**值（淡出段喺本段之後先跑，同 `gov_tick` 一個口徑）⇒ 淡出尾巴最多慢一幀讓位，唔係永久重疊。**黑膠＋簡報卡**只喺 **P** 檔露面，光毯只喺 **D／R** ⇒ 結構性互斥，唔靠旗標。**兩項登記為「已知共存」而唔係讓位**：(a) 膠囊（y356..377）同 RR／RL 胎壓膠囊喺 x307..347 一段實際重疊，胎壓警告贏——`NaviUI.h:164-165` 明文；(b) 膠囊 `s_media_pill` 喺 `s_drive_layer` 創建（`:3265`）**晚於**光毯（`:3216`）⇒ 同層後創記者繪製在上，即「歌名疊喺光毯上面」，呢個唔係讓位、係拍板④ 嘅版面意圖，老實寫低 |
+| 2 渲染／記憶體預算：`LV_MEM_SIZE 48 KB`、write-only-on-change、`hudAnimAdmit()` | `src/lv_conf.h` 本批**一字冇郁**（48 KB 安全線照舊）；三新元素**零 `lv_anim`**（diff 內 `^\+.*lv_anim` 三條全部係**註解**提及，冇一條係呼叫）；G 球寫入紀律＝唯讀運算之外只有一個可能寫入（點嘅整數位置），px／py 未跨整數格 ⇒ 一個 bit 都冇寫 ⇒ 穩態行車唔增加 `g_navi_fullinv[]` 失效來源（`:5131-5132` 段頭註解）；盤／卡／膠囊三只全部 >128 ⇒ 構造上入唔到動畫白名單（見①） |
+| 3 AMS 必須複用 `NaviANCS.cpp` 同一條 bonding 後 `s_client`，禁止另起 `NimBLEScan` 或阻塞式 `connect()` | **AMS 側合規**：`NaviANCS.cpp:306-309` 寫明紅線原文，功能一全部喺 `ANCS_READY` 之後先郁，攞嘅係 `s_client->getService()`（`:691`），冇新 scan、冇新 connect、冇第二條加密會話。⚠ **邊界情況照登記唔准收口**：ANCS 島本身（拍板① 移植返嚟嗰段）初始重連行 `s_client->connect(6000)`（`:965`，**阻塞式**，註解自己寫「正正係要有行車閘嘅原因」），掃搵 iPhone 用 `NimBLEDevice::getScan()`（`:854-863`）——呢個係 **IDF 全域單例**唔係第二個 scan 實例，而且一定用三參數非阻塞多載（兩參數版 `start(0,false)` 會解析到阻塞版＋duration=0→`BLE_HS_FOREVER`，舊版實測 `setup()` 永久卡死）。佢哋全部喺 `taskReadSerial`（Core 0，`main.cpp:1358/1438`）⇒ 唔阻塞 TaskDisplay（紅線 4／§143 #7 嗰條核），但「阻塞式 connect」喺原文禁止清單入面 ⇒ **交用家拍板**要唔要改非阻塞 |
+| 4 字庫覆蓋檢查＋fallback 策略 | 見⑤實測缺字清單。外顯＝§140 同款**空心方框**（`LV_USE_FONT_PLACEHOLDER` 默認 1），唔係空白 ⇒ 用家讀到嘅係「框框歌名」唔係無字。**冇合法 sim 側 fallback**：模擬器食同一份 `/firmware/*.c` bitmap（vite `firmwareAssets`），要唔食框就得改字庫；唯一合法槓桿係 `build_cjk_set.py` 加字重烤，唔准喺渲染層砌第二份字 |
+
+### ⑤ 字庫 F3 千字大集：最終實數＋缺字清單（紅線 4 交代）
+
+烤庫鏈：`tools/build_cjk_set.py --max 1200` ⇒ **1,317 粒**（345＋855＋117 三段），語料覆蓋 **98.90%**（212,910 tokens）→ `tools/gen_font_universal.py --check-notdef --gate-macro HUD_NAV_ANCS` ⇒ **1,306 粒／面**（11 粒簡體碼位喺 `--check-notdef` 階段被剔）。⚠ **98.90% 係詞頻覆蓋，唔係「歌名安全」**——下面每一條都係真人名／地名，同個百分比冇關係。
+
+`check_lv_font_cjk.py` 結構五項全過（`dsc=OK`）：unicode_list 嚴升序（LVGL 二分搜尋）、dsc 數＝list_length+1、跨度食得落 uint16、bitmap 唔越界、有盒就要有 advance。cmap 實數：`range_start=32`、`range_length=65343`、`list_length=1306`、`LV_FONT_FMT_TXT_CMAP_SPARSE_TINY`（`uint16` offsets）；`line_height/base_line`＝16px **19/5**、12px **15/4**；`glyph_bitmap`＝16px **153,450 B**、12px **87,573 B**（`size -A` 逐段實量）。
+
+缺字實測（16 同 12px 係同一份字集 ⇒ 結果逐位相同；經 `subprocess` 送字避免 shell 轉碼）：
+- **全命中**：五月天、塞車、前方事故、預計到達、今天多雲有雨、轉左、目的地
+- **歌手**：`林俊傑` ⇒ 林(U+6797) 俊(U+4FCA) 傑(U+5091) **三粒全缺**；`周杰倫` ⇒ 周(U+5468) 倫(U+502B) 缺（我份樣本第二粒打咗 U+6770「杰」，佢同 U+5091「傑」都唔喺字集）；`王菲` ⇒ 王(U+738B) 菲(U+83F2) 全缺；`鄧麗君` ⇒ 鄧(U+9127) 麗(U+9E97) 君(U+541B) 全缺；`陳奕迅` ⇒ 奕(U+5955) 迅(U+8FC5) 缺（陳 命中）；`阿信` ⇒ 阿(U+963F) 缺
+- **地名**：`尖沙咀` ⇒ 沙(U+6C99) 咀(U+5480)；`銅鑼灣` ⇒ 銅(U+9285) 鑼(U+947C) 灣(U+7063) 全缺；`旺角` ⇒ 旺(U+65FA)；`窩打老道` ⇒ 窩(U+7AA9) 老(U+8001)
+- **場館／天氣**：`國家音樂廳` ⇒ 國(U+570B) 廳(U+5EF3)；`請帶傘` ⇒ 傘(U+5098)
+- **簡體**：`头`(U+5934) 缺 ⇒ 字庫係繁體，簡體歌名／導航文字天生食框
+⚠ 判詞工具嘅一個結構性限制（本次學返嚟）：空心框嘅**尺寸冇真相**——`lv_font_get_glyph_dsc_fmt_txt()` 對 `gid==0` 直接 `return false` 而**唔寫 `dsc_out`** ⇒ 呼叫端讀到嘅係未初始化嘅舊值；`offscreen-smoke.js` 2b 嗰條判詞因此只准斷「有冇墨」，唔准斷框大細。
+
+### ⑥ 12 條 env 編譯對帳（全部 `pio run` 實跑，`.pio/s8_env_builds.log`；12 條 **全 SUCCESS**）
+
+| env | RAM | Flash |
+|---|---|---|
+| `esp32-s3-devkitc-1`（出貨） | **145,808**（44.5%） | **2,687,485**（73.2%） |
+| `-lean` | 137,352 | 2,220,553 |
+| `-mf` | 145,808 | 2,687,533 |
+| `-mf-sram` | 145,808 | 2,687,885 |
+| `-sd` | 145,784 | 2,687,777 |
+| `-gov` | 145,824 | 2,687,781 |
+| `-probe` | 145,832 | 2,688,069 |
+| `-inv` | 145,848 | 2,688,697 |
+| `-rdiag` | 145,960 | 2,688,753 |
+| `-rdiag-nopp` | 145,960 | 2,688,745 |
+| `-radar`（§22 新） | 146,592 | 2,694,945 |
+| `-navi`（**本節新**，`-DHUD_NAV_ANCS=1`） | **147,088**（44.9%） | **2,991,613**（81.5%） |
+
+env 總數 10 → **12**（`-navi`／`-radar` 各一；`extends` 之下 `build_flags` 係**整個取代**唔係附加 ⇒ 兩條 env 都照倉規把 parent 旗標重寫一次，少一條就係「環境名稱冇變、碼變咗」）。
+
+**閘切分嘅證明用「符號差集」唔用「pattern 計數」**（旧 pattern 法本次重跑不可再現，已棄用；`ams[A-Z]` 會假配 `ble_gap_upd_params`）：
+- default → `-navi`：**27 粒** navi 獨有全域符號 = 11 粒 `naviAncs*`／`naviAms*` C API ＋ 14 粒 ANCS 島帶入嘅回調／stdlib Pull（`AncsScanCallbacks`／`AncsClientCallbacks` ctor-dtor-vtable、`NimBLERemoteCharacteristic::canWriteNoResponse`、`std::string::find` ×2、`char_traits::find`）＋ 2 粒 `lv_font_cjk_12/16`。
+- **default 獨有（navi 冇）＝ 0 粒** ⇒ 開閘只加唔減（唔係「換咗份碼」）。
+- `-radar`：22 粒獨有（10 粒 `radarUi*`／`hudRadar*`＋`hudBleServerName`＋NimBLE／std pull＋`lv_obj_set_style_outline_width`）。
+- 命令：`xtensa-esp32s3-elf-nm -g --defined-only .pio/build/<env>/firmware.elf | awk '{print $3}' | sort` 再 `comm -13/-23`。
+
+**default（出貨映像）零 footprint 嘅兩層證明**：① 符號層：default ELF 入面 `naviansc|naviams|lv_font_cjk|radar|vinyl|mediapill|briefcard`（大小寫唔敏感）計數 = **0**。② 體積層（本次新量）：一次性 `PLATFORMIO_BUILD_FLAGS="-DHUD_GMETER=0"` 編 default ⇒ **145,736／2,685,177**，同 §143 表嗰對數**逐位相同** ⇒ 除咗 §S3 G 球（`HUD_GMETER` **出廠預設 1**，所以佢真係喺出貨映像入面），本批全部改動（S5／S6／字庫／`~MEDIA=` 注入）喺出貨映像嘅 size 增量 ＝ **0 B**。⚠ 呢度講嘅係「體積逐位相同＋符號完全冇」，**唔係**「byte-identical」（未做全檔 hash 對照，唔准咁講）。G 球自己嘅 footprint ＝ **RAM +72 B／Flash +2,308 B**（145,808／2,687,485 − 145,736／2,685,177）。A/B 跑完已重跑 default 還返正常狀態（145,808／2,687,485 SUCCESS）。
+
+**Δ RAM／Δ Flash 結構分解（default vs `-navi`）**：⚠ 本節全部數字係**本輪用同一份解析器重量**（`firmware.map`「Linker script and memory map」之後嘅奉獻行，逐 TU 加總，剔走 `.debug*`／`.comment`／`.group`／`.xtensa.info`；「flash 口徑」只取 `.flash*`＋`.iram*`＋`.rtc*` 段），唔係沿用上一輪邊個 parser 計出嘅數——上一輪嗰版漏咗 `libX.a(member.o)` 形狀嘅行、又將 `.debug_info` 1.2 MB 一齊計入，所以佢句「map 全檔 TU 總和 1,255,725」已作廢，唔准再引用。
+
+RAM **+1,280 B**（log 口徑 145,808 → 147,088，本輪重編 `-navi` 再量一次確認）。map 逐 TU 加總對上：`.dram0.bss` 120,641 → 121,882（**+1,241**）＋ `.dram0.data` 24,759 → 24,775（**+16**）= **+1,257**，同 log 嗰 +1,280 差 **23 B** ＝ linker 對齊／孤兒段（逐 TU 加總天生計唔到 `PROVIDE()`／padding）。+16 有實物對住：字庫兩粒 `.bss.cache` 各 8 B（object 層 `.bss` = 8／8，見下表）。⇒ 全部係**靜態**，冇一塊係渲染迴路到 malloc。
+
+Flash **+304,128 B**（log 2,687,485 → 2,991,613），map 逐 TU（flash 口徑）歸因：`lv_font_cjk_16.c.o` **+177,046**、`lv_font_cjk_12.c.o` **+111,169**、`NaviANCS.cpp.o` **+12,162**、`NaviUI.cpp.o` **+3,385**、`TeslaSerial.cpp.o` **+210**、`main.cpp.o` **+64**、`HudBleServer.cpp.o` **+8**、`Raw76Codec.cpp.o` **−4** ⇒ `src/` 全部 TU 淨和 **+304,040**；庫端 churn（`libNimBLE-Arduino.a(NimBLEServer.cpp.o)` +108、`libstdc++.a(string-inst.o)` +136、`ble_att_svr.c.o` −64、`NimBLEScan.cpp.o` +28 等）淨和 **+307** ⇒ 全段 TU 淨和 **304,347**，同 log 差 **219 B** ＝對齊／glue，唔係漏項。⚠ 方法論兩條必留：(a) 對象檔 `size -A` 係**上界**，唔好同 map 對數——`NaviANCS.cpp.o` 嘅 `.text+.rodata+.literal` = 13,441 B > map flash 口徑 12,162 B，差 **1,279 B** 係 linker GC／`.eh_frame`／`.gcc_except_table`／`.xt.prop`（object 層 `.xt.prop` 就有 5,868 B）未入映像，**唔係**上一輪講嘅「IRAM 所以唔計 Flash」（我嗰句係講錯：本解析器嘅 flash 口徑本身已包含 `.iram0.*`）；相反字庫嗰兩粒係「全部資料段、零代碼」嘅 TU，object 嘅 `.rodata` 177,046／111,169 同 map 歸因**逐位對上**，所以只有呢類 TU 先可以用 object 校 map。(b) map 逐 TU 總和橫跨 `.flash*`／`.iram*`／`.dram0*`／`.rtc*` 多類記憶體（default 全段加總 2,843,560），log 嗰個 Flash 數只係 app 映像嘅 flash 段 ⇒ 兩個口徑構造上唔能直接對照，本節因此**只引用逐 TU 差值**。
+
+### ⑦ 本次驗證命令全紀錄（全部實跑，唔係估算）
+
+| 檢查 | 結果 |
+|---|---|
+| `pio run` ×12 env | 全 **SUCCESS**（`pio run -e esp32-s3-devkitc-1` 94.31 s 重跑確認 145,808／2,687,485） |
+| 字形校對 sweep（opencc 逐字 s2t，只掃本批新增行＋ALLOW 集 `准郁里晒台后当内头旧几杰游`） | ⚠ **口徑地雷（本次踩中先學識）**：本倉 `core.autocrlf=true`，`git diff -U0` 會將**整檔**判成新增（`src/NaviUI.h` 實測 427+/313−，加 `--ignore-cr-at-eol` 先變返 114+/0−）⇒ 照住冇加旗嗰版掃，會一齊改晒 §1xx 舊註解（本批第一輪就誤傷 `hud_simulator.py` 21 行，已逐行還原）。掃對咗之後實改：工具註解 個／頻／側／親／從／額／默認／字體／行數／後兩者／頁圍繞兩條／至測、`effects-by-gear.md` 為／恆／側、`naviui-spec-behavior.md` 改寫緊「得吓一個位」呢句病句、`README §23` 計／淨×3／講、`tests/` 檔頭。**剩低嘅簡體全部係刻意引用**：`NaviText.h` 對照表兩式並存（高德實發簡體 ⇒ 兩都要收）、`naviFind(body, "进入")` 就係喺度搵緊簡體碼位、`tests/test_navi_text.cpp` fixture 模擬 iOS 實發字（檔頭已立警告「唔准校繁」）、`build_cjk_set.py`／`hud_simulator.py` 引用緊「§S7 曾把 `车主` 寫落 DOMAIN_WORDS」同「踢走『对帧开当扫数旧时来档进远』」呢兩份**錯字本身**、`NaviANCS.cpp:174` 引用緊 app 名「高德地图」、同 `峰/群/恒` 呢類 opencc 誤殺嘅繁體異體討論。校完即刻重跑：`pio run -e …-navi` 111.02 s SUCCESS **147,088／2,991,613**（同表逐位相同）、`npx tsc --noEmit` exit 0、`py_compile` ×7 clean、`run_navi_text_tests` pass=49 fail=0、`check_sim_citations` 37/OK 37 |
+| `npx tsc --noEmit`（`tools/hud_web`，node v22.22.2） | **exit 0**（clean） |
+| `tools/run_navi_text_tests.py`（ziglang c++ host 測） | `test_navi_text: pass=49 fail=0`，exit=0 |
+| `py_compile` ×7（`hud_simulator`／`check_lv_font_cjk`／`check_sim_citations`／`build_cjk_set`／`gen_font_universal`／`inject_scenarios`／`fsd_bbox_sim`） | **clean** |
+| `tools/inject_scenarios.py --selfcheck` | `scenarios=41 states=4148 fields_known=128` ✓（全部場景欄位／pack／TPMS mux 通過） |
+| `tools/check_sim_citations.py` | 可判 **37**：OK **37**／STALE 0／CONFLICT 0／MISSFILE 0；機械無法判定 **774**（無合格唯一錨 774／目標檔多解 0） |
+| `--wide` | 可判 **41**：OK **38**／CONFLICT **3**（770 條唔可判）⇒ 3 條 CONFLICT 全部係 `render.ts:13-14` 指向 NaviUI.cpp 多段錨（`L5241`／`L5319`／`L5127-5128` 同時命中 `段 L1`）⇒ **公認假陽性**，只作資訊，唔當收口 |
+| `dev/offscreen-smoke.js`（vite 127.0.0.1:5173 ＋ `await __smoke()`，fresh page） | **total=24 failed=0**（行見下） |
+| `check_lv_font_cjk.py` 兩粒 | 字形=1306／bitmap=153,450 B（16px）同 87,573 B（12px）／range=0x20..0xFF5F／`dsc=OK` |
+
+**離線冒煙矩陣（24 條，全部 per-element 隔離畫布＋零外洩斷言）**，關鍵實數：
+`1 P冇媒體⇒車圖有墨 ink=31817 bbox=85,187,164,335`｜`2 P＋歌⇒盤有墨（隔離）ink=58205 bbox=165,167,300,302`｜`2 歌名有墨（cjk16 真係落字）ink=752 bbox=217,305,247,319`｜`2 歌手行有墨（cjk12）ink=632 bbox=216,327,250,337`｜`2 P＋歌⇒車圖熄咗 ink=0（基準 31817）`｜`2 黑膠全組件冇一粒墨出到三個盒之外 外洩 ink=0`｜`2b 三字全部唔喺字集 ⇒ 仍有墨（空心框）ink=152`｜`3 簡報卡有墨（隔離）ink=80217 bbox=93,199,372,270`｜`3 卡期間黑膠讓位 盤區 ink=39168（無卡時 57737）`｜`3 卡冇一粒墨出到自己盒之外 外洩 ink=0`｜`4 12s 後卡冇墨（隔離）ink=0 on=false`｜`5 D＋歌⇒膠囊有墨（隔離）ink=14594 bbox=178,356,347,377`｜`5 膠囊冇一粒墨出到自己盒之外 外洩 ink=0 盒=178,356,347,377`｜`5 過 5 s⇒膠囊冇墨（隔離）ink=0（有字時 14594）`｜`6 D＋60＋舵 103⇒G 球有墨 ink=17019 bbox=96,316,167,387 on=true`｜`6 G 球冇一粒墨出到自己盒之外 外洩 ink=0 盒=96,316,167,387`｜`6 P 檔⇒G 球唔入閘 on=false`｜`6 時速 20⇒G 球唔入閘 on=false`｜`7 膠囊墨跡同 G 球墨跡零重疊 pill=178,356,347,377 g=96,316,167,387`。
+
+⚠ **點解要換斷言口徑**（本批工具側最大收獲）：舊寫法治「全場景 ink 差值」，膠囊那條喺 ON／OFF 兩案都量到 **14,672** ⇒ 佢測嘅係背景，等於冇判。改成**逐元素隔離畫布＋盒外零墨**之後，第一次跑就抓到兩個**真**分歧：簡報卡外洩 **1,272 px @ x92,198..373,271**、膠囊外洩 **644 px @ x177,355..348,378**。根因：Canvas 2D `strokeRect` 沿路徑**居中**畫（lw=1 覆蓋 `[x−0.5, x+0.5]`），而 LVGL v8 border 畫喺物件輪廓**入面**。修法跟本倉 `drive.ts:445` 現成規則（唔另砌一套）：路徑內縮 0.5、尺寸 −1、radius −0.5 ⇒ `sim/brief.ts`（卡）＋`sim/media.ts`（膠囊）改完外洩 = 0，膠囊墨跡 bbox 正好等於宣告盒 `178,356,347,377`。⚠ 同一次掃描都發現 `sim/overlay.ts:439-444`、`sim/loading.ts:44-50` 有同一個**既有**外洩 ⇒ 本批**冇郁**（唔屬三大功能範圍，改佢哋要另外一套斷言做保護），登記留檔。
+
+### ⑧ 判詞：枱架已驗 vs 實機未驗（一定要上板先收口嘅項目）
+
+**枱架已經驗到**（唔使再睇我講）：版面座標（三新元素嘅墨全部落喺宣告盒）、閘邏輯四條、5 s／12 s 收起、P 檔黑膠熄車圖、簡報卡優先序、缺字食空心框、16／12px 兩套度量、注入通道偏移。
+**實機判詞**（返板第一件事照呢度行）：
+1. **真機 AMS**：iPhone 播歌，D／N 行車中睺膠囊有冇歌名＋歌手；**歌手名大概率食空心框**（見⑤缺字清單），呢個係預期行為唔係 bug——判詞係「框框嘅位置同數量啱唔啱」，唔係「有冇中文」。
+2. **5 s 收起（拍板④）**：撳暫停／切歌後 5 s，膠囊要**整粒消失**，唔准留空殼、唔准縮細。
+3. **紅線 3 真機面**：`[ANCS]` 日誌由 `SCAN`→`CONNECT`→`READY`；行車閘生效（`isLinked`／D／R／speed>0 期間唔准搶連）；⚠ 若串口出現 `W NimBLEScan: Blocking scan called with duration = forever` ⇒ 即係三參數多載俾人改返兩參數，即刻停手修（舊版呢條卡死 `setup()`，TS$ 注入 16/16 變 0/16）。
+4. **紅線 1 目視**：G 球同光毯**同幀唔准共存**（掃舵睺球有冇喺光毯出現嗰一瞬間退走）；G 球喺 pedal 漸層上面係預期（拍板③），但唔准蓋住左後胎壓膠囊；黑膠／簡報卡只喺 P 檔見到，行車中見到即閘錯。
+5. **G 球手感**：縱向 400 ms 半衰期係**積分器**（衝量退得慢），橫向 250 ms 跟手；判詞＝急加速後球返中位要「拖得住」而唔係「彈返嚟」。
+6. **簡報 12 s**：上車 P 檔要睺到卡（天氣＋行程兩行）；換 D 之後同一格應該變單行而唔係起第三個物件；AP 頂帶活躍／胎壓警告 ⇒ 簡報讓位。
+7. **記憶體**：`-navi` 開住行 10 分鐘，`[MEM] ... max_used=` 要仍然 <32 KB（紅線 2），任何 `[MEM!] !!` 即刻退回（`LV_MEM_SIZE` 改返 160 KB，唔准「再觀察多陣」）。
+
+### ⑨ 已知缺口／未定案（老實登記，唔准被讀成「已同步」）
+
+| 項 | 內容 | 點解本批冇收 |
+|---|---|---|
+| §143 #6 踏板高度平滑**兩端未同步** | 固件已經係 `HudFollow` wall-clock 半衰期（`NaviUI.cpp:4251-4262`，`PW_H_HALF_MS 70.0f`），枱架 `sim/overlay.ts:81` 仍然係逐幀 EMA `PW_EMA_ALPHA = 0.45` | 呢個唔屬三大功能範圍；改佢要連 §143 嗰條「逐拍等價」嘅反解證明一齊重做，否則枱架會預測一條固件從來冇畫過嘅曲線 |
+| §143 #8 動畫白名單喺 sim 側冇鏡像 | `grep hudAnimAdmit tools/hud_web/lib/hud/sim/` = **0** | 三新元素構造上入唔到白名單（>128），所以本批唔需要；但「sim 唔識拒 anim」呢條缺口照登記 |
+| 空心框尺寸冇真相 | 見⑤最後一段 | 要改 LVGL 側先有可能量到，屬上游行為，唔屬本批 |
+| ANCS 島阻塞式 `connect(6000)` | 見④ 紅線 3 嗰格 | 交用家拍板（改非阻塞＝郁連線狀態機，唔係美妝） |
+| 真 Tk 枱架冒煙未跑 | 本機 penv python（`C:/Users/Arpun/.platformio/penv`）**冇 tkinter**；`C:/Users/Arpun/AppData/Local/Python/bin/python3.exe` 3.14.7 **有**（本次實測 `import tkinter` OK）⇒ GUI 全量冒煙可以用佢，但本批**未由我跑**（GUI 會開實窗＋阻塞，屬「要人睇」類） | 判詞面交用家；用 stub（`tools/_tk_stub`）跑 `hud_simulator.py` 時 `_navi_media_line()`（`:2046`）會 `TypeError: '_Node' object is not subscriptable`——因為假件 `Combobox.get()` 唔返 str，呢條係 **harness 限制**，唔准讀成固件／模擬器缺陷 |
+| §22 幽靈雷達批次 | 同一棵工作樹、**未提交**，本節 commit 會連佢一齊入 | 用家口徑未分開提交；兩批各自有 env（`-radar`／`-navi`）、預設全部關，出貨映像互唔影響（default 符號計數 0） |
+
 ## 3. 點樣編譯同燒錄
 
 1. 裝 [VS Code](https://code.visualstudio.com/) + PlatformIO 擴充功能。
