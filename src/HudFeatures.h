@@ -109,4 +109,19 @@
 #define HUD_GMETER 1
 #endif
 
+//
+//  HUD_CYBERSTAR（D 檔背景「賽博空間粒子流」；定點、零 LVGL 物件、零 malloc）
+//      0（預設）：成組唔編譯 ⇒ 出貨映像零 footprint（照 §S3 提取時「draw cb 都要包
+//                 閘」嘅教訓：閘 0 時連 unused function 都唔留，先至量到「逐位相同」）。
+//      1        ：粒子流上屏——28 粒、Q8.8 全程整數、RGB565 16 級雙色 LUT（青／琥珀→紅）、
+//                 中央 r<105 禁區＋黑像素先寫雙閘保前景。消費者見 src/CyberStarfield.*。
+//      ⚠ 未上枱架、未計入成本：佢每幀要 push 一條全寬 Y 帶（CS_PUSH_MIN_MS 節流），
+//        行數聯集可能 ~300+ ⇒ 照 §131 模型屬「同 FSD 光毯同級」嘅推送负担。
+//        開閘之前必須先量 [FRAMESTAT] render p50／[FLUSH_STAT]，唔准目測拍板。
+//      只准喺取證 env（例如 `-rdiag` 加 `-DHUD_CYBERSTAR=1`）開，出廠 env 保持 0。
+//
+#ifndef HUD_CYBERSTAR
+#define HUD_CYBERSTAR 0
+#endif
+
 #endif  // TITA_HUD_FEATURES_H
