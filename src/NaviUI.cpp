@@ -4992,13 +4992,19 @@ void NaviUI::update(const TeslaCarStatus& car) {
 #if HUD_DEBUG_UI
     // 1 Hz 取證：rl=/rr=（總線 raw tic）同 lvl=/lat=/lon= 一齊睇 ⇒ 刻度（÷30）啱唔啱
     // 就以滑桿对帳；判「有冇拖累前景」照 [FRAMESTAT]。
+    // §155 加三欄成本/行為賬（用家判詞「看不見／等於冇效果」要可判，唔准靠眼）：
+    //   ext= 本幀拖尾階梯（0..4）⇒ 同 lon= 對帳就知道閘有冇食到日常加速度；
+    //   rows= 本幀推送帶高 ⇒ ×0.06 ms/行（§131 模型）就係星場嘅推送賬；
+    //   px= 自上次印行以來嘅光柵嘗試粒數（即「粒/秒」）⇒ 光柵賬，讀後歸零。
     static uint32_t s_cs_log_ms = 0;
     if (s_cs_log_ms == 0 || (uint32_t)(now - s_cs_log_ms) >= 1000u) {
         s_cs_log_ms = now;
-        Serial.printf("[CS] lon=%d lat=%d lvl=%d act=%d v=%d rl=%d rr=%d\n",
+        Serial.printf("[CS] lon=%d lat=%d lvl=%d act=%d v=%d rl=%d rr=%d ext=%d rows=%d px=%lu\n",
                       CyberStarfield::gLonQ8(), CyberStarfield::gLatQ8(),
                       CyberStarfield::level(), (int)CyberStarfield::isActive(),
-                      (int)car.speed, (int)car.accelLongitudinal, (int)car.accelLateral);
+                      (int)car.speed, (int)car.accelLongitudinal, (int)car.accelLateral,
+                      CyberStarfield::extLadder(), CyberStarfield::lastBandRows(),
+                      (unsigned long)CyberStarfield::drainPixelStat());
     }
 #endif  // HUD_DEBUG_UI
 #endif  // HUD_CYBERSTAR

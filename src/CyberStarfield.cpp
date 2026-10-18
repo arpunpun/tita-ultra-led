@@ -14,16 +14,17 @@
 
 // ----------------------------------------------------------------------------
 // 16 級實色 LUT（鐵律 4：查表即色，冇混合）。索引 0＝最暗（遠）、15＝最亮（近）。
-//   巡航/加速：0x0082 暗藍 → 0x07FF 亮青（G/B 場每級線性，R 恆 0）。
-//   煞車/動能回收：0x3000 暗紅 → 0xFD40 琥珀峰（級 7）→ 0xF800 警示紅（G 回落）。
+//   §155：兩張表全部抬高地基＋末段加白熱頭（用家判詞「在屏上看很不明顯」）。
+//   巡航/加速：0x02CC 暗青（G22/B12，肉眼級）→ 0x07FF 亮青，級 12..15 加 R 做白熱核心。
+//   煞車/動能回收：0x6880 暗火 → 0xFD40 琥珀峰（級 7）→ 0xF806 警示紅（G 回落）。
 // ----------------------------------------------------------------------------
 static DRAM_ATTR uint16_t s_lut_cyan[CS_LEVELS] = {
-    0x0082, 0x00E3, 0x0165, 0x01E7, 0x0269, 0x02EB, 0x036D, 0x03EF,
-    0x0471, 0x04F3, 0x0575, 0x05F7, 0x0679, 0x06FB, 0x077D, 0x07FF
+    0x02CC, 0x032D, 0x036F, 0x03D0, 0x0431, 0x0492, 0x04D4, 0x0535,
+    0x0596, 0x05F7, 0x0639, 0x069A, 0x16FB, 0x275C, 0x379E, 0x47FF
 };
 static DRAM_ATTR uint16_t s_lut_brake[CS_LEVELS] = {
-    0x3000, 0x48C0, 0x6980, 0x8240, 0xA300, 0xBBC0, 0xDC80, 0xFD40,
-    0xFD40, 0xFC80, 0xFBC0, 0xFB00, 0xFA40, 0xF980, 0xF8C0, 0xF800
+    0x6880, 0x8120, 0x91E0, 0xAA80, 0xBB40, 0xD3E0, 0xE4A0, 0xFD40,
+    0xFD40, 0xFC81, 0xFBC2, 0xFB03, 0xFA43, 0xF984, 0xF8C5, 0xF806
 };
 
 // ----------------------------------------------------------------------------
@@ -35,8 +36,10 @@ struct CsParticle {
     int16_t hx, hy;             // 本幀頭部屏幕位
     int16_t tx, ty;             // 拖尾端屏幕位（上一幀位＋+G 延長）
     uint8_t visible;            // 頭或尾有任何一粒像素落喺環帶＋禁區外
-    uint8_t near2;              // z < 2*Z_NEAR ⇒ 頭加畫一粒（大顆粒感）
     uint8_t seed;               // §150 設計稿「個別粒子種子」：bit0..3 速度微調、bit4 亮度微調
+    // §155：舊 `near2`（只有近粒補一列）已刪——粗細改成**常數** CS_PX_WIDE，
+    //   footprint 逐粒一致 ⇒ self-erase 嘅「擦回上幀實際畫過嘅嘢」自動對稱，
+    //   唔使再為寬度存第二份憑證（尺寸線索全部交俾亮度，唔交俾 footprint）。
     // —— §152 self-erase 憑據：上一幀**實際畫咗**嘅線＋色＋幀號 ——
     //   shadow buffer 係持久鏡像（main.cpp:798 hudRingFb＝s_panelShadow），LVGL 只重繪
     //   髒區 ⇒ 舊星像素永遠留低，而黑像素閘又令新星畫唔過舊星頭上 ⇒ 條碼堆積。
@@ -61,6 +64,10 @@ static int      s_vp_x = CS_C, s_vp_y = CS_C;
 static uint32_t s_frame_id = 1;   // §152：每次 updateTelemetry 遞增；phid 用黎防同幀多區重複擦除
 static int      s_level = 0;           // 淡入/淡出閘（0＝完全不畫）
 static const CyberStarfield::Port* s_port = nullptr;
+// —— §155 成本取證（只俾 HUD_DEBUG_UI 嗰行 [CS] 食；唔係第二份物理狀態）——
+static int      s_ext_ladder = 0;      // 本幀拖尾檔位（0..CS_EXT_MAX）
+static int      s_band_rows = 0;       // 上一次 cs_active_band() 計到嘅帶高（推送成本指標）
+static volatile uint32_t s_stat_px = 0; // 光柵嘗試粒數累計（drain 後歸零）
 
 // ----------------------------------------------------------------------------
 // 工具：全整數、全無分支炸裂。
@@ -81,16 +88,18 @@ static inline bool cs_in_band(int x, int y) {
     return (r2 >= CS_R_IN2) && (r2 <= CS_R_OUT2);
 }
 
-// 重生：喺環帶內隨機揀一個**屏幕方向**（dx,dy），反推 far 平面世界坐標 ⇒
-//   粒子一生由消失點徑直向外輻射（透視正確，唔使逐幀算角度）。
-//    rejection 抽樣只用平方比較；連續 8 次唔中就退回內圈方向（構造上必然有解）。
+// 重生：喺**出生帶** CS_R_IN..CS_R_SPAWN_OUT 內隨機揀一個屏幕方向（dx,dy），反推 far 平面
+//   世界坐標 ⇒ 粒子一生由消失點徑直向外輻射（透視正確，唔使逐幀算角度）。
+//   §155：舊版本用成條環帶（20..226）當出生帶 ⇒ 面積分佈令平均出生半徑 ≈152，粒粒
+//   一落地就快出帶，屏上穩定態得 3.1 粒（40 km/h）。收窄到 90 ⇒ 33.4 粒（數字見 .h）。
+//   rejection 抽樣只用平方比較；連續 8 次唔中就退回內圈方向（構造上必然有解）。
 static void cs_respawn(CsParticle& p, int32_t z_q8) {
     int dx = 0, dy = 0;
     for (int tries = 0; tries < 8; tries++) {
-        dx = (int)(cs_rng32() % (2 * CS_R_OUT + 1)) - CS_R_OUT;
-        dy = (int)(cs_rng32() % (2 * CS_R_OUT + 1)) - CS_R_OUT;
+        dx = (int)(cs_rng32() % (2 * CS_R_SPAWN_OUT + 1)) - CS_R_SPAWN_OUT;
+        dy = (int)(cs_rng32() % (2 * CS_R_SPAWN_OUT + 1)) - CS_R_SPAWN_OUT;
         const int32_t r2 = dx * dx + dy * dy;
-        if (r2 >= CS_R_IN2 && r2 <= CS_R_OUT2) break;
+        if (r2 >= CS_R_IN2 && r2 <= CS_R_SPAWN_OUT2) break;
         if (tries == 7) { dx = CS_R_IN + 8; dy = 0; }   // 兜底固定合法方向（機率 <2^-64；
     }                                                   //   寧願犧牲均勻度都唔准浮點歸一化）
     // off_px_q8 = x_q8*FOCAL/z ⇒ 要喺 z 平面顯示 (dx,dy) px：x_q8 = dx*256*z/FOCAL
@@ -99,7 +108,7 @@ static void cs_respawn(CsParticle& p, int32_t z_q8) {
     p.z_q8 = z_q8;
     p.hx = (int16_t)(CS_C + dx); p.hy = (int16_t)(CS_C + dy);
     p.tx = p.hx; p.ty = p.hy;                     // 重生唔准拖出一條跨屏垃圾線
-    p.visible = 0; p.near2 = 0;
+    p.visible = 0;
     p.seed = (uint8_t)cs_rng32();                 // §150：每世重新擲seed，唔准一輩粒子永遠食最快檔
 }
 
@@ -117,6 +126,7 @@ void CyberStarfield::init() {
     s_level = 0;
     s_last_now_ms = 0; s_last_push_ms = 0;
     s_frame_id = 1;                                // §152：池係靜態零初始化 ⇒ pdrawn 全 0，起錨安全
+    s_ext_ladder = 0; s_band_rows = 0; s_stat_px = 0;   // §155 取證計數起點
     s_vp_x = CS_C; s_vp_y = CS_C;
     s_brake_hold_until = 0;
 }
@@ -194,33 +204,55 @@ void CyberStarfield::updateTelemetry(uint16_t speed_kmh, uint8_t gear, uint32_t 
     if (vz < 102) vz = 102;                                     // 0.4 wu/s 下限
     const int32_t dz = (vz * (int32_t)dt) >> 10;                // ≈ vz·dt/1000（誤差 2.3%，純視覺量）
 
-    // —— 粒子積分＋投影（每粒每幀兩次整數除法，28 粒 ⇒ 全幀 <0.05 ms 級別）——
-    // +G 拉絲延長檔位：tail = head + (head−prev)·k，k∈{0,1,2}（唔准浮點插值）
-    const int ext = s_g_lon_q8 >= 512 ? 2 : (s_g_lon_q8 >= 200 ? 1 : 0);
+    // —— 粒子積分＋投影（每粒每幀兩次整數除法，44 粒 ⇒ 全幀 <0.1 ms 級別）——
+    // §155 拖尾階梯：tail = head + (head−prev)·ext，ext∈{0..CS_EXT_MAX}（唔准浮點插值）。
+    //   閘值照倉內實車參考值（加速 ~+25 tic≈0.83 G）放落：**速度先俾基本拖尾**
+    //   （行車即見輻射線），+G 先至再加長 ⇒ 舊閘（200/512 Q8）「日常急加速成日食
+    //   ext=0、等於冇效果」呢條根斷咗。
+    //   負 G 收回拖尾（同 vz 減速同向，亦唔畀「煞車仲拉絲」嘅矛盾視覺）。
+    int ext = 0;
+    if (v_q8 >= CS_TAIL_V1_Q8) ext = 1;
+    if (v_q8 >= CS_TAIL_V2_Q8) ext = 2;
+    if (s_g_lon_q8 >= CS_EXT_G1_Q8) ext = 3;
+    if (s_g_lon_q8 >= CS_EXT_G2_Q8) ext = CS_EXT_MAX;
+    if (s_g_lon_q8 <= -CS_EXT_G1_Q8) ext = 0;
+    s_ext_ladder = ext;
 
     for (int i = 0; i < CS_MAX_PARTICLES; i++) {
         CsParticle& p = s_p[i];
         // §150 seed 速度微調：每粒 0.875..1.344×（224+(seed&15)·8 個 1/256），
-        //   純移位零除法；散晒步伐，唔准 28 粒行同步軍步。
+        //   純移位零除法；散晒步伐，唔准成池粒子行同步軍步。
         p.z_q8 -= ((dz * (224 + ((int)p.seed & 15) * 8)) >> 8);
         if (p.z_q8 <= CS_Z_NEAR_Q8) { cs_respawn(p, CS_Z_FAR_Q8); continue; }
 
-        const int16_t phx = p.hx, phy = p.hy;                   // 上一幀位（拖尾基）
-        const int32_t ox = ((p.x_q8 * CS_FOCAL_Q8) / p.z_q8) >> 8;
-        const int32_t oy = ((p.y_q8 * CS_FOCAL_Q8) / p.z_q8) >> 8;
+        const int32_t oxr = ((p.x_q8 * CS_FOCAL_Q8) / p.z_q8) >> 8;
+        const int32_t oyr = ((p.y_q8 * CS_FOCAL_Q8) / p.z_q8) >> 8;
+        // §155b **射線保形盒鉗**：near 粒子嘅 off 可以長到 ~10,858 px（off=dx·FAR/z，
+        //   z 下限 512）⇒ Bresenham 迴圈步數無界係一條實實在在嘅 CPU 賬（舊版只鉗
+        //   tx、冇鉗 hx）。盒外像素本就被環帶閘剔走 ⇒ 沿**同一條射線**等比縮到盒邊
+        //   構造上改唔到「畫到邊粒」，只改迴圈長短（max(|dx|,|dy|)=466 ⇒ r≥233>226，
+        //   鉗完點照喺帶外 ⇒ visible 語義一字唔改）。
+        int32_t ox = oxr, oy = oyr;
+        const int32_t ax = ox < 0 ? -ox : ox, ay = oyr < 0 ? -oyr : oyr;
+        const int32_t m = ax > ay ? ax : ay;
+        if (m > CS_SCREEN) { ox = (ox * CS_SCREEN) / m; oy = (oy * CS_SCREEN) / m; }
         p.hx = (int16_t)(s_vp_x + ox);
         p.hy = (int16_t)(s_vp_y + oy);
 
-        int tx = phx, ty = phy;                                  // 預設：prev→cur
-        if (p.z_q8 >= CS_Z_FAR_Q8 - 2 * dz) { tx = p.hx; ty = p.hy; } // 重生幀唔准拖垃圾線（2×＝食到 seed 加速嗰啲）
-        if (ext > 0 && (p.hx != tx || p.hy != ty)) {             // +G：沿同一方向多拖 ext 格
-            tx = p.hx + (p.hx - tx) * ext;
-            ty = p.hy + (p.hy - ty) * ext;
-            tx = (int16_t)cs_clampi(tx, -CS_SCREEN, 2 * CS_SCREEN);
-            ty = (int16_t)cs_clampi(ty, -CS_SCREEN, 2 * CS_SCREEN);
+        // §155c 徑向拖尾（取代「上幀位當尾」）：tail_off = head_off·256/(256+f)。
+        //   ①透视正確（尾永遠指住消失點 ⇒ G 移消失點時成場拉絲跟住轉，呢條先係彎道
+        //   視覺嘅載體）；②長度同幀距**脫鈎**（舊版食 prev 位，枱架 10 Hz／板 30 Hz
+        //   行同一條物理會得出唔同嘅絲長，判詞根本對唔齊）；③重生幀構造上拖唔出垃圾
+        //   線（旧 `z >= FAR-2dz` 特例因此可以成條刪咗）。
+        //   絲長 px = off·f/(256+f)：off=100 時 ext 1..4 ⇒ 12.8／23.8／31.9／38.5 px；
+        //   off=200（外圈）自動加倍 ⇒ 越外越長，呢先至係「加長」而唔係「有／冇」。
+        int tx = p.hx, ty = p.hy;
+        if (ext > 0) {
+            const int32_t den = 256 + ext * CS_STREAK_STEP_Q8;
+            tx = (int16_t)(s_vp_x + (int32_t)((ox * 256) / den));
+            ty = (int16_t)(s_vp_y + (int32_t)((oy * 256) / den));
         }
         p.tx = (int16_t)tx; p.ty = (int16_t)ty;
-        p.near2 = (p.z_q8 < 2 * CS_Z_NEAR_Q8) ? 1 : 0;
 
         // 可見性＝頭或尾任何一點落喺環帶（推送帶聯集喺 §152 由 cs_active_band 以
         //   「待擦痕跡 ∪ 待畫線」計，唔再喺呢度積 y——level==0 嗰陣都要擦得）
@@ -235,23 +267,41 @@ void CyberStarfield::updateTelemetry(uint16_t speed_kmh, uint8_t gear, uint32_t 
 //   都會被 LVGL／NaviUI 重畫 ⇒ 構造上傷唔到前景；level==0（退 D 檔）照擦，
 //   否則面板永久留低星場殘影。
 //   slice：行距恆 466，buf[0] 對應絕對行 y_base。
+//   §155：單點改成 `cs_put` 一個寫入口＋ CS_PX_WIDE 常數方粒（舊 1 px 喺 466 ppi
+//   圓屏「睇唔到」係用家判詞第一條）。方粒只向 **X＋1 同行 Y＋1 一列** 生長：
+//   X 方向零推送成本（帶本已全寬 0..465，§106g），Y＋1 一列已由 §152 嘅
+//   containment/帶聯集食咗（`hi+1` 嗰刀就係為呢一列而存在）⇒ 粗細改動構造上
+//   唔會新增推送行，亦唔會 breakout 收斂性。
 // ----------------------------------------------------------------------------
+static inline void cs_put(uint16_t* buf, int y_base, int y_first, int y_last,
+                          int x, int y, uint16_t col, int erase) {
+    if ((uint32_t)x >= CS_SCREEN) return;                    // 一次比較食晒 x<0／x≥466
+    if (y < y_first || y > y_last || (uint32_t)y >= CS_SCREEN) return;
+    if (!cs_in_band(x, y)) return;                           // 環帶＋中央禁區
+    uint16_t* px = &buf[(size_t)(y - y_base) * CS_SCREEN + x];
+    if (erase) {
+        if (*px == col) { *px = 0; s_stat_px++; }            // 只認得上幀自己寫嘅色
+        return;
+    }
+    if (*px == 0) { *px = col; s_stat_px++; }                // 黑像素先寫（前景墨自保）
+}
+
 static void cs_line(uint16_t* buf, int y_base, int y_first, int y_last,
-                    int x0, int y0, int x1, int y1, uint16_t col, int erase, int near2) {
+                    int x0, int y0, int x1, int y1, uint16_t col, int erase) {
     const int ddx = abs(x1 - x0), ddy = -abs(y1 - y0);
     const int sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
     int err = ddx + ddy;
     for (;;) {
-        if (x0 >= 0 && x0 < CS_SCREEN && y0 >= y_first && y0 <= y_last &&
-            cs_in_band(x0, y0)) {
-            uint16_t* px = &buf[(size_t)(y0 - y_base) * CS_SCREEN + x0];
-            if (erase) { if (*px == col) *px = 0; }        // 只認得上幀自己寫嘅色
-            else if (*px == 0) *px = col;                  // 黑像素先寫（前景墨自保）
-            if (near2 && y0 + 1 <= y_last && y0 + 1 < CS_SCREEN && cs_in_band(x0, y0 + 1)) {
-                uint16_t* px2 = &buf[(size_t)(y0 + 1 - y_base) * CS_SCREEN + x0];
-                if (erase) { if (*px2 == col) *px2 = 0; }
-                else if (*px2 == 0) *px2 = col;
-            }
+        // 外層只做「喺唔喺面板內」呢一樁cheap 篩（拖尾會俾钳到屏外）；
+        //   slice 上界／帶閘／x+1 越界全部由 cs_put 逐粒收口 ⇒ 466 最尾一行唔會
+        //   因為加粗而被成條線剔走。
+        if ((uint32_t)x0 < CS_SCREEN && (uint32_t)y0 < CS_SCREEN) {
+            cs_put(buf, y_base, y_first, y_last, x0, y0, col, erase);
+#if CS_PX_WIDE >= 2
+            cs_put(buf, y_base, y_first, y_last, x0 + 1, y0, col, erase);
+            cs_put(buf, y_base, y_first, y_last, x0, y0 + 1, col, erase);
+            cs_put(buf, y_base, y_first, y_last, x0 + 1, y0 + 1, col, erase);
+#endif
         }
         if (x0 == x1 && y0 == y1) break;
         const int e2 = 2 * err;
@@ -271,23 +321,35 @@ static void cs_paint_slice(uint16_t* buf, int y_base, int y_first, int y_last) {
         //   ⚠ 只有「成條線都喺呢個 slice 內」先准結清：部分擦除就留低 pdrawn，
         //   等覆蓋到嗰一刀（present() 嘅帶就係照待擦線計，構造上必然收斂）。
         if (p.pdrawn && p.phid != s_frame_id) {
-            cs_line(buf, y_base, y_first, y_last, p.ptx, p.pty, p.phx, p.phy, p.pcol, 1, 1);
+            cs_line(buf, y_base, y_first, y_last, p.ptx, p.pty, p.phx, p.phy, p.pcol, 1);
             const int lo = p.phy < p.pty ? p.phy : p.pty;
             int hi = p.phy > p.pty ? p.phy : p.pty;
-            if (hi + 1 < CS_SCREEN) hi += 1;        // near2 補畫嗰粒都要入 containment（466 外本冇像素）
-            if (lo >= y_first && hi <= y_last) p.pdrawn = 0;
+            if (hi + 1 < CS_SCREEN) hi += 1;        // 加粗（CS_PX_WIDE）嗰一列都要入 containment（466 外本冇像素）
+            // §155d **收口判據必須用鉗到面板內嘅範圍**：`p.phx/p.hy` 可以係屏外
+            //   （head 飞出 r>226 之後仲可以超出 0..465），而屏外像素構造上根本寫唔落
+            //   （cs_put 有界閘）⇒ 拿原始坐標同 y_first/y_last 比較會永遠收唔到口，
+            //   粒就永遠卡喺 pdrawn=1：①每幀白擦一條擦唔到嘅線，②收斂紅線令佢
+            //   **再也画唔出新線**。host 鏡像實測：舊判據跑到第 ~1800 幀 ⇒ 屏上亮粒
+            //   歸零（呢條先係用家「越睇越冇嘢」嘅真兇，密度/亮度三個槓桿之外）。
+            const int lo_c = cs_clampi(lo, 0, CS_SCREEN - 1);
+            const int hi_c = cs_clampi(hi, 0, CS_SCREEN - 1);
+            if (lo_c >= y_first && hi_c <= y_last) p.pdrawn = 0;
         }
         if (!drawing || !p.visible) continue;
         // ⚠ 收斂紅線：上幀線未成條結清 ⇒ 呢幀唔准畫新線（否則 prev 被覆蓋，
         //   舊線餘渣永遠 leak）。present() 嘅帶必然包含待擦線 ⇒ 下一幀必然收口。
         if (p.pdrawn && p.phid != s_frame_id) continue;
         // —— ② 畫本幀（多次呼叫冪等：同色＋黑像素先寫閘，邊個先畫都一樣）——
-        int li = 15 - (p.z_q8 >> 10);
+        //   §155 亮度映射：z 喺 [NEAR,FAR) **全值域**線性分 16 格（舊 `15−(z>>10)`
+        //   喺 z≥16384 出負數 ⇒ 新重生嘅粒有約 1/3 lifetime 構造上畫唔出，呢條就係
+        //   「量太少／看不見」嘅其中一條根）。一次乘法＋一次除法，喺光柵段唔喺物理段。
+        int li = 15 - (int)(((uint32_t)(p.z_q8 - CS_Z_NEAR_Q8) * 15u) /
+                            (uint32_t)(CS_Z_FAR_Q8 - CS_Z_NEAR_Q8));
         if (p.seed & 16) li--;                        // §150 seed 亮度微調：半數粒子降一級
         if (li > s_level - 1) li = s_level - 1;
         if (li < 0) continue;                         // 淡出中：呢粒已經黑到唔使畫
         const uint16_t col = lut[li];
-        cs_line(buf, y_base, y_first, y_last, p.tx, p.ty, p.hx, p.hy, col, 0, p.near2);
+        cs_line(buf, y_base, y_first, y_last, p.tx, p.ty, p.hx, p.hy, col, 0);
         p.phx = p.hx; p.phy = p.hy; p.ptx = p.tx; p.pty = p.ty;
         p.pcol = col; p.phid = s_frame_id; p.pdrawn = 1;
     }
@@ -306,7 +368,7 @@ static bool cs_active_band(int* y0o, int* y1o) {
             if (p.pty > y1) y1 = p.pty;
             if (p.pty > p.phy && p.pty + 1 < CS_SCREEN && p.pty + 1 > y1) y1 = p.pty + 1;
             else if (p.phy >= p.pty && p.phy + 1 < CS_SCREEN && p.phy + 1 > y1) y1 = p.phy + 1;
-            // ↑ near2 補畫粒嘅 y+1 都要計入帶，否則 cs_paint_slice 嘅 containment
+            // ↑ CS_PX_WIDE 加粗嗰一列（y+1）都要計入帶，否則 cs_paint_slice 嘅 containment
             //   （hi+1）永遠收唔到口 ⇒ 帶永遠唔會結清（收斂性紅線）。
         }
         if (s_level > 0 && p.visible) {               // 待畫
@@ -314,10 +376,19 @@ static bool cs_active_band(int* y0o, int* y1o) {
             if (p.hy > y1) y1 = p.hy;
             if (p.ty < y0) y0 = p.ty;
             if (p.ty > y1) y1 = p.ty;
+            // §155：畫方粒會碰到 max(y)+1 嗰一行 ⇒ 帶照計，否则該行要等下一幀
+            //   （先畫後擦嘅順序上唔會漏擦，但會令一行像素遲一幀先上屏）。
+            const int dhi = (p.hy > p.ty ? p.hy : p.ty) + 1;
+            if (dhi < CS_SCREEN && dhi > y1) y1 = dhi;
         }
     }
-    if (y1 < y0) return false;
-    *y0o = y0; *y1o = y1;
+    if (y1 < y0) { s_band_rows = 0; return false; }
+    // §155：帶高一律先鉗返落面板（0..465）先准計——present() 推嘅就係鉗後嘅範圍，
+    //   攞原始坐標計會報出 515 呢種「大過塊屏」嘅假賬（枱架 -cs 映像實測見過）。
+    const int yc0 = cs_clampi(y0, 0, CS_SCREEN - 1);
+    const int yc1 = cs_clampi(y1, 0, CS_SCREEN - 1);
+    s_band_rows = yc1 - yc0 + 1;                      // §155 推送成本直接指標（=實際推送行數）
+    *y0o = yc0; *y1o = yc1;
     return true;
 }
 
@@ -376,9 +447,13 @@ bool CyberStarfield::present(uint32_t now_ms) {
 //       嗰側包一行 Cache_WriteBack_Addr，唔准喺模組內抄第二份 cache 口徑）。
 //
 //  取證判詞（上板先收口，HUD_DEBUG_UI）：1 Hz 印
-//     [CS] lon= lat= lvl= vp=(,) rows=(,)= push=   —— g 值同 G 球 [GM] 行對帳；
+//     [CS] lon= lat= lvl= act= v= rl= rr= ext= rows= px=   （§155 後三欄係新賬）
+//       · lon=/lat= 同 [GM]／滑桿對帳；ext= 同 lon= 對帳 ⇒ 拖尾閘有冇食到日常加速度；
+//       · rows= ×0.06 ms（§131 推送模型）＝星場自己本職嘅**推送賬**；
+//       · px=/s ÷ 幀率＝每幀光柵嘗試粒數＝**光柵賬**。
 //     推前必量 [FRAMESTAT] render p50 同 [FLUSH_STAT] t_sum：粒子流開啟後
 //     p50 漲幅 >15% ⇒ 減粒／降頻，唔准當「正常代價」。
+//     ⚠ 兩條賬未量之前，唔准聲稱「加強咗但冇代价」。
 // ----------------------------------------------------------------------------
 
 // 取證 getter：真相只有上面嗰啲檔案靜態，呢度只係包裝，唔另存第二份狀態。
@@ -386,5 +461,12 @@ int  CyberStarfield::gLonQ8()    { return (int)s_g_lon_q8; }
 int  CyberStarfield::gLatQ8()    { return (int)s_g_lat_q8; }
 int  CyberStarfield::level()     { return s_level; }
 bool CyberStarfield::isActive()  { return s_level > 0; }
+int  CyberStarfield::extLadder() { return s_ext_ladder; }
+int  CyberStarfield::lastBandRows() { return s_band_rows; }
+uint32_t CyberStarfield::drainPixelStat() {
+    const uint32_t v = s_stat_px;
+    s_stat_px = 0;
+    return v;
+}
 
 #endif  // HUD_CYBERSTAR

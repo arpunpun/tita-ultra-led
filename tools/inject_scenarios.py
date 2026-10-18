@@ -528,7 +528,8 @@ def _s149_g_steps_seq(hold=2.5):
               f"預期 lon={int(lon * 128 / 15)}(鉗±768) lat={int(lat * 128 / 15)}")
         st = base(gear=gear, uiSpeed=spd, steeringAngle=8192,
                   accelLongitudinal=lon, accelLateral=lat)
-        t_end = time.monotonic() + hold
+        # 淡出要 2 s（CS_LEVELS 16 ÷ CS_FADE_STEP_PER_S 8）⇒ 退場檔多畀 2 秒先攞到 lvl=0
+        t_end = time.monotonic() + hold + (2.0 if gear == 1 else 0.0)
         while time.monotonic() < t_end:
             yield st
 

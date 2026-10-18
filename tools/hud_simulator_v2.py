@@ -1,18 +1,27 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-HUD 枱架模擬器 V2 — 照食 V1（hud_simulator.py）全部功能，外加兩粒新 tab。
+HUD 枱架模擬器 V2 — 介面全面重塑（深色主题＋新分組），引擎照用 V1，外加劇本／雷達／燒錄三粒 tab。
 
 原理（V2 唔另起爐灶，红线 8 口徑）：
-  * 本檔 `import hud_simulator as v1` 再 subclass V1 嘅 App ⇒ V1 嘅 raw76 注入
-    （信封 0xA5 0xA5 0x5A＋76 byte，固件零改）、串口取證 log、幀解碼對帳、
-    溫度/TPMS mux、§124 CFG 面板、§26 LED 連線測試十步序列、selfcheck 全部
-    **原班人馬照用**，唔抄第二份 Sender、唔抄第二份判據。
-  * 新功能全部係「加 tab」：
-      ① 「星場劇本 §146–§152」— CyberStarfield 時序劇本引擎＋G 值鏡像面板。
-      ② 「星系雷達 §151–§153」— BleGalaxyRadar 嘅 ~BLE 命令面＋[BG] 取證视图。
-  * ⚠ 劇本引擎**只驅動现有滑桿嘅 tk 變數**（再 push()），唔會喺工具度另砌幀路
-    ⇒ 用家隨時可以人手接手拉 bar；「幀解碼對帳」對劇本輸出同樣生效。
+  * 介面重塑＝V2 **唔 call V1 嘅 __init__ 佈局**，自砌深色主题＋13 個重新分組嘅 tab；
+    但控件 helper（slider/check/spin/option/preset/push/toggle_conn/poll_stat）、
+    Sender、位表派生、LedLinkProbe、§26 LED 十步、build_log_tab／build_frame_tab／
+    build_config_tab 全部係 v1.App 方法原粒接駁 ⇒ 幀路徑（collect→pack_frame→
+    0xA5A55A 信封）同 V1 逐 byte 相同，固件零改。
+  * 新功能分區：
+      ① 「星場劇本」— CyberStarfield 時序劇本引擎＋G 值鏡像面板（§146–§152）。
+      ② 「星系雷達」— BleGalaxyRadar 嘅 ~BLE 命令面＋[BG] 取證视图（§151–§153）。
+      ③ 「構建／燒錄」— env 由 platformio.ini 派生，背景線程跑 pio／esptool（GUI 唔凍死）；
+        燒錄前置檢查照用家 memory 嘅四條紅線逐條落：四片齊先准燒（firmware 獨吞 0x0＝
+        變磚案）、自動閂返自己 Sender 交還串口、lsof／pgrep 見第三者即拒（搶枱架案）、
+        --no-compress 唔帶 -z（argparse 打架案）；成敗只判 exit code 唔准 grep 輸出
+        （假 21/21 案）；每次 job 開頭落一格 git HEAD ⇒ 「燒出嚟嘅係邊份樹」有數得下。
+      ④ 劇本包 15 條：星場 5＋行車工況 4（城市衝街停/高速巡航/山路連彎/泊車入位）＋
+        充電全流程＋AP 全程＋警示燈光 4（AEB/BSM/夜燈循環/胎壓突發）。
+  * ⚠ 劇本引擎係**疊加語義**：每 tick 只寫劇本列明嘅欄入现有 tk 變數（其他欄持原值），
+    再 push() 行 V1 唯一幀路徑 ⇒ 唔會喺工具度另砌幀路；用家隨時人手接手拉 bar，
+    「幀解碼對帳」對劇本輸出同樣生效。
 
 新增功能邊界（構造上答唔到嘅嘢，先講明，唔准當已證）：
   * G 鏡像面板係「預測板會算到嘅 Q8 G／消失點偏移」，依據係逐字抄
@@ -92,20 +101,24 @@ def parse_pio_envs(ini_text: str):
             if section.startswith("env:"):
                 name = section[4:]
                 envs.setdefault(name, {"name": name, "extends": "", "flags": []})
-                order.append(name)
+                if name not in order:
+                    order.append(name)
+            else:
+                section = None            # 唔係 [env:*]（[env]/[common]/[platformio]）⇒ 唔收
             continue
         if section is None or not section.startswith("env:"):
             continue
-        cur = envs[section]
-        if re.match(r"^\s+\S", raw_line) and last_key:      # continuation 行
-            kv = last_key
+        cur = envs[section[4:]]
+        stripped = line.lstrip()
+        if raw_line[:1] in (" ", "\t") and stripped and last_key:   # continuation 行
+            kv = stripped
         else:
-            m2 = re.match(r"^(\w[\w.]*)\s*=\s*(.*)$", line)
+            m2 = re.match(r"^(\w[\w.]*)\s*=\s*(.*)$", stripped)
             if not m2:
                 last_key = None
                 continue
-            kv = m2.group(2)
             last_key = m2.group(1)
+            kv = m2.group(2)
             if last_key == "extends":
                 cur["extends"] = kv.strip().replace("env:", "")
                 continue
@@ -158,7 +171,7 @@ def plan_images(build_dir: Path, env_name: str):
     return pairs, missing
 
 
-def esptool_argv(port, pairs, flash_size, baud="460800", app_only=False):
+def esptool_argv(port, pairs, flash_size, baud="460800"):
     """手動救援命令：--no-compress（唔帶 -z，紅線 3）＋pio 同款 dio/80m/size。"""
     argv = [sys.executable, "-m", "esptool", "--chip", "esp32s3",
             "-p", port, "-b", baud,
@@ -191,7 +204,8 @@ class BuildJob(threading.Thread):
             self.lines.append(text)
 
     def tail(self, idx):
-        """由絕對序號 idx 攞新行＋新水位（ring 唔截頭：job 行數有上限，4 k 後截）。"""
+        """由絕對序號 idx 攞新行＋新水位。job 行唔截頭（一次構建幾千行，量級安全）；
+        截頭發生喺 GUI Text widget 嗰邊（見 _bf_poll 4000 行上限）。"""
         with self._lock:
             idx = max(0, min(idx, len(self.lines)))
             return list(self.lines[idx:]), len(self.lines)
@@ -420,55 +434,576 @@ def _sc_hold(p):
 
 
 SCENARIOS = [
-    ("加速拉絲青", 6.0, _sc_accel),
-    ("煞車回收反衝", 5.0, _sc_brake),
-    ("S 彎消失點", 8.0, _sc_corner),
-    ("G 標尺對帳", 8.0, _sc_gclamp),
-    ("D 檔漂浮", 4.0, _sc_hold),
+    ("星場|加速拉絲青", 6.0, _sc_accel),
+    ("星場|煞車回收反衝", 5.0, _sc_brake),
+    ("星場|S 彎消失點", 8.0, _sc_corner),
+    ("星場|G 標尺對帳", 8.0, _sc_gclamp),
+    ("星場|D 檔漂浮", 4.0, _sc_hold),
 ]
+
+
+def phases(seg_list):
+    """聲明式多段劇本：[(秒, {欄: 值 或 (起,迄)}), ...] ⇒ fn(p)。
+    值用「面板顯示單位」；tuple 係段內線性插值（食變化率）；冇列嘅欄自動維持上一段
+    （因為引擎只寫列出的 tk 變數，其他變數原值照經 collect() 落線）。"""
+    total = float(sum(d for d, _ in seg_list))
+
+    def fn(p):
+        t = max(0.0, min(p, 1.0)) * total
+        out = {}
+        for i, (d, fields) in enumerate(seg_list):
+            if t <= d or i == len(seg_list) - 1:
+                q = min(1.0, (t / d) if d > 0 else 1.0)
+                for k, v in fields.items():
+                    if isinstance(v, tuple):
+                        out[k] = v[0] + (v[1] - v[0]) * q
+                    else:
+                        out[k] = v
+                return out
+            t -= d
+        return out
+    return fn
+
+
+# ---- ①行車工況包（長時連環，星場/HUD 全部元素一齊食）----
+SCENARIOS += [
+    ("工況|城市衝街停", 13.0, phases([
+        (2.0, {"gear": "D", "uiSpeed": 0, "accelLongitudinal": 0}),
+        (2.5, {"gear": "D", "uiSpeed": (0, 40), "accelLongitudinal": _ticks(0.65)}),
+        (4.0, {"gear": "D", "uiSpeed": 40, "accelLongitudinal": 0}),
+        (2.5, {"gear": "D", "uiSpeed": (40, 0), "accelLongitudinal": _ticks(-0.9)}),
+        (2.0, {"gear": "D", "uiSpeed": 0, "accelLongitudinal": 0}),
+    ])),
+    ("工況|高速巡航", 18.0, phases([
+        (1.0, {"gear": "D", "uiSpeed": 0, "fusedSpeedLimit": 12, "accelLongitudinal": 0}),
+        (6.0, {"uiSpeed": (0, 110), "accelLongitudinal": (_ticks(0.8), _ticks(0.1))}),
+        (3.0, {"uiSpeed": 108, "accelLateral": 10, "steeringAngle": 30, "fusedSpeedLimit": 14}),
+        (3.0, {"uiSpeed": 106, "accelLateral": -10, "steeringAngle": -30}),
+        (3.0, {"uiSpeed": 105, "accelLateral": 0, "steeringAngle": 0}),
+        (2.0, {"uiSpeed": (105, 90), "accelLongitudinal": _ticks(-0.5)}),
+    ])),
+    ("工況|山路連彎", 14.0, phases([
+        (1.5, {"gear": "D", "uiSpeed": (20, 45), "accelLongitudinal": _ticks(0.5)}),
+        (2.0, {"uiSpeed": (45, 38), "accelLateral": 14, "steeringAngle": 70,
+               "accelLongitudinal": _ticks(-0.3)}),
+        (2.0, {"uiSpeed": (38, 46), "accelLateral": -14, "steeringAngle": -70,
+               "accelLongitudinal": _ticks(0.3)}),
+        (2.0, {"uiSpeed": (46, 36), "accelLateral": 16, "steeringAngle": 90,
+               "accelLongitudinal": _ticks(-0.4)}),
+        (2.0, {"uiSpeed": (36, 48), "accelLateral": -16, "steeringAngle": -90,
+               "accelLongitudinal": _ticks(0.4)}),
+        (2.0, {"uiSpeed": 45, "accelLateral": (8, 0), "steeringAngle": (40, 0),
+               "accelLongitudinal": 0}),
+        (1.5, {"uiSpeed": (45, 30), "accelLongitudinal": _ticks(-0.5)}),
+    ])),
+    ("工況|泊車入位", 13.0, phases([
+        (0.1, {"gear": "D", "uiSpeed": 8}),
+        (3.0, {"gear": "R", "uiSpeed": 6, "steeringAngle": (0, 120)}),
+        (3.0, {"uiSpeed": 5, "steeringAngle": (120, -120)}),
+        (2.0, {"uiSpeed": (5, 0), "steeringAngle": (-120, 0)}),
+        (1.0, {"gear": "P", "uiSpeed": 0}),
+        (2.0, {"doorStatusFL": True}),
+    ])),
+    # ---- ②充電全流程（$sim_kw 特鑰入 sim_kw_var ⇒ poll_stat 每 500 ms 交 Sender）----
+    ("充電|全流程", 24.0, phases([
+        (1.0, {"gear": "P", "uiSpeed": 0, "chargeStatus": 0, "$sim_kw": 0.0}),
+        (2.0, {"chargeStatus": 2}),                      # ABOUT_TO：插槍
+        (2.0, {"chargeStatus": 3, "$sim_kw": 7.5,        # CHARGING：彗星環起
+               "uSOE": 20, "chargeHoursRemaining": 240}),
+        (12.0, {"uSOE": (20, 75), "chargeHoursRemaining": (240, 90)}),
+        (4.0, {"uSOE": (75, 90), "chargeHoursRemaining": (90, 10)}),
+        (3.0, {"chargeStatus": 4, "$sim_kw": 0.0}),      # 充滿
+    ])),
+    # ---- ③AP 全程 ----
+    ("AP|巡航到接管", 20.0, phases([
+        (2.0, {"gear": "D", "uiSpeed": 0, "accState": 1, "autopilotState": 0,
+               "autopilotHandsOnState": 0, "fusedSpeedLimit": 12}),
+        (4.0, {"uiSpeed": (0, 60), "autopilotState": 3}),
+        (4.0, {"uiSpeed": 60, "autopilotHandsOnState": 3}),     # 藍閃圈
+        (3.0, {"uiSpeed": (60, 55), "autopilotHandsOnState": 5}),  # 最高級警報
+        (3.0, {"autopilotState": 5, "uiSpeed": (55, 25)}),       # 將退出
+        (4.0, {"autopilotState": 0, "autopilotHandsOnState": 0,
+               "driverBrakeApply": True, "uiSpeed": (25, 0)}),   # 人接管
+    ])),
+    # ---- ④警示／燈光包 ----
+    ("警示|AEB 连环", 10.0, phases([
+        (2.0, {"gear": "D", "uiSpeed": 60, "forwardCollisionWarning": 0,
+               "brakeLightStatus": 0, "accelLongitudinal": 0}),
+        (1.5, {"forwardCollisionWarning": 1, "uiSpeed": (60, 55)}),
+        (1.5, {"forwardCollisionWarning": 2, "uiSpeed": (55, 45),
+               "accelLongitudinal": _ticks(-0.5)}),
+        (2.0, {"forwardCollisionWarning": 3, "brakeLightStatus": 1,
+               "accelLongitudinal": _ticks(-1.0), "uiSpeed": (45, 15)}),
+        (1.5, {"uiSpeed": (15, 5), "accelLongitudinal": _ticks(-0.6)}),
+        (1.5, {"forwardCollisionWarning": 0, "brakeLightStatus": 0,
+               "accelLongitudinal": 0, "uiSpeed": (5, 0)}),
+    ])),
+    ("警示|BSM 變線", 12.0, phases([
+        (2.0, {"gear": "D", "uiSpeed": 60, "indicatorLeft": 0, "blindSpotRearLeft": 0,
+               "steeringAngle": 0}),
+        (1.0, {"indicatorLeft": 2, "blindSpotRearLeft": 1}),
+        (3.0, {"blindSpotRearLeft": 2, "steeringAngle": (0, -15)}),
+        (2.0, {"indicatorLeft": 0, "steeringAngle": -15}),
+        (2.0, {"blindSpotRearLeft": 0, "steeringAngle": (0, 0)}),
+        (2.0, {"uiSpeed": 60}),
+    ])),
+    ("警示|夜燈循環", 10.0, phases([
+        (2.0, {"gear": "D", "uiSpeed": 30, "lightingState": 0, "isDarkMode": False}),
+        (2.0, {"lightingState": 4}),                       # 近光
+        (2.0, {"highBeamStatus": 1, "isDarkMode": True}),  # 遠光＋深色主題
+        (2.0, {"highBeamStatus": 0, "frontFogStatus": True}),
+        (2.0, {"frontFogStatus": False}),
+    ])),
+    ("警示|胎壓突發", 10.0, phases([
+        (0.1, {"$preset": "tpms_fl_low"}),                 # 借 V1 preset 拗 TPMS 面板
+        (4.5, {"gear": "D", "uiSpeed": (0, 50), "tpmsTellTale": 1}),
+        (5.0, {"uiSpeed": 50}),
+    ])),
+]
+
+# 劇本欄位值域（顯示單位口徑；selfcheck 逐 50 ms 採樣斷言，越界=pack 截位假象）
+SCENARIO_BOUNDS = {
+    "uiSpeed": (0, 255), "uiRange": (0, 1023), "uSOE": (0, 127),
+    "accelPedalPos": (0, 255), "vehicleHeading": (0, 359),
+    "steeringAngle": (-360, 360), "accelLongitudinal": (-128, 127),
+    "accelLateral": (-128, 127), "chargeStatus": (0, 7),
+    "chargeHoursRemaining": (0, 4095), "autopilotState": (0, 15),
+    "autopilotHandsOnState": (0, 15), "fusedSpeedLimit": (0, 31),
+    "forwardCollisionWarning": (0, 3), "laneDepartureWarning": (0, 7),
+    "tcControlDistance": (0, 255), "indicatorLeft": (0, 3), "indicatorRight": (0, 3),
+    "hazardLightRequest": (0, 15), "brakeLightStatus": (0, 3),
+    "blindSpotRearLeft": (0, 3), "blindSpotRearRight": (0, 3),
+    "lightingState": (0, 7), "highBeamStatus": (0, 3), "tpmsTellTale": (0, 3),
+    "sentryModeState": (0, 7), "simpleLockStatus": (0, 3),
+}
+SCENARIO_SPECIALS = {"$sim_kw", "$preset"}
+SCENARIO_PRESET_NAMES = {"tpms_fl_low", "charge", "charge_door", "drive", "reverse",
+                         "night_brake", "zero", "ap_handson", "ap_exit", "aeb",
+                         "night_lights", "traffic_red", "traffic_green"}
 
 
 # ============================================================================
 # V2 App：V1 原班人马 ＋ 兩粒新 tab（notebook 由 V1 __init__ 起，V2 只追加）
 # ============================================================================
 class AppV2(v1.App):
+    """V2 重塑介面：唔 call V1 嘅 __init__（佢嘅佈局就係用家嫌『一樣』嘅來源），
+    改用本工程嘅深色主题＋新分組；**引擎全部照舊**——slider/check/spin/option/preset/
+    push/toggle_conn/poll_stat/build_log_tab/build_frame_tab/build_config_tab/
+    build_led_test_tab/LedLinkProbe/Zengge 預覽全部係 v1.App 嘅方法，一行冇抄。
+    幀路徑（collect→pack_frame→ENVELOPE）零改 ⇒ V2 同 V1 落線逐 byte 相同。"""
+
+    # —— 主题色（唯一一組常量，改風格只改呢度）——
+    C_BG = "#141a24"        # 窗/凹槽底
+    C_PANEL = "#1d2534"     # 面板
+    C_FG = "#dfe6ee"        # 主字
+    C_SUB = "#8fa0b8"       # 次要字
+    C_ACC = "#6fd0ff"       # accent（tab 選中/組標題）
+    C_BTN = "#2a3547"
+    C_BTN_ACT = "#3b4d68"
+    C_FIELD = "#10161f"
+    C_OK = "#39c46f"
+    C_WARN = "#f0a13a"
+    C_ERR = "#ef5b5b"
+
     def __init__(self, root: tk.Tk):
-        super().__init__(root)
-        root.title("TITA HUD 枱架調試介面 V2（raw76 注入＋星場劇本＋星系雷達）")
-        nb = self._find_notebook(root)
-        if nb is None:
-            return  # V1 結構變咗 ⇒ 唔假裝加到 tab，用家即刻見到「冇新 tab」
-        starf = ttk.Frame(nb); nb.add(starf, text="星場劇本 §146–§152")
-        bgtab = ttk.Frame(nb); nb.add(bgtab, text="星系雷達 §151–§153")
-        bftab = ttk.Frame(nb); nb.add(bftab, text="構建／燒錄")
+        # —— session 狀態初始化（同 v1.App.__init__ 嗰段逐粒對帳，少一粒 inherited
+        #    方法就會 AttributeError；呢段係运行期狀態，唔係協議真相）——
+        self.root = root
+        root.title("TITA HUD 枱架調試介面 V2（重塑介面）")
+        root.configure(bg=self.C_BG)
+        root.geometry("1280x880")
+        self.sender = None
+        self.lock = threading.Lock()
+        self.vars = {}
+        self.tpms = v1.default_tpms_cfg()
+        self.tpms_vars = []
+        self.temp = v1.default_temp_cfg()
+        self._log_seen = 0
+        self.log_show_max = 1200
+        self._log_shown_rows = 0
+        self._log_at = (time.time(), 0)
+        self._refreshers = []
+        self._led_seen = 0
+        self._cfg_seen = 0
+        self._cfg_applied = None
+        self.probe = v1.LedLinkProbe()
+        self._ltx_seen = 0
+        self._ltx_lines_seen = 0
+        self._ltx = None
+
+        self._apply_theme(root)
+
+        # ===================== 頂欄：串口／速率／狀態 =====================
+        top = ttk.Frame(root); top.pack(fill="x", padx=10, pady=(8, 2))
+        ttk.Label(top, text="串口").pack(side="left")
+        self.port_cb = ttk.Combobox(top, width=24, values=self.ports())
+        self.port_cb.pack(side="left", padx=4)
+        ttk.Button(top, text="刷新", width=5,
+                   command=lambda: self.port_cb.configure(values=self.ports())).pack(side="left")
+        self.conn_btn = ttk.Button(top, text="Connect", width=10, command=self.toggle_conn)
+        self.conn_btn.pack(side="left", padx=8)
+        ttk.Label(top, text="Hz").pack(side="left")
+        self.rate_var = tk.DoubleVar(value=10.0)
+        ttk.Spinbox(top, from_=1, to=20, textvariable=self.rate_var, width=4).pack(side="left")
+        self.ts_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(top, text="自動時間戳", variable=self.ts_var).pack(side="left", padx=8)
+        self.stat_lbl = ttk.Label(top, text="未連接", foreground=self.C_SUB)
+        self.stat_lbl.pack(side="left", padx=10)
+
+        # ===================== 快捷預設條（全用 v1.App.preset 名，冇新邏輯）=====
+        q = ttk.Frame(root); q.pack(fill="x", padx=10, pady=2)
+        for txt, name in [("P檔充電", "charge"), ("充電+開門", "charge_door"),
+                          ("D檔行車", "drive"), ("R檔倒車", "reverse"),
+                          ("夜燈煞車", "night_brake"), ("全部熄", "zero"),
+                          ("AP扶手", "ap_handson"), ("AP將退出", "ap_exit"),
+                          ("AEB", "aeb"), ("胎壓FL低", "tpms_fl_low"),
+                          ("夜行全燈", "night_lights"), ("紅燈", "traffic_red"),
+                          ("綠燈", "traffic_green")]:
+            ttk.Button(q, text=txt, command=lambda n=name: self.preset(n)).pack(
+                side="left", padx=2, pady=1)
+
+        # ===================== 文字命令＋~SEAM（照 V1 row3/row4）=================
+        c = ttk.Frame(root); c.pack(fill="x", padx=10)
+        ttk.Label(c, text="文字命令").pack(side="left")
+        for txt, cmd in [("哨兵閃動", "~SENT"), ("告別圖", "~BYE"), ("BLE診斷", "~D"),
+                         ("重連", "~R"), ("匯出log", "~L"), ("清log", "~C")]:
+            ttk.Button(c, text=txt, command=lambda x=cmd: self.send_text_cmd(x)).pack(
+                side="left", padx=2)
+        ttk.Label(c, text="  ~SEAM秒").pack(side="left")
+        self.seam_var = tk.IntVar(value=10)
+        ttk.Spinbox(c, from_=1, to=60, textvariable=self.seam_var, width=4).pack(side="left")
+        ttk.Button(c, text="啟動", command=lambda: self.send_seam(True)).pack(side="left", padx=2)
+        ttk.Button(c, text="停止", command=lambda: self.send_seam(False)).pack(side="left")
+
+        # ===================== 主 notebook（新分組，控件全用 inherited helpers）====
+        self.nb = ttk.Notebook(root)
+        self.nb.pack(fill="both", expand=True, padx=10, pady=6)
+        self._build_drive_tab()
+        self._build_lights_tab()
+        self._build_ap_tab()
+        self._build_charge_tab()
+        self._build_tpms_temp_motor_tab()
+        self._build_led_tab()
+        ledtest = ttk.Frame(self.nb); self.nb.add(ledtest, text="LED 連線測試")
+        self.build_led_test_tab(ledtest)          # V1 十步序列 builder 原粒
+        starf = ttk.Frame(self.nb); self.nb.add(starf, text="星場劇本")
+        bgtab = ttk.Frame(self.nb); self.nb.add(bgtab, text="星系雷達")
+        bftab = ttk.Frame(self.nb); self.nb.add(bftab, text="構建／燒錄")
         self._build_starfield_tab(starf)
         self._build_blegalaxy_tab(bgtab)
         self._build_bf_tab(bftab)
-        self._bg_seen = 0            # [BG] 取證絕對序號水位（§26 餵食口徑）
-        self._bg_poll()
+        logtab = ttk.Frame(self.nb); self.nb.add(logtab, text="串口取證 log")
+        frmtab = ttk.Frame(self.nb); self.nb.add(frmtab, text="幀解碼對帳")
+        cfgtab = ttk.Frame(self.nb); self.nb.add(cfgtab, text="配置 / WiFi config")
+        self.build_log_tab(logtab)                # V1 builder 原粒（tag 由 src/ 派生）
+        self.build_frame_tab(frmtab)              # V1 builder 原粒
+        self.build_config_tab(cfgtab)             # V1 §124 閉環原粒
 
-    @staticmethod
-    def _find_notebook(w):
-        for c in w.winfo_children():
-            if isinstance(c, ttk.Notebook):
-                return c
-            got = AppV2._find_notebook(c)
-            if got is not None:
-                return got
-        return None
+        self._bg_seen = 0
+        self._bg_poll()
+        self._led_log_poll()
+        self._log_poll()
+        self.push()
+
+    # ---------------- 深色主题（clam 上調色，唔引入了第三方主题檔）----------------
+    def _apply_theme(self, root):
+        st = ttk.Style()
+        try:
+            st.theme_use("clam")
+        except tk.TclError:
+            pass
+        base_font = ("Helvetica Neue", 12)
+        st.configure(".", background=self.C_PANEL, foreground=self.C_FG,
+                     fieldbackground=self.C_FIELD, bordercolor=self.C_BTN,
+                     lightcolor=self.C_PANEL, darkcolor=self.C_PANEL,
+                     focuscolor=self.C_ACC, font=base_font, troughcolor=self.C_BG)
+        st.configure("TNotebook", background=self.C_BG, borderwidth=0, tabmargins=(0, 0, 0, 4))
+        st.configure("TNotebook.Tab", padding=(16, 8), background=self.C_BG,
+                     foreground=self.C_SUB, font=("Helvetica Neue", 13, "bold"))
+        st.map("TNotebook.Tab", background=[("selected", self.C_PANEL)],
+               foreground=[("selected", self.C_ACC)], expand=[("selected", (0, 0, 0, 2))])
+        for w in ("TFrame", "TLabelframe", "TLabelframe.Label", "TLabel",
+                  "TCheckbutton", "TRadiobutton"):
+            st.configure(w, background=self.C_PANEL, foreground=self.C_FG)
+        st.configure("TLabelframe.Label", foreground=self.C_ACC,
+                     font=("Helvetica Neue", 12, "bold"))
+        st.configure("TButton", background=self.C_BTN, foreground=self.C_FG,
+                     activebackground=self.C_BTN_ACT, activeforeground="#ffffff",
+                     borderwidth=0, focuscolor=self.C_BTN, padding=(10, 5), relief="flat")
+        st.map("TButton", background=[("active", self.C_BTN_ACT)],
+               foreground=[("disabled", "#5a6675")])
+        st.configure("TScale", background=self.C_PANEL, troughcolor=self.C_BG,
+                     sliderthickness=16)
+        st.configure("TScale.TTrough", background=self.C_BG, troughcolor=self.C_BG)
+        for w in ("TSpinbox", "TCombobox", "TEntry"):
+            st.configure(w, fieldbackground=self.C_FIELD, background=self.C_BTN,
+                         foreground=self.C_FG, arrowcolor=self.C_ACC,
+                         insertcolor=self.C_FG, bordercolor=self.C_BTN)
+        st.map("TCombobox", fieldbackground=[("readonly", self.C_FIELD)],
+               foreground=[("readonly", self.C_FG)], selectbackground=[("readonly", self.C_FIELD)])
+        root.option_add("*TCombobox*Listbox*Background", self.C_FIELD)
+        root.option_add("*TCombobox*Listbox*Foreground", self.C_FG)
+        root.option_add("*TCombobox*Listbox*selectBackground", self.C_BTN_ACT)
+        root.option_add("*TCombobox*Listbox*selectForeground", "#ffffff")
+        root.option_add("*Font", base_font)
+
+    def _group(self, parent, title):
+        gf = ttk.LabelFrame(parent, text=title)
+        gf.pack(fill="x", padx=8, pady=5)
+        return gf
+
+    def _note(self, parent, text, color=None):
+        ttk.Label(parent, text=text, foreground=color or self.C_SUB,
+                  justify="left").pack(anchor="w", pady=1)
+
+    # ---------------- tab 1：行車動態 ----------------
+    def _build_drive_tab(self):
+        f = ttk.Frame(self.nb); self.nb.add(f, text="行車動態")
+        two = ttk.Frame(f); two.pack(fill="x")
+        left = ttk.Frame(two); left.pack(side="left", fill="both", expand=True)
+        right = ttk.Frame(two); right.pack(side="left", fill="both", expand=True)
+
+        gf = self._group(left, "檔位")
+        self.gear_var = tk.StringVar(value="P")
+        for g in "PRND":
+            ttk.Radiobutton(gf, text=g, value=g, variable=self.gear_var,
+                            command=self.push).pack(side="left", padx=8, pady=2)
+
+        gf = self._group(left, "速度／續航／電量")
+        self.slider(gf, "車速 km/h", "uiSpeed", 0, 255)
+        self.slider(gf, "續航 km", "uiRange", 0, 1023)
+        self.slider(gf, "SOC %", "uSOE", 0, 127)
+
+        gf = self._group(left, "方向盤（舵角欄 0.1°/tic，±360=物理限位）")
+        steer_f = self.slider(gf, "舵角 °", "steeringAngle", -360, 360, offset=8192)
+        bf = ttk.Frame(steer_f); bf.pack(side="left", padx=4)
+        ttk.Button(bf, text="−10°", width=5,
+                   command=lambda: self.step("steeringAngle", -10)).pack(side="left")
+        ttk.Button(bf, text="＋10°", width=5,
+                   command=lambda: self.step("steeringAngle", 10)).pack(side="left")
+        self.slider(gf, "羅盤方位 vehicleHeading °（0=北 90=東）", "vehicleHeading", 0, 359)
+
+        gf = self._group(right, "踏板／煞車")
+        self.slider(gf, "加速踏板", "accelPedalPos", 0, 255)
+        self.check(gf, "HOLD", "vehicleHoldTelltaleOn")
+        self.check(gf, "踩腳煞 driverBrake", "driverBrakeApply")
+        self.check(gf, "手煞 brakePark", "brakePark")
+        self.check(gf, "里製單位 mph", "distanceUnits")
+
+        gf = self._group(right, "G-Force（raw8，÷30≈G）—星場鏡像嘅輸入")
+        self.slider(gf, "縱向 accelLongitudinal", "accelLongitudinal", -128, 127)
+        self.slider(gf, "橫向 accelLateral", "accelLateral", -128, 127)
+
+        gf = self._group(right, "顯示光暗／日夜")
+        self.slider(gf, "顯示亮度（7bit：0-127）", "displayBrightness", 0, 127)
+        self.check(gf, "顯示開 displayOn", "displayOn")
+        self.check(gf, "深色 isDarkMode（§93 夜間判據）", "isDarkMode")
+        self.slider(gf, "氛圍灯 RGB565 raw", "ambientLightColor", 0, 65535)
+
+    # ---------------- tab 2：燈光／車門 ----------------
+    def _build_lights_tab(self):
+        f = ttk.Frame(self.nb); self.nb.add(f, text="燈光／車門")
+        gf = self._group(f, "大燈／霧燈")
+        self.option(gf, "大燈 lightingState", "lightingState",
+                    [(0, "0 熄"), (1, "1"), (2, "2"), (3, "3"),
+                     (4, "4 近光 isLowBeam"), (5, "5"), (6, "6"), (7, "7")])
+        self.spin(gf, "高燈 highBeamStatus（==1 遠光）", "highBeamStatus", 0, 3)
+        self.check(gf, "霧燈 frontFogStatus", "frontFogStatus")
+        self.check(gf, "後霧燈 rearFogStatus", "rearFogStatus")
+
+        gf = self._group(f, "轉向／雙閃／煞車燈")
+        self.spin(gf, "左轉向 indicatorLeft（2=著）", "indicatorLeft", 0, 3)
+        self.spin(gf, "右轉向 indicatorRight（2=著）", "indicatorRight", 0, 3)
+        self.slider(gf, "雙閃 hazardLightRequest", "hazardLightRequest", 0, 15)
+        self.spin(gf, "煞車燈 brakeLightStatus（含 Regen）", "brakeLightStatus", 0, 3)
+
+        gf = self._group(f, "BSM 盲區")
+        self.spin(gf, "BSM 左 blindSpotRearLeft", "blindSpotRearLeft", 0, 3)
+        self.spin(gf, "BSM 右 blindSpotRearRight", "blindSpotRearRight", 0, 3)
+
+        gf = self._group(f, "車門")
+        df = ttk.Frame(gf); df.pack(anchor="w", pady=2)
+        for nm, key in [("FL", "doorStatusFL"), ("FR", "doorStatusFR"),
+                        ("RL", "doorStatusRL"), ("RR", "doorStatusRR"),
+                        ("前箱", "doorStatusFrunk"), ("尾箱", "doorStatusTrunk")]:
+            self.check(df, nm, key, inline=True)
+
+    # ---------------- tab 3：AP／警示 ----------------
+    def _build_ap_tab(self):
+        f = ttk.Frame(self.nb); self.nb.add(f, text="AP／警示")
+        gf = self._group(f, "自駕狀態")
+        self.spin(gf, "autopilotState（3/4/5=ACTIVE）", "autopilotState", 0, 15)
+        self.spin(gf, "handsOnState（3/4/5=藍閃圈）", "autopilotHandsOnState", 0, 15)
+        self.check(gf, "accState（1=巡航著）", "accState")
+        self.slider(gf, "限速牌 fusedSpeedLimit（0=冇）", "fusedSpeedLimit", 0, 31)
+        self.option(gf, "前撞 forwardCollisionWarning（3=AEB變紅）", "forwardCollisionWarning",
+                    [(0, "0 熄"), (1, "1 低"), (2, "2 中"), (3, "3 高/AEB")])
+        self.spin(gf, "車道偏離 laneDepartureWarning", "laneDepartureWarning", 0, 7)
+        self.check(gf, "倒車預備 autoparkReady", "autoparkReady")
+
+        gf = self._group(f, "交通燈號誌（D 檔背景圓）")
+        self.option(gf, "tcControlLightState", "tcControlLightState",
+                    [(0, "0 無號誌"), (1, "1 紅燈"), (2, "2 綠燈")])
+        self.slider(gf, "距離停止線 tcControlDistance m", "tcControlDistance", 0, 255)
+        self._note(f, "紅→綠過渡時綠燈閃爍兩次（1.2 s）")
+
+        gf = self._group(f, "其他狀態")
+        self.check(gf, "喇叭 hornSwitchPressed", "hornSwitchPressed")
+        self.spin(gf, "哨兵 sentryModeState（0=關/1=待命）", "sentryModeState", 0, 7)
+        self.spin(gf, "車鎖 simpleLockStatus（1=駐車/2=行車鎖）", "simpleLockStatus", 0, 3)
+
+    # ---------------- tab 4：充電／能量 ----------------
+    def _build_charge_tab(self):
+        f = ttk.Frame(self.nb); self.nb.add(f, text="充電／能量")
+        gf = self._group(f, "充電畫面（§106–§114 環）")
+        self.slider(gf, "chargeStatus（1-5=充電）", "chargeStatus", 0, 7)
+        self.slider(gf, "剩餘時間 分鐘（SOC>90%=0）", "chargeHoursRemaining", 0, 4095)
+        self.check(gf, "電池加熱 isHeatingBattery", "isHeatingBattery")
+        sim = ttk.Frame(gf); sim.pack(anchor="w", pady=2)
+        ttk.Label(sim, text="模擬充電功率 kW（0=停；>0 且 cs∈[2,3] ⇒ counter 自增）:").pack(side="left")
+        self.sim_kw_var = tk.DoubleVar(value=0.0)
+        ttk.Spinbox(sim, from_=0, to=250, increment=0.5, textvariable=self.sim_kw_var,
+                    width=8, justify="left").pack(side="left")
+
+        gf = self._group(f, "能量統計（Wh；§111 差分窗 ~8 s 先出 kW）")
+        for label, key in (("充電 kwhChargeTotal Wh", "kwhChargeTotal"),
+                           ("放電 kwhDischargeTotal Wh", "kwhDischargeTotal")):
+            r = ttk.Frame(gf); r.pack(anchor="w", pady=1)
+            ttk.Label(r, text=label + ":").pack(side="left")
+            ev = tk.IntVar(value=v1.DEFAULTS[key])
+            ttk.Entry(r, textvariable=ev, width=12).pack(side="left")
+            self.var(key, ev)
+
+        gf = self._group(f, "電池電氣")
+        self.slider(gf, "電壓 battVoltage raw", "battVoltage", 0, 65535)
+        self.slider(gf, "電流 smoothBattCurrent raw（signed）", "smoothBattCurrent", -32768, 32767)
+
+    # ---------------- tab 5：胎壓／溫度／馬達 ----------------
+    def _build_tpms_temp_motor_tab(self):
+        f = ttk.Frame(self.nb); self.nb.add(f, text="胎壓／溫度／馬達")
+        gf = self._group(f, "胎壓 TPMS（mux：每幀一輪 FL→FR→RL→RR）")
+        self._note(gf, "pressure raw×0.025 bar；0<raw<200 先入固件；raw=0＝無數據")
+        cbv = tk.BooleanVar(value=True)
+        ttk.Checkbutton(gf, text="模擬TPMS發送", variable=cbv,
+                        command=self.push_tpms).pack(anchor="w")
+        self.tpms_enable_var = cbv
+        for i, wheel in enumerate(v1.TPMS_WHEELS):
+            row = ttk.Frame(gf); row.pack(fill="x", pady=1)
+            v = tk.IntVar(value=self.tpms["pressure"][i])
+            lbl = ttk.Label(row, text="", width=32)
+            lbl.pack(side="left")
+            ttk.Scale(row, from_=1, to=v1.TPMS_RAW_MAX, variable=v, orient="horizontal",
+                      length=260,
+                      command=lambda _e, vi=v, l=lbl, wi=i: self._tpms_lbl(vi, l, wi)).pack(
+                      side="left", fill="x", expand=True)
+            soft = tk.BooleanVar(value=False)
+            hard = tk.BooleanVar(value=False)
+            ttk.Checkbutton(row, text="軟警報", variable=soft,
+                            command=self.push_tpms).pack(side="left", padx=4)
+            ttk.Checkbutton(row, text="硬警報", variable=hard,
+                            command=self.push_tpms).pack(side="left")
+            self.tpms_vars.append((i, v, soft, hard))
+            self._tpms_lbl(v, lbl, i)
+            self._refreshers.append(lambda v=v, l=lbl, wi=i: self._tpms_lbl(v, l, wi))
+        self.spin(gf, "胎壓警告燈 tpmsTellTale", "tpmsTellTale", 0, 3)
+
+        gf = self._group(f, "溫度（tempIdx mux：0=車內 1=車外）")
+        tmv = tk.BooleanVar(value=self.temp["mux"])
+        self.temp_mux_var = tmv
+        ttk.Checkbutton(gf, text="車內/車外 輪替發送（§140b⑥）", variable=tmv,
+                        command=self.push_temp).pack(anchor="w")
+        self.temp_in_var = tk.IntVar(value=self.temp["inside"])
+        self.temp_out_var = tk.IntVar(value=self.temp["outside"])
+        for which, var in (("in", self.temp_in_var), ("out", self.temp_out_var)):
+            rin = ttk.Frame(gf); rin.pack(fill="x", pady=1)
+            lbl = ttk.Label(rin, text="", width=58, anchor="w"); lbl.pack(side="left")
+            ttk.Scale(rin, from_=0, to=v1.TEMP_RAW_SNA, variable=var, orient="horizontal",
+                      length=200, command=lambda _e: self.push_temp()).pack(
+                      side="left", fill="x", expand=True)
+            setattr(self, f"temp_lbl_{which}", lbl)
+        self._refreshers.append(self._temp_lbls)
+        self._temp_lbls()
+        self.slider(gf, "單欄 temperature raw（輪替熄先有意義）", "temperature", 0, 2047)
+        self.option(gf, "單欄 tempIdx", "tempIdx",
+                    [(0, "0 車內"), (1, "1 車外"), (2, "2 電池"), (3, "3 電池"), (6, "6 壓縮機")])
+        self.slider(gf, "剎車溫度 brakeTemp raw（°C=raw-40）", "brakeTemp", 0, 1023)
+
+        gf = self._group(f, "馬達功率/扭矩（HUD_AUX_BADGES=0：淨係注入信令）")
+        self.slider(gf, "前功率 frontPower raw（kW=raw-1024）", "frontPower", 0, 2047)
+        self.slider(gf, "後功率 rearPower raw（kW=raw-1024）", "rearPower", 0, 2047)
+        self.slider(gf, "前扭矩 frontTorque raw（Nm=raw-4096）", "frontTorque", 0, 8191)
+        self.slider(gf, "後扭矩 rearTorque raw（Nm=raw-4096）", "rearTorque", 0, 8191)
+        self.slider(gf, "前定子 temp frontStatorTemp raw", "frontStatorTemp", 0, 255)
+        self.slider(gf, "後定子 temp rearStatorTemp raw", "rearStatorTemp", 0, 255)
+        ttk.Label(f, text="里程", foreground=self.C_ACC).pack(anchor="w", padx=8)
+        r = ttk.Frame(f); r.pack(anchor="w", padx=8)
+        odo = tk.IntVar(value=v1.DEFAULTS["odometer"])
+        ttk.Label(r, text="odometer km:").pack(side="left")
+        ttk.Entry(r, textvariable=odo, width=12).pack(side="left")
+        self.var("odometer", odo)
+
+    # ---------------- tab 6：LED 燈帶（掣＝設車況，映射喺固件）----------------
+    def _build_led_tab(self):
+        f = ttk.Frame(self.nb); self.nb.add(f, text="LED 燈帶")
+        self._note(f, "按鈕設車況 ⇒ 固件 ledLinkMapSignals() 自動映射燈效；判據睺 [LED] 串口行。")
+        gf = self._group(f, "燈效測試")
+        led_groups = [
+            ["turn_left", "turn_right", "hazard"],
+            ["bsm_left_l1", "bsm_left", "bsm_right_l1", "bsm_right", "bsm_strong_l"],
+            ["aeb", "hard_brake", "door_open"],
+            ["ap_cruise", "ap_weak", "ap_exit", "welcome", "charge_flow", "off"],
+        ]
+        for group in led_groups:
+            r = ttk.Frame(gf); r.pack(fill="x", pady=1)
+            for key in group:
+                ttk.Button(r, text=v1.LED_EFFECT_PRESETS[key][0],
+                           command=lambda k=key: self.led_preset(k)).pack(side="left", padx=2)
+
+        gf = self._group(f, "Zengge 幀預覽（Python 編碼＝固件應送 hex）")
+        pf = ttk.Frame(gf); pf.pack(fill="x")
+        ttk.Label(pf, text="效果").pack(side="left")
+        self.tl_fx_var = tk.IntVar(value=0)
+        choices = [f"{eid} {v1.ZenggeEffect.NAMES.get(eid, 'FX_' + str(eid))}"
+                   for eid in sorted(v1.ZenggeEffect.NAMES.keys())]
+        self.tl_fx_cb = ttk.Combobox(pf, width=18, state="readonly", values=choices)
+        self.tl_fx_cb.set(choices[0] if choices else "0 OFF")
+        self.tl_fx_cb.bind("<<ComboboxSelected>>", lambda _e: self._tl_update())
+        self.tl_fx_cb.pack(side="left", padx=4)
+        ttk.Label(pf, text="Zone").pack(side="left")
+        self.tl_zone_var = tk.IntVar(value=0)
+        zone_choices = [f"{z} {v1.ZenggeZone.NAMES.get(z, str(z))}" for z in range(6)]
+        self.tl_zone_cb = ttk.Combobox(pf, width=10, state="readonly", values=zone_choices)
+        self.tl_zone_cb.set(zone_choices[0])
+        self.tl_zone_cb.bind("<<ComboboxSelected>>", lambda _e: self._tl_update())
+        self.tl_zone_cb.pack(side="left", padx=4)
+        self.tl_hex_lbl = ttk.Label(gf, text="Frame: (未產生)", font=("Menlo", 11))
+        self.tl_hex_lbl.pack(anchor="w", pady=2)
+        self.tl_seq = 0
+        self._tl_update()
+
+        gf = self._group(f, "[LED] 連線 log")
+        lf = ttk.Frame(gf); lf.pack(fill="both", expand=True)
+        self.led_log = tk.Text(lf, height=8, font=("Menlo", 10), state="disabled",
+                               bg=self.C_FIELD, fg="#d8e0e8", insertbackground="white",
+                               relief="flat")
+        self.led_log.pack(fill="both", expand=True)
+        btn_f = ttk.Frame(lf); btn_f.pack(fill="x", pady=2)
+        ttk.Button(btn_f, text="清除 log", command=self._led_clear_log).pack(side="left")
+        self.led_status_lbl = ttk.Label(btn_f, text="未連接", foreground=self.C_SUB)
+        self.led_status_lbl.pack(side="left", padx=8)
 
     # ---------------- tab ①：星場劇本＋G 鏡像 ----------------
     def _build_starfield_tab(self, f):
         ttk.Label(f, foreground="#555", justify="left", text=(
-            "劇本引擎只驅動「行車/充電」tab 現有嘅滑桿（車速/檔位/G-Force 兩粒/舵角），\n"
-            "再經 V1 唯一幀路徑落線 ⇒ 幀解碼對帳照食；掣「停」之後人手接手拉 bar。\n"
+            "劇本引擎每 tick 只寫「劇本列明嘅欄」入现有控件（行車動態／充電／AP 等 tab），\n"
+            "其餘控件持原值；再經 V1 唯一幀路徑落線 ⇒ 幀解碼對帳照食；掣「停」之後人手接手。\n"
             "⚠ 板上星場要 -cs 映像（HUD_CYBERSTAR=1）先見到；右邊鏡像係固件整數路徑嘅預測，\n"
             "   收口只准睺板實測（[CS]/[FRAMESTAT]），唔准拿預測當「板已咁畫」。"
         )).pack(anchor="w", pady=2)
 
         row = ttk.Frame(f); row.pack(fill="x", pady=2)
         ttk.Label(row, text="劇本:").pack(side="left")
-        self.sc_cb = ttk.Combobox(row, width=16, state="readonly",
+        self.sc_cb = ttk.Combobox(row, width=20, state="readonly",
                                   values=[n for n, _d, _fn in SCENARIOS])
         self.sc_cb.current(0)
         self.sc_cb.pack(side="left", padx=4)
@@ -504,6 +1039,7 @@ class AppV2(v1.App):
         name, dur, fn = SCENARIOS[self.sc_cb.current()]
         self._sc = {"name": name, "dur": dur, "fn": fn,
                     "t0": time.monotonic(), "last": time.monotonic(), "done": False}
+        self._sc_last_preset = None      # $preset 特鑰嘅 edge 觸發記性（每次 Start 重新起錨）
         self.sc_lbl.configure(text=f"跑緊「{name}」{dur:.0f}s", foreground="#07a")
         self._sc_tick()
 
@@ -535,17 +1071,34 @@ class AppV2(v1.App):
         self.root.after(50, self._sc_tick)
 
     def _sc_apply(self, vals, dt_ms):
-        # 寫 tk 變數（顯示單位）⇒ collect() 落 raw ⇒ push() 入 Sender（唯一幀路徑）
-        gear = vals.get("gear", "D")
-        self.gear_var.set(gear)
-        for key in ("uiSpeed", "accelLongitudinal", "accelLateral", "steeringAngle"):
-            if key in vals and key in self.vars:
-                self.vars[key][0].set(int(vals[key]))
+        """通用欄位套用：key＝面板顯示單位；gear／$特鑰各行行自己路徑；
+        **冇列嘅欄持原值**（phases 係疊加語義，寫返入 tk 變經 collect() 唯一幀路徑落線）。
+        $sim_kw→充電模擬功率（poll_stat 每 500 ms 交 Sender）；$preset→借 V1 preset 一次。"""
+        if "gear" in vals:
+            self.gear_var.set(str(vals["gear"]))
+        for key, val in vals.items():
+            if key == "gear":
+                continue
+            if key.startswith("$"):
+                if key == "$sim_kw":
+                    self.sim_kw_var.set(float(val))
+                elif key == "$preset":
+                    if getattr(self, "_sc_last_preset", None) != val:   # edge：只觸發一次
+                        self._sc_last_preset = val
+                        self.preset(str(val))
+                continue
+            if key in self.vars:
+                v, kind, _off, _ov = self.vars[key]
+                try:
+                    v.set(bool(val) if kind == "bool" else int(round(float(val))))
+                except (tk.TclError, ValueError):
+                    pass
         self.push()
         # 鏡像餵同一啲意圖值（唔准第二份來源：呢度讀嘅就係啱啱寫落去嘅變數）
-        self.cs_mirror.update(int(self.vars["uiSpeed"][0].get()), gear,
-                              int(self.vars["accelLongitudinal"][0].get()),
-                              int(self.vars["accelLateral"][0].get()), dt_ms)
+        speed = int(self.vars["uiSpeed"][0].get()) if "uiSpeed" in self.vars else 0
+        alon = int(self.vars["accelLongitudinal"][0].get()) if "accelLongitudinal" in self.vars else 0
+        alat = int(self.vars["accelLateral"][0].get()) if "accelLateral" in self.vars else 0
+        self.cs_mirror.update(speed, self.gear_var.get(), alon, alat, dt_ms)
         self._cs_render()
 
     def _cs_render(self):
@@ -606,6 +1159,205 @@ class AppV2(v1.App):
         self.bg_log.configure(state="normal")
         self.bg_log.delete("1.0", "end")
         self.bg_log.configure(state="disabled")
+
+    # ---------------- tab ③：構建／燒錄 ----------------
+    def _build_bf_tab(self, f):
+        try:
+            ini_text = (REPO_ROOT / "platformio.ini").read_text(encoding="utf-8")
+            self.bf_envs = parse_pio_envs(ini_text)
+            self.bf_flash_size = parse_board_flash_size(ini_text)
+        except Exception as e:
+            self.bf_envs, self.bf_flash_size = [], "8MB"
+        self._job = None
+        self._bf_seen = 0
+
+        ttk.Label(f, foreground="#555", justify="left", text=(
+            "env 清單由 platformio.ini 即時派生（唔砌第二份名單）；選中環境會列佢嘅 -D 旗標。\n"
+            "⚠ 燒出去嘅係**而家呢份工作樹**（其他 session 可能中途改樹／切分支）⇒ 每次 job 開頭會落 HEAD 證據。\n"
+            "紅線：四片齊先准燒（唔准 firmware 獨吞 0x0）；燒錄前自動閂本工具 Sender 交還串口；"
+            "lsof／pgrep 見第三者即拒。"
+        )).pack(anchor="w", pady=2)
+
+        row = ttk.Frame(f); row.pack(fill="x")
+        ttk.Label(row, text="環境:").pack(side="left")
+        names = [e["name"] for e in self.bf_envs]
+        self.bf_env_cb = ttk.Combobox(row, width=30, state="readonly", values=names)
+        if names:
+            self.bf_env_cb.current(0)
+        self.bf_env_cb.bind("<<ComboboxSelected>>", lambda _e: self._bf_flags_show())
+        self.bf_env_cb.pack(side="left", padx=4)
+        self.bf_port_lbl = ttk.Label(row, text="port: ?", foreground="#888")
+        self.bf_port_lbl.pack(side="left", padx=8)
+        self.bf_status = ttk.Label(f, text="_idle", foreground="#888")
+        self.bf_status.pack(anchor="w")
+        self._bf_flags_show()
+
+        self.bf_btns = {}
+        br = ttk.Frame(f); br.pack(fill="x", pady=4)
+        for key, txt in [("build", "構建（pio run）"),
+                         ("upload", "燒錄（構建＋pio upload）"),
+                         ("rescue", "救援：四片直燒 --no-compress"),
+                         ("appswap", "只換 app（env 間 A/B 快捷）")]:
+            b = ttk.Button(br, text=txt, width=24,
+                           command=lambda k=key: self.bf_start(k))
+            b.pack(side="left", padx=2)
+            self.bf_btns[key] = b
+        self.bf_stop_btn = ttk.Button(br, text="停止", width=6, command=self.bf_kill)
+        self.bf_stop_btn.pack(side="left", padx=2)
+
+        self.bf_out = tk.Text(f, height=22, font=("Menlo", 10), state="disabled",
+                              bg="#14181c", fg="#dfe6ee", insertbackground="white")
+        self.bf_out.pack(fill="both", expand=True, pady=2)
+        self._bf_poll()
+
+    def _bf_flags_show(self):
+        e = self._bf_env_sel()
+        if not e:
+            self.bf_status.configure(text="platformio.ini 讀唔到 env（repo 根判錯？）")
+            return
+        hud = [t for t in e["flags"] if t.startswith("-DHUD") or "LED_LINK" in t]
+        ext = f"（extends←{e['extends']}）" if e["extends"] else ""
+        # 揀中環境嘅旗標摘要直接講喺 status 行（邊條 env 開咗 HUD_CYBERSTAR 一眼看到）
+        self.bf_status.configure(
+            text="揀咗: " + e["name"] + ext + ": "
+                 + (" ".join(hud) if hud else "冇 HUD_* 自訂旗標"))
+
+    def _bf_env_sel(self):
+        if not self.bf_envs:
+            return None
+        i = self.bf_env_cb.current()
+        return self.bf_envs[i if i >= 0 else 0]
+
+    def _bf_log(self, s):
+        self.bf_out.configure(state="normal")
+        self.bf_out.insert("end", s + "\n")
+        n = int(float(self.bf_out.index("end-1c").split(".")[0]))
+        if n > 4000:
+            self.bf_out.delete("1.0", f"{n - 4000}.0")
+        self.bf_out.see("end")
+        self.bf_out.configure(state="disabled")
+
+    # —— 前置檢查（全部只讀毫秒級；失敗逐條講明，唔准靜吞）——
+    def _bf_precheck(self, need_images=None):
+        problems = []
+        # ① 自己食住串口 ⇒ 先閂（交還端口呢步唔准省）
+        if self.sender is not None:
+            self.toggle_conn()
+            self._bf_log("[bf] 已自動閂本工具連線，交還串口（toggle_conn 有 join）")
+        time.sleep(0.15)   # 讓 OS 完成 fd 釋放（Resource busy 嘅窗口期）
+        # ② 端口現睇現用：101↔1101 會 flip，永遠唔准硬編碼
+        ports = sorted(glob.glob("/dev/cu.usbmodem*"))
+        self.bf_port_lbl.configure(text="port: " + (", ".join(ports) if ports else "冇！"))
+        if not ports:
+            problems.append("冇 /dev/cu.usbmodem* ⇒ 板未插／重新枚舉緊")
+            self._bf_port = None
+        else:
+            self._bf_port = (self.port_cb.get() if self.port_cb.get() in ports else ports[0])
+            # ③ lsof：第二把 handle 係「chip stopped responding」嘅頭號根因（recipe 實證）
+            rc, out = run_capture(["lsof", "-t", self._bf_port])
+            if rc == 0 and out:
+                rc2, detail = run_capture(["lsof", self._bf_port])
+                problems.append(f"串口俾人食緊:\n{detail}\n⇒ 先清 holder 再燒（唔准燒緊搶端口）")
+        # ④ pgrep：其他 Qoder session 同時燒 ⇒ USB-JTAG 俾人中途搶斷
+        rc, out = run_capture(["pgrep", "-f", "esptool|scons.py.*upload|pio run"])
+        mine = {str(os.getpid())}
+        others = [p for p in out.split() if p not in mine]
+        if others:
+            problems.append(f"見到其他構建／燒錄程序 (pid {','.join(others)}) ⇒ 枱架要排隊，唔准同燒")
+        # ⑤ 映像齊唔齊（紅線 1：四片少一粒就唔准行 esptool 路徑）
+        if need_images is not None:
+            pairs, missing = need_images
+            if missing:
+                problems.append("缺少映像：" + "、".join(missing) + " ⇒ 先構建呢個 env 再燒")
+        return problems
+
+    def bf_start(self, kind):
+        if self._job is not None and self._job.done.is_set() is False:
+            self._bf_log("[bf] 已有 job 進行中 ⇒ 先「停止」")
+            return
+        e = self._bf_env_sel()
+        if e is None:
+            self._bf_log("[bf] platformio.ini 入面揀唔到 env")
+            return
+        env_name = e["name"]
+        build_dir = REPO_ROOT / ".pio/build" / env_name
+        rc, sha = run_capture(["git", "rev-parse", "--short", "HEAD"])
+        rc2, br = run_capture(["git", "rev-parse", "--abbrev-ref", "HEAD"])
+        self._bf_log(f"===== {kind} [{env_name}] @HEAD={sha}({br}) =====")
+        pairs = missing = None
+        if kind in ("rescue", "appswap"):
+            if kind == "appswap":
+                fw = build_dir / "firmware.bin"
+                pairs = [("0x10000", fw)] if fw.exists() else []
+                missing = [] if fw.exists() else ["0x10000:firmware.bin"]
+            else:
+                pairs, missing = plan_images(build_dir, env_name)
+            problems = self._bf_precheck((pairs, missing))
+        else:
+            problems = self._bf_precheck() if kind == "upload" else []
+            # 純構建唔使查串口（冇燒嘢）；upload 要查
+        if problems:
+            for p in problems:
+                self._bf_log("[bf] 拒： " + p)
+            self.bf_status.configure(text=f"拒：{kind} 前置檢查唔過", foreground="#c00")
+            return
+        pio = shutil.which("pio") or "pio"
+        if kind == "build":
+            argv = [pio, "run", "-e", env_name]
+            extra = {}
+        elif kind == "upload":
+            argv = [pio, "run", "-e", env_name, "-t", "upload",
+                    "--upload-port", self._bf_port]
+            extra = {}
+        else:
+            argv = esptool_argv(self._bf_port, pairs, self.bf_flash_size)
+            extra = {"PYTHONPATH": str(ESPTOOL_PY_DIR)}
+            self._bf_log("[bf] 命令: " + " ".join(argv))   # 救援路徑要睺到成條命令（可複製落 CLI）
+        job = BuildJob(argv, f"{kind}:{env_name}", env_extra=extra)
+        self._job = job
+        self._bf_seen = 0
+        for b in self.bf_btns.values():
+            b.configure(state="disabled")
+        job.start()
+
+    def bf_kill(self):
+        if self._job is not None:
+            self._job.kill()
+
+    def _bf_poll(self):
+        """job 行由絕對序號水位餵入（同 §26/_bg_poll 同一個口徑）。"""
+        job = self._job
+        if job is not None:
+            new, total = job.tail(self._bf_seen)
+            if total < self._bf_seen:            # 新 job（行計數歸零）⇒ 重新起錨
+                self._bf_seen = 0
+                new, total = job.tail(0)
+            if new:
+                self.bf_out.configure(state="normal")
+                for line in new:
+                    self.bf_out.insert("end", line + "\n")
+                n = int(float(self.bf_out.index("end-1c").split(".")[0]))
+                if n > 4000:
+                    self.bf_out.delete("1.0", f"{n - 4000}.0")
+                self.bf_out.see("end")
+                self.bf_out.configure(state="disabled")
+                self._bf_seen = total
+            if job.done.is_set():
+                # exit code 先係成敗（2026-10-18 教訓：grep 輸出會假成功）
+                ok = (job.rc == 0)
+                sizes = [l for l in job.lines if re.search(r"\b(RAM|Flash):", l)]
+                self._bf_log(f"[bf] 完場 rc={job.rc} {'SUCCESS' if ok else 'FAIL'}"
+                             + (f" | {sizes[-1].strip()}" if ok and sizes else ""))
+                if ok and job.label.startswith(("upload", "rescue", "appswap")):
+                    self._bf_log("[bf] 燒錄完成 ⇒ 板會重新枚舉；回頂部 Connect 重連再食開機行"
+                                 "（boot 行判讀照 V1 取證 tab，RESET 口徑見 README）")
+                self._job = None
+                for b in self.bf_btns.values():
+                    b.configure(state="normal")
+                self.bf_status.configure(
+                    text=f"{job.label}: " + ("SUCCESS" if ok else f"FAIL rc={job.rc}"),
+                    foreground="#07a" if ok else "#c00")
+        self.root.after(250, self._bf_poll)
 
     def _bg_poll(self):
         """餵食水位同 §26 _ltx_poll 同一個口徑：log_total/log_base 絕對序號起錨，
@@ -705,25 +1457,57 @@ def _v2_selfcheck() -> int:
     for _ in range(300):
         m.update(0, "P", 30, 0, 100)
     check("退場後跟隨器歸零", m.level == 0 and m.g_lon_q8 == 0, f"level={m.level} q8={m.g_lon_q8}")
-    # 9) 劇本值域：逐 100ms 採樣，全部欄位要喺滑桿範圍＋gear 名稱合法（越界＝pack 會截位）
+    # 9) 劇本值域：逐 50ms 採樣，全部欄位要喺面板顯示單位範圍＋gear 名稱合法＋特鑰有效
+    #    （越界＝collect()/pack 截位假象；呢條界 V1「幀解碼對帳」同样答唔落線，先喺呢度擋）
     for name, dur, fn in SCENARIOS:
         t = 0.0
-        ok = True
+        ok, detail = True, ""
         while t <= dur:
             v = fn(min(1.0, t / dur))
-            if v.get("gear", "D") not in GEAR_RAW:
-                ok = False
-            if not (0 <= v.get("uiSpeed", 0) <= 255):
-                ok = False
-            if not (-128 <= v.get("accelLongitudinal", 0) <= 127):
-                ok = False
-            if not (-128 <= v.get("accelLateral", 0) <= 127):
-                ok = False
-            if not (-360 <= v.get("steeringAngle", 0) <= 360):
-                ok = False
-            t += 0.1
-        check(f"劇本值域「{name}」", ok)
-    # 10) V1 selfcheck 委托（LED 連線判詞照過，V2 冇改 V1 一行判據）
+            if "gear" in v and v["gear"] not in GEAR_RAW:
+                ok, detail = False, f"gear={v['gear']}"
+            for k, val in v.items():
+                if k.startswith("$"):
+                    if k == "$sim_kw" and not (0.0 <= float(val) <= 250.0):
+                        ok, detail = False, k
+                    if k == "$preset" and val not in SCENARIO_PRESET_NAMES:
+                        ok, detail = False, f"$preset={val}"
+                    continue
+                if k in SCENARIO_BOUNDS:
+                    lo, hi = SCENARIO_BOUNDS[k]
+                    if not (lo - 0.001 <= float(val) <= hi + 0.001):
+                        ok, detail = False, f"{k}={val}"
+            t += 0.05
+        check(f"劇本值域「{name}」", ok, detail)
+    # 10) 構建／燒錄面（唔碰真硬件：只測派生同閘邏輯）
+    ini_text = (REPO_ROOT / "platformio.ini").read_text(encoding="utf-8")
+    envs = parse_pio_envs(ini_text)
+    names = [e["name"] for e in envs]
+    check("env 派生自 platformio.ini", len(names) >= 8,
+          f"{len(names)} 條")
+    by = {e["name"]: e for e in envs}
+    check("-cs 帶 HUD_CYBERSTAR=1",
+          "-DHUD_CYBERSTAR=1" in by.get("esp32-s3-devkitc-1-cs", {}).get("flags", []))
+    check("-blegalaxy 帶 HUD_BLEGALAXY=1",
+          "-DHUD_BLEGALAXY=1" in by.get("esp32-s3-devkitc-1-blegalaxy", {}).get("flags", []))
+    base_flags = by.get("esp32-s3-devkitc-1", {}).get("flags", [])
+    check("base 唔帶星場/雷達旗",
+          all("-DHUD_CYBERSTAR=1" not in base_flags and "-DHUD_BLEGALAXY=1" not in base_flags
+              for _ in [0]))
+    check("flash_size 派生", parse_board_flash_size(ini_text) in ("8MB", "16MB", "4MB"),
+          parse_board_flash_size(ini_text))
+    # 四片閘（紅線 1）：冇構建過嘅 env ⇒ missing 要釘住 firmware/bootloader，pairs 唔准得 firmware 獨吞
+    pairs, missing = plan_images(REPO_ROOT / ".pio/build" / "__唔存在__", "__唔存在__")
+    check("缺片即拒", any("firmware.bin" in m for m in missing)
+          and any("bootloader.bin" in m for m in missing), f"missing={missing}")
+    fake4 = [("0x0", Path("/tmp/bootloader.bin")), ("0x8000", Path("/tmp/partitions.bin")),
+             ("0xe000", Path("/tmp/boot_app0.bin")), ("0x10000", Path("/tmp/firmware.bin"))]
+    argv = esptool_argv("/dev/cu.usbmodemX", fake4, "8MB")
+    joined = " ".join(argv)
+    check("--no-compress 喺度", "--no-compress" in argv)
+    check("唔准同 -z 打架", "-z" not in argv and "--compress" not in joined)
+    check("救援路徑四片全列", all(a in argv for a, _ in fake4) and joined.count(".bin") == 4)
+    # 11) V1 selfcheck 委托（LED 連線判詞照過，V2 冇改 V1 一行判據）
     print("[v2] 委托 V1 --selfcheck …")
     v1_bad = v1._ltx_selfcheck()
     check("V1 selfcheck 委托", v1_bad == 0, f"rc={v1_bad}")
