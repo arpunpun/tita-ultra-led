@@ -50,12 +50,13 @@ const FSD_STEER_CEIL_DEG = 360.0; // L1499-1500 幾何 clamp ＋ L4582-4583 目�
 const FSD_MAX_HEADING_DEG = 55.0; // L1510 260° 處嘅彎度（§138：唔再係「滿舵最大彎」，360° 實際 76.2°）
 const FSD_PI = 3.14159265; // L1290 源碼字面量（唔用 Math.PI，照抄）
 const FSD_K_STRAIGHT_EPS = 0.001; // L1297 |K|<0.001 當直行
-const FSD_ARROW_MIN_IDX = 3; // L1347 圓幕回溯最遠到 idx=3
-const FSD_ARROW_ULEN_EPS = 0.5; // L1351 兩點重合 ⇒ 退回行車軸向
-const FSD_ARROW_TIP_INSET = 14.0; // L1359 頂點沿切線內縮（免俾 y=0 切點削走）
-const FSD_ARROW_BACK = 42.0; // L1364 翼長
-const FSD_ARROW_SPREAD = 30.0; // L1365 張角
-const FSD_ARROW_R_LIMIT = 226.0; // L1376 三點全 ≤226（面板 233 − 線寬/圓帽/AA 7px 餘裕）
+const FSD_ARROW_MIN_IDX = 3; // 圓幕回溯最遠到 idx=3（§153 照舊口徑）
+const FSD_ARROW_ULEN_EPS = 0.5; // 兩點重合 ⇒ 退回行車軸向
+const FSD_ARROW_TIP_INSET = 6.0; // §153 頂點沿切線內縮（舊 14px＝「唔貼邊」根源之一；圓端帽向外延伸 ~3px）
+const FSD_ARROW_SUBSTEPS = 8; // §153 每格中心線細分 8 子格連續回溯（舊整格 idx ⇒ ~38.8px 格級跳動）
+const FSD_ARROW_BACK = 42.0; // 翼長
+const FSD_ARROW_SPREAD = 30.0; // 張角
+const FSD_ARROW_R_LIMIT = 226.0; // 三點全 ≤226（面板 233 − 線寬/圓帽/AA 7px 餘裕；呢條先係保留嘅「少量 padding」主體）
 // —— fsd_carpet_draw_cb（L1051-1197）——
 const FSD_FAR_PCT = 50; // L1076 遠端 opa = 近端 ×50%
 const FSD_CARPET_OPA_D = 80; // L1077 毯身近端峰值（D）
@@ -285,49 +286,56 @@ function updateFsdGeometry(steeringAngleDeg: number, isR: boolean): void {
     fsdCross[k][1].y = fsdPtsR[idx].y;
   }
 
-  // 尾部方向箭嘴（L1346-1382）：由遠端逐步回溯，三點全返入 r≤226 先算數
-  fsdArrowValid = false; // L1346
-  for (let idx = FSD_SAMPLES; idx >= FSD_ARROW_MIN_IDX; idx--) {
-    // L1347
-    let ux = fsdPtsC[idx].x - fsdPtsC[idx - 1].x; // L1348
-    let uy = fsdPtsC[idx].y - fsdPtsC[idx - 1].y; // L1349
-    let ulen = Math.sqrt(ux * ux + uy * uy); // L1350
+  // 尾部方向箭嘴（§153）：沿中心線**連續**回溯（每格細分 FSD_ARROW_SUBSTEPS 子格），
+  //  取第一個三點全返入 r≤226 嘅位置 ⇒ 回溯量係舵角嘅連續函數，唔再整格跳動。
+  fsdArrowValid = false;
+  const arrowR2 = FSD_ARROW_R_LIMIT * FSD_ARROW_R_LIMIT; // 平方比較（同固件口徑）
+  outer: for (let idx = FSD_SAMPLES; idx >= FSD_ARROW_MIN_IDX; idx--) {
+    let ux = fsdPtsC[idx].x - fsdPtsC[idx - 1].x;
+    let uy = fsdPtsC[idx].y - fsdPtsC[idx - 1].y;
+    let ulen = Math.sqrt(ux * ux + uy * uy);
     if (ulen < FSD_ARROW_ULEN_EPS) {
-      // L1351-1355 兩點重合 ⇒ 退回行車軸向
-      ux = 0.0; // L1352
-      uy = isR ? 1.0 : -1.0; // L1353
-      ulen = 1.0; // L1354
+      // 兩點重合 ⇒ 退回行車軸向
+      ux = 0.0;
+      uy = isR ? 1.0 : -1.0;
+      ulen = 1.0;
     }
-    ux /= ulen; // L1356
+    ux /= ulen;
     uy /= ulen; // u = 行車方向（由近端指向外）
-    const vx = -uy; // L1357
+    const vx = -uy;
     const vy = ux; // v = 橫向
-    const tipx = fsdPtsC[idx].x - ux * FSD_ARROW_TIP_INSET; // L1359
-    const tipy = fsdPtsC[idx].y - uy * FSD_ARROW_TIP_INSET; // L1360
-    const cand: [FsdPt, FsdPt, FsdPt] = [
-      { x: roundAway(tipx), y: roundAway(tipy) }, // L1362（lroundf）
-      {
-        x: roundAway(tipx - ux * FSD_ARROW_BACK + vx * FSD_ARROW_SPREAD), // L1367
-        y: roundAway(tipy - uy * FSD_ARROW_BACK + vy * FSD_ARROW_SPREAD), // L1368
-      },
-      {
-        x: roundAway(tipx - ux * FSD_ARROW_BACK - vx * FSD_ARROW_SPREAD), // L1370
-        y: roundAway(tipy - uy * FSD_ARROW_BACK - vy * FSD_ARROW_SPREAD), // L1371
-      },
-    ];
-    let fits = true; // L1372
-    for (let p = 0; p < 3; p++) {
-      const ddx = cand[p].x - 233.0; // L1374
-      const ddy = cand[p].y - 233.0; // L1375
-      if (Math.sqrt(ddx * ddx + ddy * ddy) > FSD_ARROW_R_LIMIT) {
-        fits = false; // L1376
-        break;
+    for (let st = 0; st < FSD_ARROW_SUBSTEPS; st++) {
+      if (idx === FSD_ARROW_MIN_IDX && st > 0) break outer; // 下限格只取 c[3] 本身
+      const f = st / FSD_ARROW_SUBSTEPS;
+      const ancx = fsdPtsC[idx].x + (fsdPtsC[idx - 1].x - fsdPtsC[idx].x) * f;
+      const ancy = fsdPtsC[idx].y + (fsdPtsC[idx - 1].y - fsdPtsC[idx].y) * f;
+      const tipx = ancx - ux * FSD_ARROW_TIP_INSET;
+      const tipy = ancy - uy * FSD_ARROW_TIP_INSET;
+      const cand: [FsdPt, FsdPt, FsdPt] = [
+        { x: roundAway(tipx), y: roundAway(tipy) },
+        {
+          x: roundAway(tipx - ux * FSD_ARROW_BACK + vx * FSD_ARROW_SPREAD),
+          y: roundAway(tipy - uy * FSD_ARROW_BACK + vy * FSD_ARROW_SPREAD),
+        },
+        {
+          x: roundAway(tipx - ux * FSD_ARROW_BACK - vx * FSD_ARROW_SPREAD),
+          y: roundAway(tipy - uy * FSD_ARROW_BACK - vy * FSD_ARROW_SPREAD),
+        },
+      ];
+      let fits = true;
+      for (let p = 0; p < 3; p++) {
+        const ddx = cand[p].x - 233.0;
+        const ddy = cand[p].y - 233.0;
+        if (ddx * ddx + ddy * ddy > arrowR2) {
+          fits = false;
+          break;
+        }
       }
+      if (!fits) continue;
+      fsdArrow = cand;
+      fsdArrowValid = true;
+      break outer;
     }
-    if (!fits) continue; // L1378 出圈 ⇒ 再退一格
-    fsdArrow = cand; // L1379
-    fsdArrowValid = true; // L1380
-    break; // L1381
   }
 }
 

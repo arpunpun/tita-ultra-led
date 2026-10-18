@@ -108,13 +108,16 @@
 //     ms48 墨跡頂 346 之間係純黑 ⇒ 膠囊 y312..338，兩邊各 ~8px 縫；
 //     同時修掉 §114 bug（舊閘只喺「充電中」收膠囊，P 未充電時佢哋坐 y60..86
 //     直接壓住時鐘 ms28 墨跡 44..77）。
-//   · D／R 檔 → TEMP_PILL_Y_TOP：維持頂槽（y60..86），但 D 檔 AP 頂帶
-//     （466×140 @TOP_MID）active 時收埋（§116④d）。
-#define TEMP_PILL_W         88    // §125（舊 72）：加長膠囊，圖標＋數碼之間留 ~21 px 縫
-#define TEMP_PILL_H         26
-#define TEMP_PILL_X_OFF     48    // §125（舊 ∓40）：W=88 先至保持中縫 8 px（左 141..229／右 237..325）
-#define TEMP_PILL_Y_TOP     (-160)  // @CENTER 偏移：盒 60..85
-#define TEMP_PILL_Y_P       92      // @CENTER 偏移：盒 312..337
+//   · D 檔 → 一律唔顯示（§117④）；**R 檔 → 一律唔顯示**（用家 2026-10-18，同 D
+//     同一口徑）。N 檔 → TEMP_PILL_Y_TOP：維持頂槽（y60..86）。
+// §121 用家「P 檔顯示溫度嘅文字加大」：字 16→22、膠囊 88×26→96×30
+//   （icon 20 px 喺 h30 直放仍留 5 px 上下縫；最長「-10°C」ms22 ≈72 px，
+//    icon 20＋左 6＋縫 → 96 夠放；中心距 96→104 保持中縫 ~9 px）。
+#define TEMP_PILL_W         96    // §121（舊 88←§125 舊 72）：配合 ms22 加寬
+#define TEMP_PILL_H         30    // §121（舊 26）：ms22 line box 唔俾 26 裁
+#define TEMP_PILL_X_OFF     52    // §121（舊 48←§125 舊 40）：W=96 先至保持中縫 ~9 px
+#define TEMP_PILL_Y_TOP     (-160)  // @CENTER 偏移：盒 58..88（§121 H 26→30）
+#define TEMP_PILL_Y_P       92      // @CENTER 偏移：盒 313..343（§121；ms48 墨跡頂 346 上面）
 #define CHG_Y_CLOCK         44    // 時鐘行（ms_28），同 SOC 帶留縫
 #define CHG_Y_SOC           92
 // §139 用家「公里數同餘下充電時間兩行互換」⇒ 兩個槽位值對調，常數名照語義：

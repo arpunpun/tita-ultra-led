@@ -145,6 +145,14 @@
 //        模型 ~20 ms 級；開閘前必須先量 [FRAMESTAT] render p50／[FLUSH_STAT]，
 //        落刀次序 BG_PUSH_MIN_MS 降頻 → BG_MAX_NODES 減粒 → BG_TRAIL_N 減尾。
 //        池本身 ≈ 2.3 KB DRAM ⇒ 上板睺 [MEM] max_used（§21 閘 <32 KB 照守）。
+//      ⚠ **前置依賴（§153，唔係作風問題）**：P 檔背景車圖 `lv_bg_neon_car` 必須以
+//        `--black-point 8` 重焗（環境漸層底 G≤8/255 ⇒ 真正 0x0000）。舊 asset 有
+//        67.5% 嘅環帶像素非黑 ⇒ 閘 ②「黑像素先寫」構造上把雷達彈走，P 檔就係
+//        「冇顯示雷達」呢個症狀（實測：143,516 粒環帶像素中 96,906 粒被蓋死）。
+//        重焗之後仍餘 40.6% 被車身實際筆畫蓋住＝**應該**蓋住（粒子永遠喺最底）。
+//      ⚠ §153 self-erase：持久鏡像（s_panelShadow／整屏 draw buffer）入面舊星像素
+//        永遠冇人清 ⇒ 照 §152 星場嗰套「上幀意圖＋精確色匹配擦除＋待擦∪待畫帶聯集」，
+//        每粒多 40 B 簿記（36 粒 ⇒ +1,312 B DRAM，本次實測）。
 //      消費者見 src/BleGalaxyRadar.*；枱架 env ＝ `-blegalaxy`（platformio.ini）。
 //
 #ifndef HUD_BLEGALAXY

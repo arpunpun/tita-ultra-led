@@ -115,7 +115,8 @@ function lroundf(v: number): number {
  *  §116④c/④d 用家確認口徑（取代 §114「P＋充電即收」閘）：
  *   · P 檔**常駐**（泊車同充電中都顯示）⇒ 槽位落 y312..337（CENTER 偏移 +92）；
  *     韌體嗰邊順帶修咗 §114 bug（舊閘只喺充電中收 ⇒ P 未充電時膠囊壓住時鐘 44..77）。
- *   · R 檔留頂槽 y60..85（CENTER 偏移 −160）；**D 檔一律隱藏**（§117④）。
+ *   · R 檔 → **一律隱藏**（用家 2026-10-18「R 檔時取消溫度顯示」，同 D 同一口徑）；
+ *     N 檔留頂槽 y60..85（CENTER 偏移 −160）；**D 檔一律隱藏**（§117④）。
  *  顯示閘：其中一邊 valid 先畫（L3554）。 */
 export function renderTempTopband(ctx: CanvasRenderingContext2D, s: SimCtx): void {
   const m = s.model;
@@ -131,8 +132,8 @@ export function renderTempTopband(ctx: CanvasRenderingContext2D, s: SimCtx): voi
   const inOk = tin !== null;
   const usePSlot = m.gear === "P";                                    // L3551
   // §117④（取代 §116④d AP 帶閘）：**D 檔一律隱藏**溫度膠囊（用家實車：行車中無意義）；
-  //  R／N 留頂槽、P 常駐唔變。
-  if ((!outOk && !inOk) || m.gear === "D") return;                    // L3552 want_hidden
+  //  2026-10-18 用家「R 檔時取消溫度顯示」⇒ R 同 D 同一口徑一齊收；N 留頂槽、P 常駐唔變。
+  if ((!outOk && !inOk) || m.gear === "D" || m.gear === "R") return;  // L3552 want_hidden
   // §145（用家「取消温度變色顯示logic」）：數字恆白，唔再有 >25紅/<18冰藍 色帶；
   //   膠囊底色（藍=車內、橙=車外）係唯一色語意——鏡像固件 make_temp_pill 建立時
   //   set_style_text_color(white) 之後永遠唔改。

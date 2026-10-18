@@ -116,6 +116,16 @@ struct BleStarNode {
     uint32_t fade_acc;
     int16_t  hx, hy;             // 本幀頭部屏幕位
     uint8_t  visible;
+    // —— §153 self-erase 憑據：上幀**打算畫**嘅幾何（唔記「實際寫入咗邊粒」，因為
+    //   閘 ② 彈走嘅位置留低都係無害 no-op——擦除只認「*px == 上幀呢個位嘅色」）——
+    uint16_t pth[BG_TRAIL_N];    // 上幀拖尾角／半徑（照 th/tr 同一套坐標系）
+    int16_t  ptr[BG_TRAIL_N];
+    int16_t  phx, phy;           // 上幀亮核中心
+    uint8_t  pbrand;             // 上幀品牌（色由 LUT 重算 ⇒ 唔使存色）
+    uint8_t  plevel;             // 上幀淡入階（決定邊一 k 有嘗試畫）
+    uint8_t  pexcite;            // 上幀亮核係咪激發白
+    uint8_t  pdrawn;             // 有未結清嘅繪製痕跡（1＝要擦）
+    uint32_t phid;               // 痕跡所屬 s_bg_frame_id（同幀多區 composite 唔准重擦）
 };
 static DRAM_ATTR BleStarNode s_node[BG_MAX_NODES];
 
@@ -123,7 +133,9 @@ static portMUX_TYPE s_bg_mux = portMUX_INITIALIZER_UNLOCKED;
 static const BleGalaxyRadar::Port* s_port = nullptr;
 static uint32_t s_last_now_ms = 0;
 static uint32_t s_last_push_ms = 0;
-static int      s_rows_y0 = BG_SCREEN, s_rows_y1 = -1;
+// §153：推送帶唔再喺物理段累積（舊 s_rows_y* 只計「本幀可見」，漏咗要擦嗰啲，就係
+//   §152 星場條碼堆積嘅根因形態）⇒ 改由 bg_active_band() 現計「待擦 ∪ 待畫」聯集。
+static uint32_t s_bg_frame_id = 1;   // 每次 updateFrame 遞增；phid 用佢閘「同幀唔准重擦」
 static uint32_t s_ingested = 0, s_evicted = 0, s_windows = 0, s_refused = 0;
 static uint32_t s_last_window_ms = 0;
 static uint32_t s_last_burst_ms = 0;
@@ -134,6 +146,10 @@ volatile uint8_t BleGalaxyRadar::s_burst_request = 0;
 // 脈衝環狀態（Core 1 獨佔）
 static int32_t  s_burst_r_q8 = 0;
 static uint8_t  s_burst_on = 0;
+// §153 脈衝環 self-erase 憑據：上幀畫咗邊個半徑嘅三圈（同節點一樣「意圖＋幀號」）
+static int32_t  s_pb_r_q8 = 0;
+static uint8_t  s_pb_drawn = 0;
+static uint32_t s_pb_phid = 0;
 
 // ----------------------------------------------------------------------------
 // 工具（全整數、全無分支炸裂）
@@ -209,10 +225,11 @@ static void bg_parse_mac(const char* s, uint8_t out[6]) {
 void BleGalaxyRadar::init() {
     memset((void*)s_node, 0, sizeof(s_node));
     s_last_now_ms = 0; s_last_push_ms = 0;
-    s_rows_y0 = BG_SCREEN; s_rows_y1 = -1;
+    s_bg_frame_id = 1;                    // §153：池靜態零初始化 ⇒ pdrawn 全 0，起錨安全
     s_ingested = 0; s_evicted = 0; s_windows = 0; s_refused = 0;
     s_last_window_ms = 0; s_last_burst_ms = 0;
     s_burst_r_q8 = 0; s_burst_on = 0;
+    s_pb_r_q8 = 0; s_pb_drawn = 0; s_pb_phid = 0;   // §153
     s_burst_request = 0;
     s_gear_p = 0;
 }
@@ -362,19 +379,12 @@ static void bg_step_node(BleStarNode& nd, uint32_t dt, uint32_t now, int p_on) {
         }
     }
 
-    // —— 頭部屏幕位＋行聯集（present() 靠呢個決定推送帶高度）——
+    // —— 頭部屏幕位（推送帶聯集喺 §153 由 bg_active_band() 現計「待擦 ∪ 待畫」，
+    //    唔再喺呢度積 y——level==0 嗰陣都要擦得）——
     int hx, hy;
     bg_polar(nd.r_q8, nd.theta, &hx, &hy);
     nd.hx = (int16_t)hx; nd.hy = (int16_t)hy;
     nd.visible = (nd.level > 0 && bg_in_band(hx, hy)) ? 1 : 0;
-    if (nd.visible) {
-        const uint8_t b = (nd.brand < BRAND_COUNT) ? nd.brand : BRAND_UNKNOWN;
-        // 3×3 十字上下各伸 1 px ⇒ 行聯集要連呢兩行一齊計（漏咗就係推送帶凹口）
-        const int lo = (BG_CORE_MODE[b] == 2) ? hy - 1 : hy;
-        const int hi = (BG_CORE_MODE[b] == 2) ? hy + 1 : hy;
-        if (lo < s_rows_y0) s_rows_y0 = lo;
-        if (hi > s_rows_y1) s_rows_y1 = hi;
-    }
 }
 
 void BleGalaxyRadar::updateFrame(uint8_t gear, uint32_t now_ms) {
@@ -407,14 +417,16 @@ void BleGalaxyRadar::updateFrame(uint8_t gear, uint32_t now_ms) {
         if ((s_burst_r_q8 >> 8) > BG_R_BURST_END) { s_burst_on = 0; s_burst_r_q8 = 0; }
     }
 
-    s_rows_y0 = BG_SCREEN; s_rows_y1 = -1;
+    s_bg_frame_id++;                              // §153：幀號（self-erase 判「同幀唔准重擦」）
 
     for (int i = 0; i < BG_MAX_NODES; i++) {
         if (s_node[i].id == 0) continue;
         const int expired = ((uint32_t)(now_ms - s_node[i].last_seen_ms) > BG_TTL_MS) ? 1 : 0;
         if (s_node[i].level == 0 && expired) {
             // 回收槽（同 Core 0 認領用同一把鎖）——唔准留「殭屍槽」，否則池會被
-            //   死粒子填满，新設備就永遠入唔到 (evict 遞增＝呢條嘅證據)。
+            //   死粒子填滿，新設備就永遠入唔到 (evict 遞增＝呢條嘅證據)。
+            // ⚠ §153：level 已經係 0 ⇒ 上幀痕跡必然已由 present()／composite() 擦清
+            //   （pdrawn 未結清就唔准早退，見 bg_active_band 同 bg_paint_slice）。
             portENTER_CRITICAL(&s_bg_mux);
             if (s_node[i].id != 0 &&
                 (uint32_t)(now_ms - s_node[i].last_seen_ms) > BG_TTL_MS &&
@@ -427,86 +439,158 @@ void BleGalaxyRadar::updateFrame(uint8_t gear, uint32_t now_ms) {
         if (s_node[i].level == 0 && !s_gear_p) continue;   // 完全退場：唔算物理（省電）
         bg_step_node(s_node[i], dt, now_ms, s_gear_p);
     }
-
-    // 脈衝環本身要嘅行（佢係圓 ⇒ y 聯集接近全高；推送代價見檔頭 ⚠）
-    if (s_burst_on) {
-        const int r = (int)(s_burst_r_q8 >> 8);
-        if (r >= BG_R_IN && r <= BG_R_OUT) {
-            if (BG_C - r < s_rows_y0) s_rows_y0 = BG_C - r;
-            if (BG_C + r > s_rows_y1) s_rows_y1 = BG_C + r;
-        }
-    }
 }
 
 // ----------------------------------------------------------------------------
 // 8) 光柵化：亮核（十字／2×2／1×1）＋彗星拖尾＋脈衝環，逐像素雙閘
-//    （① 環帶 ② 黑像素先寫）。slice：行距恆 466，buf[0] 對應絕對行 y_base。
+//    （① 環帶 ② 黑像素先寫／§153 self-erase）。slice：行距恆 466，buf[0] 對應絕對行 y_base。
+//
+//  §153 self-erase（照 CyberStarfield §152 同一套口徑，唔另發第二套規則）：
+//    `s_panelShadow`／整屏 draw buffer 係**持久鏡像**，LVGL 只重繪髒區 ⇒ 舊星像素永遠
+//    冇人清，而閘 ② 又令新星畫唔過舊星頭上 ⇒ 兩個機制夾出條碼堆積。對策：每粒記低
+//    「上幀**打算畫**嘅幾何」（pth/ptr/phx/phy/pbrand/plevel/pexcite），繪製前先把上幀
+//    嗰堆像素擦回 0x0000，擦除條件 `*px == 上幀呢個位嘅色`（精確匹配）⇒ 前景同色像素
+//    最多被誤擦一格，而前景（充電環／SOC／徽章／背景車圖）每幀都由 LVGL 重畫 ⇒ 構造上
+//    傷唔到前景。
+//    ⚠ 記「意圖」而唔記「實寫」：被閘 ①／② 彈走嘅位置根本冇寫落嘢，擦除時色對唔住
+//      ⇒ 天然 no-op，唔使第二份簿記。
+//    ⚠ buf==nullptr ＝「只計 y 聯集、唔寫」：bg_active_band() 同繪製路徑食**同一份**幾何
+//      遍歷 ⇒ 判據只准有一份（砌第二份就係 §25⑦ 嗰類分岔缺陷）。
 // ----------------------------------------------------------------------------
 static inline void bg_put(uint16_t* buf, int y_base, int y_first, int y_last,
-                          int x, int y, uint16_t col) {
-    if (x < 0 || x >= BG_SCREEN || y < y_first || y > y_last ||
-        y < 0 || y >= BG_SCREEN) return;
-    if (!bg_in_band(x, y)) return;                    // 閘 ①：中央禁區／像素硬邊
+                          int x, int y, uint16_t col, int erase, int* lo, int* hi) {
+    if (x < 0 || x >= BG_SCREEN || y < 0 || y >= BG_SCREEN) return;
+    if (!bg_in_band(x, y)) return;                     // 閘 ①：環帶硬邊（中央禁區＋外圈）
+    if (lo && y < *lo) *lo = y;                        // 行聯集只計「真有可能寫過嘅位」
+    if (hi && y > *hi) *hi = y;
+    if (buf == nullptr) return;                        // 只計帶（bg_active_band 路徑）
+    if (y < y_first || y > y_last) return;             // slice 外：留返比下一個 slice／下一幀
     uint16_t* px = &buf[(size_t)(y - y_base) * BG_SCREEN + x];
-    if (*px != 0) return;                             // 閘 ②：黑像素先寫（前景墨自保）
-    *px = col;
+    if (erase) { if (*px == col) *px = 0; }            // 只認得上幀呢度寫過嘅色
+    else if (*px == 0) *px = col;                      // 閘 ②：黑像素先寫（前景墨自保）
+}
+
+// 一粒節點嘅全部像素（拖尾＋亮核）。erase=0 畫／1 擦；buf==nullptr 只計 y 聯集。
+static void bg_node_pixels(uint16_t* buf, int y_base, int y_first, int y_last,
+                           const uint16_t* th, const int16_t* tr, int hx, int hy,
+                           uint8_t brand, uint8_t level, uint8_t excite, int erase,
+                           int* lo, int* hi) {
+    const uint8_t b = (brand < BRAND_COUNT) ? brand : BRAND_UNKNOWN;
+    const uint16_t* lut = BG_LUT[b];
+    const int cap = (int)level - 1;                    // 淡入/淡出＝拖尾逐 k 開閘
+    const int tl = BG_TRAIL_LEN[b];
+
+    for (int k = 1; k < tl; k++) {                     // 拖尾（先畫尾 ⇒ 亮核永遠喺最上）
+        if (k > cap) continue;                         // 比核心仲亮嘅級：淡入中未開
+        int x, y;
+        bg_polar((int32_t)tr[k] * 256, th[k], &x, &y);
+        bg_put(buf, y_base, y_first, y_last, x, y,
+               lut[k < BG_LEVELS ? k : BG_LEVELS - 1], erase, lo, hi);
+    }
+
+    // 亮核（品牌高亮：核心唔食淡出衰減 ⇒ 最低階都睇到；激發窗內＝白）
+    uint16_t core = excite ? BG_COLOR_EXCITED : lut[0];
+    switch (BG_CORE_MODE[b]) {
+        case 2:                                        // 3×3 十字
+            bg_put(buf, y_base, y_first, y_last, hx,     hy,     core, erase, lo, hi);
+            bg_put(buf, y_base, y_first, y_last, hx - 1, hy,     core, erase, lo, hi);
+            bg_put(buf, y_base, y_first, y_last, hx + 1, hy,     core, erase, lo, hi);
+            bg_put(buf, y_base, y_first, y_last, hx,     hy - 1, core, erase, lo, hi);
+            bg_put(buf, y_base, y_first, y_last, hx,     hy + 1, core, erase, lo, hi);
+            break;
+        case 1:                                        // 2×2
+            bg_put(buf, y_base, y_first, y_last, hx,     hy,     core, erase, lo, hi);
+            bg_put(buf, y_base, y_first, y_last, hx + 1, hy,     core, erase, lo, hi);
+            bg_put(buf, y_base, y_first, y_last, hx,     hy + 1, core, erase, lo, hi);
+            bg_put(buf, y_base, y_first, y_last, hx + 1, hy + 1, core, erase, lo, hi);
+            break;
+        default:                                       // 1×1 微光（陌生星塵）
+            bg_put(buf, y_base, y_first, y_last, hx, hy, core, erase, lo, hi);
+            break;
+    }
+}
+
+// 脈衝衝擊波：波前最亮＋兩圈回聲（256 步查表成圓，零三角函數、零 sqrt）
+static void bg_burst_pixels(uint16_t* buf, int y_base, int y_first, int y_last,
+                            int r0, int erase, int* lo, int* hi) {
+    for (int ring = 0; ring < 3; ring++) {
+        const int r = r0 - ring * 6;
+        if (r < BG_R_IN || r > BG_R_OUT) continue;
+        const uint16_t col = BG_LUT_BURST[ring];
+        for (int a = 0; a < 256; a++) {
+            const int x = BG_C + (int32_t)((int32_t)BG_COS(a) * r >> 7);
+            const int y = BG_C + (int32_t)((int32_t)BG_SIN(a) * r >> 7);
+            bg_put(buf, y_base, y_first, y_last, x, y, col, erase, lo, hi);
+        }
+    }
 }
 
 static void bg_paint_slice(uint16_t* buf, int y_base, int y_first, int y_last, uint32_t now) {
     for (int i = 0; i < BG_MAX_NODES; i++) {
-        const BleStarNode& nd = s_node[i];
+        BleStarNode& nd = s_node[i];
+        // —— ① 結清上幀痕跡（同幀多區 composite 只准擦一次 ⇒ phid 閘）——
+        //   ⚠ 只有「成堆像素都喺呢個 slice 內」先准結清：部分擦除就留低 pdrawn，等
+        //     覆蓋到嗰一刀（present() 嘅帶照待擦像素計 ⇒ 構造上必然收斂）。
+        if (nd.pdrawn && nd.phid != s_bg_frame_id) {
+            int lo = BG_SCREEN, hi = -1;
+            bg_node_pixels(buf, y_base, y_first, y_last, nd.pth, nd.ptr, nd.phx, nd.phy,
+                           nd.pbrand, nd.plevel, nd.pexcite, 1, &lo, &hi);
+            if (hi < lo || (lo >= y_first && hi <= y_last)) nd.pdrawn = 0;
+        }
         if (nd.id == 0 || nd.level == 0 || !nd.visible) continue;
-        const uint8_t b = (nd.brand < BRAND_COUNT) ? nd.brand : BRAND_UNKNOWN;
-        const uint16_t* lut = BG_LUT[b];
-        const int cap = (int)nd.level - 1;            // 淡入/淡出＝LUT 上限逐級收
-        const int tl = BG_TRAIL_LEN[b];
-
-        // —— 拖尾（先畫尾 ⇒ 亮核永遠喺最上；實色查表，冇混合）——
-        for (int k = 1; k < tl; k++) {
-            if (k > cap) continue;                    // 比核心仲亮嘅級：淡入中未開
-            int x, y;
-            bg_polar((int32_t)nd.tr[k] * 256, nd.th[k], &x, &y);
-            bg_put(buf, y_base, y_first, y_last, x, y, lut[k < BG_LEVELS ? k : BG_LEVELS - 1]);
-        }
-
-        // —— 亮核（活躍 iPhone：核心唔食淡出衰減，令「品牌高亮」喺最低亮度都睇到）——
-        uint16_t core = lut[0];
-        if (nd.excite_until_ms != 0 && now < nd.excite_until_ms) core = BG_COLOR_EXCITED;
-        const int hx = nd.hx, hy = nd.hy;
-        switch (BG_CORE_MODE[b]) {
-            case 2:                                    // 3×3 十字（中心＋上下左右）
-                bg_put(buf, y_base, y_first, y_last, hx,     hy,     core);
-                bg_put(buf, y_base, y_first, y_last, hx - 1, hy,     core);
-                bg_put(buf, y_base, y_first, y_last, hx + 1, hy,     core);
-                bg_put(buf, y_base, y_first, y_last, hx,     hy - 1, core);
-                bg_put(buf, y_base, y_first, y_last, hx,     hy + 1, core);
-                break;
-            case 1:                                    // 2×2
-                bg_put(buf, y_base, y_first, y_last, hx,     hy,     core);
-                bg_put(buf, y_base, y_first, y_last, hx + 1, hy,     core);
-                bg_put(buf, y_base, y_first, y_last, hx,     hy + 1, core);
-                bg_put(buf, y_base, y_first, y_last, hx + 1, hy + 1, core);
-                break;
-            default:                                   // 1×1 微光（陌生星塵）
-                bg_put(buf, y_base, y_first, y_last, hx, hy, core);
-                break;
-        }
+        // ⚠ 收斂紅線：上幀痕跡未成條結清 ⇒ 呢幀唔准畫新像素（否則 prev 被覆蓋，
+        //   舊像素餘渣永遠 leak）。
+        if (nd.pdrawn && nd.phid != s_bg_frame_id) continue;
+        const uint8_t exc = (nd.excite_until_ms != 0 && now < nd.excite_until_ms) ? 1 : 0;
+        bg_node_pixels(buf, y_base, y_first, y_last, nd.th, nd.tr, nd.hx, nd.hy,
+                       nd.brand, nd.level, exc, 0, nullptr, nullptr);
+        // 記低本幀意圖（多次呼叫冪等：同色＋黑像素先寫閘 ⇒ 邊個先畫都一樣）
+        for (int k = 0; k < BG_TRAIL_N; k++) { nd.pth[k] = nd.th[k]; nd.ptr[k] = nd.tr[k]; }
+        nd.phx = nd.hx; nd.phy = nd.hy;
+        nd.pbrand = nd.brand; nd.plevel = nd.level; nd.pexcite = exc;
+        nd.phid = s_bg_frame_id; nd.pdrawn = 1;
     }
 
-    // —— 脈衝衝擊波：波前最亮＋兩圈回聲（256 步查表成圓，零三角函數、零 sqrt）——
+    // —— 脈衝環：先擦上幀三圈，再畫本幀（環係圓 ⇒ 結清條件用 [C−r, C+r] 外沿）——
+    if (s_pb_drawn && s_pb_phid != s_bg_frame_id) {
+        const int r = (int)(s_pb_r_q8 >> 8);
+        bg_burst_pixels(buf, y_base, y_first, y_last, r, 1, nullptr, nullptr);
+        if (BG_C - r >= y_first && BG_C + r <= y_last) s_pb_drawn = 0;
+    }
     if (s_burst_on) {
-        const int r0 = (int)(s_burst_r_q8 >> 8);
-        for (int ring = 0; ring < 3; ring++) {
-            const int r = r0 - ring * 6;
-            if (r < BG_R_IN || r > BG_R_OUT) continue;
-            const uint16_t col = BG_LUT_BURST[ring];
-            for (int a = 0; a < 256; a++) {
-                const int x = BG_C + (int32_t)((int32_t)BG_COS(a) * r >> 7);
-                const int y = BG_C + (int32_t)((int32_t)BG_SIN(a) * r >> 7);
-                bg_put(buf, y_base, y_first, y_last, x, y, col);
-            }
-        }
+        const int r = (int)(s_burst_r_q8 >> 8);
+        bg_burst_pixels(buf, y_base, y_first, y_last, r, 0, nullptr, nullptr);
+        s_pb_r_q8 = s_burst_r_q8; s_pb_phid = s_bg_frame_id; s_pb_drawn = 1;
     }
+}
+
+// §153 推送帶聯集：「待擦嘅上幀痕跡 ∪ 待畫嘅本幀像素」⇒ present() 一筆推「擦乾淨＋畫
+//   好」嘅完整橫帶（舊 s_rows 只計本幀可見，漏咗要擦嗰啲就係 §152 講嘅條碼根因）。
+static bool bg_active_band(int* y0o, int* y1o, uint32_t now) {
+    int y0 = BG_SCREEN, y1 = -1;
+    for (int i = 0; i < BG_MAX_NODES; i++) {
+        const BleStarNode& nd = s_node[i];
+        if (nd.pdrawn && nd.phid != s_bg_frame_id)              // 待擦
+            bg_node_pixels(nullptr, 0, 0, BG_SCREEN - 1, nd.pth, nd.ptr, nd.phx, nd.phy,
+                           nd.pbrand, nd.plevel, nd.pexcite, 1, &y0, &y1);
+        if (nd.id == 0 || nd.level == 0 || !nd.visible) continue;
+        if (nd.pdrawn && nd.phid != s_bg_frame_id) continue;    // 呢幀構造上唔會畫 ⇒ 唔使計
+        const uint8_t exc = (nd.excite_until_ms != 0 && now < nd.excite_until_ms) ? 1 : 0;
+        bg_node_pixels(nullptr, 0, 0, BG_SCREEN - 1, nd.th, nd.tr, nd.hx, nd.hy,
+                       nd.brand, nd.level, exc, 0, &y0, &y1);  // 待畫
+    }
+    if (s_pb_drawn && s_pb_phid != s_bg_frame_id) {
+        const int r = (int)(s_pb_r_q8 >> 8);
+        if (BG_C - r < y0) y0 = BG_C - r;
+        if (BG_C + r > y1) y1 = BG_C + r;
+    }
+    if (s_burst_on) {
+        const int r = (int)(s_burst_r_q8 >> 8);
+        if (BG_C - r < y0) y0 = BG_C - r;
+        if (BG_C + r > y1) y1 = BG_C + r;
+    }
+    *y0o = y0; *y1o = y1;
+    return y1 >= y0;
 }
 
 // flush 掛鉤（同 naviui_ring_composite_rows／CyberStarfield 同款口徑）
@@ -523,12 +607,15 @@ void BleGalaxyRadar::composite(uint16_t* buf, int y_first, int y_last) {
 bool BleGalaxyRadar::present(uint32_t now_ms) {
     if (s_port == nullptr || s_port->fb == nullptr || s_port->push_rect == nullptr)
         return false;
-    if (s_rows_y1 < s_rows_y0) return false;
+    // §153：帶＝「待擦 ∪ 待畫」。兩邊都空 ⇒ 一筆都唔推（退 P 檔之後最後一筆必然
+    //   包含待擦像素，所以殘影一定清得完，唔准拿「下次 flush 先至清」當交代）。
+    int y0b, y1b;
+    if (!bg_active_band(&y0b, &y1b, now_ms)) return false;
     // 脈衝嗰 ~0.46 s 推送帶接近全高 ⇒ 用一個較疏嘅節流（唔准拖累前景幀率）
     const uint32_t min_ms = s_burst_on ? (BG_PUSH_MIN_MS + 17u) : BG_PUSH_MIN_MS;
     if (s_last_push_ms != 0 && (uint32_t)(now_ms - s_last_push_ms) < min_ms) return false;
-    const int y0 = bg_clampi(s_rows_y0, 0, BG_SCREEN - 1);
-    const int y1 = bg_clampi(s_rows_y1, 0, BG_SCREEN - 1);
+    const int y0 = bg_clampi(y0b, 0, BG_SCREEN - 1);
+    const int y1 = bg_clampi(y1b, 0, BG_SCREEN - 1);
     uint16_t* fb = s_port->fb();
     if (fb == nullptr) return false;
     bg_paint_slice(fb, 0, y0, y1, now_ms);

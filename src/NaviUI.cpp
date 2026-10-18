@@ -1831,18 +1831,26 @@ static void updateFsdGeometry(float steeringAngleDeg, bool isR) {
         s_fsd_cross_pts[k][1] = s_fsd_pts_r[idx];
     }
 
-    // 尾部方向箭嘴錨點（由遠端逐步回溯，直到成組箭嘴完全返入圓幕可繪區）。
-    //  點解要回溯：圓幕唔係方幕——D 檔直行時遠端中心點本身就喺 y=0（`yBottom−height`），
-    //  圓幕喺 y=0 得返 x=233 一個切點 ⇒ 直接擺頂點會俾人削走個尖；更大舵時（實測
-    //  ±360° 遠端中心 r≈265 >233）成條尾已經出圈，箭嘴要嘛回溯到仲可見嘅段。
-    //  取 r ≤ **226** 作門檻：面板半徑 233 減咗線寬 4／圓帽／抗鋸齒嘅 7px 餘裕，
-    //  即「畫到嘅每一粒像素都真係喺屏上」，唔係「中心點啱好喺圈內」。
-    //  枱架實算（舊 FSD_SAMPLES=20 口徑）：0°/90°/120° 都揀到 idx=20（maxArrow r 219–223），
-    //  180°/240°/300° 退到 idx=19，360° 退到 idx=18（maxArrow r ≤ 204）⇒ 最細只係
-    //  比光毯尾短一格，視覺上仍然係「條尾收喺一個箭嘴」。§130 落 12 後搜索域自動
-    //  變 idx=12..3，同一門檻（r≤226）語義唔變——格數偏粗一格屬預期代價。
+    // 尾部方向箭嘴錨點（§153 沿線連續回溯 ⇒ 全程貼光毯尾緣，只留少量 padding）。
+    //  點解要改（用家實測回報「箭頭因為角度變化而跳動，唔係貼合邊緣」）：舊口徑
+    //  喺 idx 整格倒搜，一格＝466/12 ≈ 38.8 px；大舵遠端中心 r≈265 >226 出圈 ⇒ 箭嘴
+    //  成格成格噉彈前後（格級跳動），唔係邊緣貼貼噉郁。修法：每格中心線細分
+    //  FSD_ARROW_SUBSTEPS 份線性插值（~4.9px/子格）取第一個三點全返入圈嘅位置
+    //  ⇒ 回溯量變成舵角嘅連續函數。u 仍取錨點所在格嘅弦向（相鄰格夾角只係
+    //  cos(Kt) 之差，子格內唔會視覺察覺）。搜索下限照舊口徑 c[3]（格級護欄：
+    //  怪幾何下箭嘴唔會滑到近端起點）。
+    //  圓幕削邊門檻 r ≤ **226** 唔郁（面板 233 − 7px＝線寬 6 之半／圓帽／AA）——
+    //  呢條先係「畫到嘅每一粒像素都真係喺屏上」嘅真正防線，亦係本批保留嘅
+    //  "少量 padding" 嘅主體；頂點內縮 14 → **6** px：線寬 6 圓端帽本身就向外延伸
+    //  ~3px，真顶点只差錨點 ~3px ⇒ 可見留白由舊口徑「14 + 成格回溯」收做
+    //  「6 + 連續回溯」，直行同細舵都黐返落毯尾。
+    //  成本：搜索最壞 (12−3)×8＋1 = 73 疊，每疊一條 sqrtf（逐格外提）＋常數次乘加，
+    //  且本函數只喺幾何重算（舵角變化）時行，唔入逐幀迴圈 ⇒ 可忽略。
     s_fsd_arrow_valid = false;
-    for (int idx = FSD_SAMPLES; idx >= 3; idx--) {
+    const int   FSD_ARROW_SUBSTEPS = 8;
+    const int   FSD_ARROW_MIN_IDX  = 3;                  // 同舊口徑：最遠回溯到 c[3]
+    const float FSD_ARROW_R2       = 226.0f * 226.0f;    // 平方比較（逐粒頂點唔准 sqrt）
+    for (int idx = FSD_SAMPLES; idx >= FSD_ARROW_MIN_IDX && !s_fsd_arrow_valid; idx--) {
         float ux = (float)s_fsd_pts_c[idx].x - (float)s_fsd_pts_c[idx - 1].x;
         float uy = (float)s_fsd_pts_c[idx].y - (float)s_fsd_pts_c[idx - 1].y;
         float ulen = sqrtf(ux * ux + uy * uy);
@@ -1853,30 +1861,38 @@ static void updateFsdGeometry(float steeringAngleDeg, bool isR) {
         }
         ux /= ulen; uy /= ulen;                  // u = 行車方向（由近端指向外）
         const float vx = -uy, vy = ux;           // v = 橫向
-        // 頂點沿切線內縮 14px（直行時就係「唔好黐住 y=0 嗰個切點」）
-        const float tipx = (float)s_fsd_pts_c[idx].x - ux * 14.0f;
-        const float tipy = (float)s_fsd_pts_c[idx].y - uy * 14.0f;
-        lv_point_t cand[3];
-        cand[0] = { (lv_coord_t)lroundf(tipx), (lv_coord_t)lroundf(tipy) };
-        // 單層加大箭嘴：翼長 42px、張角 30px（舊兩層：26px/20px + 42px/17px）
-        const float back = 42.0f;
-        const float spread = 30.0f;
-        cand[1] = {
-            (lv_coord_t)lroundf(tipx - ux * back + vx * spread),
-            (lv_coord_t)lroundf(tipy - uy * back + vy * spread) };
-        cand[2] = {
-            (lv_coord_t)lroundf(tipx - ux * back - vx * spread),
-            (lv_coord_t)lroundf(tipy - uy * back - vy * spread) };
-        bool fits = true;
-        for (int p = 0; p < 3; p++) {
-            const float ddx = (float)cand[p].x - 233.0f;
-            const float ddy = (float)cand[p].y - 233.0f;
-            if (sqrtf(ddx * ddx + ddy * ddy) > 226.0f) { fits = false; break; }
+        for (int st = 0; st < FSD_ARROW_SUBSTEPS; st++) {
+            if (idx == FSD_ARROW_MIN_IDX && st > 0) break;   // 下限格只取 c[3] 本身
+            const float f = (float)st / (float)FSD_ARROW_SUBSTEPS;
+            const float ancx = (float)s_fsd_pts_c[idx].x
+                             + ((float)s_fsd_pts_c[idx - 1].x - (float)s_fsd_pts_c[idx].x) * f;
+            const float ancy = (float)s_fsd_pts_c[idx].y
+                             + ((float)s_fsd_pts_c[idx - 1].y - (float)s_fsd_pts_c[idx].y) * f;
+            // 頂點沿切線內縮 6px（§153；舊 14px 係「唔貼邊」嘅其中一個根源）
+            const float tipx = ancx - ux * 6.0f;
+            const float tipy = ancy - uy * 6.0f;
+            lv_point_t cand[3];
+            cand[0] = { (lv_coord_t)lroundf(tipx), (lv_coord_t)lroundf(tipy) };
+            // 單層加大箭嘴：翼長 42px、張角 30px（舊兩層：26px/20px + 42px/17px）
+            const float back = 42.0f;
+            const float spread = 30.0f;
+            cand[1] = {
+                (lv_coord_t)lroundf(tipx - ux * back + vx * spread),
+                (lv_coord_t)lroundf(tipy - uy * back + vy * spread) };
+            cand[2] = {
+                (lv_coord_t)lroundf(tipx - ux * back - vx * spread),
+                (lv_coord_t)lroundf(tipy - uy * back - vy * spread) };
+            bool fits = true;
+            for (int p = 0; p < 3; p++) {
+                const float ddx = (float)cand[p].x - 233.0f;
+                const float ddy = (float)cand[p].y - 233.0f;
+                if (ddx * ddx + ddy * ddy > FSD_ARROW_R2) { fits = false; break; }
+            }
+            if (!fits) continue;
+            for (int p = 0; p < 3; p++) s_fsd_arrow[p] = cand[p];
+            s_fsd_arrow_valid = true;
+            break;
         }
-        if (!fits) continue;
-        for (int p = 0; p < 3; p++) s_fsd_arrow[p] = cand[p];
-        s_fsd_arrow_valid = true;
-        break;
     }
 
     // §99-B：光毯「實際佔咗幾多面積」嘅直測外接矩形。
@@ -2795,6 +2811,7 @@ void NaviUI::init() {
     lv_obj_set_style_radius(s_brake_ring, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_opa(s_brake_ring, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_color(s_brake_ring, lv_color_make(255, 59, 48), 0);
+    // §加粗：建立寬度 6 照留＝啱啱等於最細檔 k_w[0]（入場首 300 ms 未落檔前嘅外觀）。
     lv_obj_set_style_border_width(s_brake_ring, 6, 0);
     lv_obj_center(s_brake_ring);
     lv_obj_add_flag(s_brake_ring, LV_OBJ_FLAG_HIDDEN);
@@ -2907,8 +2924,11 @@ void NaviUI::init() {
         // §116① rim 層 z 序重排（陣列順序 = 由底到頂）：
         //   s_arc_ap 由「蓋住車燈／煞車」降到煞車環之下、車燈弧由佢上邊搬走——
         //   配合 AP 弧內縮（464→458 ⇒ 外緣 229），230..233 由車燈弧獨佔；
-        //   煞車環（帶 [227,233]）照舊贏過 AP 弧（重疊 3px 屬刻意：煞車優先級
+        //   煞車環照舊贏過 AP 弧（重疊屬刻意：煞車優先級
         //   高於 AP，用家 LED 規格同款排序 AEB>brake>…>AP）。
+        //   §加粗：三檔粗細 3/6/9 → 6/10/14 ⇒ 煞車環墨跡帶由 [227,233] 變
+        //   [219,233]（急煞檔）；同 AP 弧帶 [215,229] 重疊 219..229 共 11px，
+        //   急煞嗰陣 AP 環會被蓋多啲——代價已知，語義照舊「煞車贏 AP」。
         lv_obj_t* const rim[] = {
             s_r_border_flash, s_arc_ap, s_light_arc, s_brake_ring, s_brake_light_arc,
             s_bsm_arc_l, s_bsm_arc_r, s_bsm_band_l, s_bsm_band_r,
@@ -2989,10 +3009,12 @@ void NaviUI::init() {
     // §114 車內外溫度膠囊（參考圖雙色 pill）：藍＝車內（風扇＋「22°C」）喺左、
     //   橙＝車外（太陽＋「28°C」）喺右。圖標 CHROMA_KEYED（黑=透明）直接貼漸變底；
     //   膠囊內數字恆白（§145 取消 §112 temp_band_color 色帶；底色係唯一色語意）。
-    //   幾何（§125 加長 72→88、中心 ∓40→∓48）：88×26 @ CENTER(∓48,−160)
-    //   ⇒ x 左 141..229／右 237..325、y 60..86——中縫照舊 8 px；左緣開始壓住
-    //   FL/FR 胎壓膠囊（x 77..159/307..389，y 81..109）~18 px，但 y 只重疊
-    //   81..85 五行、又係圓角外緣，視覺輕微。P 槽（y312..337）純黑真空帶照常食。
+    //   幾何（§121 加字加大：96×30 @ CENTER(∓52,−160)，字 ms16→ms22）：
+    //   x 左 137..232／右 234..329、y 頂槽 58..88（舊 60..86）——中心距 104
+    //   ⇒ 中縫 8 px 照守；P 槽（y313..343）純黑真空帶照常食
+    //   （車身墨跡到 304、續航行 ms48 墨跡頂 346 ⇒ 上下縫 ~9／3 px，
+    //   ms22 line box 唔裁）。左緣開始壓住 FL/FR 胎壓膠囊（x 77..159/307..389，
+    //   y 81..109），y 重疊 81..88 八行、又係圓角外緣，視覺輕微。
     //   盒避開 AP 方向盤圖標；限速牌停用中，佢重開时要連同本行一併搬
     {
         auto make_temp_pill = [](lv_obj_t** lbl_out, const void* icon_src,
@@ -3015,12 +3037,15 @@ void NaviUI::init() {
             lv_obj_set_style_border_opa(pill, LV_OPA_COVER, 0);
             lv_obj_t* ic = lv_img_create(pill);
             lv_img_set_src(ic, icon_src);
-            lv_obj_align(ic, LV_ALIGN_LEFT_MID, 5, 0);
+            lv_obj_align(ic, LV_ALIGN_LEFT_MID, 6, 0);
             *lbl_out = lv_label_create(pill);
-            lv_obj_set_style_text_font(*lbl_out, &lv_font_montserrat_16, 0);
+            // §121 用家「P 檔顯示溫度嘅文字加大」：ms16→ms22（膠囊同步 96×30，
+            //   見 NaviUI.h TEMP_PILL_*）。P 槽同頂槽共用呢兩個物件，靜態字型
+            //   唔使行 §137「HOLD」嗰條運行期換字路。
+            lv_obj_set_style_text_font(*lbl_out, &lv_font_montserrat_22, 0);
             lv_obj_set_style_text_color(*lbl_out, lv_color_white(), 0);
             lv_label_set_text(*lbl_out, "");
-            lv_obj_align(*lbl_out, LV_ALIGN_RIGHT_MID, -6, 0);
+            lv_obj_align(*lbl_out, LV_ALIGN_RIGHT_MID, -7, 0);
             lv_obj_align(pill, LV_ALIGN_CENTER, x_off, TEMP_PILL_Y_TOP);
             lv_obj_add_flag(pill, LV_OBJ_FLAG_HIDDEN);
             return pill;
@@ -4337,7 +4362,9 @@ void NaviUI::update(const TeslaCarStatus& car) {
         //   · P 檔**常駐**——泊車同充電中都顯示，槽位改 y312..338（車身圖墨跡底 304
         //     同續航行墨跡頂 346 之間嘅純黑真空帶）。
         //   · **D 檔一律唔顯示**（舊 §117 前只喺 AP 頂帶 active 時收，用家：行車中
-        //     成日見到溫度冇意義）。R／N 檔照舊留頂槽 y60..85。
+        //     成日見到溫度冇意義）。
+        //   · **R 檔一律唔顯示**（用家 2026-10-18「R 檔時取消溫度顯示」，同 D 檔同一
+        //     口徑：倒車時溫度冇意義）。N 檔照舊留頂槽 y60..85。
         //   槽位切換只喺 P↔非P 邊沿寫一次（每粒一次 align）；收放仍由 s_temp_grp_hidden
         //   成組記錄，個別顯隱只喺成組可見時先郁（保留 §112 write-only-on-change 語意）。
         //   §140b⑥：呢度**唔加**任何 clamp／回繞補救——`Raw76Codec.cpp:523+` 係溫度
@@ -4349,7 +4376,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
         bool out_ok = (tout != INT8_MIN);
         bool in_ok  = (tin  != INT8_MIN);
         const bool use_p_slot = (car.gear == 'P');
-        bool want_hidden = !(out_ok || in_ok) || (car.gear == 'D');
+        bool want_hidden = !(out_ok || in_ok) || (car.gear == 'D') || (car.gear == 'R');
         // 槽位判定讀「物件自己嘅位置」而唔係靜態旗標：熄屏／UI 重建會重建頂槽膠囊，
         //  旗標會留低「已喺 P 槽」令新物件永遠唔落槽（同 §116③ 檔位徽章同一防線）。
 #if HUD_UI_SMOOTH_ANIM
@@ -4462,8 +4489,10 @@ void NaviUI::update(const TeslaCarStatus& car) {
 
     // 煞車效果：踩腳煞 ⇒ 紅環亮起；**力度用車速斜率推估**（protocol 只有 1-bit
     //  driverBrakeApply，無連續煞車壓力 ⇒ 照 LedLink 硬煞同款方法：短窗 speed 降幅）。
-    //  細力 ⇒ 3px 淡紅（opa 110）；大力 ⇒ 9px 亮紅（opa 255）。10Hz 更新、
+    //  細力 ⇒ 6px 淡紅（opa 110）；大力 ⇒ 14px 亮紅（opa 255）。10Hz 更新、
     // 只喺粗細/亮度落檔先寫樣式（write-only-on-change）。
+    //  §加粗（本次用家落令「半透明紅色框加粗」）：三檔粗細整體提升 3/6/9 → 6/10/14。
+    //  只改粗細，opa 分級原封唔動（「半透明」呢條語義係用家描述框嘅用詞，唔係要改透明度）。
     {
         static bool s_brake_shown = false;
         static uint32_t s_brake_hist_ts = 0;
@@ -4492,7 +4521,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
                 else                    band = 0;   // 細力巡行煞
                 if (band != s_brake_band) {
                     s_brake_band = band;
-                    static const uint8_t k_w[3]   = { 3, 6, 9 };
+                    static const uint8_t k_w[3]   = { 6, 10, 14 };   // §加粗：原 {3,6,9}
                     static const uint8_t k_opa[3] = { 110, 190, 255 };
                     lv_obj_set_style_border_width(s_brake_ring, k_w[band], 0);
                     lv_obj_set_style_border_opa(s_brake_ring, k_opa[band], 0);

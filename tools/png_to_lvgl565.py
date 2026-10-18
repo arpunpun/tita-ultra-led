@@ -40,6 +40,9 @@ def main():
                     help="焗成 TRUE_COLOR_CHROMA_KEYED（純黑=透明，同充電環/時速圖標同一 convention）")
     ap.add_argument("--scale", type=float, default=1.0,
                     help="先縮圖（0.7857＝原 466 畫布縮做 366），再先做無損 crop")
+    ap.add_argument("--black-point", type=int, default=0, metavar="N",
+                    help="最大通道 ≤N/255 嘅像素焗成真正 0x0000（0＝唔做）。⚠ crop 判定"
+                         "照食**原圖**⇒ 尺寸／起點逐位不變，擺位常數唔使跟住改")
     ap.add_argument("--guard", default=None, help="巨集防衛名（預設由 --name 大寫）")
     a = ap.parse_args()
 
@@ -64,9 +67,14 @@ def main():
 
     # LV_COLOR_16_SWAP==0（src/lv_conf.h:5）⇒ 逐 byte 寫 little-endian（低 byte 先）。
     data = bytearray()
+    bp_n = 0
     for y in range(y0, y1 + 1):
         for x in range(x0, x1 + 1):
-            v = rgb565(*px[x, y])
+            rgb = px[x, y]
+            v = rgb565(*rgb)
+            if a.black_point and max(rgb) <= a.black_point:
+                v = 0
+                bp_n += 1
             data.append(v & 0xFF)
             data.append(v >> 8)
     guard = (a.guard or a.name).upper()
@@ -77,8 +85,11 @@ def main():
         f.write(" * 來源：%s（原图 %dx%d，scale=%s ⇒ 畫布 %dx%d）\n"
                 % (os.path.basename(a.png), orig_wh[0], orig_wh[1],
                    ("%g" % a.scale), w, h))
-        f.write(" * 生成：python3 tools/png_to_lvgl565.py %s --name %s --scale %s --out-c %s --out-h %s\n"
-                % (a.png, a.name, ("%g" % a.scale), a.out_c, a.out_h))
+        f.write(" * 生成：python3 tools/png_to_lvgl565.py %s --name %s --scale %s%s "
+                "--out-c %s --out-h %s\n"
+                % (a.png, a.name, ("%g" % a.scale),
+                   ("" if not a.black_point else " --black-point %d" % a.black_point),
+                   a.out_c, a.out_h))
         f.write(" * DO NOT EDIT BY HAND — 改圖請改 assets/ 再重跑腳本。\n")
         f.write("\\" + "*" * 78 + "/\n\n")
         f.write('#ifdef LV_LVGL_H_INCLUDE_SIMPLE\n#include "lvgl.h"\n#else\n#include "lvgl.h"\n#endif\n\n')
@@ -110,7 +121,10 @@ def main():
         f.write("#endif /* %s */\n\n#ifdef __cplusplus\n}\n#endif\n" % guard)
 
     print("%s: %dx%d px / %d bytes RGB565  (縮後畫布 %dx%d；crop 起點 x=%d y=%d；"
-          "省低 %d bytes)" % (a.out_c, cw, ch, len(data), w, h, x0, y0, w * h * 2 - len(data)))
+          "省低 %d bytes%s)" % (a.out_c, cw, ch, len(data), w, h, x0, y0, w * h * 2 - len(data),
+                                ("" if not a.black_point
+                                 else "；黑點 ≤%d/255 歸零 %d px（%.1f%%）"
+                                      % (a.black_point, bp_n, 100.0 * bp_n / (cw * ch)))))
 
 
 if __name__ == "__main__":

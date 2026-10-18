@@ -334,7 +334,7 @@ lv_layer_top:
 
 ### 5.9 煞車
 
-* **`s_brake_ring`**（466×466 circle，border `(255,59,48)`）：協議冇煞車壓力 ⇒ 用**車速斜率代理**，每 **300 ms** 取樣：`kphps ≥ 8.0` ⇒ **w9/opa255**；`≥3.0`（≈0.83 m/s²）⇒ **w6/opa190**；else **w3/opa110**。只喺 band 桶變先寫。
+* **`s_brake_ring`**（466×466 circle，border `(255,59,48)`）：協議冇煞車壓力 ⇒ 用**車速斜率代理**，每 **300 ms** 取樣：`kphps ≥ 8.0` ⇒ **w14/opa255**；`≥3.0`（≈0.83 m/s²）⇒ **w10/opa190**；else **w6/opa110**。只喺 band 桶變先寫。（§加粗：用家「半透明紅色框加粗」⇒ 三檔粗細由 3/6/9 上調 6/10/14；opa 分級冇郁。）
 * **`s_brake_light_arc`**：底部 90° 弧 **45–135°**、w3、`(255,59,48)`；`brakeLightOn` 翻 MAIN `arc_opa COVER ↔ TRANSP`（物件常駐，唔用 HIDDEN）。
 
 ### 5.10 大燈弧 `s_light_arc`

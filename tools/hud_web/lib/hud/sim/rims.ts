@@ -25,9 +25,9 @@ const BRAKE_COL = 0xff3b30;    // L2164 border 色 (255,59,48)
 const BRAKE_SAMPLE_MS = 300;   // L3650 每 300ms 取樣一次減速度
 const BRAKE_HI_KPHPS = 8.0;    // L3654 急煞門檻
 const BRAKE_MID_KPHPS = 3.0;   // L3655 中門檻
-const BRAKE_K_W = [3, 6, 9];       // L3659 k_w：細/中/粗
+const BRAKE_K_W = [6, 10, 14];     // L3659 k_w：細/中/粗（§加粗：原 [3,6,9]，跟固件 NaviUI.cpp k_w 同口徑）
 const BRAKE_K_OPA = [110, 190, 255]; // L3660 k_opa：淡/中/亮
-const BRAKE_INIT_W = 6;        // L2165 建立寬度（首 300ms 未寫 band 前嘅樣式）
+const BRAKE_INIT_W = 6;        // L2165 建立寬度（首 300ms 未寫 band 前嘅樣式；§加粗後仍等於 k_w[0]）
 
 // ---- 煞車燈底弧（幾何 L2173；邏輯 L3670-3680）----
 const BLIGHT_A0 = 45;          // 底部 90°（45=4:30 位、135=7:30 位）
@@ -122,8 +122,8 @@ export function renderRims(ctx: CanvasRenderingContext2D, s: SimCtx): void {
   // ============ ④ AP 狀態環（判據 L3488-3492＋分級 L3769-3791）— §116① 移到最底層畫 ====
   //  韌體 rim 層 z 序（NaviUI.cpp rim[] 陣列順序＝由底到頂）：
   //  border_flash → arc_ap → light_arc → brake_ring → brake_light_arc → BSM → 轉向。
-  //  AP 環內縮 r=229 後同大燈弧 [230,233] 零重疊；同煞車環（w9 ⇒ [224,233]）重疊
-  //  224..229 由煞車贏（優先級 AEB>brake>…>AP，用家 LED 規格同款）。
+  //  AP 環內縮 r=229 後同大燈弧 [230,233] 零重疊；同煞車環（§加粗 w14 ⇒ [219,233]）重疊
+  //  219..229 由煞車贏（優先級 AEB>brake>…>AP，用家 LED 規格同款）。
   {
     // apMainState 衍生口徑（spec §6：apMainState = apAttention ? 3 : 0）。
     // PanelModel 冇 apMainState 欄 ⇒ 用 m.apAttention 重建（apply.ts apAttention＝handsOn 3..5）。

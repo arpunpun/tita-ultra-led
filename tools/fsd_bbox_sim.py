@@ -14,7 +14,7 @@
 ⚠ 呢個**唔係 golden test**：公式係由 `src/NaviUI.cpp` 嘅 `updateFsdGeometry()`
   手工抄過嚟（同步點：`xCenter/yBottom/yTop/height/halfW/maxHeadingRad/曲率分母 260（§132）＋
   舵角範圍 360（§138）/
-  FSD_SAMPLES 12（§130）`、箭嘴 `back=42 spread=30 tip 內縮 14`、餘裕 3 px（§129））。
+  FSD_SAMPLES 12（§130）`、箭嘴 `back=42 spread=30 tip 內縮 6 ＋ 每格 8 子格連續回溯（§153）`、餘裕 3 px（§129））。
   改其中一处一定要改另一处，否则呢個預測器就會講大話——所以每行都標咺嚟自邊度。
   真正嘅判詞永远係固件印嘅 `bb=`／`bbw=`，唔係呢度。
 
@@ -44,7 +44,7 @@ ANGLE_DENOM_DEG = 260.0             # NaviUI.cpp:1512 分母（§132 斜率）
 STEER_CEIL_DEG = 360.0              # NaviUI.cpp:1499-1500／4582-4583 clamp（§138）
 SAMPLES = 12                        # §130（舊 20）
 PAD = 3                             # §129（舊 6）：8×8 dither＋圓端帽喺 3 px 內閉合
-ARROW_TIP_IN = 14.0
+ARROW_TIP_IN = 6.0                  # §153（舊 14）：圓端帽向外延伸 ~3px，真顶点近乎黐錨點
 ARROW_BACK = 42.0
 ARROW_SPREAD = 30.0
 ARROW_R_LIMIT = 226.0
@@ -82,8 +82,11 @@ def geometry_bbox(angle_deg: float, is_r: bool):
 
     pts = pts_l + pts_r
 
-    # 箭嘴：同固件一樣由遠端回溯到 r<=226 嗰格；揾唔到就冇箭嘴（唔計入 bb）
+    # 箭嘴（§153）：同固件一樣由遠端**連續**回溯（每格細分 8 子格）到三點全返入
+    #   r<=226 嗰個位置；揾唔到就冇箭嘴（唔計入 bb）。舊口徑整格 idx 倒搜 ⇒
+    #   回溯量一格（~38.8px）一格跳，正正係用家報「箭頭跟角度跳動」嘅根源。
     arrow_ok = False
+    SUB = 8
     for idx in range(SAMPLES, 2, -1):
         ux = pts_c[idx][0] - pts_c[idx - 1][0]
         uy = pts_c[idx][1] - pts_c[idx - 1][1]
@@ -93,16 +96,24 @@ def geometry_bbox(angle_deg: float, is_r: bool):
         ux /= ulen
         uy /= ulen
         vx, vy = -uy, ux
-        tipx = pts_c[idx][0] - ux * ARROW_TIP_IN
-        tipy = pts_c[idx][1] - uy * ARROW_TIP_IN
-        cand = [(round(tipx), round(tipy)),
-                (round(tipx - ux * ARROW_BACK + vx * ARROW_SPREAD),
-                 round(tipy - uy * ARROW_BACK + vy * ARROW_SPREAD)),
-                (round(tipx - ux * ARROW_BACK - vx * ARROW_SPREAD),
-                 round(tipy - uy * ARROW_BACK - vy * ARROW_SPREAD))]
-        if all(math.hypot(p[0] - 233.0, p[1] - 233.0) <= ARROW_R_LIMIT for p in cand):
-            pts += cand
-            arrow_ok = True
+        for st in range(SUB):
+            if idx == 3 and st > 0:
+                break
+            f = st / float(SUB)
+            ancx = pts_c[idx][0] + (pts_c[idx - 1][0] - pts_c[idx][0]) * f
+            ancy = pts_c[idx][1] + (pts_c[idx - 1][1] - pts_c[idx][1]) * f
+            tipx = ancx - ux * ARROW_TIP_IN
+            tipy = ancy - uy * ARROW_TIP_IN
+            cand = [(round(tipx), round(tipy)),
+                    (round(tipx - ux * ARROW_BACK + vx * ARROW_SPREAD),
+                     round(tipy - uy * ARROW_BACK + vy * ARROW_SPREAD)),
+                    (round(tipx - ux * ARROW_BACK - vx * ARROW_SPREAD),
+                     round(tipy - uy * ARROW_BACK - vy * ARROW_SPREAD))]
+            if all(math.hypot(p[0] - 233.0, p[1] - 233.0) <= ARROW_R_LIMIT for p in cand):
+                pts += cand
+                arrow_ok = True
+                break
+        if arrow_ok:
             break
 
     xs = [p[0] for p in pts]
