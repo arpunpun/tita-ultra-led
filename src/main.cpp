@@ -44,6 +44,7 @@
 #include "HudBleServer.h"
 #include "TeslaSerial.h"
 #include "NaviUI.h"
+#include "CyberStarfield.h"   // HUD_CYBERSTAR 粒子流模組（flag 0 時係空頭，零 footprint）
 #include "BleDebug.h"
 #include <Preferences.h>
 #include <esp_heap_caps.h>
@@ -1067,6 +1068,12 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
                     // 全寬帶 ⇒ 環行複寫＋寫回都係一段連續位址
                     naviui_ring_composite_rows(&s_panelShadow[(uint32_t)bb.y1 * SCREEN_WIDTH],
                                                bb.y1, bb.y2);
+#if HUD_CYBERSTAR
+                    // §147：粒子行複寫夾喺環複寫之後、寫回之前 ⇒ 星場像素一併落 PSRAM，
+                    //   且黑像素閘天然贏唔過環／前景（模組鐵律 4）。
+                    CyberStarfield::composite(&s_panelShadow[(uint32_t)bb.y1 * SCREEN_WIDTH],
+                                             bb.y1, bb.y2);
+#endif
                     Cache_WriteBack_Addr((uint32_t)&s_panelShadow[(uint32_t)bb.y1 * SCREEN_WIDTH],
                                          (uint32_t)(bb.y2 - bb.y1 + 1) * SCREEN_WIDTH * sizeof(uint16_t));
                 } else {
@@ -1090,6 +1097,10 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
         //     由 is_last 後嘅環 tick 自行補返。）
         if (area->x1 == 0 && area->x2 == SCREEN_WIDTH - 1) {
             naviui_ring_composite_rows((uint16_t *)&color_p->full, area->y1, area->y2);
+#if HUD_CYBERSTAR
+            // §147：同上行距 466 切片口徑；之後①段「抄檔＋寫回」自然帶埋星場像素入陰影。
+            CyberStarfield::composite((uint16_t *)&color_p->full, area->y1, area->y2);
+#endif
         }
         // §131 量測手：以下「抄檔＋DCache 寫回＋is_last 推送」分段計時（只累加唔印，
         //   判詞行喺 [FLUSH_SEG]）——blit 屬 LVGL 內部、唔能直接包圈，用
@@ -1160,6 +1171,10 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
         //   啱啱寫過嘅環形段食正 miss ⇒ 「隨住亮帶走」嘅黑凹口（用家實見）。
         if (w == SCREEN_WIDTH && h == SCREEN_HEIGHT) {
             naviui_ring_composite((uint16_t *)&color_p->full);
+#if HUD_CYBERSTAR
+            // §147：整屏幀路徑（full_refresh=1）—複寫喺寫回之前，星場像素同幀上屏。
+            CyberStarfield::composite((uint16_t *)&color_p->full, 0, SCREEN_HEIGHT - 1);
+#endif
             Cache_WriteBack_Addr((uint32_t)&color_p->full,
                                  (uint32_t)SCREEN_WIDTH * SCREEN_HEIGHT * sizeof(uint16_t));
         }
@@ -3390,6 +3405,14 @@ void setup() {
         naviui_attach_ring_direct(&s_ring_direct_api);
         Serial.printf("[UI] charge ring direct-push attached (mirror=%s)\n",
                       s_ringMirrorShadow ? "shadow" : "full-frame");
+#if HUD_CYBERSTAR
+        // §147：星場復用同一對 fb/push（唔另開第二條推送路）；前置條件同環直寫一模一樣
+        //   ——冇「面板所見」完整座標系就唔接，粒子寧願不顯示。
+        static CyberStarfield::Port s_cs_port = { hudRingFb, hudRingPushRect };
+        CyberStarfield::init();
+        CyberStarfield::attach(&s_cs_port);
+        Serial.println("[CS] CyberStarfield attached (port=ring direct, D-gear fade-in by telemetry)");
+#endif
     }
 #if HUD_DRAW_STATS
     naviui_attach_draw_stats();   // UI 建好之後掛事件，逐物件量渲染畫素

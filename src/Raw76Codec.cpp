@@ -439,6 +439,9 @@ void raw76ApplyTo(TeslaCarStatus& car, const Raw76Snapshot& s) {
     car.brakeLightOn = (s.brakeLightStatus != 0);
     // 油門踏板 raw 直通（0-255，物理刻度未定案 ⇒ 渲染只作調試參考）。
     car.accelPedalRaw = s.accelPedalPos;
+    // §149：真·加速度總線欄位接進渲染層（用家直令，破「刻度未定案唔准入渲染」舊紅線）。
+    car.accelLongitudinal = s.accelLongitudinal;
+    car.accelLateral = s.accelLateral;
     car.fcwWarning = s.forwardCollisionWarning;   // AEB 預警直通
     car.laneDepWarning = s.laneDepartureWarning;
 

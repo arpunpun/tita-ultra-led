@@ -97,16 +97,21 @@
 
 //
 //  HUD_GMETER（D 檔動態 G 值球；純 raw76 推導，冇 IMU）
-//      1（預設）：車速 >25 km/h 嘅 D 檔、且光毯唔喺屏、且左後胎壓膠囊唔喺屏 ⇒
+//      ⚠ §148（2026-10-18）用家直令「D檔刪除左下角的 G force」⇒ 預設改 **0**，
+//        靶心成組唔編譯（閘 0＝逐位相同，同 §24④ 量過嘅冪等口徑一致）；
+//        G 視覺由 HUD_CYBERSTAR 粒子流承接（拉絲／消失點偏移食同一套訊號衛生）。
+//        用家話「simulator 嘅 G force 好似有問題」屬**撤回設計**唔係修 bug——
+//        要重開先至落 `-DHUD_GMETER=1` 覆寫，同時要返先至要修 sim 端（見下）。
+//      1        ：車速 >25 km/h 嘅 D 檔、且光毯唔喺屏、且左後胎壓膠囊唔喺屏 ⇒
 //                 左下角 72×72 靶心（靜態兩圈＋十字）＋ 8×8 點（唯一動態物件）。
-//      0        ：成段唔編譯 ⇒ 版面同 §143 逐位相同。
+//      0（預設）：成段唔編譯 ⇒ 版面同 §143 逐位相同。
 //      ⚠ 用家明文「唔准 0–100 計時器」：縱向 G 由整數車速差分得出，天生係階梯 ⇒
 //        一次樣本只當「衝量」，新鮮期過咗 target 歸零、由 HudFollow 決定幾快返中。
 //      ⚠ 讓路紅線（任務書紅線 1）：`s_fsd_opa != 0` 或 `s_tpms_cap[2]` 可見 ⇒ 唔准上屏；
 //        球體建立喺 s_speed_box 之前 ⇒ 車速數字永遠贏 z 序。
 //
 #ifndef HUD_GMETER
-#define HUD_GMETER 1
+#define HUD_GMETER 0
 #endif
 
 //
@@ -118,7 +123,8 @@
 //      ⚠ 未上枱架、未計入成本：佢每幀要 push 一條全寬 Y 帶（CS_PUSH_MIN_MS 節流），
 //        行數聯集可能 ~300+ ⇒ 照 §131 模型屬「同 FSD 光毯同級」嘅推送负担。
 //        開閘之前必須先量 [FRAMESTAT] render p50／[FLUSH_STAT]，唔准目測拍板。
-//      只准喺取證 env（例如 `-rdiag` 加 `-DHUD_CYBERSTAR=1`）開，出廠 env 保持 0。
+//      §147 已接線：flush 三掛鉤 composite()（main.cpp）＋ g_NaviUI 段尾 tick／Port attach
+//        （NaviUI.cpp + main.cpp:3390 區）；出货 env 恒 0，枱架 env ＝ `-cs`（platformio.ini）。
 //
 #ifndef HUD_CYBERSTAR
 #define HUD_CYBERSTAR 0

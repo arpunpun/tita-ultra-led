@@ -1,9 +1,9 @@
 // ============================================================================
 //  CyberStarfield.h — D 檔背景「賽博空間粒子流」（編譯期閘：HUD_CYBERSTAR）
 //  ----------------------------------------------------------------------------
-//  定位：全屏背景星場，車速輻射穿梭＋虛擬 G 值（縱向 Δv/Δt、橫向 v²·tanδ/L）
-//    驅動嘅三種視覺：加速拉絲（+G_long）、煞車/動能回收反衝（−G_long，琥珀→紅）、
-//    彎道消失點偏移（G_lat，±55 px）。純整數，冇 IMU、冇浮點、冇三角函數。
+//  定位：全屏背景星場，車速輻射穿梭＋**總線真值 G**（raw76 accelLongitudinal/
+//    accelLateral，§149 起唔再推算）驅動嘅三種視覺：加速拉絲、煞車/動能回收
+//    反衝（琥珀→紅）、彎道消失點偏移。純整數，冇浮點、冇三角函數、冇 sqrt。
 //
 //  ⚠ 點解唔行 LVGL 物件路（呢個係本倉用實證換嚟嘅結論，唔係風格偏好）：
 //   · 每粒粒子一個 lv_obj ⇒ 撐爆物件樹＋排版（用家鐵律 1）；
@@ -17,7 +17,7 @@
 //     fb()/push_rect()（§106 環直寫 API，hudRingFb/hudRingPushRect）自主補推。
 //
 //  ⚠ 前景安全雙閘（誰先誰後都有意義，兩條都要守）：
-//   ① 中央禁區：投影後 r² < 105²（或 r² > 228²）嘅像素**唔寫**——唔觸發中間區
+//   ① 中央禁區：投影後 r² < 105²（或 r² > 226²）嘅像素**唔寫**——唔觸發中間區
 //     無謂重繪、唔同車速數字搶位（鐵律 2；車速 uni_280 墨跡其實伸出 105，
 //     所以禁區唔係閱讀性嘅全部保障）；
 //   ② 黑像素才寫：目標像素非 0x0000 ⇒ 跳過。AMOLED 背景恆黑，前景任何墨
@@ -28,8 +28,9 @@
 //     只准 Y 收窄。present() 就係咁做（帶高＝本幀可見粒子 y 聯集）。
 //
 //  ⚠ 未收口（上板先至答得到，唔准當已證）：
-//   · 舵角刻度/符號（照 §S3 G 球同款懸案）：CS_VP_LAT_GAIN／CS_LAT_SIGN 只做
-//     符號 A/B 旋鈕，枱架只能證「舵角+ ⇒ 消失點向邊邊郁」；
+//   · 總線 G 刻度／符號（§149 換來源後嘅新懸案）：÷30≈G 係 2026-10-10 一日實車單樣本，
+//     accelLateral 正負方向未對過駕駛員視角 ⇒ CS_LAT_SIGN/CS_LON_SIGN 只做符號 A/B 旋鈕，
+//     枱架用 hud_simulator 兩粒 G-Force 滑桿＋ [CS] rl=/rr= 行校對；
 //   · 全帶推送嘅行數成本：28 粒分佈滿環帶 ⇒ 聯集行數可能 ~300+，推送時間
 //     照 §131 模型 ~0.06 ms/行 ⇒ 單次 present ≈ 20 ms。若枱架測到拖累前景，
 //     落刀次序照倉內口徑：CS_PUSH_MIN_MS 降頻 → CS_MAX_PARTICLES 減粒 →
@@ -48,8 +49,8 @@
 #define CS_C           233          // 圓心（0..465 制，同 main.cpp SCREEN_WIDTH 口徑）
 #define CS_R_IN        105
 #define CS_R_IN2       (105 * 105)  // 距離判定一律平方比較（鐵律 3：唔准 sqrt）
-#define CS_R_OUT       228
-#define CS_R_OUT2      (228 * 228)
+#define CS_R_OUT       226          // §150：對齊設計稿 R_OUTER_LIMIT（圓邊多 2 px 保護帶）
+#define CS_R_OUT2      (226 * 226)  // 51076（即設計稿 R_OUTER_SQ）
 
 // ---- 粒子池（鐵律 5：編譯期常數、DRAM 靜態、零 malloc）----
 #define CS_MAX_PARTICLES 28
@@ -64,18 +65,20 @@
 #define CS_Z_NEAR_Q8   512          // 2.0 世界單位（近裁剪：越界即重生）
 #define CS_Z_FAR_Q8    24576        // 96.0（重生平面）
 #define CS_FOCAL_Q8    1024         // 焦距 4.0：off = x*1024/z（z=512 時 ×2、z=24576 時 ÷24）
-//   投影 overflow 邊界：x_q8 ≤ 228*6144＝1,400,832；×CS_FOCAL_Q8＝1.43e9 < 2^31 ✓（構造上撞唔到）
+//   投影 overflow 邊界：x_q8 ≤ 226*6144＝1,388,544；×CS_FOCAL_Q8＝1.42e9 < 2^31 ✓（構造上撞唔到）
 
-// ---- 物理口徑（同 §S3 G 球同一套訊號衛生規矩，但全部整數化）----
-#define CS_STEER_RATIO_Q10 103      // 齒比 10.3（輸入舵角單位 0.1° ⇒ δ_front_centi = steer*1000/103）
-#define CS_LG8             7221     // L·9.81 嘅 Q8（軸距 2.875 m；Model 3/Y，同 GM_WHEELBASE_M 同值）
-#define CS_G_CEIL_Q8       768      // 橫向 G 上限 ±3.0G（訊號衛生，唔砌第二份上限嘅精神照守）
-#define CS_GSAMP_MIN_MS    50u      // Δv 樣本 Δt 下限：低咗算唔到導數（10 Hz 枱架＝100 ms）
-#define CS_GSAMP_MAX_MS    500u     // 上限：隔太耐嘅兩格唔准當「急加速」（陳舊對＝冇數據）
-#define CS_GSAMPLE_HOLD_MS 400u     // 一次樣本嘅新鮮期，過咗 target 歸零
+// ---- 物理口徑（§149：G 直接食 raw76 真·加速度總線欄位，唔再由 Δv／舵角推算）----
+//   accelLongitudinal 8s@432／accelLateral 8s@440，刻度＝實車經驗 **÷30 ≈ G**
+//   （Raw76Codec.cpp:266-268：加速 ~+25／回收 ~−19／橫向 ~±17）⇒
+//   g_q8 = raw·256/30 = raw·128/15（整數 expr 恰好整除至 0.02 G 誤差內）。
+//   ⚠ 刻度只有一日實車單樣本做據 ⇒ 枱架用 hud_simulator 兩粒 G-Force 滑桿跑 [CS]
+//     rl=/rr= 對帳；唔啱就只准郁 CS_ACCEL_NUM_Q8/CS_ACCEL_DEN 一pair，唔准加第二條來源。
+#define CS_ACCEL_NUM_Q8 128           // raw·128/15 ≡ raw/30 G
+#define CS_ACCEL_DEN    15
+#define CS_G_CEIL_Q8       768      // ±3.0G 鉗位（訊號衛生；raw ±127 ⇒ 理論 ±4.2G）
 #define CS_TAU_LON_MS      180      // 縱向 EMA 時間常数（液壓感）
 #define CS_TAU_LAT_MS      90       // 橫向 EMA 時間常数（跟手）
-#define CS_BRAKE_HOLD_MS   500u     // 紅/琥珀調保持窗（最後一次負 Δv 樣本之後）
+#define CS_BRAKE_HOLD_MS   500u     // 紅/琥珀調保持窗（最後一次負 G 樣本之後）
 
 // ---- 視覺增益（A/B 旋鈕；符號未收口，見檔頭）----
 #define CS_VZ_BASE_Q8  256          // v=0 時嘅漂浮速度 1.0 wu/s
@@ -112,8 +115,10 @@ public:
 
     // 每幀一次（喺 naviui 渲染段、同 gmeter 同一個 tick 呼叫，唔准第二處叫）：
     //   吃 dt 做粒子積分＋G 值合成＋投影，寫入「本幀幾何」，唔碰 framebuffer。
-    static void updateTelemetry(uint16_t speed_kmh, int16_t steering_deg10,
-                                uint8_t gear, uint32_t now_ms);
+    //   ⚠ §149：G 來源改食 raw76 總線真值（int8 tic，÷30≈G）——steering 推算路徑已刪，
+    //     本模組再冇「自己砌第二份物理」；speed 只驅動輻射速度 vz。
+    static void updateTelemetry(uint16_t speed_kmh, uint8_t gear, uint32_t now_ms,
+                                int8_t accel_lon, int8_t accel_lat);
 
     // flush 掛鉤（同 naviui_ring_composite_rows 同款口徑）：buf 係「行距 466、
     //   第 0 行對應絕對 y_first」嘅切片，只複寫 [y_first, y_last] 內嘅粒子像素。

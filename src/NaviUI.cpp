@@ -145,6 +145,9 @@ static inline void navi_label_set_text(lv_obj_t* obj, const char* text)
 // 生產／調試面開關：HUD_DEBUG_UI（調試面）、HUD_AUX_BADGES（F6/F7 版面取捨）
 //  旗標本體同預設值喺 src/HudFeatures.h。
 #include "HudFeatures.h"
+#if HUD_CYBERSTAR
+#include "CyberStarfield.h"   // §147 D 檔背景粒子流（tick 掛喺 gmeter 段之後）
+#endif
 
 NaviUI g_NaviUI;
 uint32_t g_navi_fullinv[NAVI_FULLINV_N] = {};
@@ -4943,6 +4946,30 @@ void NaviUI::update(const TeslaCarStatus& car) {
         }
     }
 #endif  // HUD_GMETER
+
+#if HUD_CYBERSTAR
+    // §147 D 檔背景「賽博粒子流」tick（掛點＝本檔唯一呼叫點，唔准出現第二處）：
+    //   updateTelemetry 只推幾何、唔碰 buffer；有幀上屏由 flush 掛鉤 composite() 搭順風車，
+    //   閒置幀先由 present() 用環直寫同款全寬 Y-band 補推（§106h 枱架實證零凹口 ⇒
+    //   唔准喺呢度加第二份 cache 寫回口徑）。
+    // §149：G 來源＝raw76 總線真值 accelLongitudinal/accelLateral（÷30≈G，刻度待板 A/B）；
+    //   舵角推算路徑已刪 ⇒ car.steeringAngle 本段冇用。
+    CyberStarfield::updateTelemetry((uint16_t)car.speed, (uint8_t)car.gear, now,
+                                    car.accelLongitudinal, car.accelLateral);
+    CyberStarfield::present(now);
+#if HUD_DEBUG_UI
+    // 1 Hz 取證：rl=/rr=（總線 raw tic）同 lvl=/lat=/lon= 一齊睇 ⇒ 刻度（÷30）啱唔啱
+    // 就以滑桿对帳；判「有冇拖累前景」照 [FRAMESTAT]。
+    static uint32_t s_cs_log_ms = 0;
+    if (s_cs_log_ms == 0 || (uint32_t)(now - s_cs_log_ms) >= 1000u) {
+        s_cs_log_ms = now;
+        Serial.printf("[CS] lon=%d lat=%d lvl=%d act=%d v=%d rl=%d rr=%d\n",
+                      CyberStarfield::gLonQ8(), CyberStarfield::gLatQ8(),
+                      CyberStarfield::level(), (int)CyberStarfield::isActive(),
+                      (int)car.speed, (int)car.accelLongitudinal, (int)car.accelLateral);
+    }
+#endif  // HUD_DEBUG_UI
+#endif  // HUD_CYBERSTAR
 
 
     // 此處冇任何文字膠囊：安全警示／AP 狀態全部用視覺承載 ——

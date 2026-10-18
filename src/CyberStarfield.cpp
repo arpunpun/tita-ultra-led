@@ -9,23 +9,8 @@
 #include <string.h>
 #include "esp_attr.h"
 
-// ----------------------------------------------------------------------------
-// tan(θ) Q8 查找表，θ = −45°..+45°（索引 θ+45）。离线焗死（生成器：
-//   python -c "import math;print([round(math.tan(math.radians(d))*256) for d in range(-45,46)])"）
-//   —— 逐幀迴圈唔准 tanf()，所以張表必須喺碼里。
-// ----------------------------------------------------------------------------
-static const int16_t DRAM_ATTR s_tan_q8[91] = {
-    -256,-247,-239,-231,-223,-215,-207,-200,-193,-186,
-    -179,-173,-166,-160,-154,-148,-142,-136,-130,-125,
-    -119,-114,-109,-103, -98, -93, -88, -83, -78, -73,
-     -69, -64, -59, -54, -50, -45, -41, -36, -31, -27,
-     -22, -18, -13,  -9,  -4,   0,   4,   9,  13,  18,
-      22,  27,  31,  36,  41,  45,  50,  54,  59,  64,
-      69,  73,  78,  83,  88,  93,  98, 103, 109, 114,
-     119, 125, 130, 136, 142, 148, 154, 160, 166, 173,
-     179, 186, 193, 200, 207, 215, 223, 231, 239, 247,
-     256
-};
+// §149：tan(θ) Q8 查找表已刪——橫向 G 改食 raw76 accelLateral 總線真值，
+//   推算路徑（舵角→前輪角→v²·tanδ/L）成條移除，唔留第二份物理。
 
 // ----------------------------------------------------------------------------
 // 16 級實色 LUT（鐵律 4：查表即色，冇混合）。索引 0＝最暗（遠）、15＝最亮（近）。
@@ -51,18 +36,16 @@ struct CsParticle {
     int16_t tx, ty;             // 拖尾端屏幕位（上一幀位＋+G 延長）
     uint8_t visible;            // 頭或尾有任何一粒像素落喺環帶＋禁區外
     uint8_t near2;              // z < 2*Z_NEAR ⇒ 頭加畫一粒（大顆粒感）
+    uint8_t seed;               // §150 設計稿「個別粒子種子」：bit0..3 速度微調、bit4 亮度微調
 };
 static DRAM_ATTR CsParticle s_p[CS_MAX_PARTICLES];
 
 static DRAM_ATTR uint32_t s_rng = 0x9E3779B9u;   // xorshift32（零分配、可重現）
 
 // —— 遙測/物理狀態 ——
-static int32_t  s_g_lon_q8 = 0;        // EMA 後縱向 G（+加速／−煞車）
-static int32_t  s_g_lat_q8 = 0;        // EMA 後橫向 G
-static uint32_t s_last_v_seen_ms = 0;  // 上一格「見到整數車速」嘅拍
-static uint32_t s_last_sample_ms = 0;  // 上一次有效 Δv 樣本
+static int32_t  s_g_lon_q8 = 0;        // EMA 後縱向 G（+加速／−煞車；來源＝raw76 總線真值）
+static int32_t  s_g_lat_q8 = 0;        // EMA 後橫向 G（同上）
 static uint32_t s_brake_hold_until = 0;
-static uint16_t s_speed_prev = 0xFFFF;
 static uint32_t s_last_now_ms = 0;
 static uint32_t s_last_push_ms = 0;
 static int      s_vp_x = CS_C, s_vp_y = CS_C;
@@ -108,6 +91,7 @@ static void cs_respawn(CsParticle& p, int32_t z_q8) {
     p.hx = (int16_t)(CS_C + dx); p.hy = (int16_t)(CS_C + dy);
     p.tx = p.hx; p.ty = p.hy;                     // 重生唔准拖出一條跨屏垃圾線
     p.visible = 0; p.near2 = 0;
+    p.seed = (uint8_t)cs_rng32();                 // §150：每世重新擲seed，唔准一輩粒子永遠食最快檔
 }
 
 // ----------------------------------------------------------------------------
@@ -122,7 +106,6 @@ void CyberStarfield::init() {
     }
     s_g_lon_q8 = 0; s_g_lat_q8 = 0;
     s_level = 0;
-    s_speed_prev = 0xFFFF;
     s_last_now_ms = 0; s_last_push_ms = 0;
     s_vp_x = CS_C; s_vp_y = CS_C;
     s_brake_hold_until = 0;
@@ -133,8 +116,8 @@ void CyberStarfield::attach(const Port* p) { s_port = p; }
 // ----------------------------------------------------------------------------
 // 每幀：dt → G 合成（同 §S3 同款訊號衛生）→ vp → 粒子積分 → 投影 → 行聯集
 // ----------------------------------------------------------------------------
-void CyberStarfield::updateTelemetry(uint16_t speed_kmh, int16_t steering_deg10,
-                                     uint8_t gear, uint32_t now_ms) {
+void CyberStarfield::updateTelemetry(uint16_t speed_kmh, uint8_t gear, uint32_t now_ms,
+                                     int8_t accel_lon, int8_t accel_lat) {
     uint32_t dt = (s_last_now_ms == 0) ? 16u : (uint32_t)(now_ms - s_last_now_ms);
     s_last_now_ms = now_ms;
     dt = cs_clampi((int)dt, 8, 250);              // 幀距鉗位（同 §106 環口徑）
@@ -160,40 +143,21 @@ void CyberStarfield::updateTelemetry(uint16_t speed_kmh, int16_t steering_deg10,
         }
         if (s_level == 0) {                        // 完全退場：釋放跟隨器（下次入場由零起手）
             s_g_lon_q8 = 0; s_g_lat_q8 = 0;
-            s_speed_prev = 0xFFFF; s_last_v_seen_ms = 0; s_last_sample_ms = 0;
             s_brake_hold_until = 0;
         }
     }
     if (s_level == 0) return;
 
-    // —— 縱向 G：只在整數車速變化嗰一刻取樣；Δt 鉗 50..500；新鮮期 400 ms ——
-    int32_t lon_target_q8 = s_g_lon_q8;            // 默認維持（過咗新鮮期先歸零）
-    if (speed_kmh != s_speed_prev) {
-        const uint32_t dt_pair = now_ms - s_last_v_seen_ms;
-        if (s_last_v_seen_ms != 0 && dt_pair >= CS_GSAMP_MIN_MS && dt_pair <= CS_GSAMP_MAX_MS) {
-            const int dv = (int)speed_kmh - (int)s_speed_prev;
-            // g_q8 = Δv_kmh·256·1000/(3.6·9.81·Δt_ms) ≈ dv·7249/Δt（常數已合并）
-            int32_t g = ((int32_t)dv * 7249) / (int32_t)dt_pair;
-            g = cs_clampi(g, -CS_G_CEIL_Q8, CS_G_CEIL_Q8);
-            lon_target_q8 = g;
-            s_last_sample_ms = now_ms;
-            if (g < 0) s_brake_hold_until = now_ms + CS_BRAKE_HOLD_MS;   // 紅調保持窗
-        }
-        s_speed_prev = speed_kmh;
-        s_last_v_seen_ms = now_ms;
-    }
-    if (s_last_sample_ms != 0 && (uint32_t)(now_ms - s_last_sample_ms) >= CS_GSAMPLE_HOLD_MS)
-        lon_target_q8 = 0;                          // 新鮮期過 ⇒ target 歸零，靠 EMA 衰返
+    // —— §149：G 直接食 raw76 總線真值（int8 tic，÷30≈G ⇒ Q8 = raw·128/15）——
+    //   推算路徑（Δv/Δt 同 v²·tanδ/L）成條移除：判據只准有一份，而且真值唔使造假。
+    const int32_t lon_target_q8 = cs_clampi(((int32_t)accel_lon * CS_ACCEL_NUM_Q8) / CS_ACCEL_DEN,
+                                            -CS_G_CEIL_Q8, CS_G_CEIL_Q8);
+    const int32_t lat_raw_q8    = cs_clampi(((int32_t)accel_lat * CS_ACCEL_NUM_Q8) / CS_ACCEL_DEN,
+                                            -CS_G_CEIL_Q8, CS_G_CEIL_Q8);
+    if (accel_lon < 0) s_brake_hold_until = now_ms + CS_BRAKE_HOLD_MS;   // 紅調保持窗
 
-    // —— 橫向 G：連續量，每幀算 ——
-    const int32_t v_q8 = ((int32_t)speed_kmh * 640) / 9;      // km/h→m/s 嘅 Q8（×256/3.6）
-    const int32_t v2_q8 = (v_q8 * v_q8) >> 8;                  // m²/s²（60 m/s ⇒ 921,600，唔溢）
-    int32_t d_centi = ((int32_t)steering_deg10 * 1000) / CS_STEER_RATIO_Q10;  // 前輪角 0.01°
-    int d_deg = cs_clampi((int)(d_centi / 100), -45, 45);
-    const int32_t tan_q8 = s_tan_q8[d_deg + 45];
-    const int32_t num_q8 = (v2_q8 * tan_q8) >> 8;              // Q8 · m²/s²
-    int32_t lat_raw_q8 = (num_q8 * 256) / CS_LG8;              // ÷(L·9.81) → 無量綱 Q8 G
-    lat_raw_q8 = cs_clampi(lat_raw_q8, -CS_G_CEIL_Q8, CS_G_CEIL_Q8);
+    // —— 橫向坐標仍要車速（vz 輻射速度）：km/h→m/s 嘅 Q8（×256/3.6）——
+    const int32_t v_q8 = ((int32_t)speed_kmh * 640) / 9;
 
     // —— 一階整數 EMA：e += (t − e)·α，α_q8 = 256·dt/(dt+τ)（整數除法，每幀各一次）——
     {
@@ -220,7 +184,9 @@ void CyberStarfield::updateTelemetry(uint16_t speed_kmh, int16_t steering_deg10,
 
     for (int i = 0; i < CS_MAX_PARTICLES; i++) {
         CsParticle& p = s_p[i];
-        p.z_q8 -= dz;
+        // §150 seed 速度微調：每粒 0.875..1.344×（224+(seed&15)·8 個 1/256），
+        //   純移位零除法；散晒步伐，唔准 28 粒行同步軍步。
+        p.z_q8 -= ((dz * (224 + ((int)p.seed & 15) * 8)) >> 8);
         if (p.z_q8 <= CS_Z_NEAR_Q8) { cs_respawn(p, CS_Z_FAR_Q8); continue; }
 
         const int16_t phx = p.hx, phy = p.hy;                   // 上一幀位（拖尾基）
@@ -230,7 +196,7 @@ void CyberStarfield::updateTelemetry(uint16_t speed_kmh, int16_t steering_deg10,
         p.hy = (int16_t)(s_vp_y + oy);
 
         int tx = phx, ty = phy;                                  // 預設：prev→cur
-        if (p.z_q8 >= CS_Z_FAR_Q8 - dz) { tx = p.hx; ty = p.hy; } // 重生幀唔准拖垃圾線
+        if (p.z_q8 >= CS_Z_FAR_Q8 - 2 * dz) { tx = p.hx; ty = p.hy; } // 重生幀唔准拖垃圾線（2×＝食到 seed 加速嗰啲）
         if (ext > 0 && (p.hx != tx || p.hy != ty)) {             // +G：沿同一方向多拖 ext 格
             tx = p.hx + (p.hx - tx) * ext;
             ty = p.hy + (p.hy - ty) * ext;
@@ -267,6 +233,7 @@ static void cs_paint_slice(uint16_t* buf, int y_base, int y_first, int y_last) {
         if (!p.visible) continue;
         // 亮度 bucket：z 用 2^k 分級（鐵律 3：零除法零開根號）；fade 閘喺最上面收
         int li = 15 - (p.z_q8 >> 10);
+        if (p.seed & 16) li--;                        // §150 seed 亮度微調：半數粒子降一級（細微參差，唔另砌色）
         if (li > s_level - 1) li = s_level - 1;
         if (li < 0) continue;                       // 淡出中：呢粒已經黑到唔使畫
         const uint16_t col = lut[li];
@@ -340,9 +307,8 @@ bool CyberStarfield::present(uint32_t now_ms) {
 //     ⇒ 凡係有幀推上屏，粒子就搭順風車（零額外推送）。
 //
 //  ③ naviui 渲染段（同 gmeter 段同一個 tick、同一把鎖）：
-//        CyberStarfield::updateTelemetry((uint16_t)car.speed,
-//                                        (int16_t)(car.steeringAngle * 10), // 1°/tic→0.1°/tic
-//                                        (uint8_t)car.gear, now);
+//        CyberStarfield::updateTelemetry((uint16_t)car.speed, (uint8_t)car.gear, now,
+//                                        car.accelLongitudinal, car.accelLateral); // §149 總線真值
 //        CyberStarfield::present(now);   // 閒置幀先至自主補推（33 ms 節流）
 //     ⚠ present() 入面嘅 push 之前要照 §106c 做 DCache 寫回（喺 taskReadSerial
 //       嗰側包一行 Cache_WriteBack_Addr，唔准喺模組內抄第二份 cache 口徑）。

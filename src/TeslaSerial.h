@@ -226,6 +226,12 @@ struct TeslaCarStatus {
     uint8_t blindSpotLevelLeft = 0;   // raw76 原始 2-bit 級別 0無/1 L1/2 L2/3 SNA
     uint8_t blindSpotLevelRight = 0;  // raw76 原始 2-bit 級別 0無/1 L1/2 L2/3 SNA
     uint8_t accelPedalRaw = 0;        // raw76 accelPedalPos 0-255 raw（刻度未定案 ⇒ 只作調試參考）
+    // §149（2026-10-18）用家直令「不是用 accelLongitudinal / accelLateral？？」⇒ 呢兩條
+    //   **破 Raw76Codec.h 檔頭「刻度未定案唔准入渲染」嘅舊紅線**（拍板人＝用家）。
+    //   刻度用 2026-10-10 實車單樣本經驗值 ÷30≈G（Raw76Codec.cpp:266-268：加速 ~+25／
+    //   回收 ~−19／橫向過彎 ~±17）；符號照同段：+＝加速。枱架 A/B 靠 [CS] 行嘅 rl=/rr=。
+    int8_t accelLongitudinal = 0;     // raw76 accelLongitudinal 8s @bit432（÷30≈G）
+    int8_t accelLateral = 0;          // raw76 accelLateral 8s @bit440（÷30≈G）
     uint8_t apSteeringState = 0;    // 方向盤狀態：0=正常/關閉, 1=ACC巡航(灰色), 2=Autopilot(藍色/彩虹)
     uint8_t fcwWarning = 0;           // raw76 forwardCollisionWarning 0-3（AEB 預警：背景變紅）
     uint8_t laneDepWarning = 0;       // raw76 laneDepartureWarning 0-7（未入渲染，供調試）
