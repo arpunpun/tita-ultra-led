@@ -1033,9 +1033,17 @@ def main():
         print(f"[inject] 開唔到 {port}：{e}\n"
               f"         板未插／被 GUI 或燒錄佔住？先釋放個端口再跑。")
         sys.exit(3)
-    rx_lines = []
+    # ⚠ RX 簿記改絕對計數：舊寫法把全部行留喺 list，但 rdiag 映像逐幀吐
+    #   [FRAMESTAT]／[CS]／[BG] ＋ LOOP=n 長跑 ⇒ list 無上限累積（同上面
+    #   64 KB buffer 嗰條「無上限累積」同一類問題）。收口只需要四粒數：
+    #   總行數／[Tesla] 計數／最後一條 [Tesla]／有冇見過 Gear: ⇒ 唔使留全行。
+    rx_seen = 0
+    rx_tesla = 0
+    rx_last_tesla = ""
+    rx_saw_gear = False
 
     def reader():
+        nonlocal rx_seen, rx_tesla, rx_last_tesla, rx_saw_gear
         buf = b""
         while not stop.is_set():
             chunk = ser.read(256)
@@ -1048,7 +1056,12 @@ def main():
                 line, buf = buf.split(b"\n", 1)
                 s = line.decode("utf-8", "replace").strip()
                 if s:
-                    rx_lines.append(s)
+                    rx_seen += 1
+                    if s.startswith("[Tesla]"):
+                        rx_tesla += 1
+                        rx_last_tesla = s
+                        if "Gear:" in s:
+                            rx_saw_gear = True
                     print("  <", s)
 
     stop = threading.Event()
@@ -1100,11 +1113,10 @@ def main():
         stop.set()
         time.sleep(0.1)
         ser.close()
-    diag = [l for l in rx_lines if l.startswith("[Tesla]")]
-    print(f"[done] tx_frames={tx} rx_lines={len(rx_lines)} [Tesla] lines={len(diag)}")
-    if diag:
-        print("  last:", diag[-1])
-        if not any("Gear:" in l for l in diag):
+    print(f"[done] tx_frames={tx} rx_lines={rx_seen} [Tesla] lines={rx_tesla}")
+    if rx_last_tesla:
+        print("  last:", rx_last_tesla)
+        if not rx_saw_gear:
             print("  ⚠ 無 Gear: 欄 — diag 格式可能變咗，檢查 TeslaSerial print")
 
 
