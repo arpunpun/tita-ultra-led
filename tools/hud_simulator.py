@@ -793,7 +793,7 @@ def fw_view(raw: dict, temp_mux: bool = False) -> dict:
     g = GEAR_NAME.get(raw.get("gear", 1), "P?")
     v["gear"] = (g, "1P/2R/3N/4D；0/5/6/7 ⇒ 落 P")
     if g == "P" and speed_km > 0:
-        v["gear"] = ("D", "⚠ 固件仲裁：P＋車速>0 ⇒ 修正做 D（:346）")
+        v["gear"] = ("D", "⚠ 固件仲裁：P＋車速>0 ⇒ 修正做 D（TeslaSerial.cpp:644）")
     # 時鐘（:302-311，tz 預設 UTC+8）
     ts = raw.get("timeStamp", 0)
     if ts:

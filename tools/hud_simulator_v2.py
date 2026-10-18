@@ -25,10 +25,10 @@ HUD 枱架模擬器 V2 — 介面全面重塑（深色主题＋新分組），�
 
 新增功能邊界（構造上答唔到嘅嘢，先講明，唔准當已證）：
   * G 鏡像面板係「預測板會算到嘅 Q8 G／消失點偏移」，依據係逐字抄
-    src/CyberStarfield.cpp:162-200 嘅整數路徑（同干常數、C 截斷除法、EMA 微步、
+    src/CyberStarfield.cpp:149-241 嘅整數路徑（同干常數、C 截斷除法、EMA 微步、
     D 檔淡入閘、幀距鉗 8..250ms）。板嘅幀距同工具 tick 唔同步 ⇒ 鏡像係同干訊號
     衛生下嘅**參考值**，收口只准睺板上實測（[CS]／[FRAMESTAT] 取證行）。
-  * CS_LAT_SIGN／CS_LON_SIGN／VP 增益全部係裸 #define（CyberStarfield.h:93-94，
+  * CS_LAT_SIGN／CS_LON_SIGN／VP 增益全部係裸 #define（CyberStarfield.h:142-143，
     冇 #ifndef、~CFGSET 改唔到）⇒ 要 A/B 只能重燒，本工具只反映固件出廠值 (+1/+1)。
   * 星系雷達嘅**粒子資料只能嚟自真 BLE 廣播**（noteAdvertised 由車況鏈順風車轉交，
     TeslaSerial.cpp:132）⇒ 串口層構造上注入唔到假廣播；本 tab 只控制同觀察
@@ -274,6 +274,8 @@ CS_LEVELS = 16             # CyberStarfield.h:195 淡入淡出級數
 CS_FADE_STEP_PER_S = 8     # CyberStarfield.h:196 每秒 8 級
 CS_FRAME_DT_MIN = 8        # CyberStarfield.cpp:154 幀距鉗位下限（固件係字面量，冇 #define）
 CS_FRAME_DT_MAX = 250      # CyberStarfield.cpp:154 幀距鉗位上限
+CS_R_OUT = 226             # CyberStarfield.h:62 外圈半徑（sf 直譯外圈丝長用）
+CS_STREAK_EXT_STEP = 40    # CyberStarfield.h:176 [CS] ext= 取證桶寬（sf//40 ⇒ 0..5）
 
 # ---- §156/§157 丝長係數 streak_f（固件 .cpp:226-241，逐字同干）----
 #   呢度唔係裝飾：面板 sf 格就係板上 [CS] sf= 嘅預測值 ⇒ 城市 demo 之前可以喺
@@ -306,25 +308,25 @@ class CsGPMirror:
         self.reset()
 
     def reset(self):
-        self.level = 0                 # .cpp:113-121 init（完全退場後由零起手）
+        self.level = 0                 # .cpp:128-140 init（完全退場後由零起手）
         self.g_lon_q8 = 0
         self.g_lat_q8 = 0
         self.vp_dx = 0                 # 相對 CS_C 嘅偏移 px（固件 s_vp_* 減 CS_C）
         self.vp_dy = 0
         self.vz_q8 = CS_VZ_BASE_Q8
-        self.streak_f = 0            # .cpp:234 s_streak_f（退場後保留最後一值＝固件同款）
+        self.streak_f = 0            # .cpp:241 s_streak_f（退場後保留最後一值＝固件同款）
         self.brake_hold_left_ms = 0
-        self._acc_on = 0               # .cpp:138/147 static acc（入/出各一隻，固件同款）
+        self._acc_on = 0               # .cpp:161/169 static acc（入/出各一隻，固件同款）
         self._acc_off = 0
         self.now_ms = 0                # 內部假時計（劇本引擎餵實際 dt）
 
     def update(self, speed_kmh, gear, accel_lon, accel_lat, dt_ms):
         """gear 傳 'D'/'P'/'R'/'N' 名稱；accel_* 傳 raw8（÷30≈G 嗰套刻度）。
         回傳自身狀態供顯示；唔回傳副本 ⇒ 面板讀就讀呢個物件（一份真相）。"""
-        dt = clampi(int(dt_ms), CS_FRAME_DT_MIN, CS_FRAME_DT_MAX)   # .cpp:133
+        dt = clampi(int(dt_ms), CS_FRAME_DT_MIN, CS_FRAME_DT_MAX)   # .cpp:154
         self.now_ms += dt
-        # —— 淡入/淡出（.cpp:136-159：非 D ⇒ 只郁 level，唔算物理）——
-        want_on = (gear == "D")        # .cpp:137 固件比較嘅係 'D'（car.gear 落嚟口徑同 V1 面板）
+        # —— 淡入/淡出（.cpp:156-179：非 D ⇒ 只郁 level，唔算物理）——
+        want_on = (gear == "D")        # .cpp:157 固件比較嘅係 'D'（car.gear 落嚟口徑同 V1 面板）
         if want_on:
             if self.level < CS_LEVELS:
                 self._acc_on += dt
@@ -336,23 +338,23 @@ class CsGPMirror:
             while self._acc_off >= 1000 // CS_FADE_STEP_PER_S and self.level > 0:
                 self._acc_off -= 1000 // CS_FADE_STEP_PER_S
                 self.level -= 1
-            if self.level == 0:        # .cpp:156-159 完全退場：釋放跟隨器
+            if self.level == 0:        # .cpp:175-179 完全退場：釋放跟隨器
                 self.g_lon_q8 = 0
                 self.g_lat_q8 = 0
                 self.brake_hold_left_ms = 0
-        if self.level == 0:            # .cpp:160 退場中唔算物理（省電），鏡像照跟
+        if self.level == 0:            # .cpp:180 退場中唔算物理（省電），鏡像照跟
             self.vz_q8 = CS_VZ_BASE_Q8
             return self
-        # —— 目標 G（.cpp:164-169）——
+        # —— 目標 G（.cpp:183-187）——
         lon_t = clampi(cdiv(int(accel_lon) * CS_ACCEL_NUM_Q8, CS_ACCEL_DEN),
                        -CS_G_CEIL_Q8, CS_G_CEIL_Q8)
         lat_t = clampi(cdiv(int(accel_lat) * CS_ACCEL_NUM_Q8, CS_ACCEL_DEN),
                        -CS_G_CEIL_Q8, CS_G_CEIL_Q8)
-        if accel_lon < 0:              # .cpp:170 紅調保持窗
+        if accel_lon < 0:              # .cpp:188 紅調保持窗
             self.brake_hold_left_ms = CS_BRAKE_HOLD_MS
         else:
             self.brake_hold_left_ms = max(0, self.brake_hold_left_ms - dt)
-        # —— 一階整數 EMA＋微步補償（.cpp:175-185；step 截 0 未達標 ⇒ 行 1 Q8）——
+        # —— 一階整數 EMA＋微步補償（.cpp:193-205；step 截 0 未達標 ⇒ 行 1 Q8）——
         a_lon = (256 * dt) // (dt + CS_TAU_LON_MS)
         step = ((lon_t - self.g_lon_q8) * a_lon) >> 8
         if step == 0 and lon_t != self.g_lon_q8:
@@ -363,10 +365,10 @@ class CsGPMirror:
         if step == 0 and lat_t != self.g_lat_q8:
             step = 1 if lat_t > self.g_lat_q8 else -1
         self.g_lat_q8 += step
-        # —— 消失點偏移（.cpp:188-189；±55 px 鐵律）——
+        # —— 消失點偏移（.cpp:208-209；±55 px 鐵律）——
         self.vp_dx = clampi(CS_LAT_SIGN * cdiv(self.g_lat_q8 * CS_VP_LAT_GAIN, 256), -55, 55)
         self.vp_dy = clampi(-CS_LON_SIGN * cdiv(self.g_lon_q8 * CS_VP_LON_GAIN, 256), -55, 55)
-        # —— 輻射速度 vz（.cpp:192-196）——
+        # —— 輻射速度 vz（.cpp:211-214）——
         v_q8 = cdiv(int(speed_kmh) * 640, 9)          # km/h→m/s Q8（×256/3.6）
         vz = CS_VZ_BASE_Q8 + ((v_q8 * CS_VZ_GAIN_Q8) >> 8)
         if self.g_lon_q8 < 0:
@@ -412,7 +414,7 @@ def _ticks(g):
 
 def _sc_accel(p):
     """①加速拉絲青：D 檔 0→80 km/h；前 1/4 段 +0.85G（raw≈+25，實車加速經驗值），
-    之後线性收油到 0 ⇒ 睺 EMA τ180ms 落回零嘅「液壓感」。"""
+    之後线性收油到 0 ⇒ 睺 EMA τ90ms（§157）落回零嘅「液壓感」。"""
     return {"gear": "D",
             "uiSpeed": int(80 * min(1.0, p / 0.75)),
             "accelLongitudinal": _ticks(0.85 * (1.0 - clampi(p / 0.5, 0, 1)) if p < 0.5 else 0.0),
@@ -1038,7 +1040,7 @@ class AppV2(v1.App):
         self.sc_lbl.pack(side="left", padx=8)
 
         # 鏡像表：每格講「固件度而家應該係咩」，全部读 CsGPMirror 一份狀態
-        gf = ttk.LabelFrame(f, text="G 值鏡像（CyberStarfield.cpp:182-241 同干整數路徑）")
+        gf = ttk.LabelFrame(f, text="G 值鏡像（CyberStarfield.cpp:154-241 同干整數路徑）")
         gf.pack(fill="x", pady=4)
         self.cs_mirror = CsGPMirror()
         self.cs_lbls = {}
@@ -1133,10 +1135,10 @@ class AppV2(v1.App):
         self.cs_lbls["vz"].configure(text=f"{m.vz:.2f} wu/s")
         self.cs_lbls["level"].configure(text=f"{m.level}/{CS_LEVELS}")
         self.cs_lbls["hold"].configure(text=f"{m.brake_hold_left_ms}")
-        # sf 直譯成人眼讀得明嘅嘢：外圈（off=226）丝長 px＝off−off·256/(256+sf)
-        px = 226 - 226 * 256 // (256 + m.streak_f) if m.streak_f else 0
+        # sf 直譯成人眼讀得明嘅嘢：外圈（off=CS_R_OUT）丝長 px＝off−off·256/(256+sf)
+        px = CS_R_OUT - CS_R_OUT * 256 // (256 + m.streak_f) if m.streak_f else 0
         self.cs_lbls["sf"].configure(
-            text=f"sf={m.streak_f} ext={m.streak_f // 40} 外圈丝長{px}px")
+            text=f"sf={m.streak_f} ext={m.streak_f // CS_STREAK_EXT_STEP} 外圈丝長{px}px")
 
     # ---------------- tab ②：星系雷達 ~BLE ----------------
     def _build_blegalaxy_tab(self, f):
@@ -1168,14 +1170,14 @@ class AppV2(v1.App):
         self.bg_log.pack(fill="both", expand=True)
 
         ttk.Label(f, foreground="#888", justify="left", text=(
-            "判讀表（~BLE dump 欄位，BleGalaxyRadar.cpp:693-700）：ios/xiaomi/google/other/"
+            "判讀表（~BLE dump 欄位，BleGalaxyRadar.cpp:840-842）：ios/xiaomi/google/other/"
             "unknown=品牌粒子數；alive/vis=存活/可見節點；ing/evict=入環/逐出計數；\n"
             "win/refuse=觀察窗開成/被閘阻；burst=衝擊波進行中；r=目前半徑 px；"
             "win_en=觀察窗开关；p=P 檔活躍位。自動脈衝：P 檔每 5 s 一次（BG_BURST_PERIOD_MS）。"
         )).pack(anchor="w", pady=2)
 
     def bg_p_preset(self):
-        """星系雷達只食 gear=P（NaviUI.cpp:5012／main.cpp:1450 口徑）⇒ 快捷設檔＋车速歸零，
+        """星系雷達只食 gear=P（NaviUI.cpp:5001／main.cpp:1450 口徑）⇒ 快捷設檔＋车速歸零，
         其餘欄位唔郁（照 V1 唯一路徑 push）。"""
         self.gear_var.set("P")
         if "uiSpeed" in self.vars:

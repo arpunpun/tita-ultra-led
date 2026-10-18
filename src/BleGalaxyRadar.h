@@ -178,6 +178,13 @@ struct BleRadarStats {
     uint16_t plots;
     uint16_t rows;
     uint32_t pushes;
+    // §158 歸因欄（只讀上面嗰啲檔案靜態，唔砌第二份狀態）：枱架第一輪實測見
+    //   `plots=0` 而 `rows=419`、`push=` 仍以 ~2/s 遞增 ⇒ 舊三欄分唔清「誰 held 住推送
+    //   帶」。pend＝本幀待擦痕跡嘅節點數；pb＝脈衝環有冇未結清痕跡；prows＝累計推送行
+    //   （對時間軸微分就係 §131 嗰條 0.06 ms/行 嘅推送賬，同 [FRAMESTAT] period 對帳）。
+    uint16_t pend;
+    uint8_t  pb;
+    uint32_t prows;
 };
 
 class NimBLEAdvertisedDevice;   // 前向宣告：只有 TeslaSerial 會見到呢個類型

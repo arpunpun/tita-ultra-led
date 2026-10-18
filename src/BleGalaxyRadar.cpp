@@ -245,6 +245,11 @@ static uint32_t s_ingested = 0, s_evicted = 0, s_windows = 0, s_refused = 0;
 static uint16_t s_bg_plots = 0;
 static uint16_t s_bg_rows = 0;
 static uint32_t s_bg_pushes = 0;
+// §158 歸因：枱架第一輪實測 `plots=0`／`rows=419`／push 仍 ~2/s ⇒ 需要知道邊個 held 住
+//   推送帶（待擦節點？脈衝環？），否則「空幀都推 419 行」答唔到係 leak 定係取樣錯位。
+static uint16_t s_bg_pend = 0;          // 本幀 pdrawn 未結清嘅節點數
+static uint8_t  s_bg_pb = 0;            // 脈衝環有未結清痕跡
+static uint32_t s_bg_prows = 0;         // 累計推送行（÷時間軸＝推送賬）
 static uint32_t s_last_window_ms = 0;
 static uint32_t s_last_burst_ms = 0;
 static uint8_t  s_window_enabled = 1;
@@ -337,6 +342,7 @@ void BleGalaxyRadar::init() {
     s_bg_frame_id = 1;                    // §153：池靜態零初始化 ⇒ pdrawn 全 0，起錨安全
     s_ingested = 0; s_evicted = 0; s_windows = 0; s_refused = 0;
     s_bg_plots = 0; s_bg_rows = 0; s_bg_pushes = 0;      // §157 落筆賬
+    s_bg_pend = 0; s_bg_pb = 0; s_bg_prows = 0;          // §158 歸因欄
     s_last_window_ms = 0; s_last_burst_ms = 0;
     s_burst_r_q8 = 0; s_burst_on = 0;
     s_pb_r_q8 = 0; s_pb_drawn = 0; s_pb_phid = 0;   // §153
@@ -710,11 +716,14 @@ static void bg_paint_slice(uint16_t* buf, int y_base, int y_first, int y_last, u
 //   好」嘅完整橫帶（舊 s_rows 只計本幀可見，漏咗要擦嗰啲就係 §152 講嘅條碼根因）。
 static bool bg_active_band(int* y0o, int* y1o, uint32_t now) {
     int y0 = BG_SCREEN, y1 = -1;
+    int pend = 0;                                        // §158 歸因計數
     for (int i = 0; i < BG_MAX_NODES; i++) {
         const BleStarNode& nd = s_node[i];
-        if (nd.pdrawn && nd.phid != s_bg_frame_id)              // 待擦
+        if (nd.pdrawn && nd.phid != s_bg_frame_id) {     // 待擦
+            pend++;
             bg_node_pixels(nullptr, 0, 0, BG_SCREEN - 1, nd.ptheta, nd.pr_q8,
                            nd.pbrand, nd.plevel, nd.pexcite, 1, &y0, &y1);
+        }
         if (nd.id == 0 || nd.level == 0 || !nd.visible) continue;
         if (nd.pdrawn && nd.phid != s_bg_frame_id) continue;    // 呢幀構造上唔會畫 ⇒ 唔使計
         const uint8_t exc = (nd.excite_until_ms != 0 && now < nd.excite_until_ms) ? 1 : 0;
@@ -725,7 +734,11 @@ static bool bg_active_band(int* y0o, int* y1o, uint32_t now) {
         const int r = (int)(s_pb_r_q8 >> 8);
         if (BG_C - r < y0) y0 = BG_C - r;
         if (BG_C + r > y1) y1 = BG_C + r;
+        s_bg_pb = 1;                                     // §158：環就係帶高嘅嫌疑人
+    } else {
+        s_bg_pb = 0;
     }
+    s_bg_pend = (uint16_t)pend;                          // §158
     if (s_burst_on) {
         const int r = (int)(s_burst_r_q8 >> 8);
         if (BG_C - r < y0) y0 = BG_C - r;
@@ -764,6 +777,7 @@ bool BleGalaxyRadar::present(uint32_t now_ms) {
     // DCache 寫回由呼叫端跟 §106c 同一條規處理（本檔唔抄第二份 cache 口徑）
     s_port->push_rect(0, y0, BG_SCREEN - 1, y1);
     s_bg_rows = (uint16_t)(y1 - y0 + 1);          // §157 推送帶行數（成本大頭）
+    s_bg_prows += (uint32_t)(y1 - y0 + 1);        // §158 累計推送行＝推送賬嘅分子
     s_bg_pushes++;
     s_last_push_ms = now_ms;
     return true;
@@ -813,6 +827,9 @@ void BleGalaxyRadar::stats(BleRadarStats* out) {
     out->plots         = s_bg_plots;              // §157 落筆賬
     out->rows          = s_bg_rows;
     out->pushes        = s_bg_pushes;
+    out->pend          = s_bg_pend;               // §158 歸因
+    out->pb            = s_bg_pb;
+    out->prows         = s_bg_prows;
 }
 
 bool BleGalaxyRadar::isActive() { return s_gear_p != 0; }
@@ -839,7 +856,7 @@ void bleGalaxyDebugCommand(const char* arg) {
     if (arg == nullptr || arg[0] == '\0') {
         Serial.printf("[BG] ios=%d xiaomi=%d google=%d other=%d unknown=%d alive=%d vis=%d "
                       "ing=%lu evict=%lu win=%lu refuse=%lu burst=%d r=%d win_en=%d p=%d "
-                      "plots=%u rows=%u push=%lu\n",
+                      "plots=%u rows=%u push=%lu pend=%u pb=%u prows=%lu\n",
                       (int)st.count[BRAND_APPLE], (int)st.count[BRAND_XIAOMI],
                       (int)st.count[BRAND_GOOGLE], (int)st.count[BRAND_OTHER_PHONE],
                       (int)st.count[BRAND_UNKNOWN], (int)st.alive,
@@ -850,12 +867,13 @@ void bleGalaxyDebugCommand(const char* arg) {
                       BleGalaxyRadar::windowEnabled() ? 1 : 0,
                       BleGalaxyRadar::isActive() ? 1 : 0,
                       (unsigned)st.plots, (unsigned)st.rows,
-                      (unsigned long)st.pushes);
+                      (unsigned long)st.pushes,
+                      (unsigned)st.pend, (unsigned)st.pb, (unsigned long)st.prows);
         return;
     }
     if (strcmp(arg, "burst") == 0) {
         BleGalaxyRadar::requestBurst();
-        Serial.println("[BG] cmd: ~BLE=burst → 脈衝已排入（下一幀由 R=60 起手）");
+        Serial.println("[BG] cmd: ~BLE=burst → 脈衝已排入（下一幀由 R=65 起手）");
         return;
     }
     if (strcmp(arg, "win=0") == 0 || strcmp(arg, "win=1") == 0) {
@@ -885,9 +903,11 @@ void bleGalaxyDebugCommand(const char* arg) {
 //
 //  取證判詞（上板先收口，HUD_DEBUG_UI）：1 Hz 印
 //    [BG] ios= xiao= goog= oth= unk= alive= vis= ing= evict= win= refuse= burst= r=
+//         plots= rows= push= pend= pb= prows=
 //    · 「連住車時有冇餵到料」＝ing= 遞增 ＋ win=/refuse= 對帳；
 //    · 「有冇拖累前景」照 [FRAMESTAT] render p50 同 [FLUSH_STAT]，唔准目測拍板；
-//    · 「有冇餓死燈帶／車況鏈」＝~LED 嗰行 onAir=/yield= 同 [BLEDBG] scanCount 照舊有值。
+//    · 「有冇餓死燈帶／車況鏈」＝~LED 嗰行 onAir=/yield= 同 [BLEDBG] scanCount 照舊有值；
+//    · 「空幀有冇照推」＝plots=0 時 pend=/pb= 邊個非零，prows 對時間軸微分＝每秒推送行。
 // ----------------------------------------------------------------------------
 
 #endif  // HUD_BLEGALAXY

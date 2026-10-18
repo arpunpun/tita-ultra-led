@@ -488,20 +488,20 @@ def _s138_tail_seq(hold=4.0):
 
 # ============================================================================
 # §149 G-Force 台階（CyberStarfield 唯一合法消費者；要 `pio run -e …-cs` 嘅映像先測到）
-#   口徑照 `src/CyberStarfield.h:80`：raw76 `accelLongitudinal/accelLateral` 係 int8 tic，
+#   口徑照 `src/CyberStarfield.h:125`：raw76 `accelLongitudinal/accelLateral` 係 int8 tic，
 #   固件 Q8 = raw·128/15 ⇒ **raw 30 ≡ 1.00 G（lon=256）**、`CS_G_CEIL_Q8 768` ≡ raw ±90（±3 G）。
 #   ⇒ 每檔嘅預期 `[CS]` 數字（判詞靠數字唔靠眼）：
 #     raw=0→lon=0｜+15→128｜+30→256｜+60→512｜+90→768｜+127→**768（鉗位，唔准 1083）**
 #     −30→−256（另外觸發 `CS_BRAKE_HOLD_MS 500` 紅/琥珀保持窗）｜−127→−768
 #     橫向同式：lat=raw·128/15。
 #   ⚠ 前提全部係「構造上唔會錯」嘅閘，漏一條就係假「冇反應」：
-#     · 檔位必須 **D**（`CyberStarfield.cpp:137 want_on = (gear=='D')`；P/N/R ⇒ level 归零、
-#       `:160` 直接 return，兩粒 G slider 乜都唔會發生）；
+#     · 檔位必須 **D**（`CyberStarfield.cpp:157 want_on = (gear=='D')`；P/N/R ⇒ level 归零、
+#       `:180` 直接 return，兩粒 G slider 乜都唔會發生）；
 #     · 入場要 ~2 s 淡入（`CS_FADE_STEP_PER_S 8`／`CS_LEVELS 16`）⇒ hold 2.5 s 先攞到穩態；
 #     · default env 冇 `-DHUD_CYBERSTAR=1` ⇒ 粒場根本唔喺映像入面（度砌都唔會郁）。
 #   尾檔 deliberately 落 P：測 §152 self-erase（`act=0` 之後面板唔准留殘影）。
 #   ⚠ 尾檔 gear P **一定要連車速歸零**：固件仲裁「P＋車速>0 ⇒ 修正做 D」
-#     （`src/TeslaSerial.cpp:346`，GUI 顯示端同一句提示 `hud_simulator.py:796`）——
+#     （`src/TeslaSerial.cpp:644`，GUI 顯示端同一句提示 `hud_simulator.py:796`）——
 #     本次第一次跑就中咗呢個坑：送 P＋40 km/h ⇒ 板仍然當 D，`lvl` 釘住 16 唔退場，
 #     睇落似「self-erase 壞咗」，其實係場景構造錯。
 # ============================================================================
@@ -535,20 +535,23 @@ def _s149_g_steps_seq(hold=2.5):
 
 
 def _s156_starfield_demo_seq():
-    """§156 星場**目測演示**（只枱架，判詞＝用家對屏講嘢；串口行只係旁證）。
+    """§156/§157 星場**目測演示**（只枱架，判詞＝用家對屏講嘢；串口行只係旁證）。
     同 `g_force_steps` 嘅分別：嗰條係**訊號對帳台階**（逐檔验 lon=/lat=/sf= 數值），
-    本條係**視覺行程**——把「車速帶出嘅穿梭張力」排返喺最前，因為 `streak_f` 嘅
-    速度項（`v_q8>>6`）係唯一由慢到快連續變嘅輸入，純台階根本演示唔到佢。
+    本條係**視覺行程**，而且 ② 係**真·城市行程**：0→60 km/h 用 14 s（≈0.12 G ⇒
+    raw +4 tic），正正就係用家 2026-10-19 判詞「城市中 0–60 都會緩速～想見到更好
+    嘅效果」嗰個工況 ⇒ §157 折線（低段 220／高段 80@0.5 G）有冇食到，呢段答數。
     ⚠ 必須 -cs 映像（default env 冇 HUD_CYBERSTAR ⇒ 粒場唔編譯）。
-    ⚠ 全程 D 檔＋speed > 15 ⇒ `show_fsd` 閘門閉，光毯唔會上屏（呢條正正想屏上
-      只剩星場，先至分得到「丝長」係咪真係郁）；第一段 v=8 除外（嗰段有光毯）。
-    預期 sf（`v_q8=speed·640/9`，速度項封頂 72；+G 每 1.0 G 加 120、−G 收回 96，
-    全部先過 EMA τ 180 ms ⇒ 每段首 0.5 s 係過渡，之後先係穩態）：
-        v=8  rl=0   ⇒ 8      v=40 rl=+25 ⇒ 143    v=40 rl=-19 ⇒ 0（收回點狀）
-        v=40 rl=+10 ⇒ 83     v=40 rl=+60 ⇒ 200(飽和 ext=5)   v=40 rr=+17 ⇒ 44＋甩尾
+    ⚠ 除 ①／②（v≤15 有光毯）外，全程 speed > 15 ⇒ `show_fsd` 閘門閉，屏上只剩
+      星場，先至分得到「丝長」係咪真係郁。
+    預期 sf（§157 口徑，由 tools/hud_simulator_v2.py 嘅 `CsGPMirror` 逐字算出，
+    唔係手抄常數：`v_q8=speed·640/9`，速度項封頂 72；+G 低段每 1.0 G 加 220、
+    超過 0.5 G 轉 80；−G 每 1.0 G 收回 96；EMA τ 90 ms ⇒ 每段首 ~0.4 s 係過渡）：
+        ② rl=+4：v8→37  v20→51  v30→62  v40→73  v50→84  v60→95（外圈丝 29→62 px）
+        ③ v=30 rl=+8 ⇒ 91    ④ v=40 rl=+25 ⇒ 180    ⑤ rl=+60 ⇒ 200（飽和 ext=5）
+        ⑥ v=40 rl=-19 ⇒ 0（收回點狀）    ⑦ v=40 rr=+17 ⇒ 44（只改方向／甩尾）
     """
     def step(sec, spd, lon=0, lat=0, label=""):
-        print(f"[cs156] {label}: gear=D v={spd} rl={lon:+4d} rr={lat:+4d}  "
+        print(f"[cs157] {label}: gear=D v={spd} rl={lon:+4d} rr={lat:+4d}  "
               f"預期 lon={int(lon * 128 / 15)}(钳±768) lat={int(lat * 128 / 15)}")
         st = base(gear=4, uiSpeed=spd, steeringAngle=8192,
                   accelLongitudinal=lon, accelLateral=lat)
@@ -556,25 +559,29 @@ def _s156_starfield_demo_seq():
         while time.monotonic() < t_end:
             yield st
 
-    # ① 淡入（2 s 由黑升到 lvl 15）＋極慢巡航：丝長 8 ⇒ 基本係「星」唔係「丝」
+    # ① 淡入（2 s 由黑升到 lvl 16）＋極慢爬行：丝長 8 ⇒ 基本係「星」唔係「丝」
     yield from step(4.0, 8, label="fade-in 慢爬 v=8")
-    # ② 車速斜坡 8→40：呢段先係「由慢到快」嘅主角（sf 逐幀連續變長，冇階梯）
+    # ② 城市 0→60 緩速（14 s，rl=+4 全程）：呢段就係用家個訴求本體
     t0 = time.monotonic()
-    print("[cs156] ramp v=8→40 (+0.33G 輕加速)：速度項 8→44，sf 應連續爬升")
-    while time.monotonic() - t0 < 8.0:
-        spd = int(8 + 32 * (time.monotonic() - t0) / 8.0)
-        yield base(gear=4, uiSpeed=min(40, spd), steeringAngle=8192,
-                   accelLongitudinal=10, accelLateral=0)
-    # ③ 實車加速真值（Raw76Codec.cpp:266-268 一日樣本 ≈+25 tic）⇒ 長彗星
-    yield from step(5.0, 40, lon=25, label="實車加速 tic +25")
-    # ④ 飽和（演示上限，唔係實車常態）
+    print("[cs157] city 0→60 in 14 s (rl=+4 tic ≈0.12G)：sf 應 8→95 連續爬，"
+          "速度項 0→66 ＋ G 項 29")
+    while time.monotonic() - t0 < 14.0:
+        spd = int(60 * (time.monotonic() - t0) / 14.0)
+        yield base(gear=4, uiSpeed=min(60, spd), steeringAngle=8192,
+                   accelLongitudinal=4, accelLateral=0)
+    # ③ 城市 tip-in（红灯转绿灯一踩）：rl=+8＝0.27 G，日常超車帶 ⇒ 旧口径只加 31，
+    #    §157 低段斜率加 58 ⇒ sf 91（外圈丝 60 px），呢档係「反應加強」嘅主判詞段
+    yield from step(4.0, 30, lon=8, label="城市 tip-in v=30 rl=+8")
+    # ④ 實車加速真值（Raw76Codec.cpp:266-268 一日樣本 ≈+25 tic＝0.83 G）
+    yield from step(5.0, 40, lon=25, label="實車全油門 tic +25")
+    # ⑤ 飽和（演示上限，唔係實車常態）
     yield from step(4.0, 40, lon=60, label="加速飽和 sf=200")
-    # ⑤ 實車回收真值（≈−19 tic）⇒ 丝收回点状＋琥珀（用家判词集中喺纵向呢度）
+    # ⑥ 實車回收真值（≈−19 tic）⇒ 丝收回点状＋琥珀（用家判词集中喺纵向呢度）
     yield from step(5.0, 40, lon=-19, label="實車回收 tic -19")
-    # ⑥ 實車橫向真值（±17 tic）⇒ 消失點偏移＋丝條橫向甩尾（sf 冇變，只改方向）
+    # ⑦ 實車橫向真值（±17 tic）⇒ 消失點偏移＋丝條橫向甩尾（sf 冇變，只改方向）
     yield from step(5.0, 40, lat=17, label="實車橫向 tic +17")
-    # ⑦ 退 P ⇒ self-erase（判词＝面板全黑：`lvl=0 rows=0 px=0`）
-    print("[cs156] exit -> P (self-erase)：預期 lvl→0 rows=0 px=0")
+    # ⑧ 退 P ⇒ self-erase（判词＝面板全黑：`lvl=0 rows=0 px=0`）
+    print("[cs157] exit -> P (self-erase)：預期 lvl→0 rows=0 px=0")
     st = base(gear=1, uiSpeed=0, steeringAngle=8192)
     t_end = time.monotonic() + 4.0
     while time.monotonic() < t_end:

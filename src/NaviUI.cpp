@@ -5010,7 +5010,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
         BleGalaxyRadar::stats(&bg_st);
         Serial.printf("[BG] ios=%d xiao=%d goog=%d oth=%d unk=%d alive=%d vis=%d "
                       "ing=%lu evict=%lu win=%lu refuse=%lu burst=%d r=%d "
-                      "plots=%u rows=%u push=%lu\n",
+                      "plots=%u rows=%u push=%lu pend=%u pb=%u prows=%lu\n",
                       (int)bg_st.count[BRAND_APPLE], (int)bg_st.count[BRAND_XIAOMI],
                       (int)bg_st.count[BRAND_GOOGLE], (int)bg_st.count[BRAND_OTHER_PHONE],
                       (int)bg_st.count[BRAND_UNKNOWN], (int)bg_st.alive,
@@ -5019,7 +5019,9 @@ void NaviUI::update(const TeslaCarStatus& car) {
                       (unsigned long)bg_st.windows, (unsigned long)bg_st.windowRefused,
                       (int)bg_st.burstActive, BleGalaxyRadar::burstRadiusPx(),
                       (unsigned)bg_st.plots, (unsigned)bg_st.rows,
-                      (unsigned long)bg_st.pushes);
+                      (unsigned long)bg_st.pushes,
+                      (unsigned)bg_st.pend, (unsigned)bg_st.pb,
+                      (unsigned long)bg_st.prows);
     }
 #endif  // HUD_DEBUG_UI
 #endif  // HUD_BLEGALAXY
