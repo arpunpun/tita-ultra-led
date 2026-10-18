@@ -37,6 +37,15 @@ struct CsParticle {
     uint8_t visible;            // 頭或尾有任何一粒像素落喺環帶＋禁區外
     uint8_t near2;              // z < 2*Z_NEAR ⇒ 頭加畫一粒（大顆粒感）
     uint8_t seed;               // §150 設計稿「個別粒子種子」：bit0..3 速度微調、bit4 亮度微調
+    // —— §152 self-erase 憑據：上一幀**實際畫咗**嘅線＋色＋幀號 ——
+    //   shadow buffer 係持久鏡像（main.cpp:798 hudRingFb＝s_panelShadow），LVGL 只重繪
+    //   髒區 ⇒ 舊星像素永遠留低，而黑像素閘又令新星畫唔過舊星頭上 ⇒ 條碼堆積。
+    //   擦除只認「*px == 我上幀寫嘅個色」⇒ 前景同色像素最多被誤擦一格，而前景
+    //   （數字／光毯／徽章）每幀都會被 LVGL／NaviUI 重畫 ⇒ 構造上傷唔到前景。
+    int16_t phx, phy, ptx, pty;
+    uint16_t pcol;
+    uint32_t phid;              // 上幀實際繪製所屬嘅 s_frame_id（同幀多區 composite 唔准重複擦）
+    uint8_t pdrawn;             // 有未結清嘅繪製痕跡（1＝要擦）
 };
 static DRAM_ATTR CsParticle s_p[CS_MAX_PARTICLES];
 
@@ -49,7 +58,7 @@ static uint32_t s_brake_hold_until = 0;
 static uint32_t s_last_now_ms = 0;
 static uint32_t s_last_push_ms = 0;
 static int      s_vp_x = CS_C, s_vp_y = CS_C;
-static int      s_rows_y0 = CS_SCREEN, s_rows_y1 = -1;  // 本幀可見 y 聯集
+static uint32_t s_frame_id = 1;   // §152：每次 updateTelemetry 遞增；phid 用黎防同幀多區重複擦除
 static int      s_level = 0;           // 淡入/淡出閘（0＝完全不畫）
 static const CyberStarfield::Port* s_port = nullptr;
 
@@ -107,6 +116,7 @@ void CyberStarfield::init() {
     s_g_lon_q8 = 0; s_g_lat_q8 = 0;
     s_level = 0;
     s_last_now_ms = 0; s_last_push_ms = 0;
+    s_frame_id = 1;                                // §152：池係靜態零初始化 ⇒ pdrawn 全 0，起錨安全
     s_vp_x = CS_C; s_vp_y = CS_C;
     s_brake_hold_until = 0;
 }
@@ -120,6 +130,7 @@ void CyberStarfield::updateTelemetry(uint16_t speed_kmh, uint8_t gear, uint32_t 
                                      int8_t accel_lon, int8_t accel_lat) {
     uint32_t dt = (s_last_now_ms == 0) ? 16u : (uint32_t)(now_ms - s_last_now_ms);
     s_last_now_ms = now_ms;
+    s_frame_id++;                                 // §152：幀號（self-erase 判「同幀唔准重擦」）
     dt = cs_clampi((int)dt, 8, 250);              // 幀距鉗位（同 §106 環口徑）
 
     // —— 淡入/淡出（非 D ⇒ 只郁 level，唔算物理 ⇒ 省電）——
@@ -160,11 +171,17 @@ void CyberStarfield::updateTelemetry(uint16_t speed_kmh, uint8_t gear, uint32_t 
     const int32_t v_q8 = ((int32_t)speed_kmh * 640) / 9;
 
     // —— 一階整數 EMA：e += (t − e)·α，α_q8 = 256·dt/(dt+τ)（整數除法，每幀各一次）——
+    //   §151 微步補償：step 被 >>8 截斷成 0 而仍未達目標 ⇒ 行 1 Q8（0.004 G）慢步。
+    //   符號由 target 比較決定 ⇒ 構造上過唔咗頭；液壓感（α）一字冇改。
     {
         const int32_t a_lon = (256 * (int32_t)dt) / ((int32_t)dt + CS_TAU_LON_MS);
-        s_g_lon_q8 += ((lon_target_q8 - s_g_lon_q8) * a_lon) >> 8;
+        int32_t step = ((lon_target_q8 - s_g_lon_q8) * a_lon) >> 8;
+        if (step == 0 && lon_target_q8 != s_g_lon_q8) step = (lon_target_q8 > s_g_lon_q8) ? 1 : -1;
+        s_g_lon_q8 += step;
         const int32_t a_lat = (256 * (int32_t)dt) / ((int32_t)dt + CS_TAU_LAT_MS);
-        s_g_lat_q8 += ((lat_raw_q8 - s_g_lat_q8) * a_lat) >> 8;
+        step = ((lat_raw_q8 - s_g_lat_q8) * a_lat) >> 8;
+        if (step == 0 && lat_raw_q8 != s_g_lat_q8) step = (lat_raw_q8 > s_g_lat_q8) ? 1 : -1;
+        s_g_lat_q8 += step;
     }
 
     // —— 消失點偏移（±55 px，鐵律：限制死，唔准冲出禁區外幾何）——
@@ -178,7 +195,6 @@ void CyberStarfield::updateTelemetry(uint16_t speed_kmh, uint8_t gear, uint32_t 
     const int32_t dz = (vz * (int32_t)dt) >> 10;                // ≈ vz·dt/1000（誤差 2.3%，純視覺量）
 
     // —— 粒子積分＋投影（每粒每幀兩次整數除法，28 粒 ⇒ 全幀 <0.05 ms 級別）——
-    s_rows_y0 = CS_SCREEN; s_rows_y1 = -1;
     // +G 拉絲延長檔位：tail = head + (head−prev)·k，k∈{0,1,2}（唔准浮點插值）
     const int ext = s_g_lon_q8 >= 512 ? 2 : (s_g_lon_q8 >= 200 ? 1 : 0);
 
@@ -206,60 +222,103 @@ void CyberStarfield::updateTelemetry(uint16_t speed_kmh, uint8_t gear, uint32_t 
         p.tx = (int16_t)tx; p.ty = (int16_t)ty;
         p.near2 = (p.z_q8 < 2 * CS_Z_NEAR_Q8) ? 1 : 0;
 
-        // 可見性＝頭或尾任何一點落喺環帶；行聯集取两者 y（光柵化先逐粒裁）
-        const bool hv = cs_in_band(p.hx, p.hy);
-        const bool tv = cs_in_band(p.tx, p.ty);
-        p.visible = (hv || tv) ? 1 : 0;
-        if (p.visible) {
-            const int lo = p.hy < p.ty ? p.hy : p.ty;
-            const int hi = p.hy > p.ty ? p.hy : p.ty;
-            if (lo < s_rows_y0) s_rows_y0 = lo;
-            if (hi > s_rows_y1) s_rows_y1 = hi;
-        }
+        // 可見性＝頭或尾任何一點落喺環帶（推送帶聯集喺 §152 由 cs_active_band 以
+        //   「待擦痕跡 ∪ 待畫線」計，唔再喺呢度積 y——level==0 嗰陣都要擦得）
+        p.visible = (cs_in_band(p.hx, p.hy) || cs_in_band(p.tx, p.ty)) ? 1 : 0;
     }
 }
 
 // ----------------------------------------------------------------------------
 // 光柵化：Bresenham 實色寫入；逐像素雙閘（環帶＋黑像素先寫）。
+//   §152 self-erase：畫之前先把「上一幀實際寫入嘅線」逐像素擦回 0x0000——
+//   條件係 *px == 上幀寫入色（精確匹配），前景像素即使同色被誤擦一格，佢每幀
+//   都會被 LVGL／NaviUI 重畫 ⇒ 構造上傷唔到前景；level==0（退 D 檔）照擦，
+//   否則面板永久留低星場殘影。
 //   slice：行距恆 466，buf[0] 對應絕對行 y_base。
 // ----------------------------------------------------------------------------
+static void cs_line(uint16_t* buf, int y_base, int y_first, int y_last,
+                    int x0, int y0, int x1, int y1, uint16_t col, int erase, int near2) {
+    const int ddx = abs(x1 - x0), ddy = -abs(y1 - y0);
+    const int sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
+    int err = ddx + ddy;
+    for (;;) {
+        if (x0 >= 0 && x0 < CS_SCREEN && y0 >= y_first && y0 <= y_last &&
+            cs_in_band(x0, y0)) {
+            uint16_t* px = &buf[(size_t)(y0 - y_base) * CS_SCREEN + x0];
+            if (erase) { if (*px == col) *px = 0; }        // 只認得上幀自己寫嘅色
+            else if (*px == 0) *px = col;                  // 黑像素先寫（前景墨自保）
+            if (near2 && y0 + 1 <= y_last && y0 + 1 < CS_SCREEN && cs_in_band(x0, y0 + 1)) {
+                uint16_t* px2 = &buf[(size_t)(y0 + 1 - y_base) * CS_SCREEN + x0];
+                if (erase) { if (*px2 == col) *px2 = 0; }
+                else if (*px2 == 0) *px2 = col;
+            }
+        }
+        if (x0 == x1 && y0 == y1) break;
+        const int e2 = 2 * err;
+        if (e2 >= ddy) { err += ddy; x0 += sx; }
+        if (e2 <= ddx) { err += ddx; y0 += sy; }
+    }
+}
+
 static void cs_paint_slice(uint16_t* buf, int y_base, int y_first, int y_last) {
-    if (s_level <= 0) return;
+    const bool drawing = (s_level > 0);
     const bool brake = ((uint32_t)(s_last_now_ms) < s_brake_hold_until);
     const uint16_t* lut = brake ? s_lut_brake : s_lut_cyan;
 
     for (int i = 0; i < CS_MAX_PARTICLES; i++) {
-        const CsParticle& p = s_p[i];
-        if (!p.visible) continue;
-        // 亮度 bucket：z 用 2^k 分級（鐵律 3：零除法零開根號）；fade 閘喺最上面收
+        CsParticle& p = s_p[i];
+        // —— ① 結清上幀痕跡（同幀多區 composite 只准擦一次 ⇒ phid 閘）——
+        //   ⚠ 只有「成條線都喺呢個 slice 內」先准結清：部分擦除就留低 pdrawn，
+        //   等覆蓋到嗰一刀（present() 嘅帶就係照待擦線計，構造上必然收斂）。
+        if (p.pdrawn && p.phid != s_frame_id) {
+            cs_line(buf, y_base, y_first, y_last, p.ptx, p.pty, p.phx, p.phy, p.pcol, 1, 1);
+            const int lo = p.phy < p.pty ? p.phy : p.pty;
+            int hi = p.phy > p.pty ? p.phy : p.pty;
+            if (hi + 1 < CS_SCREEN) hi += 1;        // near2 補畫嗰粒都要入 containment（466 外本冇像素）
+            if (lo >= y_first && hi <= y_last) p.pdrawn = 0;
+        }
+        if (!drawing || !p.visible) continue;
+        // ⚠ 收斂紅線：上幀線未成條結清 ⇒ 呢幀唔准畫新線（否則 prev 被覆蓋，
+        //   舊線餘渣永遠 leak）。present() 嘅帶必然包含待擦線 ⇒ 下一幀必然收口。
+        if (p.pdrawn && p.phid != s_frame_id) continue;
+        // —— ② 畫本幀（多次呼叫冪等：同色＋黑像素先寫閘，邊個先畫都一樣）——
         int li = 15 - (p.z_q8 >> 10);
-        if (p.seed & 16) li--;                        // §150 seed 亮度微調：半數粒子降一級（細微參差，唔另砌色）
+        if (p.seed & 16) li--;                        // §150 seed 亮度微調：半數粒子降一級
         if (li > s_level - 1) li = s_level - 1;
-        if (li < 0) continue;                       // 淡出中：呢粒已經黑到唔使畫
+        if (li < 0) continue;                         // 淡出中：呢粒已經黑到唔使畫
         const uint16_t col = lut[li];
+        cs_line(buf, y_base, y_first, y_last, p.tx, p.ty, p.hx, p.hy, col, 0, p.near2);
+        p.phx = p.hx; p.phy = p.hy; p.ptx = p.tx; p.pty = p.ty;
+        p.pcol = col; p.phid = s_frame_id; p.pdrawn = 1;
+    }
+}
 
-        int x0 = p.tx, y0 = p.ty, x1 = p.hx, y1 = p.hy;
-        const int ddx = abs(x1 - x0), ddy = -abs(y1 - y0);
-        const int sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
-        int err = ddx + ddy;
-        for (;;) {
-            if (x0 >= 0 && x0 < CS_SCREEN && y0 >= y_first && y0 <= y_last &&
-                cs_in_band(x0, y0)) {
-                uint16_t* px = &buf[(size_t)(y0 - y_base) * CS_SCREEN + x0];
-                if (*px == 0) *px = col;             // 黑像素先寫（前景墨自保，RMW 免）
-                if (p.near2) {                        // 近場加大顆粒：向下補一粒
-                    if (y0 + 1 <= y_last && y0 + 1 < CS_SCREEN && cs_in_band(x0, y0 + 1)) {
-                        uint16_t* px2 = &buf[(size_t)(y0 + 1 - y_base) * CS_SCREEN + x0];
-                        if (*px2 == 0) *px2 = col;
-                    }
-                }
-            }
-            if (x0 == x1 && y0 == y1) break;
-            const int e2 = 2 * err;
-            if (e2 >= ddy) { err += ddy; x0 += sx; }
-            if (e2 <= ddx) { err += ddx; y0 += sy; }
+// §152 推送帶聯集：「待擦嘅上幀痕跡 ∪ 待畫嘅本幀線」⇒ present() 把擦乾淨＋畫好
+//   嘅完整橫帶一併推上屏（舊 s_rows 只計本幀可見，漏咗要擦嗰啲就係條碼根因）。
+static bool cs_active_band(int* y0o, int* y1o) {
+    int y0 = CS_SCREEN, y1 = -1;
+    for (int i = 0; i < CS_MAX_PARTICLES; i++) {
+        const CsParticle& p = s_p[i];
+        if (p.pdrawn && p.phid != s_frame_id) {       // 待擦
+            if (p.phy < y0) y0 = p.phy;
+            if (p.phy > y1) y1 = p.phy;
+            if (p.pty < y0) y0 = p.pty;
+            if (p.pty > y1) y1 = p.pty;
+            if (p.pty > p.phy && p.pty + 1 < CS_SCREEN && p.pty + 1 > y1) y1 = p.pty + 1;
+            else if (p.phy >= p.pty && p.phy + 1 < CS_SCREEN && p.phy + 1 > y1) y1 = p.phy + 1;
+            // ↑ near2 補畫粒嘅 y+1 都要計入帶，否則 cs_paint_slice 嘅 containment
+            //   （hi+1）永遠收唔到口 ⇒ 帶永遠唔會結清（收斂性紅線）。
+        }
+        if (s_level > 0 && p.visible) {               // 待畫
+            if (p.hy < y0) y0 = p.hy;
+            if (p.hy > y1) y1 = p.hy;
+            if (p.ty < y0) y0 = p.ty;
+            if (p.ty > y1) y1 = p.ty;
         }
     }
+    if (y1 < y0) return false;
+    *y0o = y0; *y1o = y1;
+    return true;
 }
 
 // flush 掛鉤（同 naviui_ring_composite_rows 同款：切片起點 (0,y_first)）
@@ -270,15 +329,18 @@ void CyberStarfield::composite(uint16_t* buf, int y_first, int y_last) {
     cs_paint_slice(buf, y_first, y_first, y_last);
 }
 
-// 閒置幀自主補推：fb 直寫＋全寬 Y 帶推送（X 恆 0..465——§106g 治理紅線）
+// 閒置幀自主補推：fb 直寫＋全寬 Y 帶推送（X 恆 0..465——§106g 治理紅線）。
+//   §152：帶高＝「待擦 ∪ 待畫」聯集（cs_active_band），而且 level==0（啲啲退咗 D 檔）
+//   都要推多一次把殘影擦走——只要仲有 pdrawn 未結清，present() 就唔准早退。
 bool CyberStarfield::present(uint32_t now_ms) {
-    if (s_level <= 0 || s_port == nullptr || s_port->fb == nullptr ||
-        s_port->push_rect == nullptr || s_rows_y1 < s_rows_y0)
+    if (s_port == nullptr || s_port->fb == nullptr || s_port->push_rect == nullptr)
         return false;
+    int ry0, ry1;
+    if (!cs_active_band(&ry0, &ry1)) return false;   // 冇痕要擦亦冇星要畫 ⇒ 唔碰面板
     if (s_last_push_ms != 0 && (uint32_t)(now_ms - s_last_push_ms) < CS_PUSH_MIN_MS)
         return false;
-    const int y0 = cs_clampi(s_rows_y0, 0, CS_SCREEN - 1);
-    const int y1 = cs_clampi(s_rows_y1, 0, CS_SCREEN - 1);
+    const int y0 = cs_clampi(ry0, 0, CS_SCREEN - 1);
+    const int y1 = cs_clampi(ry1, 0, CS_SCREEN - 1);
     uint16_t* fb = s_port->fb();
     if (fb == nullptr) return false;
     cs_paint_slice(fb, 0, y0, y1);

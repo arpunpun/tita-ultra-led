@@ -148,6 +148,9 @@ static inline void navi_label_set_text(lv_obj_t* obj, const char* text)
 #if HUD_CYBERSTAR
 #include "CyberStarfield.h"   // §147 D 檔背景粒子流（tick 掛喺 gmeter 段之後）
 #endif
+#if HUD_BLEGALAXY
+#include "BleGalaxyRadar.h"   // §151 P 檔背景星系雷達（tick 掛喺 CS 段之後，同一路徑）
+#endif
 
 NaviUI g_NaviUI;
 uint32_t g_navi_fullinv[NAVI_FULLINV_N] = {};
@@ -4970,6 +4973,35 @@ void NaviUI::update(const TeslaCarStatus& car) {
     }
 #endif  // HUD_DEBUG_UI
 #endif  // HUD_CYBERSTAR
+
+#if HUD_BLEGALAXY
+    // §151 P 檔背景「藍牙星系粒子流」tick（本檔唯一呼叫點，唔准出現第二處）：
+    //   updateFrame 只推幾何、唔碰 buffer；有幀上屏由 main.cpp flush 三掛鉤 composite()
+    //   搭順風車，閒置幀先由 present() 用環直寫同款全寬 Y-band 補推（§106g 紅線）。
+    //   ⚠ 射頻窗唔喺呢度：起掃屬 taskReadSerial（同 ledLinkTick 同支任務），渲染任務
+    //     構造上碰唔到 NimBLEScan 單例。
+    BleGalaxyRadar::updateFrame((uint8_t)car.gear, now);
+    BleGalaxyRadar::present(now);
+#if HUD_DEBUG_UI
+    // 1 Hz 取證：判「有冇餵到料」食 ing=/win=/refuse=，判「有冇拖累前景」照 [FRAMESTAT]，
+    //   判「有冇餓死燈帶／車況鏈」照 ~LED 嗰行 onAir=/yield= 同 [BLEDBG] scanCount。
+    static uint32_t s_bg_log_ms = 0;
+    if (s_bg_log_ms == 0 || (uint32_t)(now - s_bg_log_ms) >= 1000u) {
+        s_bg_log_ms = now;
+        BleRadarStats bg_st;
+        BleGalaxyRadar::stats(&bg_st);
+        Serial.printf("[BG] ios=%d xiao=%d goog=%d oth=%d unk=%d alive=%d vis=%d "
+                      "ing=%lu evict=%lu win=%lu refuse=%lu burst=%d r=%d\n",
+                      (int)bg_st.count[BRAND_APPLE], (int)bg_st.count[BRAND_XIAOMI],
+                      (int)bg_st.count[BRAND_GOOGLE], (int)bg_st.count[BRAND_OTHER_PHONE],
+                      (int)bg_st.count[BRAND_UNKNOWN], (int)bg_st.alive,
+                      BleGalaxyRadar::activeNodes(),
+                      (unsigned long)bg_st.ingested, (unsigned long)bg_st.evicted,
+                      (unsigned long)bg_st.windows, (unsigned long)bg_st.windowRefused,
+                      (int)bg_st.burstActive, BleGalaxyRadar::burstRadiusPx());
+    }
+#endif  // HUD_DEBUG_UI
+#endif  // HUD_BLEGALAXY
 
 
     // 此處冇任何文字膠囊：安全警示／AP 狀態全部用視覺承載 ——

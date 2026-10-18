@@ -419,6 +419,13 @@ public:
     void addScanDiag(const char* name, const char* mac, int16_t rssi, bool matched);
     void onNimBleData(const uint8_t* pData, size_t length);
     void startNimBleFallbackScan();
+    /**
+     * §151 被動觀察窗（P 檔星系雷達用）：射頻擁有權仍然只有一份——窗用車況鏈**自己嗰份
+     * scan callback** 起，所以窗入面每條 result 照樣餵車況鏈匹配／燈帶順風車／診斷。
+     * 回 false 嘅情況（全部構造上唔准由 caller 自己判第二套）：config mode 已 deinit 棧／
+     * 車況鏈未連線或正在連線（重連引擎要食單例）／射頻物理上已被人掃緊／start 失敗。
+     */
+    bool requestObservedScanWindow(uint16_t duration_ms);
     void connectNimBleTarget(const void* addrPtr);
     void onNimBleDisconnect();
 

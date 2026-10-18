@@ -45,6 +45,7 @@
 #include "TeslaSerial.h"
 #include "NaviUI.h"
 #include "CyberStarfield.h"   // HUD_CYBERSTAR 粒子流模組（flag 0 時係空頭，零 footprint）
+#include "BleGalaxyRadar.h"   // §151 HUD_BLEGALAXY P 檔星系雷達（flag 0 時零 footprint）
 #include "BleDebug.h"
 #include <Preferences.h>
 #include <esp_heap_caps.h>
@@ -1074,6 +1075,12 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
                     CyberStarfield::composite(&s_panelShadow[(uint32_t)bb.y1 * SCREEN_WIDTH],
                                              bb.y1, bb.y2);
 #endif
+#if HUD_BLEGALAXY
+                    // §151：星系雷達同星場食同一個切片口徑（P／D 檔構造上唔會同屏，
+                    //   順序只決定誰先佔黑像素；兩者都受「黑像素先寫」閘約束）。
+                    BleGalaxyRadar::composite(&s_panelShadow[(uint32_t)bb.y1 * SCREEN_WIDTH],
+                                              bb.y1, bb.y2);
+#endif
                     Cache_WriteBack_Addr((uint32_t)&s_panelShadow[(uint32_t)bb.y1 * SCREEN_WIDTH],
                                          (uint32_t)(bb.y2 - bb.y1 + 1) * SCREEN_WIDTH * sizeof(uint16_t));
                 } else {
@@ -1100,6 +1107,10 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
 #if HUD_CYBERSTAR
             // §147：同上行距 466 切片口徑；之後①段「抄檔＋寫回」自然帶埋星場像素入陰影。
             CyberStarfield::composite((uint16_t *)&color_p->full, area->y1, area->y2);
+#endif
+#if HUD_BLEGALAXY
+            // §151：同上——行距 466 切片，只覆寫 [y1,y2]，唔碰 x（§106g 全寬紅線）。
+            BleGalaxyRadar::composite((uint16_t *)&color_p->full, area->y1, area->y2);
 #endif
         }
         // §131 量測手：以下「抄檔＋DCache 寫回＋is_last 推送」分段計時（只累加唔印，
@@ -1174,6 +1185,10 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
 #if HUD_CYBERSTAR
             // §147：整屏幀路徑（full_refresh=1）—複寫喺寫回之前，星場像素同幀上屏。
             CyberStarfield::composite((uint16_t *)&color_p->full, 0, SCREEN_HEIGHT - 1);
+#endif
+#if HUD_BLEGALAXY
+            // §151：整屏幀路徑——複寫必須喺 Cache_WriteBack_Addr 之前，否则推上去係舊內容。
+            BleGalaxyRadar::composite((uint16_t *)&color_p->full, 0, SCREEN_HEIGHT - 1);
 #endif
             Cache_WriteBack_Addr((uint32_t)&color_p->full,
                                  (uint32_t)SCREEN_WIDTH * SCREEN_HEIGHT * sizeof(uint16_t));
@@ -1423,6 +1438,16 @@ void taskReadSerial(void *pvParameters) {
         }
 #else
         const uint32_t t_led_us = 0;
+#endif
+
+#if HUD_BLEGALAXY
+        // §151 星系雷達射頻窗：掛**本任務**（Core 1／taskReadSerial）而唔係渲染任務——
+        //   起掃食嘅係車況鏈嗰份 NimBLEScan 單例＋同一把射頻治理，兩邊要喺同一支任務
+        //   先至冇 race；start(...,nullptr,false) 本身非阻塞。
+        //   ⚠ 呢度**唔另設 config mode 閘**：paused 判據嘅真相係 TeslaSerial 嗰份
+        //     s_radioPaused（§124），requestObservedScanWindow 內部已經呢條閘拒絕 —— 抄第二份
+        //     就係 §25⑦ 講嘅分岔缺陷。
+        BleGalaxyRadar::radioTick((uint8_t)currentStatus.gear, (uint32_t)millis());
 #endif
 
         // ---- §98 [RXSTALL]：Core 1 有任何一步超過 HUD_RXSTALL_MS ⇒ 印一行 -------------
@@ -3412,6 +3437,14 @@ void setup() {
         CyberStarfield::init();
         CyberStarfield::attach(&s_cs_port);
         Serial.println("[CS] CyberStarfield attached (port=ring direct, D-gear fade-in by telemetry)");
+#endif
+#if HUD_BLEGALAXY
+        // §151：P 檔星系雷達復用同一對 fb/push（唔另開第二條推送路）；前置條件同環直寫
+        //   一模一樣——冇「面板所見」完整座標系就唔接。
+        static BleGalaxyRadar::Port s_bg_port = { hudRingFb, hudRingPushRect };
+        BleGalaxyRadar::init();
+        BleGalaxyRadar::attach(&s_bg_port);
+        Serial.println("[BG] BleGalaxyRadar attached (port=ring direct, P-gear only, radio read-only)");
 #endif
     }
 #if HUD_DRAW_STATS

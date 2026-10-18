@@ -1,0 +1,202 @@
+// ============================================================================
+//  BleGalaxyRadar.h — P 檔背景「藍牙星系粒子流＋脈衝衝擊波」（編譯期閘：HUD_BLEGALAXY）
+//  ----------------------------------------------------------------------------
+//  定位：車輛＝圓心 (233,233) 嘅引力中心。每條被掃到嘅 BLE 廣播化為一顆軌道粒子：
+//    RSSI→軌道半徑（越近越靠圓心、越轉越快，開普勒式）、廠商公司 ID→品牌霓虹＋彗星
+//    拖尾、陌生設備→暗灰藍星塵。5 秒一次血紅脈衝環由 R=60 推到 R=225，掃過嘅粒子
+//    激發閃白。
+//
+//  ⚠ 射頻邊界（呢條係**功能紅線**，唔係作風問題）：本模組**只讀**射頻（被動观察），
+//    絕唔發任何偽造配對／Continuity 廣播包。向隔籬陌路人嘅手機派配對彈窗屬對第三方
+//    設備嘅無差別騷擾，本倉唔做。⇒ 原規格書 §3「BLE Spam 脈衝衝擊波」嘅**射頻半段已
+//    整條移除**，只交視覺半段（衝擊波照爆，5 秒一次，枱架零依賴可回歸）。
+//
+//  ⚠ 射頻擁有權（§25 四條根因教訓，呢度係結構性約束而唔係偏好）：
+//    NimBLEScan 係**單例**、只有一個 callback 槽。本模組**唔另開第三條掃描路**——
+//    觀察窗由 TeslaSerial::requestObservedScanWindow() 用**車況鏈自己嗰份 callback**
+//    起（同 interval/window 參數），所以窗入面每條 result 照樣餵車況鏈匹配、
+//    照樣餵燈帶順風車（LedLink）、照樣計 scanCount／scanHit ⇒ 冇人可以餓死。
+//    未被動觀察時，粒子純食「搭車況鏈掃描順風車」（同 §25 燈帶同一個模式）。
+//
+//  ⚠ 渲染路徑：照 CyberStarfield（§146／§147）實證口徑——唔行 LVGL 物件路
+//    （每粒一物件＝撐爆物件樹；一粒全屏物件＋DRAW_MAIN＝每幀 invalidate 全屏 ⇒
+//    本板實測 ~116 ms/幀）。改做**複寫路徑**：flush 掛鉤 composite() 搭順風車＋
+//    閒置幀 present() 用同一對 fb()/push_rect() 自主補推（§106g：X 恆 0..465 全寬，
+//    只准 Y 收窄）。
+//
+//  ⚠ 前景安全雙閘（兩條都要守，誰先誰後都有意義）：
+//    ① 禁區：r² < BG_R_IN² 唔寫（中央留俾 P 檔大字＋品牌統計）；r² > BG_R_OUT² 唔寫；
+//    ② 黑像素先寫：目標非 0x0000 ⇒ 跳過。AMOLED 背景恆黑 ⇒ 呢條先係「粒子永遠喺最底」
+//       嘅真正載體（讀取＋條件寫入，唔係 alpha RMW，鐵律：冇混合）。
+//    ⚠ P 檔充電 hero（uni_80/uni_105）墨跡構造上會伸出 60 px ⇒ 真正保住前景嘅係閘 ②，
+//      唔係禁區半徑；上板若見到粒子壓字，只准郁 BG_R_IN 一粒（向 105 靠攏，同星場對齊），
+//      唔准加第二條遮罩。
+//
+//  ⚠ 定點紀律（鐵律）：全程 int32／Q8.8／Q16 角，池係 DRAM 靜態零 malloc；
+//    逐幀迴圈冇 float／sin／cos／sqrt／浮點除法；三角用 256 點 int8 表；距離判定一律
+//    平方比較；5 品牌 × 6 級 RGB565 實色表全部編譯期焗死，唔准運行期砌。
+//
+//  ⚠ 未收口（上板先至答得到，唔准當已證）：
+//    · 推送成本：36 粒分佈滿環帶 ⇒ 聯集行數可能 ~300+，照 §131 模型單次 present
+//      ≈ 20 ms；開閘前必須先量 [FRAMESTAT] render p50／[FLUSH_STAT]，落刀次序
+//      BG_PUSH_MIN_MS 降頻 → BG_MAX_NODES 減粒 → BG_TRAIL_N 減尾，唔准目測拍板。
+//    · 池大小：BleStarNode ≈ 72 B × 36 ⇒ ~2.6 KB DRAM（內部 SRAM 只剩 ~36 KB 嘅倉內
+//      事實）⇒ 上板要睺 [MEM] max_used，超帳就減 BG_MAX_NODES，唔准動行車閘。
+//    · 隨機地址（RPA）輪替嘅 iPhone 會換 MAC ⇒ 換 hash ⇒ 換槽：視覺表現係「舊粒淡出、
+//      新粒淡入」。呢個係**訊號本質**唔係 bug，但密度同穩定度要枱架先量到。
+// ============================================================================
+#ifndef BLE_GALAXY_RADAR_H
+#define BLE_GALAXY_RADAR_H
+
+#include <stdint.h>
+#include "HudFeatures.h"
+
+#if HUD_BLEGALAXY
+
+// ---- 面板／幾何（466×466 圓幕，0..465 制，同 main.cpp SCREEN_WIDTH 口徑）----
+#define BG_SCREEN        466
+#define BG_C             233
+#define BG_R_IN          60                      // 中央禁區（規格書值；見檔頭 ⚠）
+#define BG_R_OUT         226                     // 像素硬邊（粒子數據上限 222，脈衝 225）
+#define BG_R_IN2         (BG_R_IN  * BG_R_IN)    // 距離判定一律平方比較（唔准 sqrt）
+#define BG_R_OUT2        (BG_R_OUT * BG_R_OUT)
+#define BG_R_DATA_MIN    60
+#define BG_R_DATA_MAX    222
+#define BG_R_BURST_END   225
+
+// ---- 粒子池（鐵律：編譯期常數、DRAM 靜態、零 malloc）----
+#define BG_MAX_NODES     36
+#define BG_TRAIL_N       6                       // 拖尾取樣上限（品牌決定實際長度）
+#define BG_TRAIL_TICK_MS 40u                     // 拖尾取樣間隔 ⇒ 6 格 ≈ 240 ms 長尾
+
+// ---- RSSI → 軌道半徑（規格書 §2：鉗 [-95,-35]，Q4 定點 EMA α=1/4）----
+#define BG_RSSI_FLOOR    (-95)
+#define BG_RSSI_CEIL     (-35)
+#define BG_RSSI_Q4(v)    ((v) * 16)
+#define BG_RSSI_ZERO_Q4  (35 * 16)                   // |CEIL| 嘅 Q4：nrm = −rssi_q4 − 560
+#define BG_RSSI_SPAN_Q4  (60 * 16)                   // (-35)−(-95) = 60 dB，Q4 ⇒ 960
+#define BG_R_SPAN_Q8     ((BG_R_DATA_MAX - BG_R_DATA_MIN) * 256)   // 162*256 = 41472
+#define BG_R_TAU_MS      220u                    // 顯示半徑逼近時間常数（手機靠近=>螺旋收縮）
+
+// ---- 開普勒式角速度：8 個軌道桶，T ∝ R^1.5（最內圈 5.0 s，最外 26.3 s）----
+#define BG_OMEGA_BUCKETS 8
+#define BG_OMEGA_DIV     1000u                   // dθ = ω·dt_ms / 1000（ω 單位＝θ 單位/秒）
+#define BG_TH_FULL       65536u                  // uint16 自然回繞＝一整圈（順時針＝递增）
+
+// ---- 生命週期（規格書 §2 TTL）----
+#define BG_TTL_MS        6000u                   // 超過 6 s 冇再掃到 ⇒ 回收
+#define BG_LEVELS        6                       // 淡入/淡出級數（= LUT 長度，冇混合）
+#define BG_FADE_STEP_PER_S 6                     // 6 級/秒 ⇒ 入場 1 s、退場 1 s
+#define BG_TTL_FADE_PER_S  12                    // 過 TTL 之後退得Fast啲（0.5 s 收皮）
+
+// ---- 脈衝衝擊波（純視覺；5 秒自動一次，規格書拍板）----
+#define BG_BURST_PERIOD_MS 5000u
+#define BG_BURST_SPEED_PX_S 360u                 // =「每幀 +6 px」@60 fps 嘅幀率無關寫法
+#define BG_BURST_EXCITE_PX  8                    // |r_粒子 − r_波前| ≤ 8 px ⇒ 激發
+#define BG_EXCITE_HOLD_MS   260u
+
+// ---- 射頻觀察窗（規格書答案：TITA HUD 板自己嗰粒 NimBLE；只在射頻真閒置時起）----
+//   ⚠ 窗長要係 1000 ms 嘅整數倍：requestObservedScanWindow 以「秒」做單位上單例，
+//     1200 ms 會俾 ceiling 成 2 s ⇒ 佔射頻倍一倍（連住車時 25% duty）。
+#define BG_WINDOW_MS       1000u
+#define BG_WINDOW_PERIOD_MS 8000u
+
+// ---- 推送節流（唔准拖累前景；量完先可以收緊）----
+#define BG_PUSH_MIN_MS     33u
+
+// ---- 品牌（分類判據只准有一份：BleGalaxyRadar.cpp::bgClassify）----
+enum BleGalaxyBrand : uint8_t {
+    BRAND_APPLE = 0,      // 公司 ID 0x004C（+ 0x10/0x0C 活躍子類型）
+    BRAND_XIAOMI,         // 0x038F 或服務 0xFE95
+    BRAND_GOOGLE,         // 0x00E0 或服務 0xFE2C / 0xFEF3
+    BRAND_OTHER_PHONE,    // 0x0075 Samsung / 0x027D Huawei
+    BRAND_UNKNOWN,        // 其他一切 ⇒ 暗灰藍星塵
+    BRAND_COUNT           // = 5
+};
+
+// 一條廣播嘅**純資料**快照（由呼叫端喺 NimBLE 對象還活著嗰一刻打包）。
+// ⚠ 判「係咪自己人」用**現有嗰兩條判據**嘅結果（isHit／advertisesLedService），
+//   本模組唔再抄一份名稱比對——分岔就係 §25⑦ 講嗰類缺陷。
+struct BleGalaxyAdv {
+    uint8_t  mac_b[6];         // 位址原Byte（FNV-1a 輸入；唔靠字串大小寫）
+    int16_t  rssi;             // dBm
+    uint16_t company_id;       // Manufacturer Specific Data 頭 2 Bytes（Little-Endian）
+    uint8_t  has_company;      // 0 ⇒ 無厂商數據（company_id 不可信）
+    uint8_t  apple_subtype;    // 廠商數據第 3 Byte（僅 has_company 時有意義）
+    uint8_t  svc_miot;         // 0xFE95 (Xiaomi MiOT)
+    uint8_t  svc_fastpair;     // 0xFE2C (Google Fast Pair)
+    uint8_t  svc_nearby;       // 0xFEF3 (Google Nearby)
+    uint8_t  own_car_link;     // 命中車況鏈判據（TITA 發射器／已知 MAC）⇒ 唔入星系
+    uint8_t  own_led;          // 命中燈帶服務判據 ⇒ 唔入星系
+};
+
+// 品牌統計（供中央疊字／取證行；只讀，唔係第二份狀態）
+struct BleRadarStats {
+    uint16_t count[BRAND_COUNT];
+    uint16_t alive;            // 池內活跃節點數
+    uint32_t ingested;         // 收咗幾多條廣播（餵料水位）
+    uint32_t evicted;          // 池滿踢槽次數（密度過高嘅證據）
+    uint32_t windows;          // 觀察窗成功起過幾多輪
+    uint32_t windowRefused;    // 俾射頻閘擋低咗幾多次（唔係 bug，係讓路）
+    uint8_t  burstActive;
+};
+
+class NimBLEAdvertisedDevice;   // 前向宣告：只有 TeslaSerial 會見到呢個類型
+
+class BleGalaxyRadar {
+public:
+    // 同 §106 環直寫／CyberStarfield 完全同形：复用 hudRingFb／hudRingPushRect，
+    //   唔另開第二條推送路。
+    struct Port {
+        uint16_t* (*fb)(void);
+        void (*push_rect)(int x0, int y0, int x1, int y1);
+    };
+
+    static void init();
+    static void attach(const Port* p);
+
+    // —— Core 0（NimBLE host task）入口：唯一寫池嘅射頻路徑 ——
+    // 由 TeslaSerial 嗰份 scan callback 轉交（順風車＋觀察窗兩條路都食呢度）。
+    static void noteAdvertised(const BleGalaxyAdv& adv);
+
+    // 呼叫端喺 NimBLE 對象活著嗰一刻打包（含廠商數據逐Byte＋三條服務判定），再入池。
+    // ⚠ 型別只喺 .cpp 先 include NimBLE，本檔只露前向宣告 ⇒ 視覺代碼同協議棧解耦。
+    // ⚠ own_car_link／own_led 一定食**呼叫端已算過**嘅判據（本模組冇第三份名稱比對）。
+    static void fillAndNote(NimBLEAdvertisedDevice* dev,
+                            uint8_t own_car_link, uint8_t own_led);
+
+    // —— Core 1（渲染任務）：每幀一次，只推幾何，唔碰 framebuffer ——
+    static void updateFrame(uint8_t gear, uint32_t now_ms);
+
+    // —— 射頻窗：必須喺 taskReadSerial（同 ledLinkTick 同一支任務）呼叫 ——
+    //   ⚠ 唔准喺渲染任務叫：起掃雖然非阻塞，但同車況鏈同一把鎖同一份單例。
+    static void radioTick(uint8_t gear, uint32_t now_ms);
+
+    // flush 掛鉤（同 naviui_ring_composite_rows 口徑）：buf 行距恆 466、第 0 行對應
+    //   絕對行 y_first，只複寫 [y_first, y_last] 內嘅像素。
+    static void composite(uint16_t* buf, int y_first, int y_last);
+
+    // 自主補推（冇其他髒區嘅閒置幀）：本幀 y 聯集鎖成全寬帶；內食 BG_PUSH_MIN_MS。
+    static bool present(uint32_t now_ms);
+
+    // —— 枱架／取證 ——
+    static void requestBurst() { s_burst_request = 1; }   // ~BLE=burst
+    static void stats(BleRadarStats* out);
+    static bool isActive();
+    static int  activeNodes();
+    static int  burstRadiusPx();                      // 0＝脈衝唔喺度（取證行用）
+    static void setWindowEnabled(bool on);                // ~BLE=win=0 ⇒ 純順風車 A/B
+    static bool windowEnabled();
+
+private:
+    static volatile uint8_t s_burst_request;
+};
+
+// 取證／控制面（`~BLE` 嗰條鏈，由 TeslaSerial 轉交；同 ~LED 同一個口徑）：
+//   ~BLE          ⇒ 一行 dump（各品牌計數＋餵料水位＋窗計數）
+//   ~BLE=burst    ⇒ 即刻爆一次脈衝（唔使等 5 秒節拍）
+//   ~BLE=win=0|1  ⇒ A/B 射頻觀察窗（0＝純順風車，枱架對比「密度 vs 讓路」）
+void bleGalaxyDebugCommand(const char* arg);
+
+#endif  // HUD_BLEGALAXY
+#endif  // BLE_GALAXY_RADAR_H

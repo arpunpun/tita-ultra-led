@@ -130,4 +130,25 @@
 #define HUD_CYBERSTAR 0
 #endif
 
+//
+//  HUD_BLEGALAXY（P 檔背景「藍牙星系粒子流＋脈衝衝擊波」；定點、零 LVGL 物件、零 malloc）
+//      0（預設）：成組唔編譯 ⇒ 出貨映像零 footprint（照 §S3／§146 口徑：閘 0 時連
+//                 unused function 都唔留，先至量到「同 baseline 逐位相同」）。
+//      1        ：P 檔星系上屏——36 粒軌道池、RSSI→半徑（Q4 EMA）、開普勒角速度
+//                 （8 桶，T∝R^1.5）、5 品牌×6 級 RGB565 實色 LUT＋256 點 sin 表、
+//                 5 秒一次血紅脈衝環（波前 60→225 px，掃過嘅粒子閃白）。
+//      ⚠ **射頻只讀**：本模組絕唔發偽造配對／Continuity 廣播包（向隔籬陌路人手機派
+//        配對彈窗係對第三方設備嘅無差別騷擾，屬功能紅線，規格書 §3 嗰半段已整條移除）；
+//        觀察窗亦由 **TeslaSerial 唯一嗰份 scan callback** 起，唔開第三條掃描路
+//        ⇒ 車況鏈匹配／燈帶順風車／scanCount 診斷喺窗入面照餵（§25 四條根因唔准翻生）。
+//      ⚠ 未上枱架、未計入成本：36 粒分佈滿環帶＋脈衝接近全高 ⇒ 單次 present 照 §131
+//        模型 ~20 ms 級；開閘前必須先量 [FRAMESTAT] render p50／[FLUSH_STAT]，
+//        落刀次序 BG_PUSH_MIN_MS 降頻 → BG_MAX_NODES 減粒 → BG_TRAIL_N 減尾。
+//        池本身 ≈ 2.3 KB DRAM ⇒ 上板睺 [MEM] max_used（§21 閘 <32 KB 照守）。
+//      消費者見 src/BleGalaxyRadar.*；枱架 env ＝ `-blegalaxy`（platformio.ini）。
+//
+#ifndef HUD_BLEGALAXY
+#define HUD_BLEGALAXY 0
+#endif
+
 #endif  // TITA_HUD_FEATURES_H

@@ -7,6 +7,9 @@
 #ifdef ENABLE_LED_LINK
 #include "LedLink.h"       // §S-LED 燈帶搭車機掃描嘅順風車＋~LED 取證指令
 #endif
+#if HUD_BLEGALAXY
+#include "BleGalaxyRadar.h" // §151 P 檔星系雷達：同上搭順風車，唔開第三條掃描路
+#endif
 #include <esp_system.h>    // §124 ~RST：配置只喺開機套用 ⇒ 枱架要一條重啟路
 #include <time.h>
 #include <ctype.h>         // toupper()：除錯指令大小寫不拘
@@ -116,8 +119,17 @@ class TITAAdvertisedDeviceCallbacks : public NimBLEAdvertisedDeviceCallbacks {
         //   拖慢車況鏈重連（而且車鏈喺枱架一直掃 ⇒ 燈帶嗰邊俾讓路閘閂死，2026-10-12
         //   實測串口一行 [LED] 都出唔到）。呢度將每條 scan result 轉交 LedLink 判一次，
         //   判據（名前綴／FFFF 服務）留喺 LedLink 度，只有一份。
-        ledLinkNoteAdvertised(name.c_str(), addr.c_str(), rssi,
-                              dev->isAdvertisingService(NimBLEUUID(LED_LINK_SERVICE_UUID)));
+        const bool advLedService = dev->isAdvertisingService(NimBLEUUID(LED_LINK_SERVICE_UUID));
+        ledLinkNoteAdvertised(name.c_str(), addr.c_str(), rssi, advLedService);
+#elif HUD_BLEGALAXY
+        const bool advLedService = false;
+#endif
+#if HUD_BLEGALAXY
+        // §151 P 檔星系雷達都係**搭車**：NimBLEScan 單例＋單一 callback 槽，第三份
+        //   「自己起掃」就係 §25 根因 2 嘅形狀。呢度照燈帶一樣轉交每條 result；
+        //   「係咪自己人」食上面**已經算過**嘅兩條判據（isHit／advLedService），
+        //   BleGalaxyRadar 唔另抄第三份名稱比對（§25⑦ 歸一口徑）。
+        BleGalaxyRadar::fillAndNote(dev, isHit ? 1 : 0, advLedService ? 1 : 0);
 #endif
 
         if (isHit && !s_nimbleClientConnected && !s_nimbleClientConnecting && !s_pendingNimbleConnect) {
@@ -409,6 +421,13 @@ static bool teslaHandleCommandChar(uint8_t c) {
                 //   `~LED=clr` 清 NVS（唯一刪 MAC 嘅路，失敗自癒唔准自己刪）。
                 ledLinkDebugCommand(name[3] == '=' ? name + 4 : "");
 #endif
+#if HUD_BLEGALAXY
+            } else if (strcmp(name, "BLE") == 0 || strncmp(name, "BLE=", 4) == 0) {
+                // §151 星系雷達取證／控制：`~BLE` dump、`~BLE=burst` 即刻爆一次、
+                //   `~BLE=win=0|1` A/B 射頻觀察窗（0＝純搭車況鏈順風車）。
+                //   ⚠ 呢度**冇**任何發射／配對偽造入口：本模組射頻只讀（見檔頭紅線）。
+                bleGalaxyDebugCommand(name[3] == '=' ? name + 4 : "");
+#endif
 #if HUD_WIFI_CONFIG
             } else if (strcmp(name, "CFG") == 0) {
                 // §124 枱架入口：即刻請求入 config mode（跳過方向盤長按偵測，
@@ -492,6 +511,9 @@ static bool teslaHandleCommandChar(uint8_t c) {
                               "~CFGSET=<key>=<值>, ~RST"
 #ifdef ENABLE_LED_LINK
                               ", ~LED（取證）/ ~LED=scan / ~LED=<mac> / ~LED=on|off / ~LED=clr"
+#endif
+#if HUD_BLEGALAXY
+                              ", ~BLE（取證）/ ~BLE=burst / ~BLE=win=0|1"
 #endif
                               ")\n", name);
             }
@@ -823,6 +845,10 @@ void TeslaSerial::addScanDiag(const char* name, const char* mac, int16_t rssi, b
 
 // 唯一車況鏈路。掃描：active，interval 100 ms／window 50 ms，時長 3 s；
 // 同一輪起掃最快相隔 **2 秒**（見上面重連引擎），兼顧連線成功率與渲染效能。
+// ⚠ callback 用**檔內靜態單例**（§151 連同觀察窗都要食呢一份）：舊寫法每輪起掃都
+//   `new TITAAdvertisedDeviceCallbacks()` 而 deleteCallbacks=false ⇒ 每 2 秒漏一粒。
+static TITAAdvertisedDeviceCallbacks s_titaScanCallbacks;
+
 void TeslaSerial::startNimBleFallbackScan() {
     if (s_radioPaused) return;          // §124：config mode 唔碰 BLE 棧
     if (s_nimbleClientConnected || s_nimbleClientConnecting) return;
@@ -839,12 +865,51 @@ void TeslaSerial::startNimBleFallbackScan() {
     diagSetState(BLE_SCANNING);
     Serial.println("[TeslaBleHost] Native NimBLE active scanning for 'TITA' transmitter (3s)...");
     NimBLEScan* pScan = NimBLEDevice::getScan();
-    pScan->setAdvertisedDeviceCallbacks(new TITAAdvertisedDeviceCallbacks(), false);
+    pScan->setAdvertisedDeviceCallbacks(&s_titaScanCallbacks, false);
     pScan->setActiveScan(true);
     pScan->setInterval(160);   // 100 ms (unit 0.625 ms)
     pScan->setWindow(80);      // 50 ms
     pScan->start(3, nullptr, false);
 }
+
+// ============================================================================
+// §151 被動觀察窗（P 檔星系雷達用）——射頻擁有權仍然只有一份
+// ----------------------------------------------------------------------------
+// 呢個函式係「雷達可唔可以食射頻」嘅**唯一答案**：所有拒絕條件喺度判，caller 唔准
+// 自己砌第二套「好似射頻閒置」嘅條件（分岔就係 §25⑦ 講嗰類缺陷）。
+//   • 一定要 `s_nimbleClientConnected`：未連線 ⇒ 重連引擎每 2 s 自己起 3 s 窗，
+//     呢度搶單例就係 §25 根因 2 嘅第二版；
+//   • 一定要 `!pScan->isScanning()`：射頻**物理上**俾人掃緊 ⇒ 硬讓（同 LED 閘第一層
+//     同一條規），唔准「插隊」；
+//   • callback 用車況鏈**自己嗰份**（s_titaScanCallbacks）⇒ 窗入面每條 result 照餵
+//     車況鏈匹配／燈帶順風車／scanCount 診斷，冇人可以餓死；
+//   • 刻意**唔做** diagSetState(BLE_SCANNING)：車況鏈狀態語義係「我哋嘅連結」，
+//     被動觀察唔係連結事件；亂 set 會令 LED 讓路閘同 UI 面板講假話。
+// 回 false 係「而家未輪到」，唔係「呢次用咗」⇒ caller（BleGalaxyRadar::radioTick）
+//   構造上唔准更新佢自己嗰份節拍（§25⑤ 反向 throttling 紅線）。
+// ============================================================================
+// ⚠ 成組包喺 HUD_BLEGALAXY：閘 0 ⇒ 呢度一句都唔編譯（照 §24「閘 0 時連 unused
+//   function 都唔留」口徑，先至量到出貨映像對 baseline 嘅真實差值）。
+#if HUD_BLEGALAXY
+bool TeslaSerial::requestObservedScanWindow(uint16_t duration_ms) {
+    if (s_radioPaused) return false;                 // config mode 已 deinit 棧
+    if (!NimBLEDevice::getInitialized()) return false;  // 棧未來過 ⇒ 唔准自己 init
+    if (!s_nimbleClientConnected || s_nimbleClientConnecting) return false;
+    NimBLEScan* pScan = NimBLEDevice::getScan();
+    if (pScan == nullptr || pScan->isScanning()) return false;
+
+    pScan->setAdvertisedDeviceCallbacks(&s_titaScanCallbacks, false);
+    pScan->setActiveScan(true);
+    pScan->setInterval(160);      // 同車況鏈逐位相同：射頻參數只准有一份
+    pScan->setWindow(80);
+    const uint16_t dur_s = (uint16_t)((duration_ms + 999u) / 1000u);
+    if (dur_s == 0) return false;
+    if (!pScan->start(dur_s, nullptr, false)) return false;
+    Serial.printf("[TeslaBleHost] observation scan window %us (galaxy radar; callbacks=car-link)\n",
+                  (unsigned)dur_s);
+    return true;
+}
+#endif  // HUD_BLEGALAXY
 
 void TeslaSerial::connectNimBleTarget(const void* devPtr) {
     NimBLEAddress targetAddr = s_targetNimbleAddress;
