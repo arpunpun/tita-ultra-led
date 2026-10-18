@@ -1034,6 +1034,8 @@ def main():
             if not chunk:
                 continue
             buf += chunk
+            if len(buf) > 65536:          # 同 V1 _read_loop 一口徑：無換行狂吐 byte 時護住記憶體
+                buf = buf[-1024:]
             while b"\n" in buf:
                 line, buf = buf.split(b"\n", 1)
                 s = line.decode("utf-8", "replace").strip()

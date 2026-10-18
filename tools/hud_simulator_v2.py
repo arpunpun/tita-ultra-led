@@ -1170,10 +1170,12 @@ class AppV2(v1.App):
         self.bg_log.pack(fill="both", expand=True)
 
         ttk.Label(f, foreground="#888", justify="left", text=(
-            "判讀表（~BLE dump 欄位，BleGalaxyRadar.cpp:840-842）：ios/xiaomi/google/other/"
+            "判讀表（~BLE dump 欄位，BleGalaxyRadar.cpp bleGalaxyDebugCommand）：ios/xiaomi/google/other/"
             "unknown=品牌粒子數；alive/vis=存活/可見節點；ing/evict=入環/逐出計數；\n"
             "win/refuse=觀察窗開成/被閘阻；burst=衝擊波進行中；r=目前半徑 px；"
-            "win_en=觀察窗开关；p=P 檔活躍位。自動脈衝：P 檔每 5 s 一次（BG_BURST_PERIOD_MS）。"
+            "win_en=觀察窗开关；p=P 檔活躍位。自動脈衝：P 檔每 5 s 一次（BG_BURST_PERIOD_MS）。\n"
+            "§157 成本賬：plots=本幀落筆嘗試（含 self-erase）／rows=最近補推帶行數（466 行≈28 ms 嗰條大頭）"
+            "/push=累計補推筆數；§158 歸因：pend=待擦痕跡節點數／pb=脈衝環未結清位／prows=累計推送行。"
         )).pack(anchor="w", pady=2)
 
     def bg_p_preset(self):
