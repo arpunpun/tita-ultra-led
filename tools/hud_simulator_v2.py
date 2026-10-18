@@ -253,27 +253,38 @@ def run_capture(argv):
         return -1, f"({e})"
 
 # ============================================================================
-# CyberStarfield G 路徑鏡像（逐字照抄 src/CyberStarfield.cpp:129-200 嘅整數運算）
+# CyberStarfield G 路徑鏡像（逐字照抄 src/CyberStarfield.cpp:154-241 嘅整數運算）
 #   常數來源全部標明 firmware 行號；改咗固件常數，呢度就要跟住改（同 V1 取證
 #   正則「固件改字就要跟住改」同一條紀律）。
 # ============================================================================
-CS_ACCEL_NUM_Q8 = 128      # CyberStarfield.h:80  raw·128/15 ≡ raw/30 G
-CS_ACCEL_DEN = 15          # CyberStarfield.h:81
-CS_G_CEIL_Q8 = 768         # CyberStarfield.h:82  ±3.0G 鉗位
-CS_TAU_LON_MS = 180        # CyberStarfield.h:83  縱向 EMA τ
-CS_TAU_LAT_MS = 90         # CyberStarfield.h:84  橫向 EMA τ
-CS_BRAKE_HOLD_MS = 500     # CyberStarfield.h:85  紅/琥珀調保持窗
-CS_VZ_BASE_Q8 = 256        # CyberStarfield.h:96  v=0 漂浮速度 1.0 wu/s
-CS_VZ_GAIN_Q8 = 384        # CyberStarfield.h:97  vz += v(m/s Q8)·1.5
-CS_BRAKE_K_Q8 = 320        # CyberStarfield.h:98  −G 拖累輻射速度
-CS_VP_LAT_GAIN = 55        # CyberStarfield.h:99  消失點橫向 px/G
-CS_VP_LON_GAIN = 55        # CyberStarfield.h:100 消失點縱向 px/G
-CS_LAT_SIGN = +1           # CyberStarfield.h:101 出廠值；A/B 要重燒，唔准喺呢度扮旋鈕
-CS_LON_SIGN = +1           # CyberStarfield.h:102 同上
-CS_LEVELS = 16             # CyberStarfield.h:107 淡入淡出級數
-CS_FADE_STEP_PER_S = 8     # CyberStarfield.h:108 每秒 8 級
-CS_FRAME_DT_MIN = 8        # .cpp:133 幀距鉗位下限
-CS_FRAME_DT_MAX = 250      # .cpp:133 幀距鉗位上限
+CS_ACCEL_NUM_Q8 = 128      # CyberStarfield.h:125 raw·128/15 ≡ raw/30 G
+CS_ACCEL_DEN = 15          # CyberStarfield.h:126
+CS_G_CEIL_Q8 = 768         # CyberStarfield.h:127 ±3.0G 鉗位
+CS_TAU_LON_MS = 90         # CyberStarfield.h:132 縱向 EMA τ（§157 180→90，跟手）
+CS_TAU_LAT_MS = 90         # CyberStarfield.h:133 橫向 EMA τ
+CS_BRAKE_HOLD_MS = 500     # CyberStarfield.h:134 紅/琥珀調保持窗
+CS_VZ_BASE_Q8 = 256        # CyberStarfield.h:137 v=0 漂浮速度 1.0 wu/s
+CS_VZ_GAIN_Q8 = 384        # CyberStarfield.h:138 vz += v(m/s Q8)·1.5
+CS_BRAKE_K_Q8 = 320        # CyberStarfield.h:139 −G 拖累輻射速度
+CS_VP_LAT_GAIN = 55        # CyberStarfield.h:140 消失點橫向 px/G
+CS_VP_LON_GAIN = 55        # CyberStarfield.h:141 消失點縱向 px/G
+CS_LAT_SIGN = +1           # CyberStarfield.h:142 出廠值；A/B 要重燒，唔准喺呢度扮旋鈕
+CS_LON_SIGN = +1           # CyberStarfield.h:143 同上
+CS_LEVELS = 16             # CyberStarfield.h:195 淡入淡出級數
+CS_FADE_STEP_PER_S = 8     # CyberStarfield.h:196 每秒 8 級
+CS_FRAME_DT_MIN = 8        # CyberStarfield.cpp:154 幀距鉗位下限（固件係字面量，冇 #define）
+CS_FRAME_DT_MAX = 250      # CyberStarfield.cpp:154 幀距鉗位上限
+
+# ---- §156/§157 丝長係數 streak_f（固件 .cpp:226-241，逐字同干）----
+#   呢度唔係裝飾：面板 sf 格就係板上 [CS] sf= 嘅預測值 ⇒ 城市 demo 之前可以喺
+#   枱架滑桿證「+4 tic 有冇反應」，唔使燒板。
+CS_STREAK_V_SHIFT = 6      # CyberStarfield.h:159 速度項 = v_q8 >> 6
+CS_STREAK_V_MAX = 72       # CyberStarfield.h:160 速度項封頂
+CS_STREAK_G_K = 220        # CyberStarfield.h:170 低段斜率（§157：120→220）
+CS_STREAK_G_KNEE_Q8 = 128  # CyberStarfield.h:171 轉折點 0.5 G；0 ⇒ 退回單段
+CS_STREAK_G_K2 = 80        # CyberStarfield.h:172 高段斜率
+CS_STREAK_GBRAKE_K = 96    # CyberStarfield.h:173 負 G 收回
+CS_STREAK_F_MAX = 200      # CyberStarfield.h:174 係數上限（鉗死 ⇒ 光柵步數有界）
 
 
 def cdiv(a, b):
@@ -301,6 +312,7 @@ class CsGPMirror:
         self.vp_dx = 0                 # 相對 CS_C 嘅偏移 px（固件 s_vp_* 減 CS_C）
         self.vp_dy = 0
         self.vz_q8 = CS_VZ_BASE_Q8
+        self.streak_f = 0            # .cpp:234 s_streak_f（退場後保留最後一值＝固件同款）
         self.brake_hold_left_ms = 0
         self._acc_on = 0               # .cpp:138/147 static acc（入/出各一隻，固件同款）
         self._acc_off = 0
@@ -359,7 +371,18 @@ class CsGPMirror:
         vz = CS_VZ_BASE_Q8 + ((v_q8 * CS_VZ_GAIN_Q8) >> 8)
         if self.g_lon_q8 < 0:
             vz -= ((-self.g_lon_q8) * CS_BRAKE_K_Q8) >> 8
-        self.vz_q8 = max(102, vz)                     # 0.4 wu/s 下限（.cpp:196）
+        self.vz_q8 = max(102, vz)                     # 0.4 wu/s 下限（.cpp:214）
+        # —— §156/§157 丝長係數 streak_f（.cpp:226-241，逐字同干：低段 220／高段 80@0.5G）——
+        f = min(v_q8 >> CS_STREAK_V_SHIFT, CS_STREAK_V_MAX)
+        if self.g_lon_q8 > 0:
+            if CS_STREAK_G_KNEE_Q8 and self.g_lon_q8 > CS_STREAK_G_KNEE_Q8:
+                f += ((CS_STREAK_G_KNEE_Q8 * CS_STREAK_G_K) >> 8) + \
+                     (((self.g_lon_q8 - CS_STREAK_G_KNEE_Q8) * CS_STREAK_G_K2) >> 8)
+            else:
+                f += (self.g_lon_q8 * CS_STREAK_G_K) >> 8
+        elif self.g_lon_q8 < 0:
+            f -= ((-self.g_lon_q8) * CS_STREAK_GBRAKE_K) >> 8
+        self.streak_f = clampi(f, 0, CS_STREAK_F_MAX)
         return self
 
     # —— 顯示換算（只准喺呢度見 float）——
@@ -1015,13 +1038,14 @@ class AppV2(v1.App):
         self.sc_lbl.pack(side="left", padx=8)
 
         # 鏡像表：每格講「固件度而家應該係咩」，全部读 CsGPMirror 一份狀態
-        gf = ttk.LabelFrame(f, text="G 值鏡像（CyberStarfield.cpp:162-200 同干整數路徑）")
+        gf = ttk.LabelFrame(f, text="G 值鏡像（CyberStarfield.cpp:182-241 同干整數路徑）")
         gf.pack(fill="x", pady=4)
         self.cs_mirror = CsGPMirror()
         self.cs_lbls = {}
         cells = [("g_lon", "縱向 G（Q8 EMA）"), ("g_lat", "橫向 G（Q8 EMA）"),
                  ("vp", "消失點偏移 dx/dy px"), ("vz", "輻射速度 vz wu/s"),
-                 ("level", "淡入級 level/16"), ("hold", "紅調保持窗 ms")]
+                 ("level", "淡入級 level/16"), ("hold", "紅調保持窗 ms"),
+                 ("sf", "丝長係數 sf（[CS] sf= 預測）")]
         for i, (key, txt) in enumerate(cells):
             r = ttk.Frame(gf); r.pack(fill="x", padx=4)
             ttk.Label(r, text=txt, width=22, anchor="w").pack(side="left")
@@ -1109,6 +1133,10 @@ class AppV2(v1.App):
         self.cs_lbls["vz"].configure(text=f"{m.vz:.2f} wu/s")
         self.cs_lbls["level"].configure(text=f"{m.level}/{CS_LEVELS}")
         self.cs_lbls["hold"].configure(text=f"{m.brake_hold_left_ms}")
+        # sf 直譯成人眼讀得明嘅嘢：外圈（off=226）丝長 px＝off−off·256/(256+sf)
+        px = 226 - 226 * 256 // (256 + m.streak_f) if m.streak_f else 0
+        self.cs_lbls["sf"].configure(
+            text=f"sf={m.streak_f} ext={m.streak_f // 40} 外圈丝長{px}px")
 
     # ---------------- tab ②：星系雷達 ~BLE ----------------
     def _build_blegalaxy_tab(self, f):
@@ -1435,12 +1463,13 @@ def _v2_selfcheck() -> int:
     m = CsGPMirror(); m.level = CS_LEVELS; m.g_lon_q8 = 255
     m.update(0, "D", 30, 0, 100)
     check("微步到 256", m.g_lon_q8 == 256, f"q8={m.g_lon_q8}")
-    # 5) 幀距鉗位：dt=1000 ⇒ α 照 dt=250 計：step=(256·α)>>8，α=(256·250)//430=148
-    #    （若冇鉗位 α=(256·1000)//1180=216 ⇒ step 216≠148，一幀就分岔到肉眼見得到）
+    # 5) 幀距鉗位：dt=1000 ⇒ α 照 dt=250 計：step=(256·α)>>8，α=(256·250)//340=188
+    #    （若冇鉗位 α=(256·1000)//(1000+90)=234 ⇒ step 234≠188，一幀就分岔。
+    #    ⚠ §157 起 α 期望值係**由 CS_TAU_LON_MS 派生**，唔准再硬編 148（τ 一郁就過時）。）
     m = CsGPMirror(); m.level = CS_LEVELS
     a250 = (256 * 250) // (250 + CS_TAU_LON_MS)
     m.update(0, "D", 30, 0, 1000)
-    check("dt=1000 照 250 計", m.g_lon_q8 == ((256 * a250) >> 8) and a250 == 148,
+    check("dt=1000 照 250 計", m.g_lon_q8 == ((256 * a250) >> 8),
           f"q8={m.g_lon_q8} α250={a250}")
     # 6) 消失點：1.0G 橫向 ⇒ dx=55（raw30→q8 256→256*55/256=55，鉗 ±55）
     m = _feed(CsGPMirror(), 0, 30, 100, 200)
@@ -1452,6 +1481,32 @@ def _v2_selfcheck() -> int:
     check("vz 靜止=1.0", abs(m.vz - 1.0) < 0.01, f"vz={m.vz}")
     m = _feed(CsGPMirror(), -120, 0, 100, 200)   # 縱向 -120 raw ⇒ 目標 -4.0G 鉗到 -3.0G ⇒ 拖累 3·1.25=3.75
     check("vz 下限 0.4", abs(m.vz - 0.4) < 0.01, f"vz={m.vz}")
+    # 7b) §157 城市反應（丝長折線低段 220／高段 80@0.5G ＋ τ_LON 180→90）：
+    #     用家判詞「城市中 0–60 都會緩速～想見到更好嘅效果」⇒ 呢度要**可重現**地證
+    #     「+4 tic（0.13 G）都有反應」，唔准靠眼。60 幀足以食完 EMA（微步保證到點）。
+    def _settle(spd, raw_lon, frames=60):
+        mm = CsGPMirror(); mm.level = CS_LEVELS
+        for _ in range(frames):
+            mm.update(spd, "D", raw_lon, 0, 100)
+        return mm
+    m = _settle(30, 4)
+    check("sf 城市 +4tic@30km/h ⇒ 62", m.streak_f == 62 and m.g_lon_q8 == 34,
+          f"sf={m.streak_f} q8={m.g_lon_q8}")
+    m2 = _settle(30, 15)
+    m3 = _settle(30, 16)
+    check("sf 轉折點 g_q8=128 連續（143→145，唔准跳格）",
+          m2.streak_f == 143 and m3.streak_f == 145,
+          f"rl15={m2.streak_f} rl16={m3.streak_f}")
+    m = _settle(30, 25)
+    check("sf 實車全油門 +25tic ⇒ 169（未頂死，留頭份）", m.streak_f == 169,
+          f"sf={m.streak_f}")
+    m = _settle(30, 90)
+    check("sf 上限照鉗 200（光柵最坏情況冇變）", m.streak_f == 200, f"sf={m.streak_f}")
+    mm = CsGPMirror(); mm.level = CS_LEVELS
+    n = 0
+    while mm.g_lon_q8 < 32 and n < 40:        # τ90：3 幀×120 ms 就到 0.94 目標
+        mm.update(30, "D", 4, 0, 120); n += 1
+    check("τ90 城市目標落定 ≤4 幀（舊 τ180 要 6 幀）", n <= 4, f"frames={n}")
     # 8) 淡入/退場閘：P 檔 ⇒ level 落 0 ⇒ 物理唔算（跟隨器歸零）
     m = _feed(CsGPMirror(), 30, 0, 100, 100)
     for _ in range(300):

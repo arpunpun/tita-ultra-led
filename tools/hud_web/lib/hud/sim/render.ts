@@ -6,7 +6,7 @@
 //   文字經 lvfont.ts 用韌體同一張 glyph bitmap 繪製（逐位一致）。
 //
 // 圖層 z-order（spec §0，由底到頂）：
-//   bg → bg_car(P) → aeb → pedal → traffic_light → ap_warning_box → rim（大燈/煞車/AP/BSM/轉向/車門）
+//   bg → aeb → pedal → traffic_light → ap_warning_box → rim（大燈/煞車/AP/BSM/轉向/車門）
 //   → drive（speed_box/fsd/loading/charging → §S3 G 球【§148 已退場】）→ TPMS → limit/temp → 門弧
 //   → lv_layer_top（gear/heading/sentry）。
 // ⚠ §148（2026-10-18）：用家直令「D檔刪除左下角的 G force」⇒ G 球由本合成退場
@@ -50,9 +50,8 @@ export function renderDisplay(ctx: CanvasRenderingContext2D, s: SimCtx): void {
   const pMain = s.state.hasEverLinked || charge;
 
   if (m.gear === "P") {
-    // 背景車身圖僅 P 檔（NaviUI.cpp s_bg_car_img；§115 16:9 畫布 465×262，
-    //   BG_CAR_X/Y=0/90 ⇒ 車身墨帶還原喺 y166..304）
-    if (s.sprites.neonCar) ctx.drawImage(s.sprites.neonCar.cv, 0, 90);
+    // 2026-10-18 用家「P 檔刪除中間車的圖片」：§115 背景車身圖（s_bg_car_img，
+    //   465×262 @ (0,90)）已從韌體成組刪除 ⇒ P 檔背景恆純黑，呢度唔再 drawImage。
     if (pMain) renderChargeView(ctx, s);
     else renderLoadingView(ctx, s);
     // §116④c：溫度膠囊喺 P 檔**常駐**（泊車＋充電中都顯示），槽位 y312..337

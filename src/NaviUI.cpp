@@ -158,10 +158,12 @@ uint32_t g_navi_fullinv[NAVI_FULLINV_N] = {};
 // 1. 動態全屏背景層 (R檔紅底 / N檔灰底 / 其餘透明)
 static lv_obj_t* s_bg_layer = nullptr;
 
-// 1.05 Model Y 車身背景圖（P 檔／充電介面專用，最底 layer）。
-//  建立位置就在 s_bg_layer 之後、s_aeb_layer 之前 ⇒ z 序永遠喺所有內容之下。
-static lv_obj_t* s_bg_car_img = nullptr;
-static bool      s_bg_car_on  = false;
+// 1.05（2026-10-18 用家「P 檔刪除中間車的圖片」）：側視 neon Model Y 背景車身圖
+//  成組刪除（物件／檔位邊沿 show-hide／BG_CAR_X-Y 常數），P 檔背景留純黑。
+//  資產檔 `src/lv_bg_neon_car.*` 保留俾工具鏈讀（hud_web 仍 load 佢做資產檢視）；
+//  冇咗消費者之後 gc-sections 自己削走：map 記 `.rodata.lv_bg_neon_car_map 0x3b7cc`
+//  ＝243,660 B 喺 Discarded 區，firmware.bin 2,687,264 → 2,443,360（2026-10-19 實測）
+//  ⇒ 留檔零 flash 成本，唔使為省空間刪檔。
 
 // 2. R 檔外框閃爍環。遠光燈頂部藍色天幕／HIGH BEAM 字樣冇渲染消費者：b26 bit4
 //  第一程恆 1（車上自動遠光即「長開」），原廠語義未閉環前按「寧缺勿誤」不畫；
@@ -205,7 +207,6 @@ static bool     s_r_speed_roll_init = false;
 
 // P 檔 Loading 畫面（未連線時顯示）
 static lv_obj_t* s_p_loading_box = nullptr;
-static lv_obj_t* s_p_loading_arc = nullptr;
 static lv_obj_t* s_p_loading_lbl = nullptr;
 static lv_obj_t* s_p_loading_sub = nullptr;
 
@@ -2661,18 +2662,8 @@ void NaviUI::init() {
     lv_obj_set_style_radius(s_bg_layer, LV_RADIUS_CIRCLE, 0);
     lv_obj_center(s_bg_layer);
 
-    // ／：P 檔背景車身圖——§115 側視 neon Model Y 16:9（assets/neon_car_v3.png，
-    //  2048×1152 黑底縮 465×262 原樣焗 TRUE_COLOR），擺 (BG_CAR_X,BG_CAR_Y)=(0,90)
-    //  還原車身視覺位。建立位置喺 s_bg_layer 之後、s_aeb_layer 之前 ⇒ z 序永遠
-    //  喺所有數字／圖形／AEB 紅底之下。
-    // 466×466 物件，一次失效＝一次全幀推送（HUD_FULL_REFRESH=1）⇒ 只准喺**檔位
-    //  切換**嗰下 show/hide（見更新段 s_bg_car_on），唔准逐幀寫座標或透明度。
-    s_bg_car_img = lv_img_create(lv_scr_act());
-    lv_img_set_src(s_bg_car_img, &lv_bg_neon_car);
-    lv_obj_set_size(s_bg_car_img, lv_bg_neon_car.header.w, lv_bg_neon_car.header.h);
-    make_clean_box(s_bg_car_img);
-    lv_obj_set_pos(s_bg_car_img, BG_CAR_X, BG_CAR_Y);
-    lv_obj_add_flag(s_bg_car_img, LV_OBJ_FLAG_HIDDEN);
+    // 2026-10-18 用家「P 檔刪除中間車的圖片」⇒ §115 側視 neon Model Y 背景車身圖
+    //  （465×262 @ (0,90)）成組刪除，P 檔背景留純黑。
 
     // AEB 紅色背景層（緊貼 s_bg_layer 之後建立 ⇒ 永遠喺所有數字/圖形**之下**，
     //   即「背景變紅色」而非前景遮罩）
@@ -3009,7 +3000,7 @@ void NaviUI::init() {
     // §114 車內外溫度膠囊（參考圖雙色 pill）：藍＝車內（風扇＋「22°C」）喺左、
     //   橙＝車外（太陽＋「28°C」）喺右。圖標 CHROMA_KEYED（黑=透明）直接貼漸變底；
     //   膠囊內數字恆白（§145 取消 §112 temp_band_color 色帶；底色係唯一色語意）。
-    //   幾何（§121 加字加大：96×30 @ CENTER(∓52,−160)，字 ms16→ms22）：
+    //   幾何（§157b 加字加大：96×30 @ CENTER(∓52,−160)，字 ms16→ms22）：
     //   x 左 137..232／右 234..329、y 頂槽 58..88（舊 60..86）——中心距 104
     //   ⇒ 中縫 8 px 照守；P 槽（y313..343）純黑真空帶照常食
     //   （車身墨跡到 304、續航行 ms48 墨跡頂 346 ⇒ 上下縫 ~9／3 px，
@@ -3039,7 +3030,7 @@ void NaviUI::init() {
             lv_img_set_src(ic, icon_src);
             lv_obj_align(ic, LV_ALIGN_LEFT_MID, 6, 0);
             *lbl_out = lv_label_create(pill);
-            // §121 用家「P 檔顯示溫度嘅文字加大」：ms16→ms22（膠囊同步 96×30，
+            // §157b 用家「P 檔顯示溫度嘅文字加大」：ms16→ms22（膠囊同步 96×30，
             //   見 NaviUI.h TEMP_PILL_*）。P 槽同頂槽共用呢兩個物件，靜態字型
             //   唔使行 §137「HOLD」嗰條運行期換字路。
             lv_obj_set_style_text_font(*lbl_out, &lv_font_montserrat_22, 0);
@@ -3202,20 +3193,9 @@ void NaviUI::init() {
     lv_obj_center(s_p_loading_box);
     lv_obj_add_flag(s_p_loading_box, LV_OBJ_FLAG_HIDDEN);
 
-    // 464 框呼吸燈光環（§106：466 框弧外緣 y=−1 出屏被裁成頂部 1px 黑線 ⇒ 收 2px）
-    s_p_loading_arc = lv_arc_create(s_p_loading_box);
-    lv_obj_set_size(s_p_loading_arc, 464, 464);
-    lv_arc_set_rotation(s_p_loading_arc, 0);
-    lv_arc_set_bg_angles(s_p_loading_arc, 0, 360);
-    lv_arc_set_angles(s_p_loading_arc, 0, 360);
-    lv_obj_set_style_arc_width(s_p_loading_arc, 8, LV_PART_MAIN);
-    lv_obj_set_style_arc_color(s_p_loading_arc, lv_color_make(20, 30, 45), LV_PART_MAIN);
-    lv_obj_set_style_arc_rounded(s_p_loading_arc, false, LV_PART_MAIN);
-    lv_obj_set_style_arc_width(s_p_loading_arc, 8, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_color(s_p_loading_arc, lv_color_make(0x00, 0xE6, 0x76), LV_PART_INDICATOR);
-    lv_obj_set_style_arc_rounded(s_p_loading_arc, false, LV_PART_INDICATOR);
-    lv_obj_remove_style(s_p_loading_arc, NULL, LV_PART_KNOB);
-    lv_obj_center(s_p_loading_arc);
+    // 2026-10-18 用家「connecting 介面 取消綠色外框」：464 框全圓環（MAIN (20,30,45)
+    //   ＋INDICATOR 綠 0x00E676，靜態無動畫）成組刪除。只刪綠會留返暗藍底軌做「外框」，
+    //   同用家意圖相反 ⇒ 兩條一齊刪。
 
     s_p_loading_lbl = lv_label_create(s_p_loading_box);
     lv_obj_set_style_text_font(s_p_loading_lbl, &lv_font_montserrat_28, 0);
@@ -4993,16 +4973,19 @@ void NaviUI::update(const TeslaCarStatus& car) {
     // 1 Hz 取證：rl=/rr=（總線 raw tic）同 lvl=/lat=/lon= 一齊睇 ⇒ 刻度（÷30）啱唔啱
     // 就以滑桿对帳；判「有冇拖累前景」照 [FRAMESTAT]。
     // §155 加三欄成本/行為賬（用家判詞「看不見／等於冇效果」要可判，唔准靠眼）：
-    //   ext= 本幀拖尾階梯（0..4）⇒ 同 lon= 對帳就知道閘有冇食到日常加速度；
+    //   §156：**ext= 語義改變**——拖尾階梯已刪，ext= 而家係「丝長取證桶」sf/40（0..5）；
+    //     新欄 **sf= 係連續丝長係數（0..200）先係真相** ⇒ 台階測試要睇 sf 有冇跟 rl
+    //     連續爬升（舊階梯嘅病係「死住一截再爆一档」，sf 先至量到）。
     //   rows= 本幀推送帶高 ⇒ ×0.06 ms/行（§131 模型）就係星場嘅推送賬；
     //   px= 自上次印行以來嘅光柵嘗試粒數（即「粒/秒」）⇒ 光柵賬，讀後歸零。
     static uint32_t s_cs_log_ms = 0;
     if (s_cs_log_ms == 0 || (uint32_t)(now - s_cs_log_ms) >= 1000u) {
         s_cs_log_ms = now;
-        Serial.printf("[CS] lon=%d lat=%d lvl=%d act=%d v=%d rl=%d rr=%d ext=%d rows=%d px=%lu\n",
+        Serial.printf("[CS] lon=%d lat=%d lvl=%d act=%d v=%d rl=%d rr=%d sf=%d ext=%d rows=%d px=%lu\n",
                       CyberStarfield::gLonQ8(), CyberStarfield::gLatQ8(),
                       CyberStarfield::level(), (int)CyberStarfield::isActive(),
                       (int)car.speed, (int)car.accelLongitudinal, (int)car.accelLateral,
+                      CyberStarfield::streakF(),
                       CyberStarfield::extLadder(), CyberStarfield::lastBandRows(),
                       (unsigned long)CyberStarfield::drainPixelStat());
     }
@@ -5026,14 +5009,17 @@ void NaviUI::update(const TeslaCarStatus& car) {
         BleRadarStats bg_st;
         BleGalaxyRadar::stats(&bg_st);
         Serial.printf("[BG] ios=%d xiao=%d goog=%d oth=%d unk=%d alive=%d vis=%d "
-                      "ing=%lu evict=%lu win=%lu refuse=%lu burst=%d r=%d\n",
+                      "ing=%lu evict=%lu win=%lu refuse=%lu burst=%d r=%d "
+                      "plots=%u rows=%u push=%lu\n",
                       (int)bg_st.count[BRAND_APPLE], (int)bg_st.count[BRAND_XIAOMI],
                       (int)bg_st.count[BRAND_GOOGLE], (int)bg_st.count[BRAND_OTHER_PHONE],
                       (int)bg_st.count[BRAND_UNKNOWN], (int)bg_st.alive,
                       BleGalaxyRadar::activeNodes(),
                       (unsigned long)bg_st.ingested, (unsigned long)bg_st.evicted,
                       (unsigned long)bg_st.windows, (unsigned long)bg_st.windowRefused,
-                      (int)bg_st.burstActive, BleGalaxyRadar::burstRadiusPx());
+                      (int)bg_st.burstActive, BleGalaxyRadar::burstRadiusPx(),
+                      (unsigned)bg_st.plots, (unsigned)bg_st.rows,
+                      (unsigned long)bg_st.pushes);
     }
 #endif  // HUD_DEBUG_UI
 #endif  // HUD_BLEGALAXY
@@ -5343,19 +5329,8 @@ void NaviUI::update(const TeslaCarStatus& car) {
         }
     }
 
-    // 背景車身圖——只喺 P 檔出現（充電子視圖本身就住喺 `gear=='P'` 分支入面，
-    //  所以一條條件已經覆蓋 P 檔 及 充電介面）。D／R／N 一律熄咗佢：
-    //  光毯／巨型車速／胎壓膠囊都係前景，背景留黑先有對比。
-    // 295×225 物件 ⇒ 一次展現＝一次全幀推送（HUD_FULL_REFRESH=1），故用 bool
-    // 快取，只喺檔位邊沿寫一次；唔准每幀 clear/add flag（／ 同一條紅線）。
-    {
-        const bool bg_car_on = (car.gear == 'P');
-        if (bg_car_on != s_bg_car_on) {
-            s_bg_car_on = bg_car_on;
-            if (bg_car_on) navi_show(s_bg_car_img);
-            else lv_obj_add_flag(s_bg_car_img, LV_OBJ_FLAG_HIDDEN);
-        }
-    }
+    // 2026-10-18 用家「P 檔刪除中間車的圖片」：呢度原本係「背景車身圖只喺 P 檔
+    // show／其余檔位 hide」嘅檔位邊沿段，物件已連同 init 一齊刪 ⇒ P 檔背景恆純黑。
 
     // ================= 檔位主視圖邏輯 (P:統一版面,D:車速,R:倒車車速,N:N字)=================
     if (car.gear == 'P') {

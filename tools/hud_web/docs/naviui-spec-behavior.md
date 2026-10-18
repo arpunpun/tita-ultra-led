@@ -67,8 +67,13 @@ const bool p_main_view = s_has_ever_linked || charge_view_active(car);
 - `p_main_view == true` → 顯示充電盒 `s_p_charging_box`（L4215）。
 - `false` → 顯示 Loading 盒 `s_p_loading_box`（L4222-4223）。
 
-### 2.3 背景車身圖（L3924）
-僅 `gear == 'P'` 時顯示 `s_bg_car_img`（443×443 置中 (11,11)，BG_CAR_X/Y = 0）。
+### 2.3 背景車身圖（2026-10-18 用家「P 檔刪除中間車的圖片」⇒ 已刪除）
+舊 §113→§115：`gear == 'P'` 時顯示 `s_bg_car_img`（側視 neon Model Y 465×262 @ (0,90)）。
+現況：物件、`s_bg_car_on` 檔位邊沿段同 `BG_CAR_X/Y` 常數已從 `NaviUI.cpp/.h` 移除，
+P 檔背景恆純黑 ⇒ **模擬器唔准再畫車身圖**。資產 `src/lv_bg_neon_car.c` 保留俾本工具
+讀圖（`DisplayTab` 資產檢視照舊），但 firmware 嗰邊冇咗消費者 ⇒ gc-sections 已削走
+243,660 B（2026-10-19 查 `firmware.map`：`.rodata.lv_bg_neon_car_map 0x3b7cc` 喺
+Discarded 區，`firmware.bin` 2,687,264 → 2,443,360）。
 
 ### 2.4 時鐘（L4205-4210）
 - 條件：充電盒內恆顯示。
@@ -167,9 +172,8 @@ out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
 - 降級路徑（PSRAM 攞唔起）：`lv_arc_set_angles(s_arc_charging, 0, soc_ring*360/100)` + INDICATOR 色 = 分級色（L4170-4176）。
 - **任何外環提示弧（車門/BSM/轉向/煞車/大燈）或 AP 頂帶可見 ⇒ 退回 canvas 弄髒路徑**（提示弧永遠贏過充電環）。
 
-### 2.10 Loading 畫面（未連過線嘅 P 檔；建立於 L2346-2382）
-- 弧：464×464、stroke 8px、angles 0..360（全圓）、MAIN 色 (20,30,45)、INDICATOR 色 (0x00,0xE6,0x76)。
-- **源碼冇任何逐幀改角度/轉動嘅代碼**（NaviUI.h 舊註「角度逐幀變」已過時）⇒ Loading 環係**靜態**。
+### 2.10 Loading 畫面（未連過線嘅 P 檔）
+- **外框環已刪除**（2026-10-18 用家「connecting 介面 取消綠色外框」）：舊 §106 464×464、stroke 8px、0..360 全圓（MAIN (20,30,45) 底軌＋INDICATOR 綠 0x00E676，源碼從冇逐幀改角度 ⇒ 靜態環）成組移除；只刪綠會留返暗藍底軌做「外框」，同指令相反 ⇒ 兩條一齊刪。
 - 文字：`"CONNECTING"` ms_28 白 @CENTER(0,-128)；`"WAITING FOR VEHICLE"` ms_16 (140,170,205) @CENTER(0,-100)。
 
 ### 2.11 BLE 除錯面板（naviui_render_ble_debug L2664-2746；僅 HUD_DEBUG_UI，只喺 Loading 盒內）
@@ -476,7 +480,7 @@ out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
 
 ## 7. 源碼搵唔到 / 已停用嘅行為（無得模擬，須再查）
 
-1. **Loading 環動畫**：NavIUI.h 舊註聲稱逐幀變角度，但源碼只建一次、從未改角度 ⇒ 靜態。
+1. **Loading 環動畫**：NavIUI.h 舊註聲稱逐幀變角度，但源碼只建一次、從未改角度 ⇒ 靜態。（2026-10-18：成組環已刪除，見 §2.10。）
 2. **哨兵真 trigger**：`sentryModeState` → 閃光**冇 wiring**；只可手動 `~SENT`。
 3. **倒車測距**：raw76 冇欄位；R 檔只顯示車速，無距離雷達（radarValid 恆 false）。
 4. **角距標記**：cornerRadar* 恆 false ⇒ 舊閘死碼；§115④ 已改由舵角觸發（唔再「永不顯示」）；§140 載體由「◀▶ label」換做自繪實心三角（ms22 冇呢兩粒 glyph，placeholder 空心方＝用家 R 檔相片見到的「兩個方型」）。

@@ -15,46 +15,147 @@
 #include "TeslaSerial.h"
 
 // ----------------------------------------------------------------------------
-// 0) 256 點正弦表（鐵律 1：渲染／物理迴圈內唔准 float／sinf()／cosf()）
-//    index 0..255 ≡ 0°..360°，值域 −127..+127；餘弦＝同表進 64 格。
-//    座標：x = C + (r·cos)>>7、y = C + (r·sin)>>7；r ≤ 226 ⇒ |偏移| ≤ 225 ✓
+// 0) 1024 點弦表（int16 Q14）—— §157 升格根因：舊 256 點 int8 表喺 r=222 嘅
+//    **振幅**格距係 222/127 ≈ 1.75 px、**角度**格距 5.45 px ⇒ 屏幕位構造上 snap
+//    唔齊（外圈拖尾叠死喺亮核頭上、脈衝環 cardinal 豁口 7 px，全部由此嚟）。
+//    1024 點 Q14 ⇒ 角度格距 r·2π/1024 = 1.36 px @r=222、振幅格距 0.0135 px
+//    ⇒ 「2 px 弧長步进」必然落喺唔同像素，唔使第二份插值。
+//    鐵律 1 照守：查表＋移位，渲染迴圈冇 float／sinf()／cosf()。
+//    index 0..1023 ≡ 0°..360°（Q16 角 th 進 6 位）；餘弦＝同表進 256 格。
+//    DRAM：表 +1.8 KB，但 §157 撤走拖尾歷史陣 −1.7 KB ⇒ 成檔淨 ≈ +0.1 KB。
 // ----------------------------------------------------------------------------
-DRAM_ATTR static const int8_t SIN_LUT_256[256] = {
-       0,   3,   6,   9,  12,  16,  19,  22,
-      25,  28,  31,  34,  37,  40,  43,  46,
-      49,  51,  54,  57,  60,  63,  65,  68,
-      71,  73,  76,  78,  81,  83,  85,  88,
-      90,  92,  94,  96,  98, 100, 102, 104,
-     106, 107, 109, 111, 112, 113, 115, 116,
-     117, 118, 120, 121, 122, 122, 123, 124,
-     125, 125, 126, 126, 126, 127, 127, 127,
-     127, 127, 127, 127, 126, 126, 126, 125,
-     125, 124, 123, 122, 122, 121, 120, 118,
-     117, 116, 115, 113, 112, 111, 109, 107,
-     106, 104, 102, 100,  98,  96,  94,  92,
-      90,  88,  85,  83,  81,  78,  76,  73,
-      71,  68,  65,  63,  60,  57,  54,  51,
-      49,  46,  43,  40,  37,  34,  31,  28,
-      25,  22,  19,  16,  12,   9,   6,   3,
-       0,  -3,  -6,  -9, -12, -16, -19, -22,
-     -25, -28, -31, -34, -37, -40, -43, -46,
-     -49, -51, -54, -57, -60, -63, -65, -68,
-     -71, -73, -76, -78, -81, -83, -85, -88,
-     -90, -92, -94, -96, -98,-100,-102,-104,
-    -106,-107,-109,-111,-112,-113,-115,-116,
-    -117,-118,-120,-121,-122,-122,-123,-124,
-    -125,-125,-126,-126,-126,-127,-127,-127,
-    -127,-127,-127,-127,-126,-126,-126,-125,
-    -125,-124,-123,-122,-122,-121,-120,-118,
-    -117,-116,-115,-113,-112,-111,-109,-107,
-    -106,-104,-102,-100, -98, -96, -94, -92,
-     -90, -88, -85, -83, -81, -78, -76, -73,
-     -71, -68, -65, -63, -60, -57, -54, -51,
-     -49, -46, -43, -40, -37, -34, -31, -28,
-     -25, -22, -19, -16, -12,  -9,  -6,  -3
+DRAM_ATTR static const int16_t SINCOS_LUT_1024[1024] = {
+         0,    101,    201,    302,    402,    503,    603,    703,
+       804,    904,   1005,   1105,   1205,   1305,   1406,   1506,
+      1606,   1706,   1806,   1906,   2005,   2105,   2205,   2304,
+      2404,   2503,   2603,   2702,   2801,   2900,   2999,   3098,
+      3196,   3295,   3393,   3491,   3590,   3688,   3785,   3883,
+      3981,   4078,   4175,   4273,   4370,   4466,   4563,   4659,
+      4756,   4852,   4948,   5044,   5139,   5234,   5330,   5425,
+      5519,   5614,   5708,   5802,   5896,   5990,   6083,   6177,
+      6270,   6362,   6455,   6547,   6639,   6731,   6822,   6914,
+      7005,   7095,   7186,   7276,   7366,   7456,   7545,   7634,
+      7723,   7811,   7900,   7988,   8075,   8162,   8249,   8336,
+      8423,   8509,   8594,   8680,   8765,   8850,   8934,   9018,
+      9102,   9185,   9268,   9351,   9433,   9515,   9597,   9678,
+      9759,   9840,   9920,  10000,  10079,  10158,  10237,  10315,
+     10393,  10471,  10548,  10625,  10701,  10777,  10852,  10927,
+     11002,  11076,  11150,  11224,  11297,  11369,  11441,  11513,
+     11585,  11655,  11726,  11796,  11865,  11934,  12003,  12071,
+     12139,  12206,  12273,  12339,  12405,  12471,  12536,  12600,
+     12664,  12728,  12791,  12853,  12915,  12977,  13038,  13099,
+     13159,  13219,  13278,  13336,  13394,  13452,  13509,  13566,
+     13622,  13678,  13733,  13787,  13841,  13895,  13948,  14000,
+     14052,  14104,  14154,  14205,  14255,  14304,  14353,  14401,
+     14449,  14496,  14542,  14588,  14634,  14679,  14723,  14767,
+     14810,  14853,  14895,  14936,  14977,  15018,  15058,  15097,
+     15136,  15174,  15212,  15249,  15285,  15321,  15356,  15391,
+     15425,  15459,  15492,  15524,  15556,  15587,  15618,  15648,
+     15678,  15706,  15735,  15762,  15790,  15816,  15842,  15867,
+     15892,  15916,  15940,  15963,  15985,  16007,  16028,  16048,
+     16068,  16088,  16106,  16124,  16142,  16159,  16175,  16191,
+     16206,  16220,  16234,  16247,  16260,  16272,  16283,  16294,
+     16304,  16314,  16323,  16331,  16339,  16346,  16352,  16358,
+     16363,  16368,  16372,  16375,  16378,  16380,  16382,  16383,
+     16383,  16383,  16382,  16380,  16378,  16375,  16372,  16368,
+     16363,  16358,  16352,  16346,  16339,  16331,  16323,  16314,
+     16304,  16294,  16283,  16272,  16260,  16247,  16234,  16220,
+     16206,  16191,  16175,  16159,  16142,  16124,  16106,  16088,
+     16068,  16048,  16028,  16007,  15985,  15963,  15940,  15916,
+     15892,  15867,  15842,  15816,  15790,  15762,  15735,  15706,
+     15678,  15648,  15618,  15587,  15556,  15524,  15492,  15459,
+     15425,  15391,  15356,  15321,  15285,  15249,  15212,  15174,
+     15136,  15097,  15058,  15018,  14977,  14936,  14895,  14853,
+     14810,  14767,  14723,  14679,  14634,  14588,  14542,  14496,
+     14449,  14401,  14353,  14304,  14255,  14205,  14154,  14104,
+     14052,  14000,  13948,  13895,  13841,  13787,  13733,  13678,
+     13622,  13566,  13509,  13452,  13394,  13336,  13278,  13219,
+     13159,  13099,  13038,  12977,  12915,  12853,  12791,  12728,
+     12664,  12600,  12536,  12471,  12405,  12339,  12273,  12206,
+     12139,  12071,  12003,  11934,  11865,  11796,  11726,  11655,
+     11585,  11513,  11441,  11369,  11297,  11224,  11150,  11076,
+     11002,  10927,  10852,  10777,  10701,  10625,  10548,  10471,
+     10393,  10315,  10237,  10158,  10079,  10000,   9920,   9840,
+      9759,   9678,   9597,   9515,   9433,   9351,   9268,   9185,
+      9102,   9018,   8934,   8850,   8765,   8680,   8594,   8509,
+      8423,   8336,   8249,   8162,   8075,   7988,   7900,   7811,
+      7723,   7634,   7545,   7456,   7366,   7276,   7186,   7095,
+      7005,   6914,   6822,   6731,   6639,   6547,   6455,   6362,
+      6270,   6177,   6083,   5990,   5896,   5802,   5708,   5614,
+      5519,   5425,   5330,   5234,   5139,   5044,   4948,   4852,
+      4756,   4659,   4563,   4466,   4370,   4273,   4175,   4078,
+      3981,   3883,   3785,   3688,   3590,   3491,   3393,   3295,
+      3196,   3098,   2999,   2900,   2801,   2702,   2603,   2503,
+      2404,   2304,   2205,   2105,   2005,   1906,   1806,   1706,
+      1606,   1506,   1406,   1305,   1205,   1105,   1005,    904,
+       804,    703,    603,    503,    402,    302,    201,    101,
+         0,   -101,   -201,   -302,   -402,   -503,   -603,   -703,
+      -804,   -904,  -1005,  -1105,  -1205,  -1305,  -1406,  -1506,
+     -1606,  -1706,  -1806,  -1906,  -2005,  -2105,  -2205,  -2304,
+     -2404,  -2503,  -2603,  -2702,  -2801,  -2900,  -2999,  -3098,
+     -3196,  -3295,  -3393,  -3491,  -3590,  -3688,  -3785,  -3883,
+     -3981,  -4078,  -4175,  -4273,  -4370,  -4466,  -4563,  -4659,
+     -4756,  -4852,  -4948,  -5044,  -5139,  -5234,  -5330,  -5425,
+     -5519,  -5614,  -5708,  -5802,  -5896,  -5990,  -6083,  -6177,
+     -6270,  -6362,  -6455,  -6547,  -6639,  -6731,  -6822,  -6914,
+     -7005,  -7095,  -7186,  -7276,  -7366,  -7456,  -7545,  -7634,
+     -7723,  -7811,  -7900,  -7988,  -8075,  -8162,  -8249,  -8336,
+     -8423,  -8509,  -8594,  -8680,  -8765,  -8850,  -8934,  -9018,
+     -9102,  -9185,  -9268,  -9351,  -9433,  -9515,  -9597,  -9678,
+     -9759,  -9840,  -9920, -10000, -10079, -10158, -10237, -10315,
+    -10393, -10471, -10548, -10625, -10701, -10777, -10852, -10927,
+    -11002, -11076, -11150, -11224, -11297, -11369, -11441, -11513,
+    -11585, -11655, -11726, -11796, -11865, -11934, -12003, -12071,
+    -12139, -12206, -12273, -12339, -12405, -12471, -12536, -12600,
+    -12664, -12728, -12791, -12853, -12915, -12977, -13038, -13099,
+    -13159, -13219, -13278, -13336, -13394, -13452, -13509, -13566,
+    -13622, -13678, -13733, -13787, -13841, -13895, -13948, -14000,
+    -14052, -14104, -14154, -14205, -14255, -14304, -14353, -14401,
+    -14449, -14496, -14542, -14588, -14634, -14679, -14723, -14767,
+    -14810, -14853, -14895, -14936, -14977, -15018, -15058, -15097,
+    -15136, -15174, -15212, -15249, -15285, -15321, -15356, -15391,
+    -15425, -15459, -15492, -15524, -15556, -15587, -15618, -15648,
+    -15678, -15706, -15735, -15762, -15790, -15816, -15842, -15867,
+    -15892, -15916, -15940, -15963, -15985, -16007, -16028, -16048,
+    -16068, -16088, -16106, -16124, -16142, -16159, -16175, -16191,
+    -16206, -16220, -16234, -16247, -16260, -16272, -16283, -16294,
+    -16304, -16314, -16323, -16331, -16339, -16346, -16352, -16358,
+    -16363, -16368, -16372, -16375, -16378, -16380, -16382, -16383,
+    -16383, -16383, -16382, -16380, -16378, -16375, -16372, -16368,
+    -16363, -16358, -16352, -16346, -16339, -16331, -16323, -16314,
+    -16304, -16294, -16283, -16272, -16260, -16247, -16234, -16220,
+    -16206, -16191, -16175, -16159, -16142, -16124, -16106, -16088,
+    -16068, -16048, -16028, -16007, -15985, -15963, -15940, -15916,
+    -15892, -15867, -15842, -15816, -15790, -15762, -15735, -15706,
+    -15678, -15648, -15618, -15587, -15556, -15524, -15492, -15459,
+    -15425, -15391, -15356, -15321, -15285, -15249, -15212, -15174,
+    -15136, -15097, -15058, -15018, -14977, -14936, -14895, -14853,
+    -14810, -14767, -14723, -14679, -14634, -14588, -14542, -14496,
+    -14449, -14401, -14353, -14304, -14255, -14205, -14154, -14104,
+    -14052, -14000, -13948, -13895, -13841, -13787, -13733, -13678,
+    -13622, -13566, -13509, -13452, -13394, -13336, -13278, -13219,
+    -13159, -13099, -13038, -12977, -12915, -12853, -12791, -12728,
+    -12664, -12600, -12536, -12471, -12405, -12339, -12273, -12206,
+    -12139, -12071, -12003, -11934, -11865, -11796, -11726, -11655,
+    -11585, -11513, -11441, -11369, -11297, -11224, -11150, -11076,
+    -11002, -10927, -10852, -10777, -10701, -10625, -10548, -10471,
+    -10393, -10315, -10237, -10158, -10079, -10000,  -9920,  -9840,
+     -9759,  -9678,  -9597,  -9515,  -9433,  -9351,  -9268,  -9185,
+     -9102,  -9018,  -8934,  -8850,  -8765,  -8680,  -8594,  -8509,
+     -8423,  -8336,  -8249,  -8162,  -8075,  -7988,  -7900,  -7811,
+     -7723,  -7634,  -7545,  -7456,  -7366,  -7276,  -7186,  -7095,
+     -7005,  -6914,  -6822,  -6731,  -6639,  -6547,  -6455,  -6362,
+     -6270,  -6177,  -6083,  -5990,  -5896,  -5802,  -5708,  -5614,
+     -5519,  -5425,  -5330,  -5234,  -5139,  -5044,  -4948,  -4852,
+     -4756,  -4659,  -4563,  -4466,  -4370,  -4273,  -4175,  -4078,
+     -3981,  -3883,  -3785,  -3688,  -3590,  -3491,  -3393,  -3295,
+     -3196,  -3098,  -2999,  -2900,  -2801,  -2702,  -2603,  -2503,
+     -2404,  -2304,  -2205,  -2105,  -2005,  -1906,  -1806,  -1706,
+     -1606,  -1506,  -1406,  -1305,  -1205,  -1105,  -1005,   -904,
+      -804,   -703,   -603,   -503,   -402,   -302,   -201,   -101,
 };
-#define BG_SIN(a)   (SIN_LUT_256[(uint8_t)(a)])
-#define BG_COS(a)   (SIN_LUT_256[(uint8_t)(((a) + 64) & 0xFF)])
+#define BG_SIN(th)   (SINCOS_LUT_1024[((uint16_t)(th) >> 6) & 0x3FF])
+#define BG_COS(th)   (SINCOS_LUT_1024[(((uint16_t)(th) >> 6) + 256) & 0x3FF])
 
 // ----------------------------------------------------------------------------
 // 1) 5 品牌 × 6 級實色表（鐵律 4：查表即色，冇混合、冇運行期砌色）
@@ -79,7 +180,8 @@ DRAM_ATTR static const uint8_t BG_CORE_MODE[BRAND_COUNT] = { 2, 2, 2, 1, 0 };
 //   0＝1×1 微光、1＝2×2 亮核、2＝3×3 十字
 
 // ----------------------------------------------------------------------------
-// 2) 軌道桶角速度（開普勒 T ∝ R^1.5；桶中心半徑 70..212 px，週期 5.0..26.3 s）
+// 2) 軌道桶角速度（開普勒 T ∝ R^1.5；§157 數據帶 65..222 ⇒ 桶中心 75..212 px，
+//    週期 5.0..26.3 s。呢份表同弧長拖尾無關——拖尾唔食時間，只食 r）
 //    單位＝θ 單位/秒（一整圈 65536）；dθ = ω·dt_ms/1000 ⇒ 最大乘積 13107·250 撞唔到 int32
 // ----------------------------------------------------------------------------
 DRAM_ATTR static const uint16_t BG_OMEGA[BG_OMEGA_BUCKETS] = {
@@ -109,19 +211,17 @@ struct BleStarNode {
     uint16_t theta;              // Q16 角（uint16 自然回繞＝一整圈，順時針＝递增）
     int32_t  r_q8;               // 顯示半徑 Q8 px（0＝未起手）
     uint8_t  level;              // 1..BG_LEVELS（0＝完全唔畫）
-    uint16_t th[BG_TRAIL_N];     // 拖尾歷史：存「角＋半徑」而唔係屏幕位
-    int16_t  tr[BG_TRAIL_N];     //   ⇒ 禁區/幾何一改就全域生效，且永遠唔會拖出跨屏垃圾線
-    uint32_t next_sample_ms;
     uint32_t excite_until_ms;
     uint32_t fade_acc;
-    int16_t  hx, hy;             // 本幀頭部屏幕位
     uint8_t  visible;
-    // —— §153 self-erase 憑據：上幀**打算畫**嘅幾何（唔記「實際寫入咗邊粒」，因為
-    //   閘 ② 彈走嘅位置留低都係無害 no-op——擦除只認「*px == 上幀呢個位嘅色」）——
-    uint16_t pth[BG_TRAIL_N];    // 上幀拖尾角／半徑（照 th/tr 同一套坐標系）
-    int16_t  ptr[BG_TRAIL_N];
-    int16_t  phx, phy;           // 上幀亮核中心
-    uint8_t  pbrand;             // 上幀品牌（色由 LUT 重算 ⇒ 唔使存色）
+    // —— §153 self-erase 憑據：上幀**打算畫**嘅幾何。§157 起只需要 (θ, r) 一對——
+    //   拖尾改「由當前 (θ,r) 倒退固定弧長」解析生成 ⇒ 繪製同結清食同一個函數、
+    //   同一份輸入（判據只准有一份，砌第二份就係 §25⑦ 嗰類分岔缺陷），舊 th[]/tr[]/
+    //   pth[]/ptr[] 四列歷史陣整套撤走（節點 104 B → 48 B，見檔尾帳）。
+    //   色由 (pbrand, plevel, pexcite) 經 LUT 重算 ⇒ 唔使存色、唔使存屏幕位。
+    uint16_t ptheta;             // 上幀角
+    int32_t  pr_q8;              // 上幀半徑 Q8
+    uint8_t  pbrand;             // 上幀品牌
     uint8_t  plevel;             // 上幀淡入階（決定邊一 k 有嘗試畫）
     uint8_t  pexcite;            // 上幀亮核係咪激發白
     uint8_t  pdrawn;             // 有未結清嘅繪製痕跡（1＝要擦）
@@ -137,6 +237,14 @@ static uint32_t s_last_push_ms = 0;
 //   §152 星場條碼堆積嘅根因形態）⇒ 改由 bg_active_band() 現計「待擦 ∪ 待畫」聯集。
 static uint32_t s_bg_frame_id = 1;   // 每次 updateFrame 遞增；phid 用佢閘「同幀唔准重擦」
 static uint32_t s_ingested = 0, s_evicted = 0, s_windows = 0, s_refused = 0;
+// §157 落筆賬（照 §155 [CS] 三欄成本口徑；「加強咗但冇代價」呢類說話之前必須有數）：
+//   plots＝本幀**寫入嘗試**數（updateFrame 歸零、跨 composite/present 累積；stats 由
+//     另一支任務讀 ⇒ 可能有半幀抖動，屬調試計數唔係真相帳）；
+//   rows＝最近一次自主補推嘅推送帶行數（呢個先係 USB 成本大頭：§155 量過 466 行 ≈28 ms）；
+//   push ＝累計自主補推筆數（同 [FRAMESTAT] 嘅幀數對帳，判有冇拖慢前景）。
+static uint16_t s_bg_plots = 0;
+static uint16_t s_bg_rows = 0;
+static uint32_t s_bg_pushes = 0;
 static uint32_t s_last_window_ms = 0;
 static uint32_t s_last_burst_ms = 0;
 static uint8_t  s_window_enabled = 1;
@@ -172,11 +280,12 @@ static inline bool bg_in_band(int x, int y) {
     return (r2 >= BG_R_IN2) && (r2 <= BG_R_OUT2);
 }
 
-// 極速極座標→屏幕位（查表＋移位；r_q8 係 Q8 px）
+// 極速極座標→屏幕位（查表＋移位；r_q8 係 Q8 px、th 係 Q16 角）
+//   §157：>>7（int8 振幅）→ >>14（int16 振幅），配合 1024 點表先至撑得住 2 px 弧長步进。
 static inline void bg_polar(int32_t r_q8, uint16_t th, int* x, int* y) {
-    const int32_t r = r_q8 >> 8;
-    *x = BG_C + (int32_t)((int32_t)BG_COS(th) * r >> 7);
-    *y = BG_C + (int32_t)((int32_t)BG_SIN(th) * r >> 7);
+    const int32_t r = r_q8 >> 8;                      // r ≤ 226 ⇒ |偏移| ≤ 225 ✓
+    *x = BG_C + ((int32_t)BG_COS(th) * r >> 14);
+    *y = BG_C + ((int32_t)BG_SIN(th) * r >> 14);
 }
 
 // 判品牌——全倉唯一一份（公司 ID／子類型／三條服務全部由呼叫端打包成純資料）
@@ -227,6 +336,7 @@ void BleGalaxyRadar::init() {
     s_last_now_ms = 0; s_last_push_ms = 0;
     s_bg_frame_id = 1;                    // §153：池靜態零初始化 ⇒ pdrawn 全 0，起錨安全
     s_ingested = 0; s_evicted = 0; s_windows = 0; s_refused = 0;
+    s_bg_plots = 0; s_bg_rows = 0; s_bg_pushes = 0;      // §157 落筆賬
     s_last_window_ms = 0; s_last_burst_ms = 0;
     s_burst_r_q8 = 0; s_burst_on = 0;
     s_pb_r_q8 = 0; s_pb_drawn = 0; s_pb_phid = 0;   // §153
@@ -318,7 +428,6 @@ void BleGalaxyRadar::noteAdvertised(const BleGalaxyAdv& adv) {
         s_node[idx].rssi_q4 = rssi_q4_new;            // 首樣本唔滤（唔造假歷史）
         // 規格書 §2：初始角 = mac_hash & 0xFFFF ⇒ 同一部機永遠同一相位，分佈均勻
         s_node[idx].theta = (uint16_t)(id & 0xFFFFu);
-        s_node[idx].next_sample_ms = now;
     } else {
         s_node[idx].brand = brand;
         // 一階低通 α=1/4（Q4 定點；算術移位對負數向下取整——EMA 單調，唔影響收斂）
@@ -347,7 +456,8 @@ static void bg_step_node(BleStarNode& nd, uint32_t dt, uint32_t now, int p_on) {
     }
 
     // —— 顯示半徑：RSSI(Q4) → 目標半徑(Q8 px) → 每幀 EMA 逼近 ——
-    //   R_target = 60 + (−rssi − 35)·(222−60)/60（規格書 §2：−35 dBm ⇒ 60 px、−95 ⇒ 222 px）
+    //   R_target = 65 + (−rssi − 35)·(222−65)/60（§157：MIN 60→65 留閘 ① 餘裕；
+    //   −35 dBm ⇒ 65 px、−95 ⇒ 222 px）
     int32_t nrm_q4 = -(int32_t)nd.rssi_q4 - BG_RSSI_ZERO_Q4;
     if (nrm_q4 < 0) nrm_q4 = 0;
     if (nrm_q4 > BG_RSSI_SPAN_Q4) nrm_q4 = BG_RSSI_SPAN_Q4;
@@ -363,13 +473,11 @@ static void bg_step_node(BleStarNode& nd, uint32_t dt, uint32_t now, int p_on) {
     nd.theta = (uint16_t)((uint32_t)nd.theta +
                           ((uint32_t)BG_OMEGA[bucket] * dt) / BG_OMEGA_DIV);
 
-    // —— 拖尾取樣（每 BG_TRAIL_TICK_MS 一格；存角＋半徑，唔存屏幕位）——
-    if (nd.next_sample_ms == 0 || (uint32_t)(now - nd.next_sample_ms) >= BG_TRAIL_TICK_MS) {
-        for (int k = BG_TRAIL_N - 1; k > 0; k--) { nd.th[k] = nd.th[k - 1]; nd.tr[k] = nd.tr[k - 1]; }
-        nd.th[0] = nd.theta;
-        nd.tr[0] = (int16_t)(nd.r_q8 >> 8);
-        nd.next_sample_ms = now;
-    }
+    // §157：舊「每 40 ms 存一格 (θ,r) 歷史」整套撤走——拖尾像素改由 bg_node_pixels()
+    //   喺繪製那一刻按弧長解析反算（dθ = ARC_PX·k·10430/r）。時基取樣係呢檔觀感單調
+    //   嘅根因：同一格時間對應嘅**弧長**跨 8 個軌道桶差 16 倍 ⇒ 內圈變虛線、外圈叠死。
+    //   解析生成另外買一條免費性質：拖尾全部同頭部共半徑 ⇒ 閘 ①（環帶）對成粒嘅
+    //   取決一致，唔會再出現「頭喺帶內、尾已經出帶」嘅半截粒子。
 
     // —— 脈衝掃過 ⇒ 短暫閃白 ——
     if (s_burst_on) {
@@ -379,11 +487,10 @@ static void bg_step_node(BleStarNode& nd, uint32_t dt, uint32_t now, int p_on) {
         }
     }
 
-    // —— 頭部屏幕位（推送帶聯集喺 §153 由 bg_active_band() 現計「待擦 ∪ 待畫」，
+    // —— 可見性（推送帶聯集喺 §153 由 bg_active_band() 現計「待擦 ∪ 待畫」，
     //    唔再喺呢度積 y——level==0 嗰陣都要擦得）——
     int hx, hy;
     bg_polar(nd.r_q8, nd.theta, &hx, &hy);
-    nd.hx = (int16_t)hx; nd.hy = (int16_t)hy;
     nd.visible = (nd.level > 0 && bg_in_band(hx, hy)) ? 1 : 0;
 }
 
@@ -418,6 +525,7 @@ void BleGalaxyRadar::updateFrame(uint8_t gear, uint32_t now_ms) {
     }
 
     s_bg_frame_id++;                              // §153：幀號（self-erase 判「同幀唔准重擦」）
+    s_bg_plots = 0;                               // §157：本幀落筆計數由呢一刻重新起手
 
     for (int i = 0; i < BG_MAX_NODES; i++) {
         if (s_node[i].id == 0) continue;
@@ -465,27 +573,41 @@ static inline void bg_put(uint16_t* buf, int y_base, int y_first, int y_last,
     if (hi && y > *hi) *hi = y;
     if (buf == nullptr) return;                        // 只計帶（bg_active_band 路徑）
     if (y < y_first || y > y_last) return;             // slice 外：留返比下一個 slice／下一幀
+    s_bg_plots++;                                      // §157 落筆嘗試（含擦除）
     uint16_t* px = &buf[(size_t)(y - y_base) * BG_SCREEN + x];
     if (erase) { if (*px == col) *px = 0; }            // 只認得上幀呢度寫過嘅色
     else if (*px == 0) *px = col;                      // 閘 ②：黑像素先寫（前景墨自保）
 }
 
-// 一粒節點嘅全部像素（拖尾＋亮核）。erase=0 畫／1 擦；buf==nullptr 只計 y 聯集。
+// 一粒節點嘅全部像素（弧長拖尾＋亮核）。erase=0 畫／1 擦；buf==nullptr 只計 y 聯集。
+//   §157：輸入由「兩條歷史陣（th[]/tr[]）」收做「一對 (θ, r)」——頭部＋拖尾每一格都係
+//   bg_polar(r, θ − Δθ_k)，Δθ_k = BG_TRAIL_ARC_PX·k·10430/r ⇒ **弧距恆定、與軌道桶無關**。
+//   繪製路徑同 bg_active_band() 聯集路徑食同一個函數、同一對輸入 ⇒ self-erase 幾何冇
+//   第二份真相（呢度就係 §153 收斂紀律嘅落點：改拖尾算法唔使改擦除簿記，因為簿記只記
+//   「意圖嘅輸入」而唔記「輸出嘅像素」）。
 static void bg_node_pixels(uint16_t* buf, int y_base, int y_first, int y_last,
-                           const uint16_t* th, const int16_t* tr, int hx, int hy,
+                           uint16_t theta, int32_t r_q8,
                            uint8_t brand, uint8_t level, uint8_t excite, int erase,
                            int* lo, int* hi) {
     const uint8_t b = (brand < BRAND_COUNT) ? brand : BRAND_UNKNOWN;
     const uint16_t* lut = BG_LUT[b];
     const int cap = (int)level - 1;                    // 淡入/淡出＝拖尾逐 k 開閘
     const int tl = BG_TRAIL_LEN[b];
+    const int32_t r = r_q8 >> 8;
+    int hx, hy;
+    bg_polar(r_q8, theta, &hx, &hy);
 
-    for (int k = 1; k < tl; k++) {                     // 拖尾（先畫尾 ⇒ 亮核永遠喺最上）
-        if (k > cap) continue;                         // 比核心仲亮嘅級：淡入中未開
-        int x, y;
-        bg_polar((int32_t)tr[k] * 256, th[k], &x, &y);
-        bg_put(buf, y_base, y_first, y_last, x, y,
-               lut[k < BG_LEVELS ? k : BG_LEVELS - 1], erase, lo, hi);
+    if (r > 0) {
+        for (int k = 1; k < tl; k++) {                 // 拖尾（先畫尾 ⇒ 亮核永遠喺最上）
+            if (k > cap) continue;                     // 比核心仲亮嘅級：淡入中未開
+            // 倒退 k 格弧長 ⇒ 角（純整數；uint16 自然回繞，減出負角照樣啱）
+            const uint16_t a = (uint16_t)(theta - (uint16_t)(
+                (BG_TRAIL_ARC_PX * (int32_t)k * (int32_t)BG_TH_PER_PX_Q0) / r));
+            int x, y;
+            bg_polar(r_q8, a, &x, &y);
+            bg_put(buf, y_base, y_first, y_last, x, y,
+                   lut[k < BG_LEVELS ? k : BG_LEVELS - 1], erase, lo, hi);
+        }
     }
 
     // 亮核（品牌高亮：核心唔食淡出衰減 ⇒ 最低階都睇到；激發窗內＝白）
@@ -510,18 +632,39 @@ static void bg_node_pixels(uint16_t* buf, int y_base, int y_first, int y_last,
     }
 }
 
-// 脈衝衝擊波：波前最亮＋兩圈回聲（256 步查表成圓，零三角函數、零 sqrt）
+// §157 中點圓（Bresenham）：每步 x+1、8 重對稱 ⇒ 周長 1 px 連續、純整數、零三角函數。
+//   舊 256 步極座標查表攤唔喺周長上：r=225 ⇒ 周長 1414 px、樣本距 5.5 px，再撞 int8
+//   振幅 snap ⇒ cardinal 附近最大跳 7 px（八個方位豁口，波前睇落係虛線唔係環）。
+//   閘 ①／② 照經 bg_put 逐粒落（本函數唔抄第二份遮罩邏輯）。
+static void bg_circle_pts(uint16_t* buf, int y_base, int y_first, int y_last,
+                          int r, uint16_t col, int erase, int* lo, int* hi) {
+    int x = 0, y = r, d = 3 - 2 * r;
+    while (x <= y) {
+        bg_put(buf, y_base, y_first, y_last, BG_C + x, BG_C - y, col, erase, lo, hi);
+        bg_put(buf, y_base, y_first, y_last, BG_C - x, BG_C - y, col, erase, lo, hi);
+        bg_put(buf, y_base, y_first, y_last, BG_C + x, BG_C + y, col, erase, lo, hi);
+        bg_put(buf, y_base, y_first, y_last, BG_C - x, BG_C + y, col, erase, lo, hi);
+        bg_put(buf, y_base, y_first, y_last, BG_C + y, BG_C - x, col, erase, lo, hi);
+        bg_put(buf, y_base, y_first, y_last, BG_C - y, BG_C - x, col, erase, lo, hi);
+        bg_put(buf, y_base, y_first, y_last, BG_C + y, BG_C + x, col, erase, lo, hi);
+        bg_put(buf, y_base, y_first, y_last, BG_C - y, BG_C + x, col, erase, lo, hi);
+        if (d < 0) { d += 4 * x + 6; }
+        else       { d += 4 * (x - y) + 10; y--; }
+        x++;
+    }
+}
+
+// 脈衝衝擊波：波前最亮＋兩圈回聲（三條同心中點圓）
+//   ⚠ 半徑上下各留 1 px（[BG_R_IN+1, BG_R_OUT−1]＝[61,225]）：中點圓徑向誤差 ≤0.5 px，
+//     落喺 60／226 呢兩個「恰好喺閘 ① 邊界」嘅半徑會俾 bg_in_band 成片彈走（host 實量
+//     r=60：344 粒彈 120＝環帶一半係豁口）。回聲圈 r−6／r−12 起手嗰兩幀正正踩呢條線，
+//     所以唔准只校波前。繪製同 self-erase 食同一個閘 ⇒ 彈走嘅粒構造上唔會留殘影。
 static void bg_burst_pixels(uint16_t* buf, int y_base, int y_first, int y_last,
                             int r0, int erase, int* lo, int* hi) {
     for (int ring = 0; ring < 3; ring++) {
         const int r = r0 - ring * 6;
-        if (r < BG_R_IN || r > BG_R_OUT) continue;
-        const uint16_t col = BG_LUT_BURST[ring];
-        for (int a = 0; a < 256; a++) {
-            const int x = BG_C + (int32_t)((int32_t)BG_COS(a) * r >> 7);
-            const int y = BG_C + (int32_t)((int32_t)BG_SIN(a) * r >> 7);
-            bg_put(buf, y_base, y_first, y_last, x, y, col, erase, lo, hi);
-        }
+        if (r < BG_R_IN + 1 || r > BG_R_OUT - 1) continue;
+        bg_circle_pts(buf, y_base, y_first, y_last, r, BG_LUT_BURST[ring], erase, lo, hi);
     }
 }
 
@@ -533,7 +676,7 @@ static void bg_paint_slice(uint16_t* buf, int y_base, int y_first, int y_last, u
         //     覆蓋到嗰一刀（present() 嘅帶照待擦像素計 ⇒ 構造上必然收斂）。
         if (nd.pdrawn && nd.phid != s_bg_frame_id) {
             int lo = BG_SCREEN, hi = -1;
-            bg_node_pixels(buf, y_base, y_first, y_last, nd.pth, nd.ptr, nd.phx, nd.phy,
+            bg_node_pixels(buf, y_base, y_first, y_last, nd.ptheta, nd.pr_q8,
                            nd.pbrand, nd.plevel, nd.pexcite, 1, &lo, &hi);
             if (hi < lo || (lo >= y_first && hi <= y_last)) nd.pdrawn = 0;
         }
@@ -542,11 +685,10 @@ static void bg_paint_slice(uint16_t* buf, int y_base, int y_first, int y_last, u
         //   舊像素餘渣永遠 leak）。
         if (nd.pdrawn && nd.phid != s_bg_frame_id) continue;
         const uint8_t exc = (nd.excite_until_ms != 0 && now < nd.excite_until_ms) ? 1 : 0;
-        bg_node_pixels(buf, y_base, y_first, y_last, nd.th, nd.tr, nd.hx, nd.hy,
+        bg_node_pixels(buf, y_base, y_first, y_last, nd.theta, nd.r_q8,
                        nd.brand, nd.level, exc, 0, nullptr, nullptr);
         // 記低本幀意圖（多次呼叫冪等：同色＋黑像素先寫閘 ⇒ 邊個先畫都一樣）
-        for (int k = 0; k < BG_TRAIL_N; k++) { nd.pth[k] = nd.th[k]; nd.ptr[k] = nd.tr[k]; }
-        nd.phx = nd.hx; nd.phy = nd.hy;
+        nd.ptheta = nd.theta; nd.pr_q8 = nd.r_q8;
         nd.pbrand = nd.brand; nd.plevel = nd.level; nd.pexcite = exc;
         nd.phid = s_bg_frame_id; nd.pdrawn = 1;
     }
@@ -571,12 +713,12 @@ static bool bg_active_band(int* y0o, int* y1o, uint32_t now) {
     for (int i = 0; i < BG_MAX_NODES; i++) {
         const BleStarNode& nd = s_node[i];
         if (nd.pdrawn && nd.phid != s_bg_frame_id)              // 待擦
-            bg_node_pixels(nullptr, 0, 0, BG_SCREEN - 1, nd.pth, nd.ptr, nd.phx, nd.phy,
+            bg_node_pixels(nullptr, 0, 0, BG_SCREEN - 1, nd.ptheta, nd.pr_q8,
                            nd.pbrand, nd.plevel, nd.pexcite, 1, &y0, &y1);
         if (nd.id == 0 || nd.level == 0 || !nd.visible) continue;
         if (nd.pdrawn && nd.phid != s_bg_frame_id) continue;    // 呢幀構造上唔會畫 ⇒ 唔使計
         const uint8_t exc = (nd.excite_until_ms != 0 && now < nd.excite_until_ms) ? 1 : 0;
-        bg_node_pixels(nullptr, 0, 0, BG_SCREEN - 1, nd.th, nd.tr, nd.hx, nd.hy,
+        bg_node_pixels(nullptr, 0, 0, BG_SCREEN - 1, nd.theta, nd.r_q8,
                        nd.brand, nd.level, exc, 0, &y0, &y1);  // 待畫
     }
     if (s_pb_drawn && s_pb_phid != s_bg_frame_id) {
@@ -621,6 +763,8 @@ bool BleGalaxyRadar::present(uint32_t now_ms) {
     bg_paint_slice(fb, 0, y0, y1, now_ms);
     // DCache 寫回由呼叫端跟 §106c 同一條規處理（本檔唔抄第二份 cache 口徑）
     s_port->push_rect(0, y0, BG_SCREEN - 1, y1);
+    s_bg_rows = (uint16_t)(y1 - y0 + 1);          // §157 推送帶行數（成本大頭）
+    s_bg_pushes++;
     s_last_push_ms = now_ms;
     return true;
 }
@@ -666,6 +810,9 @@ void BleGalaxyRadar::stats(BleRadarStats* out) {
     out->windows       = s_windows;
     out->windowRefused = s_refused;
     out->burstActive   = s_burst_on;
+    out->plots         = s_bg_plots;              // §157 落筆賬
+    out->rows          = s_bg_rows;
+    out->pushes        = s_bg_pushes;
 }
 
 bool BleGalaxyRadar::isActive() { return s_gear_p != 0; }
@@ -691,7 +838,8 @@ void bleGalaxyDebugCommand(const char* arg) {
     BleGalaxyRadar::stats(&st);
     if (arg == nullptr || arg[0] == '\0') {
         Serial.printf("[BG] ios=%d xiaomi=%d google=%d other=%d unknown=%d alive=%d vis=%d "
-                      "ing=%lu evict=%lu win=%lu refuse=%lu burst=%d r=%d win_en=%d p=%d\n",
+                      "ing=%lu evict=%lu win=%lu refuse=%lu burst=%d r=%d win_en=%d p=%d "
+                      "plots=%u rows=%u push=%lu\n",
                       (int)st.count[BRAND_APPLE], (int)st.count[BRAND_XIAOMI],
                       (int)st.count[BRAND_GOOGLE], (int)st.count[BRAND_OTHER_PHONE],
                       (int)st.count[BRAND_UNKNOWN], (int)st.alive,
@@ -700,7 +848,9 @@ void bleGalaxyDebugCommand(const char* arg) {
                       (unsigned long)st.windows, (unsigned long)st.windowRefused,
                       (int)st.burstActive, (int)(BleGalaxyRadar::burstRadiusPx()),
                       BleGalaxyRadar::windowEnabled() ? 1 : 0,
-                      BleGalaxyRadar::isActive() ? 1 : 0);
+                      BleGalaxyRadar::isActive() ? 1 : 0,
+                      (unsigned)st.plots, (unsigned)st.rows,
+                      (unsigned long)st.pushes);
         return;
     }
     if (strcmp(arg, "burst") == 0) {

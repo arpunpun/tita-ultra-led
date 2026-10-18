@@ -1,18 +1,12 @@
-// Loading 畫面（P 檔＋從未連過線；NaviUI.cpp init s_p_loading_box＋L4215-4223）。
-// 靜態環（源碼冇逐幀轉動）；文字 CENTER 對齊 ⇒ y_top = 233 + ofs − lineHeight/2。
-import { strokeArc } from "./geom";
+// Loading 畫面（P 檔＋從未連過線；NaviUI.cpp init s_p_loading_box）。
+// 2026-10-18 用家「connecting 介面 取消綠色外框」⇒ 靜態全圓環（MAIN (20,30,45) ＋
+// INDICATOR 綠 0x00E676）成組刪除，鏡像照删；文字 CENTER 對齊 ⇒ y_top = 233 + ofs − lineHeight/2。
 import type { SimCtx } from "./viewctx";
 
 const C = 233;
-const ARC_R_OUT = 232; // 464 框、stroke 8（spec §2.10）
-const ARC_W = 8;
 
 export function renderLoadingView(ctx: CanvasRenderingContext2D, s: SimCtx): void {
   const f = s.fonts;
-  // 全圓：MAIN 軌 (20,30,45) 底＋INDICATOR (0,230,118) 0..360 全圓
-  strokeArc(ctx, C, C, ARC_R_OUT, ARC_W, 0, 360, "#141e2d");
-  strokeArc(ctx, C, C, ARC_R_OUT, ARC_W, 0, 360, "#00e676");
-
   // "CONNECTING" ms_28 白 @CENTER(0,−128)
   f.ms28.draw(ctx, "CONNECTING", 0, C - 128 - f.ms28.lineHeight / 2, {
     color: "#ffffff",

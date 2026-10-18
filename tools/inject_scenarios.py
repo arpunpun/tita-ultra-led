@@ -534,6 +534,54 @@ def _s149_g_steps_seq(hold=2.5):
             yield st
 
 
+def _s156_starfield_demo_seq():
+    """§156 星場**目測演示**（只枱架，判詞＝用家對屏講嘢；串口行只係旁證）。
+    同 `g_force_steps` 嘅分別：嗰條係**訊號對帳台階**（逐檔验 lon=/lat=/sf= 數值），
+    本條係**視覺行程**——把「車速帶出嘅穿梭張力」排返喺最前，因為 `streak_f` 嘅
+    速度項（`v_q8>>6`）係唯一由慢到快連續變嘅輸入，純台階根本演示唔到佢。
+    ⚠ 必須 -cs 映像（default env 冇 HUD_CYBERSTAR ⇒ 粒場唔編譯）。
+    ⚠ 全程 D 檔＋speed > 15 ⇒ `show_fsd` 閘門閉，光毯唔會上屏（呢條正正想屏上
+      只剩星場，先至分得到「丝長」係咪真係郁）；第一段 v=8 除外（嗰段有光毯）。
+    預期 sf（`v_q8=speed·640/9`，速度項封頂 72；+G 每 1.0 G 加 120、−G 收回 96，
+    全部先過 EMA τ 180 ms ⇒ 每段首 0.5 s 係過渡，之後先係穩態）：
+        v=8  rl=0   ⇒ 8      v=40 rl=+25 ⇒ 143    v=40 rl=-19 ⇒ 0（收回點狀）
+        v=40 rl=+10 ⇒ 83     v=40 rl=+60 ⇒ 200(飽和 ext=5)   v=40 rr=+17 ⇒ 44＋甩尾
+    """
+    def step(sec, spd, lon=0, lat=0, label=""):
+        print(f"[cs156] {label}: gear=D v={spd} rl={lon:+4d} rr={lat:+4d}  "
+              f"預期 lon={int(lon * 128 / 15)}(钳±768) lat={int(lat * 128 / 15)}")
+        st = base(gear=4, uiSpeed=spd, steeringAngle=8192,
+                  accelLongitudinal=lon, accelLateral=lat)
+        t_end = time.monotonic() + sec
+        while time.monotonic() < t_end:
+            yield st
+
+    # ① 淡入（2 s 由黑升到 lvl 15）＋極慢巡航：丝長 8 ⇒ 基本係「星」唔係「丝」
+    yield from step(4.0, 8, label="fade-in 慢爬 v=8")
+    # ② 車速斜坡 8→40：呢段先係「由慢到快」嘅主角（sf 逐幀連續變長，冇階梯）
+    t0 = time.monotonic()
+    print("[cs156] ramp v=8→40 (+0.33G 輕加速)：速度項 8→44，sf 應連續爬升")
+    while time.monotonic() - t0 < 8.0:
+        spd = int(8 + 32 * (time.monotonic() - t0) / 8.0)
+        yield base(gear=4, uiSpeed=min(40, spd), steeringAngle=8192,
+                   accelLongitudinal=10, accelLateral=0)
+    # ③ 實車加速真值（Raw76Codec.cpp:266-268 一日樣本 ≈+25 tic）⇒ 長彗星
+    yield from step(5.0, 40, lon=25, label="實車加速 tic +25")
+    # ④ 飽和（演示上限，唔係實車常態）
+    yield from step(4.0, 40, lon=60, label="加速飽和 sf=200")
+    # ⑤ 實車回收真值（≈−19 tic）⇒ 丝收回点状＋琥珀（用家判词集中喺纵向呢度）
+    yield from step(5.0, 40, lon=-19, label="實車回收 tic -19")
+    # ⑥ 實車橫向真值（±17 tic）⇒ 消失點偏移＋丝條橫向甩尾（sf 冇變，只改方向）
+    yield from step(5.0, 40, lat=17, label="實車橫向 tic +17")
+    # ⑦ 退 P ⇒ self-erase（判词＝面板全黑：`lvl=0 rows=0 px=0`）
+    print("[cs156] exit -> P (self-erase)：預期 lvl→0 rows=0 px=0")
+    st = base(gear=1, uiSpeed=0, steeringAngle=8192)
+    t_end = time.monotonic() + 4.0
+    while time.monotonic() < t_end:
+        yield st
+
+
+
 SCENARIOS = {
     # ---- §135 複載重現（交通燈＋光毯＋速度＋BSM）：配 -inv env 攞 [INVCHK] ghost bbox
     "combo_s135":      lambda: _s135_combo_seq(),
@@ -547,6 +595,10 @@ SCENARIOS = {
     # ---- §149 G-Force 台階（**必須 -cs 映像**：default env 冇 HUD_CYBERSTAR ⇒ 粒場唔編譯）
     #   判詞＝每檔 `[CS] lon=/lat=/lvl=/act=/rl=/rr=` 對帳 raw·128/15（±768 鉗位）
     "g_force_steps":   lambda: _s149_g_steps_seq(),
+    # ---- §156 星場目測演示（**必須 -cs 映像**）：車速斜坡→實車加速 tic→飽和→
+    #   實車回收→實車橫向→退 P。判詞＝用家對屏講嘢；串口 `[CS] sf=/ext=/rows=/px=`
+    #   只係旁證（sf= 係連續真相，ext= 只係 sf/40 嘅取證桶）。
+    "starfield_demo":  lambda: _s156_starfield_demo_seq(),
     # ---- 死區噪音閘對測（fw 舵角死區 3°）：
     #   carpet_noise_r ⇒ ±2° 抖動必須零重繪（睇串口 `[FSD86] cb=…` 行核對）
     #   carpet_slowturn_d ⇒ 每幀 1° 慢扭仍要跟住舵（delta 對插值角累積跨過 3°）
