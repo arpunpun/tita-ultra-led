@@ -486,6 +486,53 @@ def _s138_tail_seq(hold=4.0):
             yield st
 
 
+# ============================================================================
+# §149 G-Force 台階（CyberStarfield 唯一合法消費者；要 `pio run -e …-cs` 嘅映像先測到）
+#   口徑照 `src/CyberStarfield.h:80`：raw76 `accelLongitudinal/accelLateral` 係 int8 tic，
+#   固件 Q8 = raw·128/15 ⇒ **raw 30 ≡ 1.00 G（lon=256）**、`CS_G_CEIL_Q8 768` ≡ raw ±90（±3 G）。
+#   ⇒ 每檔嘅預期 `[CS]` 數字（判詞靠數字唔靠眼）：
+#     raw=0→lon=0｜+15→128｜+30→256｜+60→512｜+90→768｜+127→**768（鉗位，唔准 1083）**
+#     −30→−256（另外觸發 `CS_BRAKE_HOLD_MS 500` 紅/琥珀保持窗）｜−127→−768
+#     橫向同式：lat=raw·128/15。
+#   ⚠ 前提全部係「構造上唔會錯」嘅閘，漏一條就係假「冇反應」：
+#     · 檔位必須 **D**（`CyberStarfield.cpp:137 want_on = (gear=='D')`；P/N/R ⇒ level 归零、
+#       `:160` 直接 return，兩粒 G slider 乜都唔會發生）；
+#     · 入場要 ~2 s 淡入（`CS_FADE_STEP_PER_S 8`／`CS_LEVELS 16`）⇒ hold 2.5 s 先攞到穩態；
+#     · default env 冇 `-DHUD_CYBERSTAR=1` ⇒ 粒場根本唔喺映像入面（度砌都唔會郁）。
+#   尾檔 deliberately 落 P：測 §152 self-erase（`act=0` 之後面板唔准留殘影）。
+#   ⚠ 尾檔 gear P **一定要連車速歸零**：固件仲裁「P＋車速>0 ⇒ 修正做 D」
+#     （`src/TeslaSerial.cpp:346`，GUI 顯示端同一句提示 `hud_simulator.py:796`）——
+#     本次第一次跑就中咗呢個坑：送 P＋40 km/h ⇒ 板仍然當 D，`lvl` 釘住 16 唔退場，
+#     睇落似「self-erase 壞咗」，其實係場景構造錯。
+# ============================================================================
+def _s149_g_steps_seq(hold=2.5):
+    steps = [
+        ("baseline 0g",        4, 40, 0, 0),
+        ("lon +0.5G",          4, 40, 15, 0),
+        ("lon +1.0G",          4, 40, 30, 0),
+        ("lon +2.0G",          4, 40, 60, 0),
+        ("lon +3.0G (=ceil)",  4, 40, 90, 0),
+        ("lon +127tic over",   4, 40, 127, 0),
+        ("lon -1.0G brake",    4, 40, -30, 0),
+        ("lon -3.0G brake",    4, 40, -90, 0),
+        ("lon -127tic over",   4, 40, -127, 0),
+        ("lat +1.0G",          4, 40, 0, 30),
+        ("lat +3.0G",          4, 40, 0, 90),
+        ("lat -1.5G",          4, 40, 0, -45),
+        ("lat+1G & lon-2G",    4, 40, -60, 30),
+        ("exit -> P (self-erase)", 1, 0, 0, 0),
+    ]
+    for label, gear, spd, lon, lat in steps:
+        gname = "PRND"[gear - 1]
+        print(f"[g149] {label}: gear={gname} v={spd} rl={lon:+4d} rr={lat:+4d}  "
+              f"預期 lon={int(lon * 128 / 15)}(鉗±768) lat={int(lat * 128 / 15)}")
+        st = base(gear=gear, uiSpeed=spd, steeringAngle=8192,
+                  accelLongitudinal=lon, accelLateral=lat)
+        t_end = time.monotonic() + hold
+        while time.monotonic() < t_end:
+            yield st
+
+
 SCENARIOS = {
     # ---- §135 複載重現（交通燈＋光毯＋速度＋BSM）：配 -inv env 攞 [INVCHK] ghost bbox
     "combo_s135":      lambda: _s135_combo_seq(),
@@ -496,6 +543,9 @@ SCENARIOS = {
     "carpet_sweep_r":  lambda: sweep_state(12, gear=2, speed=6),
     # ---- §138 尾段台階（判詞＝260..360 每檔 `[FSD86] bb=` 要單調變，唔准逐字相同）
     "carpet_tail_s138": lambda: _s138_tail_seq(),
+    # ---- §149 G-Force 台階（**必須 -cs 映像**：default env 冇 HUD_CYBERSTAR ⇒ 粒場唔編譯）
+    #   判詞＝每檔 `[CS] lon=/lat=/lvl=/act=/rl=/rr=` 對帳 raw·128/15（±768 鉗位）
+    "g_force_steps":   lambda: _s149_g_steps_seq(),
     # ---- 死區噪音閘對測（fw 舵角死區 3°）：
     #   carpet_noise_r ⇒ ±2° 抖動必須零重繪（睇串口 `[FSD86] cb=…` 行核對）
     #   carpet_slowturn_d ⇒ 每幀 1° 慢扭仍要跟住舵（delta 對插值角累積跨過 3°）
