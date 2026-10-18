@@ -1018,6 +1018,14 @@ def main():
     if name not in SCENARIOS:
         print(f"unknown scenario {name!r}; see --list")
         sys.exit(2)
+    # ⚠ LOOP 要喺開串口**之前**解析：舊次序下 `LOOP=abc` 會喺端口已開、reader 已起
+    #     之後先抛 ValueError（traceback 穿線程）⇒ 錯誤口徑改做「未食串口即講明走人」。
+    loop_raw = os.environ.get("LOOP", "1")
+    try:
+        loop = max(1, int(loop_raw))
+    except ValueError:
+        print(f"[inject] LOOP={loop_raw!r} 唔係整數 ⇒ 用 LOOP=<n>（n 係重複次數）")
+        sys.exit(2)
 
     try:
         ser = serial.Serial(port, 115200, timeout=0.05)
@@ -1065,7 +1073,6 @@ def main():
 
     # 枱架取證：LED 燈帶清除過期 NVS MAC 要「連續 4 次連線失敗」，每次俾 30 s 節流閘住
     #   ⇒ 單個 20 s 場景永遠唔夠一個週期。LOOP=n 把同一場景接連重跑 n 次（唔改場景本身）。
-    loop = max(1, int(os.environ.get("LOOP", "1")))
     gen = itertools.chain.from_iterable(SCENARIOS[name]() for _ in range(loop))
     tx = 0
     t_next = time.monotonic()
