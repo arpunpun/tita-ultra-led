@@ -634,54 +634,89 @@ def _s149_g_steps_seq(hold=2.5):
             yield st
 
 
-def _s156_starfield_demo_seq():
-    """§156/§157 星場**目測演示**（只枱架，判詞＝用家對屏講嘢；串口行只係旁證）。
+def _cs_expect_158(spd, lon=0, lat=0, frames=60, dt=100):
+    """§158 目測判詞嘅**預期值**：直接跑 tools/hud_simulator_v2.py 嘅 `CsGPMirror`（鏡像
+    ⇄ 固件常數由 selfcheck 閘 ⑧ 逐格對帳），呢度唔准再抄一份數字進文案。
+    回 (sf px, ext 桶, flow px/s, shear px/px, hot)；sf 係「深度 1.0 時嘅丝長 px」，
+    逐粒再乘 dq（0.5..2.5×）⇒ 面板睇落嘅長短係一個散布，唔係呢個單值。"""
+    m = hv.CsGPMirror()
+    m.level = hv.CS_LEVELS          # 跳過 2 s 淡入窗（本函數只答「穩定態」形態）
+    for _ in range(frames):
+        m.update(spd, "D", lon, lat, dt)
+    return (m.len_px, m.len_px // hv.CS_LEN_EXT_STEP, round(m.flow, 1),
+            round(m.shear_q8 / 256.0, 3), m.hot)
+
+
+def _s158_starfield_demo_seq():
+    """§158 平行剪切場**目測演示**（只枱架，判詞＝用家對屏講嘢；串口行只係旁證）。
     同 `g_force_steps` 嘅分別：嗰條係**訊號對帳台階**（逐檔验 lon=/lat=/sf= 數值），
-    本條係**視覺行程**，而且 ② 係**真·城市行程**：0→60 km/h 用 14 s（≈0.12 G ⇒
-    raw +4 tic），正正就係用家 2026-10-19 判詞「城市中 0–60 都會緩速～想見到更好
-    嘅效果」嗰個工況 ⇒ §157 折線（低段 220／高段 80@0.5 G）有冇食到，呢段答數。
+    本條係**視覺行程**，逐格答一條「呢次改動到底分唔分得開」嘅賬。
+
     ⚠ 必須 -cs 映像（default env 冇 HUD_CYBERSTAR ⇒ 粒場唔編譯）。
     ⚠ 除 ①／②（v≤15 有光毯）外，全程 speed > 15 ⇒ `show_fsd` 閘門閉，屏上只剩
-      星場，先至分得到「丝長」係咪真係郁。
-    預期 sf（§157 口徑，由 tools/hud_simulator_v2.py 嘅 `CsGPMirror` 逐字算出，
-    唔係手抄常數：`v_q8=speed·640/9`，速度項封頂 72；+G 低段每 1.0 G 加 220、
-    超過 0.5 G 轉 80；−G 每 1.0 G 收回 96；EMA τ 90 ms ⇒ 每段首 ~0.4 s 係過渡）：
-        ② rl=+4：v8→37  v20→51  v30→62  v40→73  v50→84  v60→95（外圈丝 29→62 px）
-        ③ v=30 rl=+8 ⇒ 91    ④ v=40 rl=+25 ⇒ 180    ⑤ rl=+60 ⇒ 200（飽和 ext=5）
-        ⑥ v=40 rl=-19 ⇒ 0（收回點狀）    ⑦ v=40 rr=+17 ⇒ 44（只改方向／甩尾）
+      星場，先至分得到「丝長／流速」係咪真係郁。
+
+    §158 三口徑分工（呢段先係本演示嘅判詞骨架，舊 §157 文案已連徑向模型一齊作廢）：
+      · 車速 → **只推流速** flow（40→346 px/s）；
+      · |G|  → **只推丝長** sf px（0 G ⇒ 圓點，唔准有速度加性底）；
+      · 橫 G → **只推剪切** shear（丝越長越斜，成場平行）。
+    ⇒ 舊版「一張放射圖案跟住消失點平移」嘅根源就係呢三條被速度混埋一齊；
+      演示入面每一格只郁一條，用家先至答到「郁嘅係邊樣」。
+    預期值一律由 `_cs_expect_158()` 現算現印（`[cs158]` 行），唔准喺文案抄死。
+
+    ⚠ 未收口（要枱架目測，唔准當已證，三條全部有掣、唔准靠改幾何答）：
+      · **色**：CS_HOT_MIN_Q8=32 ⇒ 0.125 G（≈+4 tic）就成場轉紅。②／③ 兩格就係呢档——
+        用家覺得「城市慢加速都紅晒」 ⇒ 只准郁 CS_HOT_MIN_Q8（抬到 ≈0.3 G）或
+        CS_HOT_ON_POS_G=0（退回 §148「只有回收先紅」），唔准順手改丝長；
+      · **流速刻度**：CS_FLOW_K_Q8／CS_FLOW_G_SHIFT ⇒ 判「快啲够唔够」，② 段係主判詞格；
+      · **剪切符號／斜率**：CS_LAT_SIGN／CS_TILT_K ⇒ ⑦ 段判「往邊邊倒、倒得够唔够」，
+        符號改唔到串口 ⇒ 一定要重燒先答得到。
     """
     def step(sec, spd, lon=0, lat=0, label=""):
-        print(f"[cs157] {label}: gear=D v={spd} rl={lon:+4d} rr={lat:+4d}  "
-              f"預期 lon={_cs_expect_q8(lon)}(固件鉗±768) lat={_cs_expect_q8(lat)}")
+        sf, ext, flow, shear, hot = _cs_expect_158(spd, lon, lat)
+        print(f"[cs158] {label}: gear=D v={spd} rl={lon:+4d} rr={lat:+4d}  "
+              f"預期 lon={_cs_expect_q8(lon)}(固件鉗±768) lat={_cs_expect_q8(lat)}  "
+              f"sf={sf}px ext={ext} flow={flow}px/s shear={shear:+.3f}px/px "
+              f"色={'熱(紅雨)' if hot else '青'}")
         st = base(gear=4, uiSpeed=spd, steeringAngle=8192,
                   accelLongitudinal=lon, accelLateral=lat)
         t_end = time.monotonic() + sec
         while time.monotonic() < t_end:
             yield st
 
-    # ① 淡入（2 s 由黑升到 lvl 16）＋極慢爬行：丝長 8 ⇒ 基本係「星」唔係「丝」
-    yield from step(4.0, 8, label="fade-in 慢爬 v=8")
-    # ② 城市 0→60 緩速（14 s，rl=+4 全程）：呢段就係用家個訴求本體
+    # ① 淡入＋極慢爬行（v=8、G=0）⇒ 全場**圓點**慢慢向下飄（sf=0）
+    #    呢格係「0 G 唔准拉丝」嘅基線：旧 §157 喺呢度已經拉丝 22 px，正正係用家
+    #    「固定放射圖案」判詞嘅第一塊证据。
+    yield from step(4.0, 8, label="① 淡入 圓點基線 v=8 rl=0")
+    # ② 城市 0→60 緩速（14 s，rl=+4 全程）：用家 2026-10-19 判詞「城市中 0–60 都會
+    #    緩速～想見到更好嘅效果」嗰個工況本體。§158 嘅答案唔再係「丝越長」——
+    #    sf 恆 6 px（G 決定），**郁嘅係流速**（flow 40→155 px/s，全程快三倍）；
+    #    判詞＝用家睇到「越跑越快」而唔係「越拉越長」。
     t0 = time.monotonic()
-    print("[cs157] city 0→60 in 14 s (rl=+4 tic ≈0.12G)：sf 應 29→95 連續爬"
-          "（速度項 0→66 ＋ G 項 29 ⇒ 起手唔係 8，+4 tic 本身已給 29）")
+    sf4, ext4, _f0, _s0, hot4 = _cs_expect_158(30, 4)
+    print(f"[cs158] ② city 0→60 in 14 s (rl=+4 tic ≈0.13G)：sf 恆 {sf4} px"
+          f"（+4 tic 食低段 CS_LEN_K1）｜flow 40→155 px/s 只由車速爬"
+          f"{'｜色=熱' if hot4 else ''} ⇒ 呢段判「有冇越跑越快」，唔判丝長")
     while time.monotonic() - t0 < 14.0:
         spd = int(60 * (time.monotonic() - t0) / 14.0)
         yield base(gear=4, uiSpeed=min(60, spd), steeringAngle=8192,
                    accelLongitudinal=4, accelLateral=0)
-    # ③ 城市 tip-in（红灯转绿灯一踩）：rl=+8＝0.27 G，日常超車帶 ⇒ 旧口径只加 31，
-    #    §157 低段斜率加 58 ⇒ sf 91（外圈丝 60 px），呢档係「反應加強」嘅主判詞段
-    yield from step(4.0, 30, lon=8, label="城市 tip-in v=30 rl=+8")
-    # ④ 實車加速真值（Raw76Codec.cpp:266-268 一日樣本 ≈+25 tic＝0.83 G）
-    yield from step(5.0, 40, lon=25, label="實車全油門 tic +25")
-    # ⑤ 飽和（演示上限，唔係實車常態）
-    yield from step(4.0, 40, lon=60, label="加速飽和 sf=200")
-    # ⑥ 實車回收真值（≈−19 tic）⇒ 丝收回点状＋琥珀（用家判词集中喺纵向呢度）
-    yield from step(5.0, 40, lon=-19, label="實車回收 tic -19")
-    # ⑦ 實車橫向真值（±17 tic）⇒ 消失點偏移＋丝條橫向甩尾（sf 冇變，只改方向）
-    yield from step(5.0, 40, lat=17, label="實車橫向 tic +17")
+    # ③ 城市 tip-in（紅綠燈一踩）：rl=+8＝0.27 G ⇒ sf 由 6 跳到 11 px（轉折點 CS_LEN_KNEE
+    #    附近，低段斜率食到），呢档先係「右腳有反應」嘅主判詞段
+    yield from step(4.0, 30, lon=8, label="③ 城市 tip-in v=30 rl=+8")
+    # ④ 實車加速真值（Raw76Codec 一日樣本 ≈+25 tic＝0.83 G）⇒ sf 17 px
+    yield from step(5.0, 40, lon=25, label="④ 實車全油門 tic +25")
+    # ⑤ 用家參考圖嗰一档：160 km/h @ +1.35 G（rl=+41）⇒ sf 23 px（近粒 57 px）
+    #    ＋ flow 581 px/s ＋ 熱表 ⇒ 「紅雨」；呢格就係 §158 嘅目標圖本身
+    yield from step(5.0, 160, lon=41, label="⑤ 參考圖档 v=160 rl=+41(1.35G)")
+    # ⑥ 實車回收真值（≈−19 tic）⇒ sf 食 |G| = 15 px、色熱、**流速被拖慢**
+    #    ⇒ 「又長又慢」同 ⑤「又長又快」分得開（旧 vz 嗰套口徑已刪）
+    yield from step(5.0, 40, lon=-19, label="⑥ 實車回收 tic -19")
+    # ⑦ 橫向真值（±17 tic）：橫 G 只經剪切落屏 ⇒ 丝條整場斜 11°，sf／flow 一字唔改
+    #    ⚠ 必須同正 rl 一齊送（sf=0 時全場圓點，剪切構造上睇唔到）
+    yield from step(5.0, 40, lon=25, lat=17, label="⑦ 彎道剪切 v=40 rl=+25 rr=+17")
     # ⑧ 退 P ⇒ self-erase（判词＝面板全黑：`lvl=0 rows=0 px=0`）
-    print("[cs157] exit -> P (self-erase)：預期 lvl→0 rows=0 px=0")
+    print("[cs158] ⑧ exit -> P (self-erase)：預期 lvl→0 rows=0 px=0")
     st = base(gear=1, uiSpeed=0, steeringAngle=8192)
     t_end = time.monotonic() + 4.0
     while time.monotonic() < t_end:
@@ -763,10 +798,11 @@ SCENARIOS = {
     # ---- §149 G-Force 台階（**必須 -cs 映像**：default env 冇 HUD_CYBERSTAR ⇒ 粒場唔編譯）
     #   判詞＝每檔 `[CS] lon=/lat=/lvl=/act=/rl=/rr=` 對帳 raw·128/15（±768 鉗位）
     "g_force_steps":   lambda: _s149_g_steps_seq(),
-    # ---- §156 星場目測演示（**必須 -cs 映像**）：車速斜坡→實車加速 tic→飽和→
-    #   實車回收→實車橫向→退 P。判詞＝用家對屏講嘢；串口 `[CS] sf=/ext=/rows=/px=`
-    #   只係旁證（sf= 係連續真相，ext= 只係 sf/40 嘅取證桶）。
-    "starfield_demo":  lambda: _s156_starfield_demo_seq(),
+    # ---- §158 星場目測演示（**必須 -cs 映像**）：圓點基線→城市 0–60 流速→城市 tip-in→
+    #   實車全油門→參考圖档(160km/h@1.35G)→實車回收→彎道剪切→退 P。判詞＝用家對屏講嘢；
+    #   串口 `[CS] sf=/ext=/rows=/px=` 只係旁證（§158 起 sf= 就係**深度 1.0 嘅丝長 px**、
+    #   ext= 係 sf/CS_LEN_EXT_STEP(12) 嘅取證桶；呢兩格由 `_cs_expect_158()` 現算印出）。
+    "starfield_demo":  lambda: _s158_starfield_demo_seq(),
     # ---- 死區噪音閘對測（fw 舵角死區 3°）：
     #   carpet_noise_r ⇒ ±2° 抖動必須零重繪（睇串口 `[FSD86] cb=…` 行核對）
     #   carpet_slowturn_d ⇒ 每幀 1° 慢扭仍要跟住舵（delta 對插值角累積跨過 3°）
@@ -1134,14 +1170,17 @@ def selfcheck():
         led_errs.append(f"鏡像／固件欄名互相唔齊 {led_orphan[:6]}")
     if led_errs:
         failures.append(("LED 仲裁鏡像", led_errs))
-    # ⑧ CS 鏡像常數閘：本檔 `_cs_expect_q8` 嘅 128/15/±768 同淡入退場注釋（16÷8）全部
-    #   食 V2 嗰份鏡像 ⇒ 鏡像漂咗，[g149]/[cs157] 印出嘅「預期 lon/lat」就係錯判詞。
+    # ⑧ CS 鏡像常數閘：本檔 `_cs_expect_q8` 嘅 128/15/±768 同 `_cs_expect_158` 嘅整套
+    #   §158 形態預期（sf／flow／shear／hot）全部食 V2 嗰份鏡像 ⇒ 鏡像漂咗，
+    #   [g149]/[cs158] 印出嘅「預期」就係錯判詞。
     #   檢查本身只委托 `cs_mirror_vs_firmware()`（同一條式唔准抄第三份正則，照閘 ⑦ 口徑）。
+    #   ⚠ 覆蓋下限 30（§158 實算 compared=37）：正則失效／檔頭改結構 ⇒ 共同欄跌穿就報，
+    #     唔准等到低至 24 先覺（旧下限係徑向模型嗰陣嘅格子數）。
     cs_n, cs_bad, cs_orphan = hv.cs_mirror_vs_firmware()
     cs_errs = []
     if cs_bad:
         cs_errs.append(f"鏡像⇄固件常數唔啱 {cs_bad[:4]}")
-    if cs_n < 24:
+    if cs_n < 30:
         cs_errs.append(f"對帳覆蓋空轉 compared={cs_n}（正則失效／檔頭改結構 ⇒ 假 OK）")
     if cs_orphan:
         cs_errs.append(f"鏡像有／固件冇嘅殭屍欄 {cs_orphan[:6]}")

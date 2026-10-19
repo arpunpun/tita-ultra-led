@@ -24,12 +24,14 @@ HUD 枱架模擬器 V2 — 介面全面重塑（深色主题＋新分組），�
     「幀解碼對帳」對劇本輸出同樣生效。
 
 新增功能邊界（構造上答唔到嘅嘢，先講明，唔准當已證）：
-  * G 鏡像面板係「預測板會算到嘅 Q8 G／消失點偏移」，依據係逐字抄
-    src/CyberStarfield.cpp:149-241 嘅整數路徑（同干常數、C 截斷除法、EMA 微步、
-    D 檔淡入閘、幀距鉗 8..250ms）。板嘅幀距同工具 tick 唔同步 ⇒ 鏡像係同干訊號
-    衛生下嘅**參考值**，收口只准睺板上實測（[CS]／[FRAMESTAT] 取證行）。
-  * CS_LAT_SIGN／CS_LON_SIGN／VP 增益全部係裸 #define（CyberStarfield.h:142-143，
-    冇 #ifndef、~CFGSET 改唔到）⇒ 要 A/B 只能重燒，本工具只反映固件出廠值 (+1/+1)。
+  * G 鏡像面板係「預測板會算到嘅 Q8 G／流速 flow／丝長 sf／剪切 shear／色表」，依據係
+    逐字抄 src/CyberStarfield.cpp `updateTelemetry()` 嘅整數路徑（同干常數、C 截斷
+    除法、EMA 微步、D 檔淡入閘、幀距鉗 8..250ms）。板嘅幀距同工具 tick 唔同步 ⇒ 鏡像
+    係同干訊號衛生下嘅**參考值**，收口只准睺板上實測（[CS]／[FRAMESTAT] 取證行）。
+    ⚠ §158 起場幾何係**平行剪切場**：消失點偏移／vz／0..200 係數三條路徑已連透視投影
+    一齊刪走，呢度唔准留低第二份口徑（留低就係錯判詞）。
+  * CS_LAT_SIGN／CS_FLOW_*／CS_LEN_*／CS_TILT_K 全部係裸 #define（冇 #ifndef、
+    ~CFGSET 改唔到）⇒ 要 A/B 只能重燒，本工具只反映固件出廠值。
   * 星系雷達嘅**粒子資料只能嚟自真 BLE 廣播**（noteAdvertised 由車況鏈順風車轉交，
     TeslaSerial.cpp:132）⇒ 串口層構造上注入唔到假廣播；本 tab 只控制同觀察
     ~BLE／~BLE=burst／~BLE=win=0|1 呢四條命令鏈。
@@ -291,51 +293,75 @@ def run_capture(argv):
         return -1, f"({e})"
 
 # ============================================================================
-# CyberStarfield G 路徑鏡像（逐字照抄 src/CyberStarfield.cpp:154-241 嘅整數運算）
-#   常數來源全部標明 firmware 行號；改咗固件常數，呢度就要跟住改（同 V1 取證
-#   正則「固件改字就要跟住改」同一條紀律）。
+# CyberStarfield §158 平行剪切場鏡像（逐字照抄 src/CyberStarfield.cpp
+#   `updateTelemetry()` 嘅整數運算：G 合成 → 流速 → 丝長 → 剪切 → 色表）
+#   ⚠ 錨點一律用 #define 名／段名，唔准寫行號（行號隨後續改動漂移，§157／§158／§162
+#     已各食過一輪；呢度 formerly 寫死 `.cpp:154-241` 就係一例）。
+#   呢批 CS_* 係固件常數嘅第二份抄手 ⇒ 由 selfcheck 閘 ①`cs_mirror_vs_firmware()`
+#     逐格對帳，唔准靠人眼跟。
 # ============================================================================
-CS_ACCEL_NUM_Q8 = 128      # CyberStarfield.h:125 raw·128/15 ≡ raw/30 G
-CS_ACCEL_DEN = 15          # CyberStarfield.h:126
-CS_G_CEIL_Q8 = 768         # CyberStarfield.h:127 ±3.0G 鉗位
-CS_TAU_LON_MS = 90         # CyberStarfield.h:132 縱向 EMA τ（§157 180→90，跟手）
-CS_TAU_LAT_MS = 90         # CyberStarfield.h:133 橫向 EMA τ
-CS_BRAKE_HOLD_MS = 500     # CyberStarfield.h:134 紅/琥珀調保持窗
-CS_VZ_BASE_Q8 = 256        # CyberStarfield.h:137 v=0 漂浮速度 1.0 wu/s
-CS_VZ_GAIN_Q8 = 384        # CyberStarfield.h:138 vz += v(m/s Q8)·1.5
-CS_BRAKE_K_Q8 = 320        # CyberStarfield.h:139 −G 拖累輻射速度
-CS_VP_LAT_GAIN = 55        # CyberStarfield.h:140 消失點橫向 px/G
-CS_VP_LON_GAIN = 55        # CyberStarfield.h:141 消失點縱向 px/G
-CS_LAT_SIGN = +1           # CyberStarfield.h:142 出廠值；A/B 要重燒，唔准喺呢度扮旋鈕
-CS_LON_SIGN = +1           # CyberStarfield.h:143 同上
-CS_LEVELS = 16             # CyberStarfield.h:195 淡入淡出級數
-CS_FADE_STEP_PER_S = 8     # CyberStarfield.h:196 每秒 8 級
-CS_FRAME_DT_MIN = 8        # CyberStarfield.cpp:154 幀距鉗位下限（固件係字面量，冇 #define）
-CS_FRAME_DT_MAX = 250      # CyberStarfield.cpp:154 幀距鉗位上限
-CS_R_OUT = 226             # CyberStarfield.h:62 外圈半徑（sf 直譯外圈丝長用）
-CS_STREAK_EXT_STEP = 40    # CyberStarfield.h:176 [CS] ext= 取證桶寬（sf//40 ⇒ 0..5）
+CS_ACCEL_NUM_Q8 = 128      # raw·128/15 ≡ raw/30 G
+CS_ACCEL_DEN = 15
+CS_G_CEIL_Q8 = 768         # ±3.0G 鉗位
+CS_TAU_LON_MS = 90         # 縱向 EMA τ（§157 180→90，跟手）
+CS_TAU_LAT_MS = 90         # 橫向 EMA τ
+CS_BRAKE_HOLD_MS = 500     # 熱調（紅/琥珀）保持窗
+CS_LEVELS = 16             # 淡入淡出級數
+CS_FADE_STEP_PER_S = 8     # 每秒 8 級 ⇒ 入/退場 2 s
+CS_FRAME_DT_MIN = 8        # 幀距鉗位下限（固件係 `cs_clampi((int)dt, 8, 250)` 字面量，冇 #define）
+CS_FRAME_DT_MAX = 250      # 幀距鉗位上限（同上）
 
-# ---- §156/§157 丝長係數 streak_f（固件 .cpp:226-241，逐字同干）----
-#   呢度唔係裝飾：面板 sf 格就係板上 [CS] sf= 嘅預測值 ⇒ 城市 demo 之前可以喺
-#   枱架滑桿證「+4 tic 有冇反應」，唔使燒板。
-CS_STREAK_V_SHIFT = 6      # CyberStarfield.h:159 速度項 = v_q8 >> 6
-CS_STREAK_V_MAX = 72       # CyberStarfield.h:160 速度項封頂
-CS_STREAK_G_K = 220        # CyberStarfield.h:170 低段斜率（§157：120→220）
-CS_STREAK_G_KNEE_Q8 = 128  # CyberStarfield.h:171 轉折點 0.5 G；0 ⇒ 退回單段
-CS_STREAK_G_K2 = 80        # CyberStarfield.h:172 高段斜率
-CS_STREAK_GBRAKE_K = 96    # CyberStarfield.h:173 負 G 收回
-CS_STREAK_F_MAX = 200      # CyberStarfield.h:174 係數上限（鉗死 ⇒ 光柵步數有界）
+# ---- §158 場幾何（平行剪切場：冇 z、冇焦距、冇消失點）----
+CS_SCREEN = 466            # 面板邊長
+CS_C = 233                 # 圓心
+CS_R_IN = 0              # §158：20→0——平行場冇輻射中心，中央死區存在理由消失
+CS_R_OUT = 226             # 圓盤半徑（帶閘上界）
+CS_MAX_PARTICLES = 52      # §158：44→52（on-panel 粒數對齊參考圖 33）
+CS_DQ_MIN_Q8 = 128         # 最遠 0.5×
+CS_DQ_MAX_Q8 = 640         # 最近 2.5× ⇒ 深度決定快／長／粗／亮四條一次過
+CS_RAIL = 298              # 重生平面 = R_OUT + LEN_MAX
+
+# ---- 流速：**只食車速**（+G 加流、−G 拖慢，有下限 ⇒ 停紅燈都係活嘅場）----
+CS_FLOW_BASE_Q8 = 10240    # 40 px/s 漂移（v=0 都郁）
+CS_FLOW_K_Q8 = 1760        # px/s ≈ 6.9·(m/s)
+CS_FLOW_G_SHIFT = 9        # flow ±flow·|g|/512
+CS_FLOW_MIN_Q8 = 5120      # 20 px/s 下限
+
+# ---- 丝長：**只食 |G|**（0 G ⇒ 圓點）；§157 折線形狀原樣搬嚟 ----
+#   ⚠ 舊版條「速度加性底」（CS_STREAK_V_SHIFT）就係「放射图案永遠喺度、油門→拉丝
+#     無從分辨」嘅真兇，§158 構造上刪走 ⇒ 呢度唔准留低任何速度→丝長嘅路徑。
+CS_LEN_K1 = 46             # 低段斜率（≤KNEE＝0.25 G，日常城市帶）
+CS_LEN_KNEE_Q8 = 64        # 轉折點 0.25 G（raw +8 tic）
+CS_LEN_K2 = 11             # 高段斜率（收斂，唔准一踩就頂死）
+CS_LEN_MAX = 72            # 封頂 ⇒ 光柵步數有界
+CS_DOT_LEN = 2             # ln ≤ 呢格 ⇒ 畫圓點唔畫線
+CS_LEN_EXT_STEP = 12       # [CS] ext= 取證桶寬（sf px /12 ⇒ 0..6）
+
+# ---- 逐粒形態（全部由 dq 單調推出）----
+CS_LW_BASE = 2             # 線寬 = 2 + dq>>8 ⇒ 2..4 px
+CS_LI_BASE = 5             # 頭部亮度級 = 5 + dq>>6 ⇒ 7..15
+CS_DOT_CORE_BOOST = 3      # 圓點 2×2 核心 vs 4×4 盒嘅抬級
+
+# ---- 彎道剪切（取代消失點偏移：整場斜切，零三角函數）----
+CS_TILT_K = 90             # shear_q8 = (g_lat·90)>>8 每 px 行嘅 X 位移
+CS_TILT_MAX = 128          # 鉗 ±0.5 px/px（≈27°）
+CS_LAT_SIGN = +1           # 出廠值；A/B 要重燒，唔准喺呢度扮旋鈕
+
+# ---- 色調表（一刀決定成場青定紅雨）----
+CS_HOT_MIN_Q8 = 32         # |G| ≥ 0.125 先切熱表（0 G 必須留返青點）
+CS_HOT_ON_POS_G = 1        # 1=加速都食熱表（照用家參考圖）；0=退回 §148 口徑
+CS_PUSH_MIN_MS = 33        # 自主補推最小間隔 ≈30 Hz
 
 
 # ============================================================================
 # 鏡像常數 ⇄ 固件 `#define` 逐格對帳（把上面嗰份「改咗固件就要跟住改」嘅註解紀律
 #   收做 `--selfcheck` 一條硬閘）
 # ----------------------------------------------------------------------------
-# 點解要機械化和解：上面成批 CS_* 係固件常數嘅**第二份抄手**，而面板 sf／rl／消失點
+# 點解要機械化和解：上面成批 CS_* 係固件常數嘅**第二份抄手**，而面板 sf／flow／剪切
 #   全部由佢哋派生 ⇒ 固件郁咗一粒常數、呢度冇跟，枱架就照錯嘅常數吐「預測值」，用家
 #   攞住錯嘅預期去對板上 `[CS]` ⇒ 錯嘅判詞比冇判詞更糟（同 V1 `temp_line()` 改口徑
 #   嗰條紀律同一樣）。舊寫法只靠人眼逐行睇註解，呢度改做 selfcheck 即時讀返固件檔頭。
-# ⚠ 正則只收「值係純整數字面量」嘅 #define：`(20 * 20)`／`((v) >> 8)` 呢類表達式一律
+# ⚠ 正則只收「值係純整數字面量」嘅 #define：`(226 * 226)`／`((v) >> 8)` 呢類表達式一律
 #   唔收 ⇒ 寧可少比一格，唔准比分錯格（收錯值就係假對帳，仲壞過冇對帳）。
 # ============================================================================
 CS_DEFINE_RE = re.compile(
@@ -397,32 +423,35 @@ def clampi(v, lo, hi):
 
 
 class CsGPMirror:
-    """CyberStarfield 嘅 G／消失點／vz 鏡像。內部全程整數（同固件一樣），
-    float 只准喺「顯示換算」出現。update() 語義＝固件 updateTelemetry 嘅物理段。"""
+    """CyberStarfield §158 嘅 G／流速／丝長／剪切／色表鏡像。內部全程整數（同固件一樣），
+    float 只准喺「顯示換算」出現。update() 語義＝固件 updateTelemetry 嘅物理段。
+    ⚠ 呢度冇「消失點／vz／streak_f(0..200 係數)」——嗰三條屬於已刪嘅徑向模型：
+      平行剪切場得返 flow（速度驅動）＋ L（|G| 驅動）＋ shear（橫 G 驅動）三條。"""
 
     def __init__(self):
         self.reset()
 
     def reset(self):
-        self.level = 0                 # .cpp:128-140 init（完全退場後由零起手）
+        self.level = 0                 # init()（完全退場後由零起手）
         self.g_lon_q8 = 0
         self.g_lat_q8 = 0
-        self.vp_dx = 0                 # 相對 CS_C 嘅偏移 px（固件 s_vp_* 減 CS_C）
-        self.vp_dy = 0
-        self.vz_q8 = CS_VZ_BASE_Q8
-        self.streak_f = 0            # .cpp:241 s_streak_f（退場後保留最後一值＝固件同款）
+        self.flow_q8 = CS_FLOW_BASE_Q8
+        self.len_px = 0                # s_streak_f：深度 1.0 時嘅丝長 px（0..CS_LEN_MAX）
+        self.shear_q8 = 0              # s_shear：每下行 1 px 嘅 X 位移（Q8）
+        self.hot = 0                   # s_hot：0=青表 1=熱表（紅雨）
+        self.v_q8 = 0                  # 車速 m/s Q8（只入流速，構造上唔准入丝長）
         self.brake_hold_left_ms = 0
-        self._acc_on = 0               # .cpp:161/169 static acc（入/出各一隻，固件同款）
+        self._acc_on = 0               # static acc（入/出各一隻，固件同款）
         self._acc_off = 0
         self.now_ms = 0                # 內部假時計（劇本引擎餵實際 dt）
 
     def update(self, speed_kmh, gear, accel_lon, accel_lat, dt_ms):
         """gear 傳 'D'/'P'/'R'/'N' 名稱；accel_* 傳 raw8（÷30≈G 嗰套刻度）。
         回傳自身狀態供顯示；唔回傳副本 ⇒ 面板讀就讀呢個物件（一份真相）。"""
-        dt = clampi(int(dt_ms), CS_FRAME_DT_MIN, CS_FRAME_DT_MAX)   # .cpp:154
+        dt = clampi(int(dt_ms), CS_FRAME_DT_MIN, CS_FRAME_DT_MAX)
         self.now_ms += dt
-        # —— 淡入/淡出（.cpp:156-179：非 D ⇒ 只郁 level，唔算物理）——
-        want_on = (gear == "D")        # .cpp:157 固件比較嘅係 'D'（car.gear 落嚟口徑同 V1 面板）
+        # —— 淡入/淡出（非 D ⇒ 只郁 level，唔算物理）——
+        want_on = (gear == "D")        # 固件比較嘅係 'D'（car.gear 落嚟口徑同 V1 面板）
         if want_on:
             if self.level < CS_LEVELS:
                 self._acc_on += dt
@@ -434,23 +463,26 @@ class CsGPMirror:
             while self._acc_off >= 1000 // CS_FADE_STEP_PER_S and self.level > 0:
                 self._acc_off -= 1000 // CS_FADE_STEP_PER_S
                 self.level -= 1
-            if self.level == 0:        # .cpp:175-179 完全退場：釋放跟隨器
+            if self.level == 0:        # 完全退場：釋放跟隨器＋場形態
                 self.g_lon_q8 = 0
                 self.g_lat_q8 = 0
                 self.brake_hold_left_ms = 0
-        if self.level == 0:            # .cpp:180 退場中唔算物理（省電），鏡像照跟
-            self.vz_q8 = CS_VZ_BASE_Q8
+                self.hot = 0
+                self.shear_q8 = 0
+        if self.level == 0:            # 退場中唔算物理（省電），鏡像照跟
+            self.flow_q8 = CS_FLOW_BASE_Q8
+            self.len_px = 0
             return self
-        # —— 目標 G（.cpp:183-187）——
+        # —— 目標 G ——
         lon_t = clampi(cdiv(int(accel_lon) * CS_ACCEL_NUM_Q8, CS_ACCEL_DEN),
                        -CS_G_CEIL_Q8, CS_G_CEIL_Q8)
         lat_t = clampi(cdiv(int(accel_lat) * CS_ACCEL_NUM_Q8, CS_ACCEL_DEN),
                        -CS_G_CEIL_Q8, CS_G_CEIL_Q8)
-        if accel_lon < 0:              # .cpp:188 紅調保持窗
+        if accel_lon < 0:              # 熱調保持窗
             self.brake_hold_left_ms = CS_BRAKE_HOLD_MS
         else:
             self.brake_hold_left_ms = max(0, self.brake_hold_left_ms - dt)
-        # —— 一階整數 EMA＋微步補償（.cpp:193-205；step 截 0 未達標 ⇒ 行 1 Q8）——
+        # —— 一階整數 EMA＋微步補償（step 截 0 未達標 ⇒ 行 1 Q8）——
         a_lon = (256 * dt) // (dt + CS_TAU_LON_MS)
         step = ((lon_t - self.g_lon_q8) * a_lon) >> 8
         if step == 0 and lon_t != self.g_lon_q8:
@@ -461,26 +493,26 @@ class CsGPMirror:
         if step == 0 and lat_t != self.g_lat_q8:
             step = 1 if lat_t > self.g_lat_q8 else -1
         self.g_lat_q8 += step
-        # —— 消失點偏移（.cpp:208-209；±55 px 鐵律）——
-        self.vp_dx = clampi(CS_LAT_SIGN * cdiv(self.g_lat_q8 * CS_VP_LAT_GAIN, 256), -55, 55)
-        self.vp_dy = clampi(-CS_LON_SIGN * cdiv(self.g_lon_q8 * CS_VP_LON_GAIN, 256), -55, 55)
-        # —— 輻射速度 vz（.cpp:211-214）——
-        v_q8 = cdiv(int(speed_kmh) * 640, 9)          # km/h→m/s Q8（×256/3.6）
-        vz = CS_VZ_BASE_Q8 + ((v_q8 * CS_VZ_GAIN_Q8) >> 8)
-        if self.g_lon_q8 < 0:
-            vz -= ((-self.g_lon_q8) * CS_BRAKE_K_Q8) >> 8
-        self.vz_q8 = max(102, vz)                     # 0.4 wu/s 下限（.cpp:214）
-        # —— §156/§157 丝長係數 streak_f（.cpp:226-241，逐字同干：低段 220／高段 80@0.5G）——
-        f = min(v_q8 >> CS_STREAK_V_SHIFT, CS_STREAK_V_MAX)
+        # —— 流速：只食車速，±G 乘性加減，下限 CS_FLOW_MIN_Q8 ——
+        self.v_q8 = cdiv(int(speed_kmh) * 640, 9)     # km/h→m/s Q8（×256/3.6）
+        flow = CS_FLOW_BASE_Q8 + ((self.v_q8 * CS_FLOW_K_Q8) >> 8)
         if self.g_lon_q8 > 0:
-            if CS_STREAK_G_KNEE_Q8 and self.g_lon_q8 > CS_STREAK_G_KNEE_Q8:
-                f += ((CS_STREAK_G_KNEE_Q8 * CS_STREAK_G_K) >> 8) + \
-                     (((self.g_lon_q8 - CS_STREAK_G_KNEE_Q8) * CS_STREAK_G_K2) >> 8)
-            else:
-                f += (self.g_lon_q8 * CS_STREAK_G_K) >> 8
+            flow += (flow * self.g_lon_q8) >> CS_FLOW_G_SHIFT
         elif self.g_lon_q8 < 0:
-            f -= ((-self.g_lon_q8) * CS_STREAK_GBRAKE_K) >> 8
-        self.streak_f = clampi(f, 0, CS_STREAK_F_MAX)
+            flow -= (flow * (-self.g_lon_q8)) >> CS_FLOW_G_SHIFT
+        self.flow_q8 = max(CS_FLOW_MIN_Q8, flow)
+        # —— 丝長：只食 |G|（0 G ⇒ 圓點），低段 K1／高段 K2@KNEE 折線 ——
+        ag = -self.g_lon_q8 if self.g_lon_q8 < 0 else self.g_lon_q8
+        lo_seg = min(ag, CS_LEN_KNEE_Q8)
+        hi_seg = max(0, ag - CS_LEN_KNEE_Q8)
+        self.len_px = clampi((lo_seg * CS_LEN_K1 + hi_seg * CS_LEN_K2) >> 8, 0, CS_LEN_MAX)
+        # —— 彎道剪切（取代消失點偏移；只准郁 X）——
+        self.shear_q8 = clampi(CS_LAT_SIGN * ((self.g_lat_q8 * CS_TILT_K) >> 8),
+                               -CS_TILT_MAX, CS_TILT_MAX)
+        # —— 色表：一刀決定成場青定紅雨 ——
+        brake_hold = self.brake_hold_left_ms > 0
+        self.hot = 1 if ((ag >= CS_HOT_MIN_Q8 and
+                          (CS_HOT_ON_POS_G or self.g_lon_q8 < 0)) or brake_hold) else 0
         return self
 
     # —— 顯示換算（只准喺呢度見 float）——
@@ -493,12 +525,24 @@ class CsGPMirror:
         return self.g_lat_q8 / 256.0
 
     @property
-    def vz(self):
-        return self.vz_q8 / 256.0
+    def flow(self):
+        return self.flow_q8 / 256.0                  # px/s（深度 1.0）
+
+    @property
+    def speed(self):
+        return self.v_q8 / 256.0                     # m/s
+
+    def stroke_px(self, dq_q8=256):
+        """逐粒丝長 = min(L·dq, CS_LEN_MAX)；深度 1.0（dq=256）時即 len_px。"""
+        return min((self.len_px * int(dq_q8)) >> 8, CS_LEN_MAX)
+
+    def px_per_frame(self, dt_ms, dq_q8=256):
+        """深度 1.0 每幀向下推进嘅 px（固件 base_q8·dq>>8 嘅同一条式）。"""
+        return (((self.flow_q8 * int(dt_ms)) // 1000) * int(dq_q8)) >> 8
 
 
 # ============================================================================
-# 時序劇本（食「變化率」先至逼得到拉絲/反衝/消失點跟手；靜態滑桿永遠觸發唔到）
+# 時序劇本（食「變化率」先至逼得到流速/丝長/剪切跟手；靜態滑桿永遠觸發唔到）
 #   每段劇本 = (名稱, 時長秒, fn(p)→{欄位: 顯示單位值})；p∈[0,1] 線性进度。
 #   ⚠ 值一律用「面板顯示單位」（accel 兩粒 slider 顯示單位＝raw8，FIELD_GAIN 冇入名）
 #     ⇒ 引擎寫返入 tk 變數，collect()/pack_frame() 照 V1 唯一路徑落線。
@@ -509,8 +553,10 @@ def _ticks(g):
 
 
 def _sc_accel(p):
-    """①加速拉絲青：D 檔 0→80 km/h；前 1/4 段 +0.85G（raw≈+25，實車加速經驗值），
-    之後线性收油到 0 ⇒ 睺 EMA τ90ms（§157）落回零嘅「液壓感」。"""
+    """①加速紅雨：D 檔 0→80 km/h；前 1/4 段 +0.85G（raw≈+25，實車加速經驗值），
+    之後线性收油到 0 ⇒ 睺 EMA τ90ms（§157）落回零嘅「液壓感」。
+    §158 兩條分工同時可讀：車速只推**流速**（flow 40→306 px/s）、|G| 只推**丝長**
+    （L 0→23 px），收油 ⇒ 丝退回圓點而場照郁（舊版兩條糾纏，睇唔到「收油」）。"""
     return {"gear": "D",
             "uiSpeed": int(80 * min(1.0, p / 0.75)),
             "accelLongitudinal": _ticks(0.85 * (1.0 - clampi(p / 0.5, 0, 1)) if p < 0.5 else 0.0),
@@ -518,8 +564,10 @@ def _sc_accel(p):
 
 
 def _sc_brake(p):
-    """②煞車/動能回收反衝琥珀→紅：D 檔 80→0；前半 -0.63G（raw≈-19，回收經驗值），
-    後半 -1.0G 收停 ⇒ 睺 brake_hold 500ms 窗同 vz 拖累（下限 0.4 wu/s）。"""
+    """②煞車/動能回收：D 檔 80→0；前半 -0.63G（raw≈-19，回收經驗值），後半 -1.0G 收停
+    ⇒ 睺 brake_hold 500ms 窗同**流速下限**（CS_FLOW_MIN_Q8=20 px/s，停紅燈都係活嘅場）。
+    ⚠ §158 起丝長食 |G| ⇒ 煞車都係長丝，但流速被拖慢＝「又長又慢」嘅紅雨，
+      同加速嘅「又長又快」分得開；旧 vz 0.4 wu/s 嗰套口徑已連透視路徑一刪刪走。"""
     g = -0.63 if p < 0.6 else -1.0
     return {"gear": "D",
             "uiSpeed": int(80 * (1.0 - min(1.0, p / 0.9))),
@@ -528,9 +576,11 @@ def _sc_brake(p):
 
 
 def _sc_corner(p):
-    """③彎道消失點：D 檔恆速 50 km/h；橫向 G 做完整一個 sin 掃（±0.57G ⇒ raw±17，
-    實車過彎經驗值）＋舵角 ±90° 同步 ⇒ 枱架只能證「舵角/橫 G ⇒ 消失點向邊邊郁」，
-    符號懸案照 §S3 口徑等重燒 A/B（CS_LAT_SIGN 改唔到串口）。"""
+    """③彎道剪切斜雨：D 檔恆速 50 km/h；橫向 G 做完整一個 sin 掃（±0.57G ⇒ raw±17，
+    實車過彎經驗值）＋舵角 ±90° 同步 ⇒ 枱架只能證「橫 G ⇒ 成場斜切往邊邊倒」，
+    符號懸案照 §S3 口徑等重燒 A/B（CS_LAT_SIGN 改唔到串口）。
+    ⚠ §158：消失點偏移已刪，橫向 G 只經 `s_shear`（每 px 行嘅 X 位移）落屏 ⇒
+      丝越長越斜、成場平行，構造上再冇「一張圖案跟住中心平移」呢條賬。"""
     s = math.sin(2.0 * math.pi * p)
     return {"gear": "D",
             "uiSpeed": 50,
@@ -541,7 +591,7 @@ def _sc_corner(p):
 
 def _sc_gclamp(p):
     """④G 標尺對帳：raw 由 -127→+127 匀掃 ⇒ 板嘅 rl/rr 同本鏡像應該逐幀對得上，
-    同時驗證 ±3.0G 鉗位（raw·128/15：±127 ⇒ ±1083 鉗到 ±768）。"""
+    同時驗證 ±3.0G 鉗位（raw·128/15：±127 ⇒ ±1083 鉗到 ±768）同丝長封頂 CS_LEN_MAX。"""
     raw = clampi(int(-127 + 254 * p), -127, 127)
     return {"gear": "D",
             "uiSpeed": 30,
@@ -550,16 +600,17 @@ def _sc_gclamp(p):
 
 
 def _sc_hold(p):
-    """⑤D 檔靜止漂浮：v=0、G=0 ⇒ 只剩 base 漂浮 1.0 wu/s（淡入後嘅最底狀態）。"""
+    """⑤D 檔靜止漂浮：v=0、G=0 ⇒ flow 食 CS_FLOW_BASE_Q8（40 px/s）、L=0 ⇒ 全場**圓點**
+    （參考圖 111 km/h@0 G 就係圓點；旧 §157 嘅速度加性底會喺呢度憑空拉丝，已刪）。"""
     return {"gear": "D", "uiSpeed": 0, "accelLongitudinal": 0, "accelLateral": 0}
 
 
 SCENARIOS = [
-    ("星場|加速拉絲青", 6.0, _sc_accel),
-    ("星場|煞車回收反衝", 5.0, _sc_brake),
-    ("星場|S 彎消失點", 8.0, _sc_corner),
+    ("星場|加速紅雨", 6.0, _sc_accel),
+    ("星場|煞車回收", 5.0, _sc_brake),
+    ("星場|彎道剪切斜雨", 8.0, _sc_corner),
     ("星場|G 標尺對帳", 8.0, _sc_gclamp),
-    ("星場|D 檔漂浮", 4.0, _sc_hold),
+    ("星場|D 檔圓點漂浮", 4.0, _sc_hold),
 ]
 
 
@@ -1140,14 +1191,14 @@ class AppV2(v1.App):
         self.sc_lbl.pack(side="left", padx=8)
 
         # 鏡像表：每格講「固件度而家應該係咩」，全部读 CsGPMirror 一份狀態
-        gf = ttk.LabelFrame(f, text="G 值鏡像（CyberStarfield.cpp:154-241 同干整數路徑）")
+        gf = ttk.LabelFrame(f, text="G 值鏡像（CyberStarfield::updateTelemetry 同干整數路徑）")
         gf.pack(fill="x", pady=4)
         self.cs_mirror = CsGPMirror()
         self.cs_lbls = {}
         cells = [("g_lon", "縱向 G（Q8 EMA）"), ("g_lat", "橫向 G（Q8 EMA）"),
-                 ("vp", "消失點偏移 dx/dy px"), ("vz", "輻射速度 vz wu/s"),
-                 ("level", "淡入級 level/16"), ("hold", "紅調保持窗 ms"),
-                 ("sf", "丝長係數 sf（[CS] sf= 預測）")]
+                 ("flow", "流速 flow px/s（只食車速）"), ("len", "丝長 sf px（只食 |G|）"),
+                 ("shear", "彎道剪切 shear（橫 G ⇒ 斜）"), ("hot", "色表（青／紅雨）"),
+                 ("level", "淡入級 level/16"), ("hold", "熱調保持窗 ms")]
         for i, (key, txt) in enumerate(cells):
             r = ttk.Frame(gf); r.pack(fill="x", padx=4)
             ttk.Label(r, text=txt, width=22, anchor="w").pack(side="left")
@@ -1155,9 +1206,10 @@ class AppV2(v1.App):
             lbl.pack(side="left")
             self.cs_lbls[key] = lbl
         ttk.Label(f, foreground="#888", justify="left", text=(
-            "邊界登記：CS_LAT_SIGN/CS_LON_SIGN/VP 增益係裸 #define（改唔到串口，只可重燒）；\n"
+            "邊界登記：CS_LAT_SIGN／CS_FLOW_*／CS_LEN_*／CS_TILT_K 係裸 #define（改唔到串口，只可重燒）；\n"
             "鏡像 EMA 食嘅 dt 係工具 tick，板食渲染幀距（兩者鉗位同 8..250ms）⇒ 數唔同屬預期，"
-            "只證「訊號衛生同干」。"
+            "只證「訊號衛生同干」。\n"
+            "§158 三口徑分工：車速→flow（掃幾快）、|G|→丝長（踩幾深，0 G＝圓點）、橫 G→剪切（往邊邊斜）。"
         )).pack(anchor="w", pady=2)
 
     def sc_start(self):
@@ -1231,14 +1283,24 @@ class AppV2(v1.App):
         m = self.cs_mirror
         self.cs_lbls["g_lon"].configure(text=f"{m.g_lon:+.3f} G (q8={m.g_lon_q8})")
         self.cs_lbls["g_lat"].configure(text=f"{m.g_lat:+.3f} G (q8={m.g_lat_q8})")
-        self.cs_lbls["vp"].configure(text=f"dx={m.vp_dx:+d} dy={m.vp_dy:+d}")
-        self.cs_lbls["vz"].configure(text=f"{m.vz:.2f} wu/s")
+        self.cs_lbls["flow"].configure(
+            text=f"{m.flow:6.1f} px/s｜遠 {m.flow * CS_DQ_MIN_Q8 / 256.0:5.1f}／"
+                 f"近 {m.flow * CS_DQ_MAX_Q8 / 256.0:5.1f} px/s")
+        # §158：sf 本身就係「深度 1.0 時嘅丝長 px」，唔使再換算外圈（旧 off−off·256/(256+sf)
+        #   條式屬徑向模型，跟著 s_vp_* 一齊刪咗）。逐粒長短只由深度 dq 決定。
+        near = m.stroke_px(CS_DQ_MAX_Q8)
+        far = m.stroke_px(CS_DQ_MIN_Q8)
+        self.cs_lbls["len"].configure(
+            text=f"sf={m.len_px} ext={m.len_px // CS_LEN_EXT_STEP} px"
+                 f"｜近 {near}／深 1.0 {m.len_px}／遠 {far}"
+                 + ("｜圓點場（sf ≤ CS_DOT_LEN）" if m.len_px <= CS_DOT_LEN else ""))
+        # 剪切直譯成人眼讀得明嘅嘢：每 1 px 行橫移 shear_q8/256 px ⇒ 最長丝嘅傾斜角
+        tilt = m.shear_q8 / 256.0
+        self.cs_lbls["shear"].configure(
+            text=f"{tilt:+.3f} px/px（最長丝 {near} px 橫移 {near * tilt:+.1f} px）")
+        self.cs_lbls["hot"].configure(text=("熱表（紅雨）" if m.hot else "青表"))
         self.cs_lbls["level"].configure(text=f"{m.level}/{CS_LEVELS}")
         self.cs_lbls["hold"].configure(text=f"{m.brake_hold_left_ms}")
-        # sf 直譯成人眼讀得明嘅嘢：外圈（off=CS_R_OUT）丝長 px＝off−off·256/(256+sf)
-        px = CS_R_OUT - CS_R_OUT * 256 // (256 + m.streak_f) if m.streak_f else 0
-        self.cs_lbls["sf"].configure(
-            text=f"sf={m.streak_f} ext={m.streak_f // CS_STREAK_EXT_STEP} 外圈丝長{px}px")
 
     # ---------------- tab ②：星系雷達 ~BLE ----------------
     def _build_blegalaxy_tab(self, f):
@@ -1551,9 +1613,11 @@ class AppV2(v1.App):
 # V2 selfcheck：唔開 Tk、唔開串口——斷言鏡像整數路徑＋劇本值域，再委托 V1 selfcheck
 #   ⚠ 只證「鏡像數學同固件抄手冇錯」，唔證「板嘅行為啱」（同 §26 selfcheck 同一條界線）。
 # ============================================================================
-def _feed(m, raw_lon, raw_lat, dt_ms, n):
+def _feed(m, raw_lon, raw_lat, dt_ms, n, speed=0):
+    """餵 n 幀。⚠ 前三個位置參數係 **raw G**，車速要用 keyword `speed=`（§158 起車速係
+      一條獨立賬：佢只推 flow，唔准入丝長 ⇒ 有別於 §157 之前「餵 raw 就夠」嘅寫法）。"""
     for _ in range(n):
-        m.update(0, "D", raw_lon, raw_lat, dt_ms)
+        m.update(speed, "D", raw_lon, raw_lat, dt_ms)
     return m
 
 
@@ -1566,12 +1630,14 @@ def _v2_selfcheck() -> int:
         if not ok:
             bad += 1
 
-    # 0) 鏡像常數 ⇄ 固件**逐格對帳**（要喺最前面：下面全部數值斷言——α、sf 62/143/145、
-    #    ±55 px——都以呢批常數為前提 ⇒ 固件郁咗一粒而呢度冇跟，期望值就集體過時，
-    #    面板吐嘅「預測 sf」就係錯嘢（錯嘅判詞比冇判詞更糟）。
+    # 0) 鏡像常數 ⇄ 固件**逐格對帳**（要喺最前面：下面全部數值斷言——剪切 ±CS_TILT_MAX、
+    #    flow 40→346 px/s、sf 6/11/23/41 px——都以呢批常數為前提 ⇒ 固件郁咗一粒而呢度冇跟，
+    #    期望值就集體過時，面板吐嘅「預測 sf」就係錯嘢（錯嘅判詞比冇判詞更糟）。
+    #    ⚠ 覆蓋下限 30（§158 實算 compared=37）：正則失效／檔頭改結構 ⇒ 共同欄跌穿即報，
+    #      唔准等到低過舊下限 24 先覺（24 係徑向模型年代嘅格子數，場改口徑後已過時）。
     n_cs, cs_bad, cs_orphan = cs_mirror_vs_firmware()
     check("鏡像常數 == 固件 #define", not cs_bad, f"{cs_bad[:4]}")
-    check("對帳覆蓋唔准空轉", n_cs >= 24, f"compared={n_cs}")
+    check("對帳覆蓋唔准空轉", n_cs >= 30, f"compared={n_cs}")
     check("鏡像冇殭屍欄（固件已冇呢粒常數）", not cs_orphan, f"{cs_orphan[:6]}")
     # 1) C 截斷除法（gcc 口徑，Python floor 會錯）
     check("cdiv 負數截斷", cdiv(-896, 15) == -59, f"got {cdiv(-896, 15)}")
@@ -1607,47 +1673,77 @@ def _v2_selfcheck() -> int:
     m.update(0, "D", 30, 0, 1000)
     check("dt=1000 照 250 計", m.g_lon_q8 == ((256 * a250) >> 8),
           f"q8={m.g_lon_q8} α250={a250}")
-    # 6) 消失點：1.0G 橫向 ⇒ dx=55（raw30→q8 256→256*55/256=55，鉗 ±55）
+    # 6) §158 剪切（取代消失點偏移）：1.0G 橫向 ⇒ shear_q8=(256·CS_TILT_K)>>8；負向對稱；
+    #    raw±127 ⇒ 目標鉗 ±768 ⇒ (768·90)>>8=270 大過 CS_TILT_MAX ⇒ 必鉗到 ±128
     m = _feed(CsGPMirror(), 0, 30, 100, 200)
-    check("vp dx 到 1G ⇒ +55", m.vp_dx == 55, f"dx={m.vp_dx}")
+    check("剪切 1.0G ⇒ shear_q8 跟 CS_TILT_K",
+          m.shear_q8 == ((256 * CS_TILT_K) >> 8), f"shear={m.shear_q8}")
     m = _feed(CsGPMirror(), 0, -30, 100, 200)
-    check("vp dx 負向 ⇒ -55", m.vp_dx == -55, f"dx={m.vp_dx}")
-    # 7) vz：v=0 ⇒ 1.0；+1G 煞車拖累 ⇒ 下限 0.4（102/256）
+    check("剪切負向對稱", m.shear_q8 == -((256 * CS_TILT_K) >> 8), f"shear={m.shear_q8}")
+    m = _feed(CsGPMirror(), 0, 127, 100, 200)
+    check("剪切鉗到 CS_TILT_MAX", m.shear_q8 == CS_TILT_MAX, f"shear={m.shear_q8}")
+    # 7) 流速：**只食車速**（v=0 ⇒ CS_FLOW_BASE_Q8；111 km/h ⇒ 由常數派生，唔准硬編），
+    #    −G 拖慢之後照食 CS_FLOW_MIN_Q8 下限（停紅燈都係活嘅場）
     m = _feed(CsGPMirror(), 0, 0, 100, 100)
-    check("vz 靜止=1.0", abs(m.vz - 1.0) < 0.01, f"vz={m.vz}")
-    m = _feed(CsGPMirror(), -120, 0, 100, 200)   # 縱向 -120 raw ⇒ 目標 -4.0G 鉗到 -3.0G ⇒ 拖累 3·1.25=3.75
-    check("vz 下限 0.4", abs(m.vz - 0.4) < 0.01, f"vz={m.vz}")
-    # 7b) §157 城市反應（丝長折線低段 220／高段 80@0.5G ＋ τ_LON 180→90）：
-    #     用家判詞「城市中 0–60 都會緩速～想見到更好嘅效果」⇒ 呢度要**可重現**地證
-    #     「+4 tic（0.13 G）都有反應」，唔准靠眼。60 幀足以食完 EMA（微步保證到點）。
+    check("flow 靜止=base", m.flow_q8 == CS_FLOW_BASE_Q8, f"flow={m.flow_q8}")
+    exp111 = CS_FLOW_BASE_Q8 + (((cdiv(111 * 640, 9) * CS_FLOW_K_Q8) >> 8))
+    m = _feed(CsGPMirror(), 0, 0, 100, 100, speed=111)
+    check("flow 111km/h 由常數派生", m.flow_q8 == exp111,
+          f"flow={m.flow_q8} 預期={exp111}（{m.flow:.1f} px/s）")
+    m = _feed(CsGPMirror(), -120, 0, 100, 200)  # -120 raw ⇒ -4.0G 鉗到 -3.0G ⇒ 拖到下限
+    check("flow 下限 CS_FLOW_MIN_Q8", m.flow_q8 == CS_FLOW_MIN_Q8, f"flow={m.flow_q8}")
+    # 7a) §158 第三條根（旧 `CS_STREAK_V_SHIFT` 速度加性底 ⇒ 0 G 都拉丝 22 px，屏上永遠
+    #     係一張放射图案、「油門→拉丝」無從分辨）：呢度釘死「0 G 高速都係圓點」。
+    m = _feed(CsGPMirror(), 0, 0, 100, 200, speed=160)
+    check("160km/h @0G ⇒ 丝長 0＋青表（圓點場，唔准有速度加性底）",
+          m.len_px == 0 and m.hot == 0 and m.flow_q8 > CS_FLOW_BASE_Q8,
+          f"len={m.len_px} hot={m.hot} flow={m.flow:.0f}px/s")
+    # 7b) 丝長：**只食 |G|**（低段 CS_LEN_K1／高段 CS_LEN_K2@CS_LEN_KNEE_Q8 折線）＋
+    #     同 G 唔同車速必須同長（分工唯一性）、轉折點連續、封頂由 CS_LEN_MAX 講、
+    #     逐粒再乘 dq ⇒ 近嘢畫得長。60 幀足以食完 EMA（微步保證到點）。
     def _settle(spd, raw_lon, frames=60):
         mm = CsGPMirror(); mm.level = CS_LEVELS
         for _ in range(frames):
             mm.update(spd, "D", raw_lon, 0, 100)
         return mm
     m = _settle(30, 4)
-    check("sf 城市 +4tic@30km/h ⇒ 62", m.streak_f == 62 and m.g_lon_q8 == 34,
-          f"sf={m.streak_f} q8={m.g_lon_q8}")
-    m2 = _settle(30, 15)
-    m3 = _settle(30, 16)
-    check("sf 轉折點 g_q8=128 連續（143→145，唔准跳格）",
-          m2.streak_f == 143 and m3.streak_f == 145,
-          f"rl15={m2.streak_f} rl16={m3.streak_f}")
-    m = _settle(30, 25)
-    check("sf 實車全油門 +25tic ⇒ 169（未頂死，留頭份）", m.streak_f == 169,
-          f"sf={m.streak_f}")
-    m = _settle(30, 90)
-    check("sf 上限照鉗 200（光柵最坏情況冇變）", m.streak_f == 200, f"sf={m.streak_f}")
+    check("sf 城市 +4tic(0.13G) ⇒ 6 px＋切熱表",
+          m.g_lon_q8 == 34 and m.len_px == 6 and m.hot == 1,
+          f"sf={m.len_px} q8={m.g_lon_q8} hot={m.hot}")
+    m_slow, m_fast = _settle(30, 4), _settle(160, 4)
+    check("同一個 G、唔同車速 ⇒ 丝長必須相同（速度唔准入丝長）",
+          m_slow.len_px == m_fast.len_px and m_slow.flow_q8 < m_fast.flow_q8,
+          f"len {m_slow.len_px}=={m_fast.len_px}｜flow {m_slow.flow:.0f}<{m_fast.flow:.0f} px/s")
+    m2 = _settle(30, 7)
+    m3 = _settle(30, 8)
+    check("sf 轉折點 q8=CS_LEN_KNEE_Q8 連續（+7→10、+8→11，唔准跳格）",
+          m2.len_px == 10 and m3.len_px == 11,
+          f"rl7={m2.len_px} rl8={m3.len_px}")
+    m = _settle(30, 41)                       # 用家參考圖嗰档＝1.35 G
+    check("sf 參考圖 1.35G ⇒ 23 px（深度 1.0）", m.len_px == 23, f"sf={m.len_px}")
+    check("sf 近粒 = L·dq 封頂 CS_LEN_MAX",
+          m.stroke_px(CS_DQ_MAX_Q8) == 57 and _settle(30, 90).stroke_px(CS_DQ_MAX_Q8) == CS_LEN_MAX,
+          f"near23={m.stroke_px(CS_DQ_MAX_Q8)} near90={_settle(30, 90).stroke_px(CS_DQ_MAX_Q8)}")
+    m = _settle(30, 90)                       # raw+90 ⇒ +3.0G（鉗位正好）
+    check("sf 3.0G ⇒ 41 px（CS_LEN_MAX=72 未頂死，留頭份）", m.len_px == 41, f"sf={m.len_px}")
+    m = _settle(30, -19)                      # 實車動能回收真值
+    idle_flow = _settle(30, 0).flow_q8
+    check("sf 負 G 食 |G| ⇒ 15 px＋熱表，同速之下流速被拖慢（唔准入長流速）",
+          m.len_px == 15 and m.hot == 1 and m.flow_q8 < idle_flow,
+          f"sf={m.len_px} hot={m.hot} flow={m.flow_q8}<{idle_flow}")
     mm = CsGPMirror(); mm.level = CS_LEVELS
     n = 0
     while mm.g_lon_q8 < 32 and n < 40:        # τ90：3 幀×120 ms 就到 0.94 目標
         mm.update(30, "D", 4, 0, 120); n += 1
     check("τ90 城市目標落定 ≤4 幀（舊 τ180 要 6 幀）", n <= 4, f"frames={n}")
-    # 8) 淡入/退場閘：P 檔 ⇒ level 落 0 ⇒ 物理唔算（跟隨器歸零）
+    # 8) 淡入/退場閘：P 檔 ⇒ level 落 0 ⇒ 物理唔算（跟隨器＋場形態全部歸零）
     m = _feed(CsGPMirror(), 30, 0, 100, 100)
     for _ in range(300):
         m.update(0, "P", 30, 0, 100)
-    check("退場後跟隨器歸零", m.level == 0 and m.g_lon_q8 == 0, f"level={m.level} q8={m.g_lon_q8}")
+    check("退場後跟隨器與形態歸零",
+          m.level == 0 and m.g_lon_q8 == 0 and m.len_px == 0
+          and m.shear_q8 == 0 and m.hot == 0 and m.flow_q8 == CS_FLOW_BASE_Q8,
+          f"level={m.level} q8={m.g_lon_q8} len={m.len_px} shear={m.shear_q8} hot={m.hot}")
     # 9) 劇本值域：逐 50ms 採樣，全部欄位要喺面板顯示單位範圍＋gear 名稱合法＋特鑰有效
     #    （越界＝collect()/pack 截位假象；呢條界 V1「幀解碼對帳」同样答唔落線，先喺呢度擋）
     for name, dur, fn in SCENARIOS:

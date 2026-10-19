@@ -1,65 +1,66 @@
 // ============================================================================
-//  CyberStarfield.cpp — D 檔定點粒子流（全部逐幀路徑零浮點、零 malloc、零 LVGL 物件）
+//  CyberStarfield.cpp — §158 平行剪切場「warp rain」（全部逐幀路徑零浮點、零 malloc、零 LVGL 物件）
 //  口徑與設計理由見 CyberStarfield.h 檔頭；本檔只寫實現，唔重複辯護。
 // ============================================================================
 #include "CyberStarfield.h"
 
 #if HUD_CYBERSTAR
 
-#include <string.h>
+#include <stddef.h>                 // size_t（成條透視路徑刪走之後舊 <string.h> 嗰份唔再遞俾）
 #include "esp_attr.h"
 
-// §149：tan(θ) Q8 查找表已刪——橫向 G 改食 raw76 accelLateral 總線真值，
-//   推算路徑（舵角→前輪角→v²·tanδ/L）成條移除，唔留第二份物理。
+// §158：透視投影成條刪走（z／焦距／反推出生半徑／消失點偏移全部唔再存在）⇒ 逐幀路徑
+//   得返移位同一次除法，連 Bresenham 都唔使（丝就係豈列 ＋ 整數剪切）。
 
 // ----------------------------------------------------------------------------
-// 16 級實色 LUT（鐵律 4：查表即色，冇混合）。索引 0＝最暗（遠）、15＝最亮（近）。
-//   §155：兩張表全部抬高地基＋末段加白熱頭（用家判詞「在屏上看很不明顯」）。
-//   巡航/加速：0x02CC 暗青（G22/B12，肉眼級）→ 0x07FF 亮青，級 12..15 加 R 做白熱核心。
-//   煞車/動能回收：0x6880 暗火 → 0xFD40 琥珀峰（級 7）→ 0xF806 警示紅（G 回落）。
-//   ⚠ §156 外部 AI 提案四要求把地基降返 0x0082/0x0125/0x01E8（「從純黑無感浮現」）
-//     ⇒ **唔採納**：呢三格正正係用家上一輪判詞「在屏上看很不明顯」食開嘅地基，降返
-//     落去＝退回同一條根（要淡入感應該郁 CS_FADE_STEP_PER_S／level 上限，唔准郁地基）。
-//   §156 三段索引：星核 lut[li+2]／頭段 lut[li]／尾段 lut[li>>1]（見 cs_comet）。
+// 16 級實色 LUT（鐵律 4：查表即色，冇混合）。索引 0＝最暗、15＝最亮。
+//   §155 條規照守：地基唔准降返落「從純黑無感浮現」嗰三格（用家判詞「在屏上看很不明顯」）。
+//   青表：0x02CC 暗青（G22/B12，肉眼級）→ 0x47FF 亮青，級 12..15 加 R 做白熱頭。
+//   熱表（§158 由用家參考圖**逐粒取色**反推；錨點 (48,12,8)→(120,44,40)→(168,62,52)→
+//     (248,208,150) 線性插值後量化 RGB565，亮度梯 22..214 單調）：最低一格 (48,12,8)
+//     就係為咇住「底唔准黑到睇唔到」，琥珀白只佔頂兩級 ⇒ 成場讀落係「紅雨」唔係「橙霧」。
+//   ⚠ self-erase 認「上幀色 ＋ 上幀表號 plut」兩樣 ⇒ 兩張表就算有同值格都唔會互相擦錯；
+//     表長必須 == CS_LEVELS（下面 static_assert 鎖死）。
 // ----------------------------------------------------------------------------
 static DRAM_ATTR uint16_t s_lut_cyan[CS_LEVELS] = {
     0x02CC, 0x032D, 0x036F, 0x03D0, 0x0431, 0x0492, 0x04D4, 0x0535,
     0x0596, 0x05F7, 0x0639, 0x069A, 0x16FB, 0x275C, 0x379E, 0x47FF
 };
-static DRAM_ATTR uint16_t s_lut_brake[CS_LEVELS] = {
-    0x6880, 0x8120, 0x91E0, 0xAA80, 0xBB40, 0xD3E0, 0xE4A0, 0xFD40,
-    0xFD40, 0xFC81, 0xFBC2, 0xFB03, 0xFA43, 0xF984, 0xF8C5, 0xF806
+static DRAM_ATTR uint16_t s_lut_hot[CS_LEVELS] = {
+    0x3061, 0x3081, 0x38A2, 0x40C2, 0x48E3, 0x5103, 0x6124, 0x6944,
+    0x7965, 0x8985, 0x99C6, 0xA9E6, 0xBA87, 0xD348, 0xE4ED, 0xFE92
 };
+static_assert(CS_LEVELS == 16, "LUTs are 16-entry by construction");
 
 // ----------------------------------------------------------------------------
-// 粒子池（DRAM 靜態；鐵律 5）。坐標全程 Q8.8；屏幕投影結果先算、先存，
-//   繪製階段（composite/present）只做光柵化 ⇒ 幾何只計一次，兩條寫入路共用。
+// 粒子池（DRAM 靜態；鐵律 5）。§158 每粒只有三樣幾何：列 x（重生後恆定）、
+//   頭行 y（Q8，每幀 +flow·dt·dq）、深度 dq；其餘形態全部由呢三樣單調推出。
+//   —— §152 self-erase 憑據（§156 紀律、§158 升級）——
+//   shadow buffer 係持久鏡像（hudRingFb＝s_panelShadow），LVGL 只重繪髒區 ⇒ 舊星像素
+//   永遠留低，而黑像素閘又令新墨畫唔過舊星頭上 ⇒ 條碼堆積係構造問題，唔係調參問題。
+//   ⚠ 本版存嘅係**繪製輸入**（頭位／丝長／線寬／亮度級／表號／剪切）而唔係色值：
+//     cs_stroke 係「輸入 → 逐格色」嘅純函數，而所有輸入嘅浮動源（s_level／s_hot／L／
+//     shear）已經喺落筆嗰幀 capture ⇒ 擦除嗰幀重算必然得出同一個色。旧 §156 要存三色
+//     係因為嗰陣幾何（mid）可以重算、色值唔可以。同一條規兩版都係：
+//     **唔准喺擦除嗰幀讀任何會郁嘅全域狀態。**
+//   ⚠ pshear 必存**逐粒**值而唔准食全域：全域剪切一旦跨幀變（入彎中右腳郁），斜線每一列
+//     都會擦錯一位 ⇒ 永遠留渣。
 // ----------------------------------------------------------------------------
 struct CsParticle {
-    int32_t x_q8, y_q8, z_q8;   // 世界座標（z 遞減飛近）
-    int16_t hx, hy;             // 本幀頭部屏幕位（★ 星核 2×2 左上角）
-    int16_t tx, ty;             // 拖尾端屏幕位：徑向尾（§155c）＋橫向甩尾（§156，只喺 X）
-    uint8_t visible;            // 頭或尾有任何一粒像素落喺環帶＋禁區外
-    uint8_t seed;               // §150 設計稿「個別粒子種子」：bit0..3 速度微調、bit4 亮度微調
-    // §155 一律 2×2；§156（外部 AI 提案三＋憑證修正）改做**彗星三段**：星核 2×2＋頭段
-    //   1×1＋尾段 1×1。footprint 係 §155 嘅**子集**（加粗只發生喺頭）⇒ 帶聯集／
-    //   containment 嘅 `hi+1` 照舊係保守超集，收斂性一字冇改。
-    // —— §152 self-erase 憑據：上一幀**實際畫咗**嘅線＋色＋幀號 ——
-    //   shadow buffer 係持久鏡像（main.cpp:798 hudRingFb＝s_panelShadow），LVGL 只重繪
-    //   髒區 ⇒ 舊星像素永遠留低，而黑像素閘又令新星畫唔過舊星頭上 ⇒ 條碼堆積。
-    //   擦除只認「*px == 我上幀寫嘅個色」⇒ 前景同色像素最多被誤擦一格，而前景
-    //   （數字／光毯／徽章）每幀都會被 LVGL／NaviUI 重畫 ⇒ 構造上傷唔到前景。
-    //   ⚠ §156 三段色**必存實際色值**（唔准像提案那樣只存 li 再重算）：`li` 食
-    //     `s_level-1` 上限、星核食 `li+2<=s_level-1`，而 s_level 喺淡入/淡出中會郁 ⇒
-    //     重算出色值 ≠ 上幀寫落嘅色 ⇒ 擦唔走＝條碼漏。成本 +4 B/粒 ×44 ＝ 176 B DRAM。
-    //     幾何（中點 mid）唔使存：`(phx+ptx)/2` 喺繪製／擦除兩條路對同一組坐標必然
-    //     得出同一個數（C 截斷除法確定性）⇒ 鏡像自動對稱。
-    int16_t phx, phy, ptx, pty;
-    uint16_t pcol_head, pcol_body, pcol_tail;
-    uint32_t phid;              // 上幀實際繪製所屬嘅 s_frame_id（同幀多區 composite 唔准重複擦）
-    uint8_t pdrawn;             // 有未結清嘅繪製痕跡（1＝要擦）
+    int32_t  y_q8;          // 頭行 y（Q8 px 絕對坐標；flow 恆正 ⇒ 單調向下）
+    uint32_t phid;          // 上幀實際繪製所屬嘅 s_frame_id（同幀多區 composite 唔准重複擦）
+    int16_t  x;             // 列（重生後恆定＝平行場嘅「軌道」；加粗只喺 X ⇒ 零推送賬）
+    int16_t  phx, phy;      // 上幀頭位（憑證）
+    int16_t  pshear;        // 上幀剪切 Q8（憑證，見上面紅字）
+    uint16_t dq;            // 深度 Q8.8（CS_DQ_MIN_Q8..CS_DQ_MAX_Q8）＝形態嘅唯一來源
+    uint8_t  ln;            // 本幀丝長 px = min(L·dq, CS_LEN_MAX)
+    uint8_t  visible;       // 頭或尾有任何一粒像素落喺盤內
+    uint8_t  pln, plw, pli; // 上幀丝長／線寬／亮度級（憑證）
+    uint8_t  plut;          // 上幀用邊張表（0=青 1=熱）
+    uint8_t  pdrawn;        // 有未結清嘅繪製痕跡（1＝要擦）
 };
 static DRAM_ATTR CsParticle s_p[CS_MAX_PARTICLES];
+static_assert(sizeof(CsParticle) == 28, "DRAM 帳：52 粒 × 28 B = 1.46 KB（舊 44×48 = 2.11 KB）");
 
 static DRAM_ATTR uint32_t s_rng = 0x9E3779B9u;   // xorshift32（零分配、可重現）
 
@@ -69,14 +70,15 @@ static int32_t  s_g_lat_q8 = 0;        // EMA 後橫向 G（同上）
 static uint32_t s_brake_hold_until = 0;
 static uint32_t s_last_now_ms = 0;
 static uint32_t s_last_push_ms = 0;
-static int      s_vp_x = CS_C, s_vp_y = CS_C;
-static uint32_t s_frame_id = 1;   // §152：每次 updateTelemetry 遞增；phid 用黎防同幀多區重複擦除
+static uint32_t s_frame_id = 1;   // 每次 updateTelemetry 遞增；phid 用黎防同幀多區重複擦除
 static int      s_level = 0;           // 淡入/淡出閘（0＝完全不畫）
+static int      s_shear = 0;           // 本幀剪切 Q8（繪製輸入；擦除食逐粒 pshear）
+static int      s_hot = 0;             // 本幀用唔用熱表
 static const CyberStarfield::Port* s_port = nullptr;
-// —— §155 成本取證（只俾 HUD_DEBUG_UI 嗰行 [CS] 食；唔係第二份物理狀態）——
-static int      s_streak_f = 0;      // §156：本幀連續丝長係數（0..CS_STREAK_F_MAX）＝繪製輸入本身
-static int      s_ext_ladder = 0;    // = s_streak_f/CS_STREAK_EXT_STEP 嘅取證桶（0..5）
-static int      s_band_rows = 0;       // 上一次 cs_active_band() 計到嘅帶高（推送成本指標）
+// —— 成本/行為取證（只俾 HUD_DEBUG_UI 嗰行 [CS] 食；唔係第二份物理狀態）——
+static int      s_streak_f = 0;      // §158：深度 1.0 時嘅丝長 px（0..CS_LEN_MAX）
+static int      s_ext_ladder = 0;    // = s_streak_f/CS_LEN_EXT_STEP 嘅取證桶（0..6）
+static int      s_band_rows = 0;     // 上一次 cs_active_band() 計到嘅帶高（推送成本指標）
 static volatile uint32_t s_stat_px = 0; // 光柵嘗試粒數累計（drain 後歸零）
 
 // ----------------------------------------------------------------------------
@@ -91,35 +93,32 @@ static inline int cs_clampi(int v, int lo, int hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
-// 環帶判定（鐵律 2：平方比較，唔開根號）
+// 環帶判定（鐵律 2：平方比較，唔開根號）。§158 起 CS_R_IN=0 ⇒ 只剩外沿閘，但判據形式
+//   唔准開第二份；中央閱讀區保護全部交俾「黑像素先寫」閘。
 static inline bool cs_in_band(int x, int y) {
     const int dx = x - CS_C, dy = y - CS_C;
     const int32_t r2 = dx * dx + dy * dy;
     return (r2 >= CS_R_IN2) && (r2 <= CS_R_OUT2);
 }
 
-// 重生：喺**出生帶** CS_R_IN..CS_R_SPAWN_OUT 內隨機揀一個屏幕方向（dx,dy），反推 far 平面
-//   世界坐標 ⇒ 粒子一生由消失點徑直向外輻射（透視正確，唔使逐幀算角度）。
-//   §155：舊版本用成條環帶（20..226）當出生帶 ⇒ 面積分佈令平均出生半徑 ≈152，粒粒
-//   一落地就快出帶，屏上穩定態得 3.1 粒（40 km/h）。收窄到 90 ⇒ 33.4 粒（數字見 .h）。
-//   rejection 抽樣只用平方比較；連續 8 次唔中就退回內圈方向（構造上必然有解）。
-static void cs_respawn(CsParticle& p, int32_t z_q8) {
-    int dx = 0, dy = 0;
+// 重生：喺**盤內**抽一個格（列 dx ＋ 驗收用嘅 dy，只用平方比較），由盤頂外面重新入場。
+//   dx 嘅邊緣分佈 ∝ 弦長（dy 喺方內均勻、只有盤內先收）⇒ 中心密、邊緣疏，同參考圖嘅
+//   密度梯度對齊；唔准改做「dx 直接均勻」，否則兩側會過密成柵欄。
+//   深度 dq 逐粒重新擲 ⇒「近嘢快／長／粗／亮」四條一次過跟 dq，唔使另開旋鈕。
+//   8 次全唔中嘅兜底係中心列（miss 機率 (1−π/4)^8 < 4e-6）——寧願犧牲均勻度都唔准浮點歸一化。
+static void cs_respawn(CsParticle& p) {
+    int dx = 0;
     for (int tries = 0; tries < 8; tries++) {
-        dx = (int)(cs_rng32() % (2 * CS_R_SPAWN_OUT + 1)) - CS_R_SPAWN_OUT;
-        dy = (int)(cs_rng32() % (2 * CS_R_SPAWN_OUT + 1)) - CS_R_SPAWN_OUT;
-        const int32_t r2 = dx * dx + dy * dy;
-        if (r2 >= CS_R_IN2 && r2 <= CS_R_SPAWN_OUT2) break;
-        if (tries == 7) { dx = CS_R_IN + 8; dy = 0; }   // 兜底固定合法方向（機率 <2^-64；
-    }                                                   //   寧願犧牲均勻度都唔准浮點歸一化）
-    // off_px_q8 = x_q8*FOCAL/z ⇒ 要喺 z 平面顯示 (dx,dy) px：x_q8 = dx*256*z/FOCAL
-    p.x_q8 = ((int32_t)dx * 256 * z_q8) / CS_FOCAL_Q8;
-    p.y_q8 = ((int32_t)dy * 256 * z_q8) / CS_FOCAL_Q8;
-    p.z_q8 = z_q8;
-    p.hx = (int16_t)(CS_C + dx); p.hy = (int16_t)(CS_C + dy);
-    p.tx = p.hx; p.ty = p.hy;                     // 重生唔准拖出一條跨屏垃圾線
+        const int ax = (int)(cs_rng32() % (2 * CS_R_OUT + 1)) - CS_R_OUT;
+        const int ay = (int)(cs_rng32() % (2 * CS_R_OUT + 1)) - CS_R_OUT;
+        if (ax * ax + ay * ay <= CS_R_OUT2) { dx = ax; break; }
+        if (tries == 7) dx = 0;
+    }
+    p.x = (int16_t)(CS_C + dx);
+    p.y_q8 = (int32_t)(CS_C - CS_RAIL) << 8;      // 頭喺盤頂外面：丝由「冇」慢慢伸入帶
+    p.dq = (uint16_t)(CS_DQ_MIN_Q8 + (cs_rng32() % (CS_DQ_MAX_Q8 - CS_DQ_MIN_Q8 + 1)));
+    p.ln = 0;
     p.visible = 0;
-    p.seed = (uint8_t)cs_rng32();                 // §150：每世重新擲seed，唔准一輩粒子永遠食最快檔
 }
 
 // ----------------------------------------------------------------------------
@@ -128,29 +127,31 @@ static void cs_respawn(CsParticle& p, int32_t z_q8) {
 void CyberStarfield::init() {
     s_rng = 0x9E3779B9u;
     for (int i = 0; i < CS_MAX_PARTICLES; i++) {
-        // 開機分佈：z 喺 [NEAR,FAR) 均勻，x/y 照同一個方向反推（唔使開根號）
-        const int32_t z = CS_Z_NEAR_Q8 + (int32_t)(cs_rng32() % (CS_Z_FAR_Q8 - CS_Z_NEAR_Q8));
-        cs_respawn(s_p[i], z);
+        cs_respawn(s_p[i]);
+        // 開機分佈：y 喺成條軌道 [頂, 底] 均勻（唔准粒粒由頂邊排成一支隊落嚟）
+        s_p[i].y_q8 = ((int32_t)(CS_C - CS_RAIL) + (int32_t)(cs_rng32() % (2u * CS_RAIL))) << 8;
+        s_p[i].pdrawn = 0;                 // 池係靜態零初始化，呢行只係把意圖寫明（起錨安全）
     }
     s_g_lon_q8 = 0; s_g_lat_q8 = 0;
     s_level = 0;
     s_last_now_ms = 0; s_last_push_ms = 0;
-    s_frame_id = 1;                                // §152：池係靜態零初始化 ⇒ pdrawn 全 0，起錨安全
-    s_streak_f = 0; s_ext_ladder = 0; s_band_rows = 0; s_stat_px = 0;   // §155/§156 取證計數起點
-    s_vp_x = CS_C; s_vp_y = CS_C;
+    s_frame_id = 1;
+    s_shear = 0; s_hot = 0;
+    s_streak_f = 0; s_ext_ladder = 0; s_band_rows = 0; s_stat_px = 0;
     s_brake_hold_until = 0;
 }
 
 void CyberStarfield::attach(const Port* p) { s_port = p; }
 
 // ----------------------------------------------------------------------------
-// 每幀：dt → G 合成（同 §S3 同款訊號衛生）→ vp → 粒子積分 → 投影 → 行聯集
+// 每幀：dt → G 合成（同 §S3 同款訊號衛生）→ 流速／丝長／剪切／色表 → 逐粒推進＋形態
+//   ⚠ 呢度只推幾何、唔碰 framebuffer（寫入由 composite/present 兩條路負責）。
 // ----------------------------------------------------------------------------
 void CyberStarfield::updateTelemetry(uint16_t speed_kmh, uint8_t gear, uint32_t now_ms,
                                      int8_t accel_lon, int8_t accel_lat) {
     uint32_t dt = (s_last_now_ms == 0) ? 16u : (uint32_t)(now_ms - s_last_now_ms);
     s_last_now_ms = now_ms;
-    s_frame_id++;                                 // §152：幀號（self-erase 判「同幀唔准重擦」）
+    s_frame_id++;                                 // 幀號（self-erase 判「同幀唔准重擦」）
     dt = cs_clampi((int)dt, 8, 250);              // 幀距鉗位（同 §106 環口徑）
 
     // —— 淡入/淡出（非 D ⇒ 只郁 level，唔算物理 ⇒ 省電）——
@@ -175,9 +176,10 @@ void CyberStarfield::updateTelemetry(uint16_t speed_kmh, uint8_t gear, uint32_t 
         if (s_level == 0) {                        // 完全退場：釋放跟隨器（下次入場由零起手）
             s_g_lon_q8 = 0; s_g_lat_q8 = 0;
             s_brake_hold_until = 0;
+            s_hot = 0; s_shear = 0;                // 呢兩粒只俾「畫」用；擦除食逐粒憑證
         }
     }
-    if (s_level == 0) return;
+    if (s_level == 0) return;                      // 退場中照樣要推多一次擦殘影（present 嗰邊計）
 
     // —— §149：G 直接食 raw76 總線真值（int8 tic，÷30≈G ⇒ Q8 = raw·128/15）——
     //   推算路徑（Δv/Δt 同 v²·tanδ/L）成條移除：判據只准有一份，而且真值唔使造假。
@@ -185,10 +187,7 @@ void CyberStarfield::updateTelemetry(uint16_t speed_kmh, uint8_t gear, uint32_t 
                                             -CS_G_CEIL_Q8, CS_G_CEIL_Q8);
     const int32_t lat_raw_q8    = cs_clampi(((int32_t)accel_lat * CS_ACCEL_NUM_Q8) / CS_ACCEL_DEN,
                                             -CS_G_CEIL_Q8, CS_G_CEIL_Q8);
-    if (accel_lon < 0) s_brake_hold_until = now_ms + CS_BRAKE_HOLD_MS;   // 紅調保持窗
-
-    // —— 橫向坐標仍要車速（vz 輻射速度）：km/h→m/s 嘅 Q8（×256/3.6）——
-    const int32_t v_q8 = ((int32_t)speed_kmh * 640) / 9;
+    if (accel_lon < 0) s_brake_hold_until = now_ms + CS_BRAKE_HOLD_MS;   // 熱調保持窗
 
     // —— 一階整數 EMA：e += (t − e)·α，α_q8 = 256·dt/(dt+τ)（整數除法，每幀各一次）——
     //   §151 微步補償：step 被 >>8 截斷成 0 而仍未達目標 ⇒ 行 1 Q8（0.004 G）慢步。
@@ -204,111 +203,69 @@ void CyberStarfield::updateTelemetry(uint16_t speed_kmh, uint8_t gear, uint32_t 
         s_g_lat_q8 += step;
     }
 
-    // —— 消失點偏移（±55 px，鐵律：限制死，唔准冲出禁區外幾何）——
-    s_vp_x = CS_C + cs_clampi((CS_LAT_SIGN * (s_g_lat_q8 * CS_VP_LAT_GAIN) / 256), -55, 55);
-    s_vp_y = CS_C + cs_clampi((CS_LON_SIGN * (s_g_lon_q8 * CS_VP_LON_GAIN) / 256) * -1, -55, 55);
+    // —— 流速：**只食車速**（+G 加流、−G 拖慢，下限 CS_FLOW_MIN_Q8 ⇒ 停紅燈都係活嘅場）——
+    //   ⚠ 速度唔准再入丝長嗰條數：舊 CS_STREAK_V_SHIFT 條**加性底**令 0 G 都已經拉丝
+    //     （實測巡航 len p50 = 22 px）⇒ 屏上永遠係嗰舊放射图案、「油門→拉丝」無從分辨。
+    //     新版分工：速度決定「掃幾快」，|G| 決定「踩幾深」⇒ 0 G 圓點／+G 紅雨先至分得開。
+    const int32_t v_q8 = ((int32_t)speed_kmh * 640) / 9;          // km/h→m/s 嘅 Q8（×256/3.6）
+    int32_t flow = CS_FLOW_BASE_Q8 + ((v_q8 * CS_FLOW_K_Q8) >> 8);
+    if (s_g_lon_q8 > 0) flow += (flow * s_g_lon_q8) >> CS_FLOW_G_SHIFT;
+    else if (s_g_lon_q8 < 0) flow -= (flow * (-s_g_lon_q8)) >> CS_FLOW_G_SHIFT;
+    if (flow < CS_FLOW_MIN_Q8) flow = CS_FLOW_MIN_Q8;
 
-    // —— 輻射速度：基礎跟車速，煞車拖慢（唔准負向，下限 0.4 wu/s）——
-    int32_t vz = CS_VZ_BASE_Q8 + ((v_q8 * CS_VZ_GAIN_Q8) >> 8);
-    if (s_g_lon_q8 < 0) vz -= ((-s_g_lon_q8) * CS_BRAKE_K_Q8) >> 8;
-    if (vz < 102) vz = 102;                                     // 0.4 wu/s 下限
-    const int32_t dz = (vz * (int32_t)dt) >> 10;                // ≈ vz·dt/1000（誤差 2.3%，純視覺量）
+    // —— 丝長：**只食 |G|**（0 G ⇒ 圓點），§157 折線形狀原樣搬嚟（低段斜、高段收斂）——
+    //   轉折點 CS_LEN_KNEE_Q8（0.25 G）＝日常城市帶上界；逐粒再乘 dq ⇒ 長短有散布
+    //   （參考圖 p10 17／p50 27／p90 39，唔係一齊長一齊短）。
+    const int32_t ag = (s_g_lon_q8 < 0) ? -s_g_lon_q8 : s_g_lon_q8;
+    const int32_t lo_seg = (ag < CS_LEN_KNEE_Q8) ? ag : CS_LEN_KNEE_Q8;
+    const int32_t hi_seg = (ag > CS_LEN_KNEE_Q8) ? (ag - CS_LEN_KNEE_Q8) : 0;
+    int L = (int)(((lo_seg * CS_LEN_K1) + (hi_seg * CS_LEN_K2)) >> 8);
+    L = cs_clampi(L, 0, CS_LEN_MAX);
+    s_streak_f = L;                               // §158 真相：深度 1.0 時嘅丝長 px（[CS] sf=）
+    s_ext_ladder = L / CS_LEN_EXT_STEP;
 
-    // —— 粒子積分＋投影（每粒每幀兩次整數除法，44 粒 ⇒ 全幀 <0.1 ms 級別）——
-    // §156（外部 AI 提案二，審核後採納）**連續丝長係數**取代 §155 五檔階梯：
-    //   油門係連續量、EMA 後嘅 s_g_lon_q8 都係連續量 ⇒ 階梯會令丝長「死住一截，
-    //   跨過某個 tic 一瞬间全場暴增一截」，同右腳脫鈎。
-    //   streak_f = 速度項(v_q8>>6，封頂 CS_STREAK_V_MAX) ± G 連續項 ⇒ 鉗 0..200。
-    //   ⚠ 負 G 分支拆成「先取絕對值、符號由分支決定」：兩條項本身恆正，構造上
-    //     唔可能出现「煞車反而加長」。負 G 同時拖慢 vz（上面嗰條），兩條同向。
-    //   ⚠ s_ext_ladder 語義改成**取證桶** streak_f/40（0..5），唔再係繪製輸入；
-    //     [CS] ext= 而家係「丝長幾檔」，同 lon= 對帳照用。
-    int32_t streak_f = (v_q8 >> CS_STREAK_V_SHIFT);
-    if (streak_f > CS_STREAK_V_MAX) streak_f = CS_STREAK_V_MAX;
-    if (s_g_lon_q8 > 0) {
-        // §157 折線：低段（≤0.5 G＝日常城市帶）斜率 220，高段 80 ⇒ 轉折點連續。
-#if CS_STREAK_G_KNEE_Q8 > 0
-        if (s_g_lon_q8 > CS_STREAK_G_KNEE_Q8) {
-            streak_f += ((CS_STREAK_G_KNEE_Q8 * CS_STREAK_G_K) >> 8) +
-                        (((s_g_lon_q8 - CS_STREAK_G_KNEE_Q8) * CS_STREAK_G_K2) >> 8);
-        } else
-#endif
-        streak_f += ((s_g_lon_q8 * CS_STREAK_G_K) >> 8);          // 低段／KNEE=0 時嘅單段
-    } else if (s_g_lon_q8 < 0) {
-        streak_f -= (((-s_g_lon_q8) * CS_STREAK_GBRAKE_K) >> 8);  // −G：每 1.0 G 收回 96
-    }
-    streak_f = cs_clampi((int)streak_f, 0, CS_STREAK_F_MAX);
-    s_streak_f = (int)streak_f;                     // §156 真相：連續丝長係數（[CS] sf= 食）
-    s_ext_ladder = (int)(streak_f / CS_STREAK_EXT_STEP);
+    // —— 彎道剪切（取代消失點偏移）：整場斜切，零三角函數、零逐粒除法 ——
+    //   ⚠ **只准郁 X**：Y 方向嘅形態就係推送賬（§131 0.06 ms/行），X 恆全寬 0..465（§106g）。
+    //   符號 CS_LAT_SIGN 係枱架 A/B 旋鈕（accelLateral 正負未對過駕駛員視角，未收口）。
+    s_shear = cs_clampi(CS_LAT_SIGN * ((s_g_lat_q8 * CS_TILT_K) >> 8), -CS_TILT_MAX, CS_TILT_MAX);
 
+    // —— 色調表：一刀決定成場係「青」定「紅雨」（逐粒形態唔再揀表 ⇒ 唔留第二份口徑）——
+    //   ⚠ CS_HOT_ON_POS_G=1 係跟用家參考圖（160 km/h @ +1.35 G 係紅），同 §148「只有回收
+    //     先紅」衝突 ⇒ 做掣唔做辯論，枱架目測先收口；煞車保持窗照 §155 口徑食熱表。
+    const bool brake_hold = ((uint32_t)s_last_now_ms < s_brake_hold_until);
+    s_hot = ((ag >= CS_HOT_MIN_Q8 && (CS_HOT_ON_POS_G || s_g_lon_q8 < 0)) || brake_hold) ? 1 : 0;
+
+    // —— 逐粒推進＋形態（每粒三次移位乘法、零除法 ⇒ 52 粒全幀 <0.02 ms 級別）——
+    const int32_t base_q8 = (flow * (int32_t)dt) / 1000;          // 深度 1.0 每幀 px（Q8）
     for (int i = 0; i < CS_MAX_PARTICLES; i++) {
         CsParticle& p = s_p[i];
-        // §150 seed 速度微調：每粒 0.875..1.344×（224+(seed&15)·8 個 1/256），
-        //   純移位零除法；散晒步伐，唔准成池粒子行同步軍步。
-        p.z_q8 -= ((dz * (224 + ((int)p.seed & 15) * 8)) >> 8);
-        if (p.z_q8 <= CS_Z_NEAR_Q8) { cs_respawn(p, CS_Z_FAR_Q8); continue; }
+        p.y_q8 += (base_q8 * (int32_t)p.dq) >> 8;
+        // flow 恆正 ⇒ 只可能由底邊出場（頂邊出場構造上唔存在 ⇒ 唔使寫第二條分支）
+        if ((int)(p.y_q8 >> 8) > CS_C + CS_RAIL) { cs_respawn(p); continue; }
 
-        const int32_t oxr = ((p.x_q8 * CS_FOCAL_Q8) / p.z_q8) >> 8;
-        const int32_t oyr = ((p.y_q8 * CS_FOCAL_Q8) / p.z_q8) >> 8;
-        // §155b **射線保形盒鉗**：near 粒子嘅 off 可以長到 ~10,858 px（off=dx·FAR/z，
-        //   z 下限 512）⇒ Bresenham 迴圈步數無界係一條實實在在嘅 CPU 賬（舊版只鉗
-        //   tx、冇鉗 hx）。盒外像素本就被環帶閘剔走 ⇒ 沿**同一條射線**等比縮到盒邊
-        //   構造上改唔到「畫到邊粒」，只改迴圈長短（max(|dx|,|dy|)=466 ⇒ r≥233>226，
-        //   鉗完點照喺帶外 ⇒ visible 語義一字唔改）。
-        int32_t ox = oxr, oy = oyr;
-        const int32_t ax = ox < 0 ? -ox : ox, ay = oyr < 0 ? -oyr : oyr;
-        const int32_t m = ax > ay ? ax : ay;
-        if (m > CS_SCREEN) { ox = (ox * CS_SCREEN) / m; oy = (oy * CS_SCREEN) / m; }
-        p.hx = (int16_t)(s_vp_x + ox);
-        p.hy = (int16_t)(s_vp_y + oy);
+        int ln = (int)((L * (int32_t)p.dq) >> 8);
+        if (ln > CS_LEN_MAX) ln = CS_LEN_MAX;                     // 封頂 ⇒ 光柵步數有界
+        p.ln = (uint8_t)ln;
 
-        // §155c 徑向拖尾（取代「上幀位當尾」）：tail_off = head_off·256/(256+f)，
-        //   f = streak_f ⇒ §156 之後 f 係連續量，丝長跟油門連續變，唔再跨檔爆。
-        //   ①透视正確（尾永遠指住消失點 ⇒ G 移消失點時成場拉絲跟住轉，呢條先係彎道
-        //   視覺嘅載體）；②長度同幀距**脫鈎**（舊版食 prev 位，枱架 10 Hz／板 30 Hz
-        //   行同一條物理會得出唔同嘅絲長，判詞根本對唔齊）；③重生幀構造上拖唔出垃圾
-        //   線（旧 `z >= FAR-2dz` 特例因此可以成條刪咗）。
-        //   絲長 px = off·f/(256+f)：f=44（40 km/h）⇒ off=100 得 15 px、off=226 得 34 px；
-        //   f=200（飽和）off=226 得 99 px ⇒ 越外圈越長，呢先至係「加長」而唔係「有／冇」。
-        // §156 橫向甩尾（提案二後半，採納）：尾端再偏移 (g_lat_q8·f)>>13（峰值 768·200/8192
-        //   ＝ 18.75 px）⇒ 彎道入面成場丝唔再平行指住消失點，有俾橫向 G 扯歪嘅張力。
-        //   ⚠ **只准加喺 X**：Y 偏移會撐大 cs_active_band 嘅行聯集＝實實在在嘅推送賬
-        //   （§131 0.06 ms/行）；X 方向帶本已全寬 0..465（§106g）⇒ 零推送成本。
-        int tx = p.hx, ty = p.hy;
-        if (streak_f > CS_STREAK_MIN) {
-            const int32_t den = 256 + streak_f;
-            tx = (int16_t)(s_vp_x + (int32_t)((ox * 256) / den));
-            ty = (int16_t)(s_vp_y + (int32_t)((oy * 256) / den));
-            tx = (int16_t)(tx + ((s_g_lat_q8 * streak_f) >> 13));
-        }
-        p.tx = (int16_t)tx; p.ty = (int16_t)ty;
-
-        // 可見性＝頭或尾任何一點落喺環帶（推送帶聯集喺 §152 由 cs_active_band 以
-        //   「待擦痕跡 ∪ 待畫線」計，唔再喺呢度積 y——level==0 嗰陣都要擦得）
-        p.visible = (cs_in_band(p.hx, p.hy) || cs_in_band(p.tx, p.ty)) ? 1 : 0;
+        const int hy = (int)(p.y_q8 >> 8);
+        // 可見性＝頭或尾任何一點落喺盤內（帶閘喺光柵段逐格自然裁切 ⇒ 丝出邊係**縮短**，
+        //   唔係「一離帶就成粒消失」；推送帶聯集統一由 cs_active_band 計，唔喺呢度積 y）
+        p.visible = (cs_in_band(p.x, hy) || cs_in_band(p.x, hy - (ln > 0 ? ln - 1 : 0))) ? 1 : 0;
     }
 }
 
 // ----------------------------------------------------------------------------
-// 光柵化：Bresenham 實色寫入；逐像素雙閘（環帶＋黑像素先寫）。
-//   §152 self-erase：畫之前先把「上一幀實際寫入嘅線」逐像素擦回 0x0000——
-//   條件係 *px == 上幀寫入色（精確匹配），前景像素即使同色被誤擦一格，佢每幀
-//   都會被 LVGL／NaviUI 重畫 ⇒ 構造上傷唔到前景；level==0（退 D 檔）照擦，
-//   否則面板永久留低星場殘影。
+// 光柵化：實色逐格寫入；逐像素雙閘（外沿帶閘＋黑像素先寫）＋ §152 self-erase。
+//   擦除條件係「*px == 上幀由同一份憑證復原出嘅色」（精確匹配）⇒ 前景同色像素最多被
+//   誤擦一格，而前景（數字／光毯／徽章）每幀都會被 LVGL／NaviUI 重畫 ⇒ 構造上傷唔到前景。
+//   level==0（退 D 檔）照擦，否則面板永久留低星場殘影。
 //   slice：行距恆 466，buf[0] 對應絕對行 y_base。
-//   §155：單點改成 `cs_put` 一個寫入口＋ 2×2 方粒（舊 1 px 喺 466 ppi 圓屏「睇唔到」
-//   係用家判詞第一條）。方粒只向 **X＋1 同行 Y＋1 一列** 生長：X 方向零推送成本
-//   （帶本已全寬 0..465，§106g），Y＋1 一列已由 §152 嘅 containment/帶聯集食咗
-//   （`hi+1` 嗰刀就係為呢一列而存在）⇒ 粗細改動構造上唔會新增推送行。
-//   §156（提案三）：加粗由「成條線」收窄做**只得星核**，段線 1×1 ⇒ 同一条丝嘅落筆
-//   粒數從 4·L 跌到 L＋3（L=丝長 px；鏡像實測見 §156 收口記錄）。footprint 變细＝
-//   舊超集，所有閘／containment 全部照舊成立，唔使改帶聯集。
 // ----------------------------------------------------------------------------
 static inline void cs_put(uint16_t* buf, int y_base, int y_first, int y_last,
                           int x, int y, uint16_t col, int erase) {
     if ((uint32_t)x >= CS_SCREEN) return;                    // 一次比較食晒 x<0／x≥466
     if (y < y_first || y > y_last || (uint32_t)y >= CS_SCREEN) return;
-    if (!cs_in_band(x, y)) return;                           // 環帶＋中央禁區
+    if (!cs_in_band(x, y)) return;                           // 外沿閘（§158：R_IN=0）
     uint16_t* px = &buf[(size_t)(y - y_base) * CS_SCREEN + x];
     if (erase) {
         if (*px == col) { *px = 0; s_stat_px++; }            // 只認得上幀自己寫嘅色
@@ -317,141 +274,130 @@ static inline void cs_put(uint16_t* buf, int y_base, int y_first, int y_last,
     if (*px == 0) { *px = col; s_stat_px++; }                // 黑像素先寫（前景墨自保）
 }
 
-static void cs_line(uint16_t* buf, int y_base, int y_first, int y_last,
-                    int x0, int y0, int x1, int y1, uint16_t col, int erase, int wide) {
-    const int ddx = abs(x1 - x0), ddy = -abs(y1 - y0);
-    const int sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
-    int err = ddx + ddy;
-    for (;;) {
-        // 外層只做「喺唔喺面板內」呢一樁cheap 篩（拖尾會俾钳到屏外）；
-        //   slice 上界／帶閘／x+1 越界全部由 cs_put 逐粒收口 ⇒ 466 最尾一行唔會
-        //   因為加粗而被成條線剔走。
-        if ((uint32_t)x0 < CS_SCREEN && (uint32_t)y0 < CS_SCREEN) {
-            cs_put(buf, y_base, y_first, y_last, x0, y0, col, erase);
-            if (wide) {                                    // §156：只有**星核**先至 wide
-                cs_put(buf, y_base, y_first, y_last, x0 + 1, y0, col, erase);
-                cs_put(buf, y_base, y_first, y_last, x0, y0 + 1, col, erase);
-                cs_put(buf, y_base, y_first, y_last, x0 + 1, y0 + 1, col, erase);
-            }
-        }
-        if (x0 == x1 && y0 == y1) break;
-        const int e2 = 2 * err;
-        if (e2 >= ddy) { err += ddy; x0 += sx; }
-        if (e2 <= ddx) { err += ddx; y0 += sy; }
-    }
+// 一筆嘅**行聯集**（頭行 hy、丝長 ln）⇒ 全檔唯一嘅 footprint 真相：
+//   · 圆點分支畫 4×4 盒（hy−1..hy+2）＋四支暗暈臂（hy−2／hy+3）；
+//   · 线分支由頭向上排 ln 格（hy−(ln−1)..hy），加粗只向 X ⇒ 行數完全由 ln 決定。
+//   ⚠ cs_paint_slice 嘅收口判據同 cs_active_band 嘅推送帶**必須食呢同一個函數**：兩者
+//     各寫各嘅 ±1 就構造上收唔到口（§155d 嗰刀教開嘅訓）。
+static inline void cs_foot_y(int hy, int ln, int* lo, int* hi) {
+    if (ln > CS_DOT_LEN) { *lo = hy - (ln - 1); *hi = hy; }
+    else                 { *lo = hy - 2;        *hi = hy + 3; }
 }
 
-// §156 彗星三段（外部 AI 提案三＋補嘅憑證修正）：星核 2×2 最亮 → 頭段 1×1 → 尾段 1×1 半亮。
-//   落筆次序＝**星核先行**（黑像素閘 `*px==0` 係先到先得 ⇒ 最亮嘅色必然據住頭位；
-//   段線填唔到頭位，冪等口徑照守：同色＋同次序，邊個先畫都一樣）。
-//   mid 由端點整數平均推出 ⇒ 繪製／擦除兩條路對同一組坐標必然得出同一個數（確定性），
-//   唔使多存幾何。頭段同尾段共用 mid 一粒：先到者（頭段）寫低，擦除時兩條色都試過
-//   ⇒ 構造上留唔低渣。
-//   ⚠ footprint（得頭 ±1 px、mid 介乎兩端之間）係 §155「成條線 2×2」嘅**子集** ⇒
-//     containment 嘅 `hi+1` 同帶聯集照舊係保守超集，收斂性同推送行數一字冇改。
-//   ⚠ comet=0（丝長低於 CS_STREAK_MIN ⇒ 泊車／極慢）只畫星核一粒，色食 lut[li]
-//     （舊 §155 點狀行為，唔喺「睇唔到丝」嘅場合憑空抬亮）。
-static inline void cs_comet(uint16_t* buf, int y_base, int y_first, int y_last,
-                            int hx, int hy, int tx, int ty,
-                            uint16_t c_head, uint16_t c_body, uint16_t c_tail, int erase) {
-    const int wide = (CS_PX_WIDE >= 2) ? 1 : 0;
-    if (hx != tx || hy != ty) {
-        const int mx = (hx + tx) / 2, my = (hy + ty) / 2;
-        cs_line(buf, y_base, y_first, y_last, hx, hy, hx, hy, c_head, erase, wide);
-        cs_line(buf, y_base, y_first, y_last, mx, my, hx, hy, c_body, erase, 0);
-        cs_line(buf, y_base, y_first, y_last, tx, ty, mx, my, c_tail, erase, 0);
-    } else {
-        cs_line(buf, y_base, y_first, y_last, hx, hy, hx, hy, c_body, erase, wide);
+// 絲身逐格色：頭 3 格食 li（亮頭），之後線性衰到 1（尖尾）⇒ 「頭亮尾暗」由**實色梯級**
+//   提供，唔係 alpha 混合（鐵律 4）。繪製／擦除兩條路共用呢個純函數 ⇒ 色必然對稱。
+static inline uint16_t cs_stroke_col(const uint16_t* lut, int i, int ln, int li) {
+    int k = (i < 3) ? li : (li - (i * li) / ln);
+    if (k < 1) k = 1;
+    return lut[cs_clampi(k, 0, CS_LEVELS - 1)];
+}
+
+// 一粒粒子嘅一筆（§158 兩形態，全部只落喺帶閘＋黑像素兩條規之內）：
+//   ln ≤ CS_DOT_LEN ⇒ **圓點**：4×4 盒（核心 2×2 抬 CS_DOT_CORE_BOOST 級）＋四支暗暈臂
+//     ⇒ 參考圖 0 G 嗰種「圓粒＋一圈光暈」，主體 5..6 px；
+//   否則 ⇒ **豈列丝**：i = 0..ln−1 由頭向上，每格 x 加 (shear·i)>>8（整數剪切＝彎道張力），
+//     寬 = lw（尾 4 格收返 1 px ⇒ 尖尾）；lw 只食 dq ⇒ 加粗永遠只喺 X，零推送賬。
+//   落筆次序＝**頭先行**（黑像素閘係先到先得 ⇒ 最亮嘅色必然據住頭位）；冪等口徑照守：
+//     同輸入＋同次序，邊幀、邊個 slice 先畫都一樣。
+static void cs_stroke(uint16_t* buf, int y_base, int y_first, int y_last,
+                      int hx, int hy, int ln, int lw, int li,
+                      const uint16_t* lut, int shear, int erase) {
+    if (ln <= CS_DOT_LEN) {
+        const uint16_t c_core = lut[cs_clampi(li + CS_DOT_CORE_BOOST, 0, CS_LEVELS - 1)];
+        const uint16_t c_box  = lut[cs_clampi(li - 1, 0, CS_LEVELS - 1)];
+        const uint16_t c_halo = lut[cs_clampi(li - 5, 0, CS_LEVELS - 1)];
+        for (int dy = -1; dy <= 2; dy++) {
+            for (int dx = -1; dx <= 2; dx++) {
+                const bool core = (dx >= 0 && dx <= 1) && (dy >= 0 && dy <= 1);
+                cs_put(buf, y_base, y_first, y_last, hx + dx, hy + dy,
+                       core ? c_core : c_box, erase);
+            }
+        }
+        static const int8_t kArm[4][2] = { {-2, 0}, {3, 1}, {0, -2}, {1, 3} };
+        for (int k = 0; k < 4; k++)
+            cs_put(buf, y_base, y_first, y_last, hx + kArm[k][0], hy + kArm[k][1], c_halo, erase);
+        return;
+    }
+    for (int i = 0; i < ln; i++) {
+        const int yy = hy - i;
+        const int xx = hx + ((shear * i) >> 8);       // 負 shear 向 X− 斜（算術右移＝確定性）
+        const uint16_t col = cs_stroke_col(lut, i, ln, li);
+        const int w = (i + 4 < ln) ? lw : 1;
+        for (int d = 0; d < w; d++)
+            cs_put(buf, y_base, y_first, y_last, xx + d, yy, col, erase);
     }
 }
 
 static void cs_paint_slice(uint16_t* buf, int y_base, int y_first, int y_last) {
     const bool drawing = (s_level > 0);
-    const bool brake = ((uint32_t)(s_last_now_ms) < s_brake_hold_until);
-    const uint16_t* lut = brake ? s_lut_brake : s_lut_cyan;
 
     for (int i = 0; i < CS_MAX_PARTICLES; i++) {
         CsParticle& p = s_p[i];
-        // —— ① 結清上幀痕跡（同幀多區 composite 只准擦一次 ⇒ phid 閘）——
-        //   ⚠ 只有「成條線都喺呢個 slice 內」先准結清：部分擦除就留低 pdrawn，
-        //   等覆蓋到嗰一刀（present() 嘅帶就係照待擦線計，構造上必然收斂）。
+        // —— ① 結清上幀一筆（同幀多區 composite 只准擦一次 ⇒ phid 閘）——
+        //   ⚠ 只有「成筆都喺呢個 slice 內」先准結清：部分擦除就留低 pdrawn，等覆蓋到
+        //   嗰一刀（present() 嘅帶就係照待擦筆計，構造上必然收斂）。
         if (p.pdrawn && p.phid != s_frame_id) {
-            cs_comet(buf, y_base, y_first, y_last,
-                     p.phx, p.phy, p.ptx, p.pty,
-                     p.pcol_head, p.pcol_body, p.pcol_tail, 1);
-            const int lo = p.phy < p.pty ? p.phy : p.pty;
-            int hi = p.phy > p.pty ? p.phy : p.pty;
-            if (hi + 1 < CS_SCREEN) hi += 1;        // 加粗（CS_PX_WIDE）嗰一列都要入 containment（466 外本冇像素）
-            // §155d **收口判據必須用鉗到面板內嘅範圍**：`p.phx/p.hy` 可以係屏外
-            //   （head 飞出 r>226 之後仲可以超出 0..465），而屏外像素構造上根本寫唔落
-            //   （cs_put 有界閘）⇒ 拿原始坐標同 y_first/y_last 比較會永遠收唔到口，
-            //   粒就永遠卡喺 pdrawn=1：①每幀白擦一條擦唔到嘅線，②收斂紅線令佢
-            //   **再也画唔出新線**。host 鏡像實測：舊判據跑到第 ~1800 幀 ⇒ 屏上亮粒
-            //   歸零（呢條先係用家「越睇越冇嘢」嘅真兇，密度/亮度三個槓桿之外）。
+            cs_stroke(buf, y_base, y_first, y_last, p.phx, p.phy, p.pln, p.plw, p.pli,
+                      p.plut ? s_lut_hot : s_lut_cyan, p.pshear, 1);
+            int lo, hi;
+            cs_foot_y(p.phy, p.pln, &lo, &hi);
+            // §155d：收口判據必食**鉗到面板內**嘅範圍——屏外像素構造上寫唔落亦擦唔走，
+            //   攞原始坐標同 y_first/y_last 比較會永遠收唔到口 ⇒ 粒卡死喺 pdrawn=1：
+            //   ①每幀白擦一筆擦唔到嘅線，②收斂紅線令佢再也画唔出新筆（鏡像實測：舊判據
+            //   跑到第 ~1800 幀屏上亮粒歸零，就係用家「越睇越冇嘢」嘅真兇）。
             const int lo_c = cs_clampi(lo, 0, CS_SCREEN - 1);
             const int hi_c = cs_clampi(hi, 0, CS_SCREEN - 1);
             if (lo_c >= y_first && hi_c <= y_last) p.pdrawn = 0;
         }
         if (!drawing || !p.visible) continue;
-        // ⚠ 收斂紅線：上幀線未成條結清 ⇒ 呢幀唔准畫新線（否則 prev 被覆蓋，
-        //   舊線餘渣永遠 leak）。present() 嘅帶必然包含待擦線 ⇒ 下一幀必然收口。
+        // ⚠ 收斂紅線：上幀一筆未成條結清 ⇒ 呢幀唔准畫新筆（否則憑證被覆蓋，
+        //   舊線餘渣永遠 leak）。present() 嘅帶必然包含待擦筆 ⇒ 下一幀必然收口。
         if (p.pdrawn && p.phid != s_frame_id) continue;
-        // —— ② 畫本幀（多次呼叫冪等：同色＋黑像素先寫閘，邊個先畫都一樣）——
-        //   §155 亮度映射：z 喺 [NEAR,FAR) **全值域**線性分 16 格（舊 `15−(z>>10)`
-        //   喺 z≥16384 出負數 ⇒ 新重生嘅粒有約 1/3 lifetime 構造上畫唔出，呢條就係
-        //   「量太少／看不見」嘅其中一條根）。一次乘法＋一次除法，喺光柵段唔喺物理段。
-        int li = 15 - (int)(((uint32_t)(p.z_q8 - CS_Z_NEAR_Q8) * 15u) /
-                            (uint32_t)(CS_Z_FAR_Q8 - CS_Z_NEAR_Q8));
-        if (p.seed & 16) li--;                        // §150 seed 亮度微調：半數粒子降一級
-        if (li > s_level - 1) li = s_level - 1;
-        if (li < 0) continue;                         // 淡出中：呢粒已經黑到唔使畫
-        // §156 三段色：星核抬 2 級（上限照食 s_level-1 ⇒ 淡入中構造上越唔過頭）、尾段取
-        //   lut[li>>1]（半亮）⇒ 「頭亮尾暗」由**實色梯級**提供，唔係 alpha 混合（鐵律 4）。
-        //   ⚠ 三色原樣存入憑證（struct 段已辯：重算會食到 s_level 嘅跨幀變動 ⇒ 條碼漏）。
-        const uint16_t c_body = lut[li];
-        const uint16_t c_head = lut[(li + 2 <= s_level - 1) ? (li + 2) : li];
-        const uint16_t c_tail = lut[li >> 1];
-        cs_comet(buf, y_base, y_first, y_last, p.hx, p.hy, p.tx, p.ty,
-                 c_head, c_body, c_tail, 0);
-        p.phx = p.hx; p.phy = p.hy; p.ptx = p.tx; p.pty = p.ty;
-        p.pcol_head = c_head; p.pcol_body = c_body; p.pcol_tail = c_tail;
+        // —— ② 畫本幀 ——
+        //   亮度由 dq 單調推出（7..15）⇒「近嘢亮」；上限照食 s_level-1 ⇒ 淡入中構造上
+        //   越唔過頭。圆點核心會再抬 CS_DOT_CORE_BOOST 級 ⇒ 上限要預留呢 3 級，否則淡入
+        //   頭 0.4 s 會有一堆核心直接頂到最亮（淡入等於冇做）。
+        const int hy = (int)(p.y_q8 >> 8);
+        const int ln = p.ln;
+        int li = cs_clampi(CS_LI_BASE + (int)(p.dq >> 6), 0, CS_LEVELS - 1);
+        const int ceiling = (s_level - 1) - (ln <= CS_DOT_LEN ? CS_DOT_CORE_BOOST : 0);
+        if (li > ceiling) li = ceiling;
+        if (li < 0) continue;                                  // 淡出中：呢粒已黑到唔使畫
+        const int lw = CS_LW_BASE + (int)(p.dq >> 8);
+        const int hot = s_hot;
+        cs_stroke(buf, y_base, y_first, y_last, p.x, hy, ln, lw, li,
+                  hot ? s_lut_hot : s_lut_cyan, s_shear, 0);
+        p.phx = p.x; p.phy = (int16_t)hy; p.pln = (uint8_t)ln; p.plw = (uint8_t)lw;
+        p.pli = (uint8_t)li; p.plut = (uint8_t)hot; p.pshear = (int16_t)s_shear;
         p.phid = s_frame_id; p.pdrawn = 1;
     }
 }
 
-// §152 推送帶聯集：「待擦嘅上幀痕跡 ∪ 待畫嘅本幀線」⇒ present() 把擦乾淨＋畫好
-//   嘅完整橫帶一併推上屏（舊 s_rows 只計本幀可見，漏咗要擦嗰啲就係條碼根因）。
+// §152 推送帶聯集：「待擦嘅上幀一筆 ∪ 待畫嘅本幀一筆」⇒ present() 把擦乾淨＋畫好嘅
+//   完整橫帶一併推上屏（只計本幀可見、漏咗要擦嗰啲，就係 §152 之前嘅條碼根因）。
+//   行範圍一律食 cs_foot_y（同收口判據同一份真相）。
 static bool cs_active_band(int* y0o, int* y1o) {
     int y0 = CS_SCREEN, y1 = -1;
     for (int i = 0; i < CS_MAX_PARTICLES; i++) {
         const CsParticle& p = s_p[i];
-        if (p.pdrawn && p.phid != s_frame_id) {       // 待擦
-            if (p.phy < y0) y0 = p.phy;
-            if (p.phy > y1) y1 = p.phy;
-            if (p.pty < y0) y0 = p.pty;
-            if (p.pty > y1) y1 = p.pty;
-            if (p.pty > p.phy && p.pty + 1 < CS_SCREEN && p.pty + 1 > y1) y1 = p.pty + 1;
-            else if (p.phy >= p.pty && p.phy + 1 < CS_SCREEN && p.phy + 1 > y1) y1 = p.phy + 1;
-            // ↑ CS_PX_WIDE 加粗嗰一列（y+1）都要計入帶，否則 cs_paint_slice 嘅 containment
-            //   （hi+1）永遠收唔到口 ⇒ 帶永遠唔會結清（收斂性紅線）。
+        int lo, hi;
+        if (p.pdrawn && p.phid != s_frame_id) {               // 待擦
+            cs_foot_y(p.phy, p.pln, &lo, &hi);
+            if (lo < y0) y0 = lo;
+            if (hi > y1) y1 = hi;
         }
-        if (s_level > 0 && p.visible) {               // 待畫
-            if (p.hy < y0) y0 = p.hy;
-            if (p.hy > y1) y1 = p.hy;
-            if (p.ty < y0) y0 = p.ty;
-            if (p.ty > y1) y1 = p.ty;
-            // §155：畫方粒會碰到 max(y)+1 嗰一行 ⇒ 帶照計，否则該行要等下一幀
-            //   （先畫後擦嘅順序上唔會漏擦，但會令一行像素遲一幀先上屏）。
-            const int dhi = (p.hy > p.ty ? p.hy : p.ty) + 1;
-            if (dhi < CS_SCREEN && dhi > y1) y1 = dhi;
+        if (s_level > 0 && p.visible) {                       // 待畫
+            cs_foot_y((int)(p.y_q8 >> 8), p.ln, &lo, &hi);
+            if (lo < y0) y0 = lo;
+            if (hi > y1) y1 = hi;
         }
     }
     if (y1 < y0) { s_band_rows = 0; return false; }
-    // §155：帶高一律先鉗返落面板（0..465）先准計——present() 推嘅就係鉗後嘅範圍，
+    // 帶高一律先鉗返落面板（0..465）先准計——present() 推嘅就係鉗後嘅範圍，
     //   攞原始坐標計會報出 515 呢種「大過塊屏」嘅假賬（枱架 -cs 映像實測見過）。
     const int yc0 = cs_clampi(y0, 0, CS_SCREEN - 1);
     const int yc1 = cs_clampi(y1, 0, CS_SCREEN - 1);
-    s_band_rows = yc1 - yc0 + 1;                      // §155 推送成本直接指標（=實際推送行數）
+    s_band_rows = yc1 - yc0 + 1;                     // =實際推送行數（×0.06 ms 就係推送賬）
     *y0o = yc0; *y1o = yc1;
     return true;
 }
@@ -465,8 +411,8 @@ void CyberStarfield::composite(uint16_t* buf, int y_first, int y_last) {
 }
 
 // 閒置幀自主補推：fb 直寫＋全寬 Y 帶推送（X 恆 0..465——§106g 治理紅線）。
-//   §152：帶高＝「待擦 ∪ 待畫」聯集（cs_active_band），而且 level==0（啲啲退咗 D 檔）
-//   都要推多一次把殘影擦走——只要仲有 pdrawn 未結清，present() 就唔准早退。
+//   帶高＝「待擦 ∪ 待畫」聯集；而且 level==0（啱啱退咗 D 檔）都要推多一次把殘影擦走
+//   —— 只要仲有 pdrawn 未結清，present() 就唔准早退。
 bool CyberStarfield::present(uint32_t now_ms) {
     if (s_port == nullptr || s_port->fb == nullptr || s_port->push_rect == nullptr)
         return false;
@@ -486,41 +432,24 @@ bool CyberStarfield::present(uint32_t now_ms) {
 }
 
 // ----------------------------------------------------------------------------
-// INTEGRATION（接線範例——本檔只交模組，實際接線屬下一批，接唔接、邊個 env 接
-// 由用家拍板；以下三處全部照倉內現成口徑掛，唔另發第二條推送路）：
+// INTEGRATION（接線已落地，呢段只留判詞，唔准喺度再抄第二份接線示範）：
+//   · main.cpp：static CyberStarfield::Port s_cs_port = { hudRingFb, hudRingPushRect };
+//     init()／attach() 各一次；flush 掛鉤三處 composite(...) 搭順風車（零額外推送）；
+//   · NaviUI.cpp：D 檔背景段＝本檔唯一 updateTelemetry/present 呼叫點，唔准第二處。
 //
-//  ① main.cpp（環直寫 attach 嗰段，:3390 附近）——複用同一對 fb/push：
-//        #if HUD_CYBERSTAR
-//        static CyberStarfield::Port s_cs_port = { hudRingFb, hudRingPushRect };
-//        CyberStarfield::attach(&s_cs_port);
-//        #endif
-//     boot 早期（display 起身之後）Call CyberStarfield::init()。
-//
-//  ② flush_cb 兩處 `naviui_ring_composite_rows(...)` 之後各加一行（:1068／:1092／
-//     :1162 呢三個位，shadow 切片／draw buffer 切片同一口徑）：
-//        #if HUD_CYBERSTAR
-//        CyberStarfield::composite((uint16_t*)<同一個 buf>, area->y1, area->y2);
-//        #endif
-//     ⇒ 凡係有幀推上屏，粒子就搭順風車（零額外推送）。
-//
-//  ③ naviui 渲染段（同 gmeter 段同一個 tick、同一把鎖）：
-//        CyberStarfield::updateTelemetry((uint16_t)car.speed, (uint8_t)car.gear, now,
-//                                        car.accelLongitudinal, car.accelLateral); // §149 總線真值
-//        CyberStarfield::present(now);   // 閒置幀先至自主補推（33 ms 節流）
-//     ⚠ present() 入面嘅 push 之前要照 §106c 做 DCache 寫回（喺 taskReadSerial
-//       嗰側包一行 Cache_WriteBack_Addr，唔准喺模組內抄第二份 cache 口徑）。
-//
-//  取證判詞（上板先收口，HUD_DEBUG_UI）：1 Hz 印
-//     [CS] lon= lat= lvl= act= v= rl= rr= ext= rows= px=   （§155 後三欄係新賬）
-//       · lon=/lat= 同 [GM]／滑桿對帳；
-//       · §156：**ext= 語義改成丝長取證桶 = streak_f/40（0..5）**，唔再係繪製輸入；
-//         同 lon=／v= 對帳即知「油門→丝長」條線有冇食到（streak_f 先係真相）；
-//       · rows= ×0.06 ms（§131 推送模型）＝星場自己本職嘅**推送賬**；
-//       · px=/s ÷ 幀率＝每幀光柵嘗試粒數＝**光柵賬**（§156 彗星三段應該令佢跌，
-//         跌幾多個數量級要實測，唔准抄提案宣稱嘅 −42%）。
-//     推前必量 [FRAMESTAT] render p50 同 [FLUSH_STAT] t_sum：粒子流開啟後
-//     p50 漲幅 >15% ⇒ 減粒／降頻，唔准當「正常代價」。
-//     ⚠ 兩條賬未量之前，唔准聲稱「加強咗但冇代价」。
+// 取證判詞（上板先收口，HUD_DEBUG_UI）：1 Hz 印
+//   [CS] lon= lat= lvl= act= v= rl= rr= sf= ext= rows= px=
+//     · lon=/lat= 同 [GM]／滑桿對帳；rl=/rr= 就係總線 raw tic ⇒ 刻度 ÷30 啱唔啱睇呢三欄；
+//     · §158 **sf= 語義再變**：而家係「深度 1.0 時嘅丝長 px」（0..CS_LEN_MAX）。判「油門→
+//       拉丝」就睇 sf 有冇跟 **|rl|** 連續爬（而唔係跟 v=）；0 G 必須落返 CS_DOT_LEN 以下
+//       先至有「圆點→紅雨」嘅對比——呢條就係本版主判詞。ext= = sf/CS_LEN_EXT_STEP 桶（0..6）；
+//     · rows= ×0.06 ms（§131 推送模型）＝星場自己本職嘅**推送賬**；
+//     · px=/s ÷ 幀率＝每幀光柵嘗試粒數＝**光柵賬**（host 端口實測 dt=33 ms：巡航 0 G
+//       ink 700 px/幀、+1.35 G ink 3,026 px/幀、推送帶 441..461 行 ⇒ 自主補推上界 ~27 ms；
+//       板上實測先至算數，唔准抄端口宣稱）。
+//   未收口（只能上板答）：CS_HOT_ON_POS_G（加速食唔食紅表，同 §148 衝突）、
+//     CS_FLOW_K_Q8／CS_LEN_K1/K2 刻度、CS_LAT_SIGN 剪切符號。
+//   ⚠ 兩條賬（render p50／推送行數）未量之前，唔准聲稱「改咗但冇代价」。
 // ----------------------------------------------------------------------------
 
 // 取證 getter：真相只有上面嗰啲檔案靜態，呢度只係包裝，唔另存第二份狀態。
