@@ -563,8 +563,8 @@ def _s156_starfield_demo_seq():
     yield from step(4.0, 8, label="fade-in 慢爬 v=8")
     # ② 城市 0→60 緩速（14 s，rl=+4 全程）：呢段就係用家個訴求本體
     t0 = time.monotonic()
-    print("[cs157] city 0→60 in 14 s (rl=+4 tic ≈0.12G)：sf 應 8→95 連續爬，"
-          "速度項 0→66 ＋ G 項 29")
+    print("[cs157] city 0→60 in 14 s (rl=+4 tic ≈0.12G)：sf 應 29→95 連續爬"
+          "（速度項 0→66 ＋ G 項 29 ⇒ 起手唔係 8，+4 tic 本身已給 29）")
     while time.monotonic() - t0 < 14.0:
         spd = int(60 * (time.monotonic() - t0) / 14.0)
         yield base(gear=4, uiSpeed=min(60, spd), steeringAngle=8192,
@@ -1088,6 +1088,9 @@ def main():
     #   ⇒ 單個 20 s 場景永遠唔夠一個週期。LOOP=n 把同一場景接連重跑 n 次（唔改場景本身）。
     gen = itertools.chain.from_iterable(SCENARIOS[name]() for _ in range(loop))
     tx = 0
+    # ⚠ 呢度**唔准**把 tpms_cfg 提到迴圈之外：`TPMS_CFG` 係場景生成器喺迭代途中
+    #   先至改寫嘅 module global（見各 seq 入面 `global TPMS_CFG`＋本檔 :694 註），
+    #   起錨一次 ⇒ 場景換檔之後全部幀食舊 cfg（拆咗「每幀讀返」呢條約定）。
     t_next = time.monotonic()
     print(f"[inject] scenario={name} port={port} @10Hz")
     try:

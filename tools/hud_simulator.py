@@ -1031,24 +1031,31 @@ class Sender(threading.Thread):
     def run(self):
         period = lambda: 1.0 / max(1.0, self.rate)
         next_t = time.monotonic()
+        last_t = next_t      # 上一幀起手時刻 ⇒ 實際幀距（唔係名義 1/rate）
         # ⚠ 寫入失敗（拔線/驅動炸）唔可以穿線程：舊版 exception 直接杀死 run()，
         #   ser.close() 行唔到 ⇒ 串口被活 fd 佔住，燒錄工具食 Resource busy。
         #   finally 保證無論點死都放串口；error 交俾 poll_stat 顯示。
         try:
             while not self.stop_evt.is_set():
+                t_frame = time.monotonic()
+                dt_real = max(0.0, t_frame - last_t)
+                last_t = t_frame
                 if self.auto_ts:
                     self.state["timeStamp"] = int(time.time())
                 self._advance_ramp()   # 逐幀插值（急煞等食變化率嘅效果）
                 # §111 模擬充電功率：chargeStatus 2(ABOUT_TO)/3(CHARGING) 先升 counter。
-                #   1 kW × 1 s = 1000/3600 Wh = 1/3.6 Wh；每幀 ΔWh = kW × period / 3.6。
+                #   1 kW × 1 s = 1000/3600 Wh = 1/3.6 Wh；ΔWh = kW × **實際幀距** / 3.6。
                 #   累加器 float 保留小數（低 kW/高 Hz 時 int 增量會歸 0 餓死差分）。
+                #   ⚠ 名義 1/rate 講唔準：`ser.write()` 有背壓時一筆可以停幾秒（見
+                #     send_cmd 檔頭實測），嗰段時間幀少咗但牆鐘照行 ⇒ 舊寫法加少 Wh，
+                #     板 §111 差分（ΔWh/Δt 牆鐘）读出嘅 kW 就低過面板設定点。
                 #   ⚠ ramp 進行中本欄由自增攞權：人手改 kwhChargeTotal 下一幀即被覆寫；
                 #     停 ramp（kW=0 或 chargeStatus 出 2..3）先交還人手值重新起錨。
                 cs = self.state.get("chargeStatus", 0)
                 if self.sim_charge_kw > 0 and 2 <= cs <= 3:
                     if self.charge_wh is None:
                         self.charge_wh = float(self.state.get("kwhChargeTotal", 0))
-                    self.charge_wh += self.sim_charge_kw * (1.0 / max(1.0, self.rate)) / 3.6
+                    self.charge_wh += self.sim_charge_kw * dt_real / 3.6
                     self.state["kwhChargeTotal"] = int(self.charge_wh)
                 else:
                     self.charge_wh = None

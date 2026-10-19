@@ -725,6 +725,7 @@ class AppV2(v1.App):
         self.build_config_tab(cfgtab)             # V1 §124 閉環原粒
 
         self._bg_seen = 0
+        self._bg_skipped = 0     # ring 截頭而睇唔到嘅行數（照 V1 probe.skipped 口徑）
         self._bg_poll()
         self._led_log_poll()
         self._log_poll()
@@ -1400,7 +1401,10 @@ class AppV2(v1.App):
                 self._bg_seen = 0
             start = self._bg_seen - s.log_base
             if start < 0:
-                self._bg_seen = s.log_base       # 截頭：承認丟咗幾多（視而不見係最難取證嘅錯）
+                # 截頭：將「睇唔到幾多行」落數（舊寫法只起錨唔計數，註解講嘅
+                # 「承認丟咗幾多」構造上無從談起 ⇒ 空面板會被讀成「板上冇講」）
+                self._bg_skipped += s.log_base - self._bg_seen
+                self._bg_seen = s.log_base
                 start = 0
             new = []
             for i in range(start, len(s.log_lines)):
@@ -1412,7 +1416,9 @@ class AppV2(v1.App):
                 self.bg_log.configure(state="normal")
                 for text in new:
                     if text.startswith("[BG] cmd:") or "ios=" in text:
-                        self.bg_state_lbl.configure(text="板上狀態 " + text[:120])
+                        self.bg_state_lbl.configure(
+                            text="板上狀態 " + text[:120]
+                                 + (f"｜⚠ 截頭未睺 {self._bg_skipped} 行" if self._bg_skipped else ""))
                     self.bg_log.insert("end", text + "\n")
                 shown = int(float(self.bg_log.index("end-1c").split(".")[0]))
                 if shown > 300:
@@ -1538,6 +1544,51 @@ def _v2_selfcheck() -> int:
                         ok, detail = False, f"{k}={val}"
             t += 0.05
         check(f"劇本值域「{name}」", ok, detail)
+    # 9b) _bg_poll 餵食水位（唔開 Tk／唔開串口）：ring 截頭要**落數**並講喺面板上，
+    #     唔准把「未睺」講成「板上冇講」（V1 §26 selfcheck 對 probe.skipped 有同樣斷言）
+    class _Out:
+        def __init__(self): self.rows = []
+        def configure(self, **k): pass
+        def insert(self, pos, text, tags=None): self.rows.append(text)
+        def index(self, pos): return f"{len(self.rows) + 1}.0"
+        def delete(self, a, b): pass
+        def see(self, pos): pass
+
+    class _Lbl:
+        def __init__(self): self.text = ""
+        def configure(self, **k): self.text = k.get("text", self.text)
+
+    class _Null:
+        def after(self, *_a, **_k): pass
+
+    class _Ring:
+        def __init__(self, cap=3):
+            self.cap, self.log_lines, self.log_total, self.log_base = cap, [], 0, 0
+        def push(self, text):
+            self.log_lines.append(("00:00:00.000", text))
+            self.log_total += 1
+            over = len(self.log_lines) - self.cap
+            if over > 0:
+                del self.log_lines[:over]
+                self.log_base += over
+
+    bg_app = AppV2.__new__(AppV2)
+    bg_app.root, bg_app.bg_log, bg_app.bg_state_lbl = _Null(), _Out(), _Lbl()
+    bg_app._bg_seen, bg_app._bg_skipped = 0, 0
+    ring = _Ring()
+    bg_app.sender = ring
+    ring.push("[BG] ios=1 xiaomi=0 google=0 alive=1 vis=1 p=1")
+    bg_app._bg_poll()
+    check("[BG] 首行食到＋無截頭唔准講截頭",
+          bg_app._bg_seen == 1 and bg_app._bg_skipped == 0
+          and "截頭" not in bg_app.bg_state_lbl.text, bg_app.bg_state_lbl.text[:60])
+    for tx in ("[BG] ios=2 alive=2 p=1", "[RAW76] 唔關事", "[FRAMESTAT] fr=10", "[BG] ios=3 alive=3 p=1"):
+        ring.push(tx)                      # cap=3 ⇒ 留存 [FRAMESTAT]/[BG] ios=3 前後三行
+    bg_app._bg_poll()                      # 呢輪先至追返：ios=2 已被截頭、構造上睇唔到
+    check("[BG] 截頭落數＋留存行照食",
+          bg_app._bg_skipped == 1 and "截頭未睺 1 行" in bg_app.bg_state_lbl.text
+          and any("ios=3" in r for r in bg_app.bg_log.rows),
+          f"skipped={bg_app._bg_skipped} lbl={bg_app.bg_state_lbl.text[-24:]}")
     # 10) 構建／燒錄面（唔碰真硬件：只測派生同閘邏輯）
     ini_text = (REPO_ROOT / "platformio.ini").read_text(encoding="utf-8")
     envs = parse_pio_envs(ini_text)
