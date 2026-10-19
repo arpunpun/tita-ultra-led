@@ -731,9 +731,6 @@ class LedLinkProbe:
         if len(self.lines) > self.max_lines:
             del self.lines[:len(self.lines) - self.max_lines]
 
-    def live_lines(self):
-        return "\n".join(f"[{st}] {tx}" for st, tx in self.lines)
-
 
 # ---------------------------------------------------------------- 默認车况
 DEFAULTS = {
@@ -1257,7 +1254,6 @@ class App:
         # §26 燈帶連線測試：probe 由取證 buffer 餵食（唔另開串口、唔抄第二份判據）
         self.probe = LedLinkProbe()
         self._ltx_seen = 0        # 已餵入 probe 嘅絕對序號水位（log_total 口徑）
-        self._ltx_lines_seen = 0  # 已畫入判詞 Text 嘅行數水位
         self._ltx = None          # 進行中嘅序列（None＝未跑／已跑完／已停）
 
         top = ttk.Frame(root); top.pack(fill="x", padx=8, pady=6)
@@ -2298,6 +2294,7 @@ class App:
         self.cfg_hold_lbl = ttk.Label(holdrow, text="", foreground="#06c")
         self.cfg_hold_lbl.pack(side="left", padx=6)
         self._cfg_hold_job = None
+        self._cfg_hold_key = None   # 按住時實際落車的欄名：release 必用同一粒（中途改 trig_src 下拉 ⇒ 重解析會零錯欄、舊欄永留幀上）
 
         # ---- 板回讀 [CFG] 對帳 ----
         ttk.Label(tab, text="—— 板回讀 [CFG]（逐字對帳：差項即「未落板／固件另有家钳位」）——"
@@ -2438,12 +2435,18 @@ class App:
         if not dirty:
             self.stat_lbl.configure(text="冇變更可送（編輯器值 == 上次套用值）")
             return
-        sent = []
+        # ⚠ 校長先過晒全部命令，至准落佇列：舊次序係逐項 check-as-send，第 3 項超長
+        #   ⇒ 首 2 項已經送咗落板，標籤卻話「冇送出」兼 _cfg_applied 唔更新 ⇒ 下次
+        #   diff 又當未送過，重復送同一批。全部預校驗先報，先係真「冇送出」。
+        cmds = []
         for k, v in dirty:
             cmd = f"~CFGSET={k}={v}"
             if len(cmd) > 31:          # 固件 s_cmdBuf[32]：超長會被截尾 ⇒ 寧願喺呢邊報
-                self.stat_lbl.configure(text=f"{cmd} 超過固件命令欄 31 字 ⇒ 冇送出")
+                self.stat_lbl.configure(text=f"{cmd} 超過固件命令欄 31 字 ⇒ 冇送出（全部未送）")
                 return
+            cmds.append((k, v, cmd))
+        sent = []
+        for k, v, cmd in cmds:
             self.send_text_cmd(cmd)
             sent.append(f"{k}={v}")
         self._cfg_applied = dict(vals)
@@ -2488,6 +2491,12 @@ class App:
             self.cfg_hold_lbl.configure(text="停用組合：危險燈＋匹配碼 255 ⇒ 固件唔會觸發，請填明確碼",
                                         foreground="#c00")
             return
+        # 上一粒未放（例：自動長按排程中再人手揳）⇒ 先零返舊欄，否則佢永遠留喺每幀
+        if self._cfg_hold_key is not None and self._cfg_hold_key != key:
+            old = self.vars.get(self._cfg_hold_key)
+            if old is not None:
+                old[0].set(0)
+        self._cfg_hold_key = key
         spec[0].set(value)
         self.push()
         self.cfg_hold_lbl.configure(text=f"按住中：{key}={value}（上限 {hi}）",
@@ -2500,7 +2509,13 @@ class App:
             except (tk.TclError, ValueError):
                 pass
             self._cfg_hold_job = None
-        key, _value, _hi = self._cfg_trig_spec()
+        # ⚠ 用 press 時釘低嘅欄名，唔准再食 _cfg_trig_spec() 重解析：按住期間用家改
+        #   trig_src 下拉 ⇒ 重解析出欄 B、欄 A 嘅非零值永遠留喺每一幀（發到板上就係
+        #   「放咗手但觸發燈唔熄」呢類假象）。無釘值（未 press 就收到 release）⇒ 唔做嘢。
+        key = self._cfg_hold_key
+        self._cfg_hold_key = None
+        if key is None:
+            return
         spec = self.vars.get(key)
         if spec is not None:
             spec[0].set(0)
@@ -2743,10 +2758,14 @@ class App:
             if total != self._log_seen and not self.log_pause_var.get():
                 base = s.log_base
                 new = total - self._log_seen
-                if 0 < new <= len(s.log_lines) and self._log_seen >= base:
+                rows = s.log_lines
+                if 0 < new <= len(rows) and self._log_seen >= base:
                     terms = self._log_terms()
                     lo = self._log_seen - base
-                    for st, tx in s.log_lines[lo:]:
+                    # ⚠ 切片必須封頂 lo+new：讀線程喺 total 起錨之後還在 append，
+                    #   食晒 `rows[lo:]` 會畫多嘅行、下一輪水位追唔上 ⇒ 同一段取證
+                    #   行重複入 Text（判據面睇落多幾條重複 notify）。
+                    for st, tx in rows[lo:lo + new]:
                         if self._log_hit(tx, terms):
                             self._log_line(st, tx)
                             self._log_shown_rows += 1
@@ -2758,10 +2777,12 @@ class App:
                         self._log_shown_rows = self.log_show_max
                     if self.log_autoscroll_var.get():
                         self.log_text.see("end")
+                    self._log_seen = total
                 else:
                     # 水位對唔上（截頭截走咗未畫嘅行）⇒ 全量重畫兜底
+                    #   （_log_redraw 自己會把 _log_seen 追到即時 log_total；
+                    #    呢度唔准再用快照 total 回退水位 ⇒ 又係重複畫）
                     self._log_redraw()
-                self._log_seen = total
             self._log_status()
         self.root.after(250, self._log_poll)
 

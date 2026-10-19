@@ -595,6 +595,13 @@ def _s138_tail_seq(hold=4.0):
 #     本次第一次跑就中咗呢個坑：送 P＋40 km/h ⇒ 板仍然當 D，`lvl` 釘住 16 唔退場，
 #     睇落似「self-erase 壞咗」，其實係場景構造錯。
 # ============================================================================
+def _cs_expect_q8(raw):
+    """固件 Q8 預期值：raw·128/15 後照 `CS_G_CEIL_Q8 768` 鉗位（本檔檔頭口徑：
+    +127 tic ⇒ 768，唔准印 1083）。int() 截斷方向同 C 整數除（向 0）一致。"""
+    v = int(raw * 128 / 15)
+    return max(-768, min(768, v))
+
+
 def _s149_g_steps_seq(hold=2.5):
     steps = [
         ("baseline 0g",        4, 40, 0, 0),
@@ -615,7 +622,7 @@ def _s149_g_steps_seq(hold=2.5):
     for label, gear, spd, lon, lat in steps:
         gname = "PRND"[gear - 1]
         print(f"[g149] {label}: gear={gname} v={spd} rl={lon:+4d} rr={lat:+4d}  "
-              f"預期 lon={int(lon * 128 / 15)}(鉗±768) lat={int(lat * 128 / 15)}")
+              f"預期 lon={_cs_expect_q8(lon)}(固件鉗±768) lat={_cs_expect_q8(lat)}")
         st = base(gear=gear, uiSpeed=spd, steeringAngle=8192,
                   accelLongitudinal=lon, accelLateral=lat)
         # 淡出要 2 s（CS_LEVELS 16 ÷ CS_FADE_STEP_PER_S 8）⇒ 退場檔多畀 2 秒先攞到 lvl=0
@@ -642,7 +649,7 @@ def _s156_starfield_demo_seq():
     """
     def step(sec, spd, lon=0, lat=0, label=""):
         print(f"[cs157] {label}: gear=D v={spd} rl={lon:+4d} rr={lat:+4d}  "
-              f"預期 lon={int(lon * 128 / 15)}(钳±768) lat={int(lat * 128 / 15)}")
+              f"預期 lon={_cs_expect_q8(lon)}(固件鉗±768) lat={_cs_expect_q8(lat)}")
         st = base(gear=4, uiSpeed=spd, steeringAngle=8192,
                   accelLongitudinal=lon, accelLateral=lat)
         t_end = time.monotonic() + sec
@@ -1168,24 +1175,31 @@ def main():
     def reader():
         nonlocal rx_seen, rx_tesla, rx_last_tesla, rx_saw_gear
         buf = b""
-        while not stop.is_set():
-            chunk = ser.read(256)
-            if not chunk:
-                continue
-            buf += chunk
-            if len(buf) > 65536:          # 同 V1 _read_loop 一口徑：無換行狂吐 byte 時護住記憶體
-                buf = buf[-1024:]
-            while b"\n" in buf:
-                line, buf = buf.split(b"\n", 1)
-                s = line.decode("utf-8", "replace").strip()
-                if s:
-                    rx_seen += 1
-                    if s.startswith("[Tesla]"):
-                        rx_tesla += 1
-                        rx_last_tesla = s
-                        if "Gear:" in s:
-                            rx_saw_gear = True
-                    print("  <", s)
+        # ⚠ ser.read 要護住（同 V1 _read_loop 一口徑）：拔線瞬間 read 抛 SerialException，
+        #   舊寫法成條線程靜死 ⇒ 板上嘢繼續吐但簿記停喺死前一刻，結尾 rx_seen=0 會被
+        #   讀成「板冇講嘢」；而主迴圈仲喺 ser.write 嗰度照送。reader 收工，
+        #   致命錯誤由主迴圈 write 嗰邊報（只准死一辺，判讀先對得住）。
+        try:
+            while not stop.is_set():
+                chunk = ser.read(256)
+                if not chunk:
+                    continue
+                buf += chunk
+                if len(buf) > 65536:      # 同 V1 _read_loop 一口徑：無換行狂吐 byte 時護住記憶體
+                    buf = buf[-1024:]
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    s = line.decode("utf-8", "replace").strip()
+                    if s:
+                        rx_seen += 1
+                        if s.startswith("[Tesla]"):
+                            rx_tesla += 1
+                            rx_last_tesla = s
+                            if "Gear:" in s:
+                                rx_saw_gear = True
+                        print("  <", s)
+        except Exception:
+            return
 
     stop = threading.Event()
     rt = threading.Thread(target=reader, daemon=True)
@@ -1235,6 +1249,10 @@ def main():
                 t_next = time.monotonic()
     except KeyboardInterrupt:
         pass
+    except serial.SerialException as e:
+        # 拔線／端口死：舊寫法只 catch KeyboardInterrupt ⇒ SerialException 着地
+        #   traceback 穿 main（finally 照行、端口照放，但用家見到嘅係堆疊唔係判詞）
+        print(f"[inject] 串口斷咗：{e}（已送 tx={tx}，場景中止）")
     finally:
         stop.set()
         time.sleep(0.1)

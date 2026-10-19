@@ -198,6 +198,7 @@ class BuildJob(threading.Thread):
         self.rc = None
         self.done = threading.Event()
         self._proc = None
+        self._killed = False     # kill() 喺 Popen 未起時收到嘅請求 ⇒ run() 起完即刻補殺
 
     def _append(self, text):
         with self._lock:
@@ -219,6 +220,12 @@ class BuildJob(threading.Thread):
                                  text=True, bufsize=1, env=env,
                                  start_new_session=True)
             self._proc = p
+            # ⚠ kill() 可能喺 job.start() 之後、Popen 未起時就收到（_proc 仲係 None
+            #   ⇒ 舊寫法直接 return，殺 requests 落街、細工照起＝孤兒食串口）。
+            #   起完即補殺：直接 SIGKILL 成組（呢度唔再行 TERM 週期，收工指令已等咗）。
+            if self._killed:
+                self._append("[bf] kill 請求早過 Popen ⇒ 起完即刻 SIGKILL")
+                self._escalate_sigkill()
             for line in p.stdout:
                 self._append(line.rstrip("\n"))
             p.wait()
@@ -239,7 +246,10 @@ class BuildJob(threading.Thread):
           燒錄命令就食 lsof／端口busy，即 `_bf_precheck` ③ 嗰個根因）。故 3 s 後
           未收工就升格 SIGKILL。"""
         p = self._proc
-        if p is None or p.poll() is not None:
+        if p is None:
+            self._killed = True    # 細工未起 ⇒ 記低請求，run() Popen 之後補殺
+            return
+        if p.poll() is not None:
             return
         try:
             os.killpg(os.getpgid(p.pid), signal.SIGTERM)
@@ -739,7 +749,6 @@ class AppV2(v1.App):
         self._cfg_applied = None
         self.probe = v1.LedLinkProbe()
         self._ltx_seen = 0
-        self._ltx_lines_seen = 0
         self._ltx = None
 
         self._apply_theme(root)
