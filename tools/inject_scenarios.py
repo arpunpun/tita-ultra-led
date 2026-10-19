@@ -374,6 +374,9 @@ def _led_arb_seq():
     p=100−特權值，愈細愈贏：AEB85 > 硬煞80 > BSM強55 > BSM warning50 > 門48 >
     轉向45 > 雙閃42 > AP36/35/30 > 充電30）。串口旁證：`[LED] notify: power=on
     hsv=…`（有連燈帶先有呢行）。末檔留 3 s 全清 ⇒ 燈帶返回 idle。
+    ⚠ 上面呢批特權值唔係人眼抄手：`tools/hud_simulator.py` 嘅 `LED_ARB_PRIV`＋
+      `LED_ARB_ORDER` 喺 `--selfcheck` 逐格對帳 `LedLink.cpp` 仲裁段（含 `p < best.prio`
+      並列「先考慮者勝」一條）⇒ 固件郁咗一粒，selfcheck 即報，判詞唔會靜靜過時。
 
       A 0–5 s   BSM 強（blindSpotRearLeft=2）＋打左燈＋車門開＋雙閃
                 ⇒ 贏家 BSM_STRONG 紅（55 壓過 門48／雙閃42）
@@ -1019,7 +1022,8 @@ def selfcheck():
       ③ 每個場景都要有狀態出（generator 空轉＝場景失效）；
       ④ 場景註冊嘅 TPMS_CFG 真係 mux 入幀（唔好再默默用 default cfg）；
       ⑤ 舵角**刻度**閘（0.1°/tic，防「±360 變 ±36」靜靜回流）；
-      ⑥ 信封**同位 byte 契約**閘（工具 ENVELOPE × 源碼有冇 check 0x5A）。
+      ⑥ 信封**同位 byte 契約**閘（工具 ENVELOPE × 源碼有冇 check 0x5A）；
+      ⑦ LED 仲裁**特權值／次序**閘（本檔判詞 ⇄ `LedLink.cpp` `consider()` 逐格對帳）。
     用假時鐘跑完全部場景 ⇒ 秒級完成，可以掛喺 CI／每次改渲染前跑。
     """
     import check_raw76_alignment as align
@@ -1044,6 +1048,19 @@ def selfcheck():
     env_errs = _envelope_gate()
     if env_errs:
         failures.append(("信封契約", env_errs))
+    # ⑦ LED 仲裁判詞閘：本檔 `led_arb` 逐格講「邊粒贏」，全部數都係固件 `consider()` 裏
+    #   面 `100 − N` 嘅第二份抄手（同 §162 CS_* 嗰條紀律一樣：抄手冇閘 ⇒ 用家照錯嘅
+    #   贏家目視）。檢查本身只食 V1 嗰份 `led_mirror_vs_firmware()`，唔喺呢度重寫。
+    led_bad_n, led_bad, led_orphan = hs.led_mirror_vs_firmware()
+    led_errs = []
+    if led_bad:
+        led_errs.append(f"特權值／次序／並列判據唔啱 {led_bad[:4]}")
+    if led_bad_n < 60:
+        led_errs.append(f"對帳覆蓋空轉 compared={led_bad_n}（正則失效／源碼改結構 ⇒ 假 OK）")
+    if led_orphan:
+        led_errs.append(f"鏡像／固件欄名互相唔齊 {led_orphan[:6]}")
+    if led_errs:
+        failures.append(("LED 仲裁鏡像", led_errs))
     total_states = 0
     global TPMS_CFG
     try:

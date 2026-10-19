@@ -294,6 +294,9 @@ TRIG_SOURCES = [
 # body = 0x0A + payload + checksum
 # 用途：① GUI 顯示「韌體會送咩 frame」供目視核對
 #        ② --selfcheck 交叉驗證 Python ↔ C++ 編碼一致
+#        ③ 下面呢批鏡像常數（效果 id／kPresets／chargeColor／仲裁特權）由
+#           `led_mirror_vs_firmware()` 逐格對帳 `src/LedLink.h`＋`src/LedLink.cpp`
+#           （見本檔 LED 鏡像對帳段）⇒ 「鏡像固件」唔再係人眼註解紀律
 # ============================================================================
 ZENGGE_MARKER = 0x0A
 ZENGGE_MAX_PAYLOAD = 64
@@ -425,6 +428,146 @@ def charge_led_color(soc):
     if soc <= 20:
         return (255, 255, 0)
     return (0, 255, 0)
+
+# ============================================================================
+# 鏡像 LED 表 ⇄ 固件**逐格對帳**（§162 口徑机械化：把「鏡像固件」呢類註解紀律收做
+#   `--selfcheck` 一條硬閘）
+# ----------------------------------------------------------------------------
+# 點解要呢條：`ZenggeEffect`／`ZENGGE_PRESETS`／`charge_led_color`／`LED_ARB_PRIV` 全部
+#   係固件 LED 常數嘅**第二份抄手**，而佢哋唔止係顯示——`[LED] notify:`／`~LED` 快照嘅
+#   效果名、`led_test_run` 十步判詞、同 `inject_scenarios` 仲裁劇本「邊粒贏」嘅預期，
+#   全部由呢批數派生 ⇒ 固件郁咗一粒而呢度冇跟，工具就指住紅嘅話橙，用家照錯嘅判詞落板
+#   （錯嘅判詞比冇判詞更糟，同 §162 CS_* 嗰條紀律一樣）。
+# ⚠ 正則只收「純字面量」行：表達式／變量一律唔收，收錯值就係假對帳、壞過冇對帳。
+# ⚠ 覆蓋格數必須一齊回傳畀 selfcheck 釘下限：正則失效／源碼改結構 ⇒ 共同欄為零會構造性
+#   假 OK（照 §158「讀取證面前先設護欄」口徑）。
+# ============================================================================
+LED_FX_ID_RE = re.compile(r'\bFX_([A-Z0-9_]+)\s*=\s*(\d+)')
+LED_COLOR_RE = re.compile(
+    r'constexpr\s+uint8_t\s+([A-Za-z]+)\s*\[\s*3\s*\]\s*=\s*\{\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\}')
+LED_PRESET_RE = re.compile(
+    r'\{\s*FX_([A-Z0-9_]+)\s*,\s*ZONE_([A-Z]+)\s*,\s*MODE_[A-Z_]+\s*,\s*color::([A-Za-z]+)\s*,\s*(\d+)\s*,\s*(true|false)\s*\}')
+LED_ZONE_ID_RE = re.compile(r'\bZONE_([A-Z]+)\s*=\s*(\d+)')
+LED_CHARGE_TIER_RE = re.compile(
+    r'if\s*\(\s*socPercent\s*<=\s*(\d+)\s*\)\s*return\s+color::([A-Za-z]+)\s*;')
+# 仲裁特權值：固件寫法係 `consider(led::FX_X, ..., 100 - N, cond)`（p 愈細愈贏）。
+LED_ARB_STMT_RE = re.compile(r'consider\(\s*led::FX_([A-Z0-9_]+)\b(.*?)\);', re.S)
+LED_ARB_PRIV_VALUE_RE = re.compile(r'\b100\s*-\s*(\d+)\b')
+LED_ARB_TIEBREAK_RE = re.compile(r'if\s*\(\s*cond\s*&&\s*p\s*(<|<=)\s*best\.prio\s*\)')
+
+# 工具端對仲裁特權值嘅假設（判詞本體：`inject_scenarios.py` 嘅 `led_arb` 劇本逐格講
+#   「贏家係邊粒」就係食呢批數；`p < best.prio` 嘅並列「先考慮者勝」語義都要對帳）。
+LED_ARB_PRIV = {
+    "AEB": 85, "HARD_BRAKE": 80, "BSM_STRONG": 55, "BSM_WARN": 50,
+    "DOOR_OPEN": 48, "TURN_LEFT": 45, "TURN_RIGHT": 45, "HAZARD": 42,
+    "AP_EXIT": 36, "AP_WEAK": 35, "AP_CRUISE": 30, "CHARGE_FLOW": 30,
+}
+# 固件考慮次序（並列同 p 時「先考慮者勝」⇒ 呢份次序係判詞一部分，唔係裝飾）
+LED_ARB_ORDER = ["HARD_BRAKE", "AEB", "AP_WEAK", "AP_EXIT", "BSM_STRONG", "BSM_WARN",
+                 "DOOR_OPEN", "TURN_LEFT", "TURN_RIGHT", "HAZARD", "AP_CRUISE",
+                 "CHARGE_FLOW"]
+
+
+def led_mirror_vs_firmware():
+    """回 (對帳格數, 唔啱清單 [(欄名, 鏡像值, 固件值)], 殭屍欄清單)。
+    只讀 `src/LedLink.h`＋`src/LedLink.cpp`，唔連板、唔開串口。讀唔到檔 ⇒ 回 0 格，
+    由 selfcheck 嗰邊嘅覆蓋下限閘住（唔准默默變「全部通過」）。"""
+    bad, orphan = [], []
+    try:
+        hdr = (SRC_DIR / "LedLink.h").read_text(encoding="utf-8", errors="replace")
+        cpp = (SRC_DIR / "LedLink.cpp").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return 0, [("讀唔到 src/LedLink.h 或 src/LedLink.cpp", "-", "-")], []
+
+    n = 0
+    # ① 效果 id（固件 `enum Effect` ⇄ `ZenggeEffect`＋`NAMES`）：呢兩份都係**解碼器**，
+    #    id↔名 錯一格就係「板上講 AEB、面板顯示 AP_EXIT」。
+    fw_fx = {m.group(1): int(m.group(2)) for m in LED_FX_ID_RE.finditer(hdr)}
+    for name, fid in sorted(fw_fx.items()):
+        attr = getattr(ZenggeEffect, name, None)
+        if attr is None:
+            orphan.append(f"ZenggeEffect.{name}")       # 固件有、鏡像冇 ⇒ 新效果未跟
+            continue
+        n += 1
+        if int(attr) != fid:
+            bad.append((f"FX_{name}", int(attr), fid))
+    for fid, name in sorted(ZenggeEffect.NAMES.items()):
+        if name not in fw_fx:
+            orphan.append(f"NAMES[{fid}]={name}")       # 鏡像有、固件冇 ⇒ 殭屍效果名
+            continue
+        n += 1
+        if fw_fx[name] != fid:
+            bad.append((f"NAMES[{fid}]", name, f"FX_{name}={fw_fx[name]}"))
+
+    # ② 顏色常量＋zone id（ZENGGE_PRESETS 嘅 rgb/zone 全靠呢兩張表換算）
+    fw_color = {m.group(1): (int(m.group(2)), int(m.group(3)), int(m.group(4)))
+                for m in LED_COLOR_RE.finditer(hdr)}
+    fw_zone = {m.group(1): int(m.group(2)) for m in LED_ZONE_ID_RE.finditer(hdr)}
+
+    # ③ kPresets 逐行：效果 →（區, 色）。固件行格式唔係純字面量 ⇒ 整行 skip，唔猜值。
+    fw_preset = {m.group(1): (fw_zone.get(m.group(2)), fw_color.get(m.group(3)))
+                 for m in LED_PRESET_RE.finditer(cpp)}
+    for fx, (zid, rgb) in sorted(fw_preset.items()):
+        p = ZENGGE_PRESETS.get(fw_fx.get(fx))
+        if p is None or zid is None or rgb is None:
+            continue          # 鏡像冇呢格／固件行引用咗未知符號 ⇒ 少比一格，唔准比錯
+        n += 2
+        if int(p[0]) != zid:
+            bad.append((f"kPresets[{fx}].zone", int(p[0]), zid))
+        if tuple(p[1]) != rgb:
+            bad.append((f"kPresets[{fx}].rgb", tuple(p[1]), rgb))
+    for fid in sorted(ZENGGE_PRESETS):
+        nm = ZenggeEffect.NAMES.get(fid)
+        if nm and nm not in fw_preset:
+            orphan.append(f"ZENGGE_PRESETS[{fid}]={nm}")
+
+    # ④ chargeColor 分級（FX_CHARGE_FLOW 實際送嘅色，面板／幀解碼雨邊都要食）
+    tiers = [(int(m.group(1)), fw_color.get(m.group(2)))
+             for m in LED_CHARGE_TIER_RE.finditer(hdr)]
+    if tiers:
+        # 逐檔取「檔內一點＋跨檔一點」：只校 tier 邊界唔夠，仲要校最後一段 fallthrough
+        probes = [0]
+        for i, (lim, _c) in enumerate(tiers):
+            probes += [lim, lim + 1]
+        for soc in sorted(set(probes)):
+            want = next((c for lim, c in tiers if soc <= lim), None)
+            if want is None:
+                continue
+            n += 1
+            if charge_led_color(soc) != want:
+                bad.append((f"chargeColor({soc})", charge_led_color(soc), want))
+
+    # ⑤ 仲裁特權值＋考慮次序：逐條 consider 语句獨立切，一條句入面必須**恰好一粒**
+    #    `100 - N`；0 粒（用變量）或多粒（切割失準）⇒ skip 該條，唔准錯配到隔籬嗰條。
+    fw_priv, fw_order = {}, []
+    for m in LED_ARB_STMT_RE.finditer(cpp):
+        vals = LED_ARB_PRIV_VALUE_RE.findall(m.group(2))
+        if len(vals) != 1:
+            continue
+        fw_priv[m.group(1)] = int(vals[0])
+        fw_order.append(m.group(1))
+    for fx, want in sorted(LED_ARB_PRIV.items()):
+        if fx not in fw_priv:
+            orphan.append(f"LED_ARB_PRIV[{fx}]")
+            continue
+        n += 1
+        if fw_priv[fx] != want:
+            bad.append((f"仲裁特權 {fx}", want, fw_priv[fx]))
+    if fw_order:
+        n += 1
+        if fw_order != LED_ARB_ORDER:
+            bad.append(("仲裁次序", tuple(LED_ARB_ORDER), tuple(fw_order)))
+        # 次序只喺「並列同 p」先至有意義（严格 `<` ⇒ 先考慮者勝）；固件改做 `<=` 就flip
+        #   晒啲並列判詞（例 AP_CRUISE 30 vs CHARGE_FLOW 30），所以要一齊對帳。
+        tb = LED_ARB_TIEBREAK_RE.search(cpp)
+        if tb is None:
+            bad.append(("仲裁並列判據 p < best.prio", "<", "搵唔到/改咗結構"))
+        else:
+            n += 1
+            if tb.group(1) != "<":
+                bad.append(("仲裁並列判據", "<", tb.group(1)))
+    return n, bad, orphan
+
 
 def zengge_encode_effect_preset(seq, effect_id, soc=None):
     """效果預設 → 3B A1 靜態色。
@@ -2992,6 +3135,24 @@ def _ltx_selfcheck() -> int:
     ]
 
     bad = 0
+    # 0) 鏡像 LED 表 ⇄ 固件**逐格對帳**（要喺最前面：下面所有判詞都靠效果名／色／仲裁
+    #    特權呢批抄手派生 ⇒ 固件郁咗一粒而呢度冇跟，十步判詞會集体過時，面板就會指住
+    #    紅嘅話橙（錯嘅判詞比冇判詞更糟，同 §162 CS_* 嗰條紀律一樣）。
+    n_led, led_bad, led_orphan = led_mirror_vs_firmware()
+    print(f"[led] 鏡像表 == 固件: {'OK' if not led_bad else 'MISMATCH'} "
+          f"compared={n_led} {led_bad[:4]}")
+    if led_bad:
+        bad += 1
+    # 覆蓋下限：正則失效／源碼改結構 ⇒ 共同欄為零會構造性假 OK（照 §158 護欄口徑）
+    ok_cov = n_led >= 60
+    print(f"[led] 對帳覆蓋唔准空轉: {'OK' if ok_cov else 'MISMATCH'} compared={n_led}")
+    if not ok_cov:
+        bad += 1
+    # 鏡像有、固件冇（或反之）嘅殭屍欄：對唔住數，唔准靠「唔比較」當無事發生
+    print(f"[led] 鏡像／固件欄名互相存在: {'OK' if not led_orphan else 'MISMATCH'} "
+          f"{led_orphan[:6]}")
+    if led_orphan:
+        bad += 1
     for name, script, expect in cases:
         app = App.__new__(App)
         app.sender = Sender()
