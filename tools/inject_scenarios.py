@@ -689,7 +689,68 @@ def _s156_starfield_demo_seq():
 
 
 
+# ============================================================================
+# §169 檔位横扫演示（R→N→D→P）：2026-10-19 一批四格版面改動嘅**逐格對帳**劇本
+#   覆盖：①R 檔收溫度膠囊（`NaviUI.cpp` 成組閘 `want_hidden` 新加 `(car.gear=='R')`）
+#        ②CONNECTING 綠外框刪除（`s_p_loading_arc` 兩條 stroke 全拆）
+#        ③P 檔中間車身圖刪除（`s_bg_car_img` 成組刪除 ⇒ P 背景構造上恆純黑）
+#        ④底部檔位徽章 −43（盒 379..423，R/N/D 共用同一盒 ⇒ 三檔一齊落 1 px）
+#          ＋ D 框 0x00E676→0x00B85C（只郁邊框）
+#   口徑要點（漏一條就係假「冇反應」）：
+#     · **溫度逐幀 mux**：raw76 得一個 `temperature` 感知器欄，`tempIdx` 先話佢係車內定車外
+#       （`Raw76Codec.cpp` 溫度段）。DEFAULTS 係 tempIdx=0／temperature=0 ⇒ 0 係「無效值」、
+#       而且車外永遠唔會 valid ⇒ 若照送，R 檔「唔見膠囊」根本分唔出係檔位閘食咗定根本冇讀數。
+#       本劇本奇數幀送車內 raw 640（=640/10−40=**24 °C**）、偶數幀送車外 raw 96
+#       （=96/2−40=**8 °C**）⇒ 兩粒都 valid，N／P 檔要**兩粒都見到**（藍 24／橙 8）。
+#     · **車速恆 0**＋`vehicleHoldTelltaleOn=0`：固件仲裁「P＋車速>0 ⇒ 修正做 D」
+#       （`TeslaSerial::ingestRaw76` 檔位段 `OVR-SPEED`）、同一支閘仲有 `OVR-HOLD`
+#       （`hold_prev = car.isHold` ⇄ `vehicleHoldTelltaleOn`）⇒ 兩條都要釘死，
+#       否則 P 檔一格會俾人改成 D，判詞③④全部失效（§149 已踩過 OVR-SPEED）。
+#     · 舵角置中 8192：R 檔 `show_fsd` 唔設車速上限 ⇒ 光毯照畫，置中先至係「一條直條」，
+#       唔好同「邊粒贏」嘅判詞混埋。
+#     · 能耗條（`HUD_AUX_BADGES`）預設 **0** ⇒ 本映像根本唔建呢粒，判詞唔准提佢。
+#   取證：串口 `[UI] gear=%c` 1 Hz 行＋`[Tesla] ... Gear:` 判詞行係旁證（證 board 食到邊檔）；
+#   格 ② 唔係切檔可測（loading 態只喺開機／重連嗁陣出现）⇒ 演示後另用
+#   `bash tools/bench_reset.sh` 脈衝一次 hard_reset，用家目視 CONNECTING 有冇綠圈。
+# ============================================================================
+def _gear_sweep_seq(hold=6.0):
+    TEMP_IN_RAW = 640    # 車內：°C = raw/10 − 40 ⇒ 24 °C
+    TEMP_OUT_RAW = 96    # 車外：°C = raw/2 − 40 ⇒ 8 °C
+    phases = [
+        ("① R", 2,
+         "溫度膠囊**冇**（頂槽 y60..85 空）｜徽章「R」紅框 0xFF1E38、盒 379..423（底緣 −43）"
+         "｜光毯常駐＋舵角置中 ⇒ 一條直條"),
+        ("② N", 3,
+         "溫度膠囊**有、兩粒**（頂槽 y60..85：藍 24／橙 8）⇒ 呢格係「讀數喺度」對照組，"
+         "證 R／D 嗰兩格唔見係檔位閘唔係冇數據｜徽章「N」橙框 0xFF9500 同盒 −43"),
+        ("③ D", 4,
+         "溫度膠囊**冇**（§117④ 行車中冇意義）｜徽章「D」邊框變暗綠 0x00B85C，"
+         "底色 0x052814 同「D」字 0x00E676 照舊留亮（只郁框）｜盒同樣 −43"),
+        ("④ P", 1,
+         "溫度膠囊**有**但落 P 槽 y312..338，而且下面係**純黑**（車身圖已刪，冇墨帶冇陰影）"
+         "｜徽章成粒隱藏（P 唔畫）｜中軸版面 時鐘／SOC／續航／狀態 照舊"),
+    ]
+    i = 0
+    for label, gear, verdict in phases:
+        gname = "PRND"[gear - 1]
+        print(f"[sweep] {label}: gear={gname} v=0 hold=0 tempIdx 逐幀 0/1"
+              f"（車內 24 °C／車外 8 °C）")
+        print(f"[sweep]   預期：{verdict}")
+        t_end = time.monotonic() + hold
+        while time.monotonic() < t_end:
+            idx = i % 2
+            yield base(gear=gear, uiSpeed=0, vehicleHoldTelltaleOn=0,
+                       steeringAngle=8192, tempIdx=idx,
+                       temperature=(TEMP_IN_RAW if idx == 0 else TEMP_OUT_RAW))
+            i += 1
+    print("[sweep] 完：格 ②（CONNECTING 冇綠框）唔喺呢度判 ⇒ "
+          "`bash tools/bench_reset.sh` 重開一次用家目視")
+
+
+
 SCENARIOS = {
+    # ---- §169 檔位横扫（R→N→D→P）四格版面改動逐格對帳（判詞見 _gear_sweep_seq）
+    "gear_sweep":      lambda: _gear_sweep_seq(),
     # ---- §135 複載重現（交通燈＋光毯＋速度＋BSM）：配 -inv env 攞 [INVCHK] ghost bbox
     "combo_s135":      lambda: _s135_combo_seq(),
     # ---- 光毯流暢度：±360 平滑掃，120°/s，視覺应無一格一格

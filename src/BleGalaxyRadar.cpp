@@ -812,15 +812,17 @@ static void bg_paint_slice(uint16_t* buf, int y_base, int y_first, int y_last, u
     //   圓盤；結清同款道理（色對唔住就唔擦），所以場一但同粒子重疊，最多少擦一格場色，
     //   下一幀粒子結清之後場自然補返（唔會 leak：場色逐格核過，5 個品牌 LUT／脈衝／
     //   掃描 LUT 之間零重疊，見 BG_LUT_SWEEP 與 BG_COLOR_TIER_RING 註）。
-    //   ⚠ 收斂紅線同節點一樣照抄：上幀場未成條結清（partial slice）⇒ 呢幀唔准畫新場，
-    //     否則 s_pw_prev 俾人覆蓋，擦唔走嗰段青痕就永遠冇人認領（§153 形態）。
-    const int pw_pending = (s_pw_drawn && s_pw_phid != s_bg_frame_id) ? 1 : 0;
-    if (pw_pending) {
+    //   ⚠ 收斂紅線同節點一樣照抄，而且紅線必須在**擦之後**先判：擦成功（成條喺呢刀之內）
+    //     ⇒ 同一幀就要畫新場； Snapshot 住「擦之前」嘅 pending 黎閘繪製 ⇒ 場會一幀擦、
+    //     一幀畫咁交替（扇形 50% duty＝肉眼閃，而且 prows 賬會話成本冇變，實則畫一半）。
+    //     呢個形頭本檔節點路徑已經有正寫法（`if (nd.pdrawn && ...) continue;` 放喺擦之後），
+    //     場照抄，唔另發第二套。
+    if (s_pw_drawn && s_pw_phid != s_bg_frame_id) {
         int lo = BG_SCREEN, hi = -1;
         bg_field_pixels(buf, y_base, y_first, y_last, s_pw_prev, 1, &lo, &hi);
         if (hi < lo || (lo >= y_first && hi <= y_last)) s_pw_drawn = 0;
     }
-    if (s_gear_p && !pw_pending) {
+    if (s_gear_p && !(s_pw_drawn && s_pw_phid != s_bg_frame_id)) {
         bg_field_pixels(buf, y_base, y_first, y_last, s_pw_lead, 0, nullptr, nullptr);
         s_pw_prev = s_pw_lead; s_pw_phid = s_bg_frame_id; s_pw_drawn = 1;
     }
@@ -864,12 +866,16 @@ static bool bg_active_band(int* y0o, int* y1o, uint32_t now) {
     } else {
         s_bg_pb = 0;
     }
-    // §168 掃描場入聯集：待擦／待畫兩邊都照 bg_field_pixels() 現計（唔准寫死 [C−225, C+225]
-    //   呢種「上界猜測」——猜闊咗就係每幀全高推送，呢度嘅成本大頭一直係行數唔係落筆數）。
+    // §168 掃描場入聯集：待擦／待畫**兩邊一律計**（唔學節點噉「pending 就跳過待畫」）。
+    //   原因：本幀可能同時擦舊＋畫新（見 bg_paint_slice 紅線位置），只計一邊會俾帶細咗
+    //   一截 ⇒ 新場前緣超出帶外嗰幾粒構造上畫唔到（一轉 4.2 s／20 fps ⇒ 每幀轉 1.4°，
+    //   外沿 r=225 一切向位移 ~5 px）。帶闊啲只係多行幾行（§131：0.06 ms／行），
+    //   少帶一截就係肉眼見到嘅扇形缺口——兩邊嘅代價唔對稱。
+    //   ⚠ 唔准寫死 [C−225, C+225] 呢種「上界猜測」：成本大頭一直係行數唔係落筆數。
     if (s_pw_drawn && s_pw_phid != s_bg_frame_id) {
         bg_field_pixels(nullptr, 0, 0, BG_SCREEN - 1, s_pw_prev, 1, &y0, &y1);
     }
-    if (s_gear_p && !(s_pw_drawn && s_pw_phid != s_bg_frame_id)) {
+    if (s_gear_p) {
         bg_field_pixels(nullptr, 0, 0, BG_SCREEN - 1, s_pw_lead, 0, &y0, &y1);
     }
     s_bg_pend = (uint16_t)pend;                          // §158
@@ -987,14 +993,27 @@ bool BleGalaxyRadar::windowEnabled() { return s_window_enabled != 0; }
 void bleGalaxyDebugCommand(const char* arg) {
     BleRadarStats st;
     BleGalaxyRadar::stats(&st);
+    // §168 分帶實測：用家判詞係「分近場／中距／外圍」，而枱架 ambient 全部弱訊號 ⇒ 淨睇
+    //   螢幕會將「外圍帶本来就細」誤讀做「分帶冇生效」。判據同 bg_step_node 食同一對
+    //   BG_TIER_* 常數（唔砌第二份閾值），口徑就係用家喺板前嗰句「邊粒屬於邊一帶」。
+    int tN = 0, tM = 0, tF = 0;
+    for (int i = 0; i < BG_MAX_NODES; i++) {
+        const BleStarNode& nd = s_node[i];
+        if (nd.id == 0 || nd.level == 0 || !nd.visible) continue;
+        const int32_t r_px = nd.r_q8 >> 8;
+        if (r_px <= BG_TIER_NEAR_R) tN++;
+        else if (r_px <= BG_TIER_MID_R) tM++;
+        else tF++;
+    }
     if (arg == nullptr || arg[0] == '\0') {
         Serial.printf("[BG] ios=%d xiaomi=%d google=%d other=%d unknown=%d alive=%d vis=%d "
-                      "ing=%lu evict=%lu win=%lu refuse=%lu burst=%d r=%d win_en=%d p=%d "
-                      "plots=%u rows=%u push=%lu pend=%u pb=%u prows=%lu\n",
+                      "tier=%d/%d/%d ing=%lu evict=%lu win=%lu refuse=%lu burst=%d r=%d "
+                      "win_en=%d p=%d plots=%u rows=%u push=%lu pend=%u pb=%u prows=%lu\n",
                       (int)st.count[BRAND_APPLE], (int)st.count[BRAND_XIAOMI],
                       (int)st.count[BRAND_GOOGLE], (int)st.count[BRAND_OTHER_PHONE],
                       (int)st.count[BRAND_UNKNOWN], (int)st.alive,
                       BleGalaxyRadar::activeNodes(),
+                      tN, tM, tF,
                       (unsigned long)st.ingested, (unsigned long)st.evicted,
                       (unsigned long)st.windows, (unsigned long)st.windowRefused,
                       (int)st.burstActive, (int)(BleGalaxyRadar::burstRadiusPx()),

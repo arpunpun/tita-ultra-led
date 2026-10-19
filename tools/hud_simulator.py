@@ -1052,11 +1052,13 @@ class Sender(threading.Thread):
         self.led_lines = []          # [LED] log lines (capped)
         self.led_max_lines = 200
         self.led_total = 0           # 累計行數（單調）⇒ GUI 增量刷新靠佢對數
+        self.led_base = 0            # led_lines[0] 嘅絕對序號（截頭移位，照 log_base 口徑）
         # §124：板上 `[CFG]` 行（開機 src=nvs／預設、save 後嘅 clamped 行）全部收埋，
         #   俾「配置」tab 逐格對帳——配置嘅生效值只信板自己講嘅數。
         self.cfg_lines = []
         self.cfg_max_lines = 60
         self.cfg_total = 0
+        self.cfg_base = 0            # cfg_lines[0] 嘅絕對序號（照 log_base／led_base 口徑）
         # —— 取證 console：板吐嘅**每一行**都要留底。
         #   舊版 _read_loop() 只摘 [LED]／[CFG]，其餘（[RAW76]／[FSD86]／[S134G]／
         #   [FLUSH_SEG]／[INVCHK]… src 裏頭 40+ 個 tag）即掉 ⇒ 想睇取證行一定要殺咗
@@ -1123,15 +1125,22 @@ class Sender(threading.Thread):
                     entry = f"[{ts}] {text}"
                     self.led_lines.append(entry)
                     self.led_total += 1
-                    if len(self.led_lines) > self.led_max_lines:
-                        self.led_lines = self.led_lines[-self.led_max_lines:]
+                    overflow = len(self.led_lines) - self.led_max_lines
+                    if overflow > 0:
+                        # ⚠ 截頭必須原地 del ＋移 led_base（照 _push_log 口徑）：舊寫法
+                        #   rebind 成新 list ⇒ GUI 手入面嘅舊 list 永遠追唔上即时
+                        #   led_total，連兜底全量重畫都畫緊死參考嘅舊行。
+                        del self.led_lines[:overflow]
+                        self.led_base += overflow
                 elif "[CFG]" in text:
                     # §124 配置取證行：只收 `[CFG]`（src=／save／clamped／config mode 事件）
                     ts = time.strftime("%H:%M:%S")
                     self.cfg_lines.append(f"[{ts}] {text}")
                     self.cfg_total += 1
-                    if len(self.cfg_lines) > self.cfg_max_lines:
-                        self.cfg_lines = self.cfg_lines[-self.cfg_max_lines:]
+                    overflow = len(self.cfg_lines) - self.cfg_max_lines
+                    if overflow > 0:
+                        del self.cfg_lines[:overflow]
+                        self.cfg_base += overflow
 
     def _push_log(self, text: str):
         """取證 console 嘅寫入點：帶毫秒時間戳＋tag 計數。
@@ -1866,6 +1875,7 @@ class App:
         self.led_log.configure(state="disabled")
         if self.sender:
             self.sender.led_lines.clear()
+            self.sender.led_base = self.sender.led_total   # 清空 ⇒ 序號起點推平（照 _log_clear）
             self._led_seen = self.sender.led_total
 
     def _led_log_poll(self):
@@ -1875,20 +1885,28 @@ class App:
             lines = self.sender.led_lines
             total = self.sender.led_total
             if total != self._led_seen:
+                base = self.sender.led_base
                 new = total - self._led_seen
                 self.led_log.configure(state="normal")
-                if 0 < new <= len(lines):
-                    self.led_log.insert("end", "\n".join(lines[-new:]) + "\n")
+                if 0 < new <= len(lines) and self._led_seen >= base:
+                    # ⚠ 前錨＋封頂切片（照 §166① `_log_poll` 同口徑）：舊寫法 `lines[-new:]`
+                    #   係尾錨——total 起錨之後讀線程再 append ⇒ 尾窗向後移位，食返已經畫過
+                    #   嘅行、下一輪水位又照畫多一次 ⇒ 判據面多幾條重複 notify（而
+                    #   「有幾多條 notify」正正係 LED 取證嘅計數面）。
+                    lo = self._led_seen - base
+                    self.led_log.insert("end", "\n".join(lines[lo:lo + new]) + "\n")
+                    self._led_seen = total
                 else:
-                    # 亂數／截尾對唔上（GUI 卡咗期間溢出）⇒ 全量重畫兜底
+                    # 水位對唔上（截頭截走咗未畫嘅行）⇒ 全量重畫兜底；水位追即時
+                    #   led_total 新讀，唔准食舊 snapshot total（照 §166①：回退就係重複畫）
                     self.led_log.delete("1.0", "end")
                     self.led_log.insert("end", "\n".join(lines) + "\n")
+                    self._led_seen = self.sender.led_total
                 shown = int(self.led_log.index("end-1c").split(".")[0]) - 1
                 if shown > 120:            # 過百行先一次性截頭，攤薄 delete 開銷
                     self.led_log.delete("1.0", f"{shown - 80 + 1}.0")
                 self.led_log.see("end")
                 self.led_log.configure(state="disabled")
-                self._led_seen = total
             if lines:
                 last = lines[-1]
                 if "Ready" in last:
@@ -2159,13 +2177,16 @@ class App:
                 self._ltx_seen = base
             new = total - self._ltx_seen
             if new > 0:
-                held = len(s.log_lines)
-                if new > held:
-                    # base 冇移動但一次過少咗好多行（GUI 卡死期間 ring 溢出）⇒ 食晒留存行＋登記
-                    self.probe.skipped += new - held
-                    rows = s.log_lines
-                else:
-                    rows = s.log_lines[self._ltx_seen - base:]
+                # ⚠ 前錨＋封頂（照 §166① `_log_poll` 同口徑，並修返舊 overflow 分支由
+                #   0 食起嘅錯：lo>0 時喂成個 list 會把已餵過嘅行再餵一次）：total 起錨
+                #   之後讀線程仲喺度 append，食晒 `rows[lo:]` 會將新行提前入 probe，而
+                #   水位又回退唔到 ⇒ 下一輪同一行再計一次，scan/notify 計數翻倍＝判詞錯。
+                lo = self._ltx_seen - base
+                rows = s.log_lines[lo:lo + new]
+                missing = lo + new - len(rows)
+                if missing > 0:
+                    # ring 溢出食走咗未餵嘅行 ⇒ 老實登記，唔准假裝「板上冇講」
+                    self.probe.skipped += missing
                 for st, tx in rows:
                     if "[LED]" in tx or "[BLEBLOCK]" in tx:
                         self.probe.feed(st, tx)
@@ -2539,6 +2560,7 @@ class App:
         self.cfg_log.configure(state="disabled")
         if self.sender:
             self.sender.cfg_lines.clear()
+            self.sender.cfg_base = self.sender.cfg_total   # 清空 ⇒ 序號起點推平（照 _log_clear）
             self._cfg_seen = self.sender.cfg_total
 
     @staticmethod
@@ -2565,19 +2587,26 @@ class App:
         lines = s.cfg_lines
         total = s.cfg_total
         if total != self._cfg_seen:
+            base = s.cfg_base
             new = total - self._cfg_seen
             self.cfg_log.configure(state="normal")
-            if 0 < new <= len(lines):
-                self.cfg_log.insert("end", "\n".join(lines[-new:]) + "\n")
+            if 0 < new <= len(lines) and self._cfg_seen >= base:
+                # ⚠ 前錨＋封頂切片：同 §166① `_log_poll`／本檔 `_led_log_poll` 一口徑
+                #   （尾錨 `lines[-new:]` 會食 total 起錨後嘅新行 ⇒ 重複畫，而 [CFG]
+                #   行嘅有冇重複正正影響「板 == 本地」對帳嘅判讀）。
+                lo = self._cfg_seen - base
+                self.cfg_log.insert("end", "\n".join(lines[lo:lo + new]) + "\n")
+                self._cfg_seen = total
             else:
+                # 水位對唔上（截頭截走未畫嘅行）⇒ 全量重畫兜底＋追即時 total
                 self.cfg_log.delete("1.0", "end")
                 self.cfg_log.insert("end", "\n".join(lines) + "\n")
+                self._cfg_seen = self.sender.cfg_total
             shown = int(self.cfg_log.index("end-1c").split(".")[0]) - 1
             if shown > 100:
                 self.cfg_log.delete("1.0", f"{shown - 70 + 1}.0")
             self.cfg_log.see("end")
             self.cfg_log.configure(state="disabled")
-            self._cfg_seen = total
         board = ""
         for entry in reversed(lines):
             i = entry.find("[CFG] src=")
@@ -3262,6 +3291,61 @@ def _ltx_selfcheck() -> int:
     print(f"[ltx] 新會話起錨: {'OK' if ok3 else 'MISMATCH'} skipped={app.probe.skipped} "
           f"scan={app.probe.ev['scan']} seen={app._ltx_seen}")
     bad += 0 if ok3 else 1
+
+    # —— `_led_log_poll` 簿記（§166① 同類收口，照 §167 V2 9b 口徑用假 sender＋假 Text）——
+    #   判詞：正常增量由**前錨** lo=seen-base 切片（尾錨 lines[-new:] 喺 total 起錨後
+    #   再 append 會食返已畫行 ⇒ 重複 notify 入判據面）；截頭截走未畫行 ⇒ 兜底全量
+    #   重畫＋水位追即時 total（食舊 snapshot 就係第二次重複畫）。
+    class LedRing:
+        def __init__(self):
+            self.led_lines, self.led_total, self.led_base = [], 0, 0
+            self.led_max_lines = 4
+        def push(self, text):
+            self.led_lines.append(text)
+            self.led_total += 1
+            over = len(self.led_lines) - self.led_max_lines
+            if over > 0:
+                del self.led_lines[:over]      # 同 Sender._read_loop：原地 del＋移 base
+                self.led_base += over
+    class _Txt:
+        def __init__(self):
+            self.rows = []
+        def configure(self, **_k): pass
+        def insert(self, _pos, text):
+            self.rows.extend(t for t in text.split("\n") if t)
+        def delete(self, _a, b):
+            if b == "end":
+                self.rows = []
+            else:
+                self.rows = self.rows[int(b.split(".")[0]) - 1:]
+        def see(self, _p): pass
+        def index(self, _p): return f"{len(self.rows) + 1}.0"
+    lring = LedRing()
+    app2 = App.__new__(App)
+    app2.sender = lring
+    app2._led_seen = 0
+    app2.led_log = _Txt()
+    app2.led_status_lbl = _Null()
+    app2.root = _Null()
+    for tx in ("[LED] a", "[LED] b", "[LED] c", "[LED] d", "[LED] e", "[LED] f"):
+        lring.push(tx)                 # cap=4 ⇒ base=2，留存 c,d,e,f（絕對 2..5）
+    app2._led_seen = 2                 # 面板已畫 a,b ⇒ 正常路徑應該只補 c,d,e,f 各一次
+    app2._led_log_poll()
+    ok4 = (app2.led_log.rows == ["[LED] c", "[LED] d", "[LED] e", "[LED] f"]
+           and app2._led_seen == 6)
+    print(f"[ltx] LED 面板前錨增量: {'OK' if ok4 else 'MISMATCH'} rows={app2.led_log.rows} "
+          f"seen={app2._led_seen}")
+    bad += 0 if ok4 else 1
+    lring.push("[LED] g")
+    lring.push("[LED] h")              # total=8, base=4 ⇒ 绝对 1..3 已被截走
+    app2._led_seen = 1                 # 水位落後至 base 之前 ⇒ 構造上無法增量，必須兜底重畫
+    app2.led_log.rows = []
+    app2._led_log_poll()
+    ok5 = (app2.led_log.rows == ["[LED] e", "[LED] f", "[LED] g", "[LED] h"]
+           and app2._led_seen == 8)
+    print(f"[ltx] LED 截頭兜底重畫: {'OK' if ok5 else 'MISMATCH'} rows={app2.led_log.rows} "
+          f"seen={app2._led_seen}")
+    bad += 0 if ok5 else 1
     return bad
 
 
