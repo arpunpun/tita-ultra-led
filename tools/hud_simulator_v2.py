@@ -233,13 +233,41 @@ class BuildJob(threading.Thread):
             self.done.set()
 
     def kill(self):
+        """送 SIGTERM 俾**成組**子工（`start_new_session` ⇒ pgid 就係 p.pid）。
+        ⚠ 只送 TERM 唔夠：esptool 喺 USB bulk 環迴可以完全唔理 signal，job 永遠
+          `done` 唔到 ⇒ 構建／燒錄掣永遠 disabled、端口繼續俾呢粒孤兒食住（下一条
+          燒錄命令就食 lsof／端口busy，即 `_bf_precheck` ③ 嗰個根因）。故 3 s 後
+          未收工就升格 SIGKILL。"""
         p = self._proc
-        if p is not None and p.poll() is None:
-            try:
-                os.killpg(os.getpgid(p.pid), signal.SIGTERM)
-                self._append("[bf] 已送 SIGTERM（pio／esptool 收工中）")
-            except ProcessLookupError:
-                pass
+        if p is None or p.poll() is not None:
+            return
+        try:
+            os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+            self._append("[bf] 已送 SIGTERM（pio／esptool 收工中）")
+        except ProcessLookupError:
+            return
+        t = threading.Timer(3.0, self._escalate_sigkill)
+        t.daemon = True      # 唔准拖住收工程（升格唔到就由 kill_and_wait 親手做）
+        t.start()
+
+    def _escalate_sigkill(self):
+        p = self._proc
+        if p is None or p.poll() is not None:
+            return
+        try:
+            os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+            self._append("[bf] SIGTERM 冇收工 ⇒ 已 SIGKILL（端口釋放）")
+        except ProcessLookupError:
+            pass
+
+    def kill_and_wait(self, grace=1.0):
+        """收窗口徑：程序就 exit，daemon Timer 一齊死 ⇒ 升格必須喺呢度親手做，
+        否则 SIGTERM 冇郁嘅 esptool 正好變返自己嗰個「串口俾人食緊」。"""
+        self.kill()
+        if self.done.wait(grace):
+            return
+        self._escalate_sigkill()
+        self.done.wait(grace)
 
 
 def run_capture(argv):
@@ -784,6 +812,8 @@ class AppV2(v1.App):
 
         self._bg_seen = 0
         self._bg_skipped = 0     # ring 截頭而睇唔到嘅行數（照 V1 probe.skipped 口徑）
+        # 收窗必須經自己手上過（详见 _on_close：唔准留低食住串口嘅孤兒子工）
+        root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._bg_poll()
         self._led_log_poll()
         self._log_poll()
@@ -1415,6 +1445,24 @@ class AppV2(v1.App):
         if self._job is not None:
             self._job.kill()
 
+    def _on_close(self):
+        """收窗：先打死背景子工，再交還串口，最後先至 destroy。
+        ⚠ `BuildJob` 用 `start_new_session=True`（子工自組 session ⇒ GUI 嘅 Ctrl-C
+          傳唔到過去，呢個分離係為咺構建唔食 Terminal 中斷），但舊寫法冇任何
+          WM_DELETE 處理 ⇒ 喺燒錄中途掯 X：Python 行 `mainloop` 返回就收工（全部
+          線程係 daemon），esptool 卻變孤兒繼續食住 /dev/cu.usbmodem*，GUI 已冇
+          「停止」掣可以按 ⇒ 用家只能自己 pgrep＋殺，同 _bf_precheck ③④ 兩閘報
+          嘅係同一條賬（呢度係源头，唔靠事後請用家清）。"""
+        job = self._job
+        if job is not None and not job.done.is_set():
+            job.kill_and_wait()
+        if self.sender is not None:
+            try:
+                self.toggle_conn()    # 有 join ⇒ 串口確定釋放（同 _bf_precheck ① 嗰步）
+            except Exception:
+                pass                  # 收工路上 widget 已拆 ⇒ 唔好為報錯留低未關嘅窗
+        self.root.destroy()
+
     def _bf_poll(self):
         """job 行由絕對序號水位餵入（同 §26/_bg_poll 同一個口徑）。"""
         job = self._job
@@ -1682,6 +1730,28 @@ def _v2_selfcheck() -> int:
     check("--no-compress 喺度", "--no-compress" in argv)
     check("唔准同 -z 打架", "-z" not in argv and "--compress" not in joined)
     check("救援路徑四片全列", all(a in argv for a, _ in fake4) and joined.count(".bin") == 4)
+    # 10b) 子工收口實測（唔碰硬件、唔開 Tk／串口）：食住 SIGTERM 唔死嘅 stub 必須俾
+    #   `kill_and_wait` 打死。⚠ 呢度唔係「有呢個函數就算過」：收窗留低孤兒 esptool
+    #   正正係 `_bf_precheck` ③ 嗰條「串口俾人食緊」嘅源头，而升格路徑（Timer／
+    #   SIGKILL）光 py_compile 構造上證唔到 ⇒ 用一粒真子工跑一次，幾秒级。
+    stub = BuildJob(["/bin/sh", "-c", "trap '' TERM; sleep 10"], "stub")
+    stub.start()
+    t_deadline = time.monotonic() + 3.0
+    while stub._proc is None and time.monotonic() < t_deadline:
+        time.sleep(0.02)
+    stub_pid = stub._proc.pid if stub._proc is not None else None
+    stub.kill_and_wait(grace=1.0)
+    # done 已 set ⇒ run() 嗰邊 `p.wait()` 已收尸（唔會留殭屍俾 os.kill 誤判「仲生」）
+    try:
+        os.kill(stub_pid, 0)
+        alive = True
+    except (ProcessLookupError, TypeError):
+        alive = stub_pid is None
+    except OSError:
+        alive = True
+    check("SIGTERM 唔理嘅子工都要收口",
+          stub.done.is_set() and not alive and stub.rc != 0,
+          f"done={stub.done.is_set()} rc={stub.rc} alive={alive}")
     # 11) V1 selfcheck 委托（LED 連線判詞照過，V2 冇改 V1 一行判據）
     print("[v2] 委托 V1 --selfcheck …")
     v1_bad = v1._ltx_selfcheck()
