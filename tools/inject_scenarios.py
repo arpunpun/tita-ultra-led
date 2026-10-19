@@ -14,7 +14,8 @@
   成幀欄位移位一格 ⇒ 工具＋映像要同一批。`--selfcheck` 嘅 ⑥ 信封閘會點名
   源碼／ENVELOPE 有冇漂移。
 """
-import sys, os, time, threading, random, itertools
+import sys, os, time, threading, random, itertools, re
+from math import isqrt
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -783,7 +784,191 @@ def _gear_sweep_seq(hold=6.0):
 
 
 
+# ============================================================================
+# §168 星系雷達演示（圓粒三帶＋呼吸＋掃描扇＋脈衝）：本條劇本嘅主角係「**唔注入**」
+#   ⚠ 呢條同全部 raw76 劇本都唔同：注入**會餓死**雷達。口徑見 §168 枱架第一輪實測
+#     ——raw76 一到，車況鏈 link 常駐 ⇒ `requestObservedScanWindow` 永遠被拒
+#     （`refuse` 一直爬）、射頻俾連線 scan 佔實 ⇒ 雷達食唔到順風車 ⇒ `alive=0`、
+#     `tier=0/0/0`。嗰一格喺板上睇落同「渲染壞咗」一模一樣，但錯嘅係劇本，唔係板。
+#     ⇒ 粒子格一律 `{"_hold": N}`（一幀都唔送，等車況鏈自己重連掃描餵料）；
+#        只有**檔位切換格**先至真係注入（要板食到 D／P 先改到檔）。
+#   ⚠ 必須 -blegalaxy／-bgalaxy-rdiag 映像（`HUD_BLEGALAXY=1`，否則成粒場唔編譯）；
+#     ③／⑥ 兩格要 -cs（`HUD_CYBERSTAR=1`）先分得到「P 檔場清咗、D 檔星場接手」。
+#   預期值一律由 `_bg_consts_168()` 喺**固件頭**現讀現算（同 `_cs_expect_q8` 食鏡像
+#     一樣口徑），文案零抄死數字；常數漂移由 selfcheck 閘 ⑨ 點名。
+#   取證旁證：`~BLE` dump 嘅 `tier=近/中/外`＝分帶實數（判據同 bg_step_node 食同一對
+#     `BG_TIER_*`）、`plots`＝本幀落筆嘗試（擦＋畫兩遍）、`rows`＝推送帶行數（成本大頭）、
+#     `pend=0 / push 凍住 / prows 凍住`＝self-erase 收斂（退 P 之後一筆都唔准留）。
+# ============================================================================
+_BG_H = Path(__file__).resolve().parent.parent / "src" / "BleGalaxyRadar.h"
+_BG_CONST_NAMES = ("BG_TIER_NEAR_R", "BG_TIER_MID_R", "BG_RAD_NEAR", "BG_RAD_MID",
+                   "BG_RAD_FAR", "BG_RAD_MIN", "BG_BREATH_PERIOD_MS",
+                   "BG_SWEEP_PERIOD_MS", "BG_SWEEP_ARC_DEG", "BG_SWEEP_LEVELS",
+                   "BG_SWEEP_STEP_R", "BG_SWEEP_BLIP_TH", "BG_TIER_DASH_MASK",
+                   "BG_R_DATA_MIN", "BG_R_DATA_MAX", "BG_RSSI_CEIL", "BG_RSSI_FLOOR",
+                   "BG_R_IN", "BG_R_OUT", "BG_SCREEN", "BG_MAX_NODES",
+                   "BG_TRAIL_N", "BG_TRAIL_ARC_PX", "BG_EXCITE_HOLD_MS",
+                   "BG_BURST_PERIOD_MS", "BG_BURST_SPEED_PX_S")
+
+
+def _bg_consts_168():
+    """由固件頭 `src/BleGalaxyRadar.h` 讀 §168 常數（`#define BG_x 12` ＋行尾註一律食晒）。
+    ⚠ 一律食**字面**嗰啲：`BG_R_SPAN_Q8`／`BG_RSSI_SPAN_Q4` 係算式（`(A-B)*256`），
+      正則食唔到 ⇒ 要跨度就由本函數食到手嘅端點自己減（同固件 `bg_step_node` 同一条式），
+      唔准喺本檔抄死 162／960 呢類第二份真相。
+    缺欄 ⇒ 抛 KeyError 畀 selfcheck 閘 ⑨ 點名（正則失效就係鏡像漂咗，判詞即刻變錯數）。"""
+    txt = _BG_H.read_text(encoding="utf-8", errors="replace")
+    out = {}
+    for k in _BG_CONST_NAMES:
+        m = re.search(rf"^#define\s+{k}\s+\(?\s*(-?\d+)u?\s*\)?", txt, re.M)
+        if not m:
+            raise KeyError(f"{k} 喺 {_BG_H.name} 搵唔到（常數改名／刪欄 ⇒ 本檔判詞作廢）")
+        out[k] = int(m.group(1))
+    return out
+
+
+def _bg_disc_px(r):
+    """半徑 r 實心圓嘅**格點數**（＝呢粒圓盤嘅落筆賬，同固件逐層中點圓口徑對得住）。
+    純整數 isqrt，唔准喺文案抄呢個數。"""
+    return sum(2 * isqrt(r * r - dx * dx) + 1 for dx in range(-r, r + 1))
+
+
+def _bg_dbm_at_r(c, r):
+    """顯示半徑 r px ⇒ 對應 RSSI（dBm）。固件口徑（`bg_step_node` 射頻→半徑段）：
+    r = R_MIN + (−rssi − 35)·(R_SPAN / RSSI_SPAN)，兩條跨度一律由端點現算
+    （R_SPAN = MAX−MIN、RSSI_SPAN = CEIL−FLOOR），唔准抄 Q4／Q8 嗰啲算式常數。"""
+    span_r = c["BG_R_DATA_MAX"] - c["BG_R_DATA_MIN"]
+    span_s = c["BG_RSSI_CEIL"] - c["BG_RSSI_FLOOR"]
+    return c["BG_RSSI_CEIL"] - (r - c["BG_R_DATA_MIN"]) * span_s // span_r
+
+
+def _bg_r_at_dbm(c, dbm):
+    """反方向：RSSI（dBm）⇒ 顯示半徑 px（固件 `bg_step_node` 原式，純整數）。
+    用嚟量「參考圖嗰−45/−65 dBm 嘅分帶界搬落板係幾多 px」⇒ 拍板先有數。"""
+    span_r = c["BG_R_DATA_MAX"] - c["BG_R_DATA_MIN"]
+    span_s = c["BG_RSSI_CEIL"] - c["BG_RSSI_FLOOR"]
+    return c["BG_R_DATA_MIN"] + (c["BG_RSSI_CEIL"] - dbm) * span_r // span_s
+
+
+def _bg_ring_px(rr, dash_mask):
+    """分帶「度尺環」一圈嘅落筆點數：**照抄**固件 `bg_field_pixels()` 嗰條中點圓迴圈
+    （8 對稱點 × duty 閘 `((x+y) & mask)==0`），唔准用圓周長估（估數會把「虛線密度」
+    同「落筆賬」混做談談）。"""
+    x, y, d, n = 0, rr, 3 - 2 * rr, 0
+    while x <= y:
+        for px, py in ((x, -y), (-x, -y), (x, y), (-x, y),
+                       (y, -x), (-y, -x), (y, x), (-y, x)):
+            if ((px + py) & dash_mask) == 0:
+                n += 1
+        if d < 0:
+            d += 4 * x + 6
+        else:
+            d += 4 * (x - y) + 10
+            y -= 1
+        x += 1
+    return n
+
+
+def _bg_field_px(c):
+    """掃描場每幀落筆嘗試（**單邊**）：13 條輻條徑向取樣＋兩條分帶虛線環。
+    前緣（級 0）徑向 step=2 加密、其餘 12 級 step=BG_SWEEP_STEP_R ⇒ 同固件同一口徑。
+    呢個數乘 2 就係「擦＋畫」兩遍——§168 第一版紅線 snapshot 錯咗位置，實測正正係
+    一手 1131（單邊）而非 2262，判「場有冇每幀都畫」就食呢條。"""
+    lo, hi = c["BG_R_IN"] + 1, c["BG_R_OUT"] - 1
+    spokes = (hi - lo) // 2 + 1
+    spokes += ((hi - lo) // c["BG_SWEEP_STEP_R"] + 1) * (c["BG_SWEEP_LEVELS"] - 1)
+    rings = sum(_bg_ring_px(rr, c["BG_TIER_DASH_MASK"])
+                for rr in (c["BG_TIER_NEAR_R"], c["BG_TIER_MID_R"]))
+    return spokes + rings
+
+
+def _s168_radar_demo_seq():
+    TICK = 10                       # 10 Hz ⇒ ticks = 秒 × 10
+    c = _bg_consts_168()
+    dbm_n = _bg_dbm_at_r(c, c["BG_TIER_NEAR_R"])
+    dbm_m = _bg_dbm_at_r(c, c["BG_TIER_MID_R"])
+    disc_n, disc_m, disc_f = (_bg_disc_px(c[k])
+                              for k in ("BG_RAD_NEAR", "BG_RAD_MID", "BG_RAD_FAR"))
+    field1 = _bg_field_px(c)
+
+    def phase(sec, label, verdict):
+        print(f"[bg168] {label}（{sec:.0f} s｜掃描 {sec * 1000.0 / c['BG_SWEEP_PERIOD_MS']:.1f} 轉"
+              f"｜呼吸 {sec * 1000.0 / c['BG_BREATH_PERIOD_MS']:.1f} 週期）")
+        print(f"[bg168]   預期：{verdict}")
+        return {"_hold": int(sec * TICK)}
+
+    print(f"[bg168] 口徑（全部現讀自 {_BG_H.name}，改常數唔使改本檔）："
+          f"三帶半徑 {c['BG_RAD_NEAR']}/{c['BG_RAD_MID']}/{c['BG_RAD_FAR']} px ⇒ 實粒 "
+          f"{disc_n}/{disc_m}/{disc_f} px，外加兩圈光暈（r+1、r+2）；下限 "
+          f"{c['BG_RAD_MIN']} px；分帶界 {c['BG_TIER_NEAR_R']}/{c['BG_TIER_MID_R']} px ⇔ "
+          f"{dbm_n}/{dbm_m} dBm（近場要手機貼身先食到）；呼吸週期 "
+          f"{c['BG_BREATH_PERIOD_MS']} ms（±1 px）；掃描一轉 {c['BG_SWEEP_PERIOD_MS']} ms、"
+          f"張角 {c['BG_SWEEP_ARC_DEG']}°、{c['BG_SWEEP_LEVELS']} 級輻條；"
+          f"前緣 blip 窗 {c['BG_SWEEP_BLIP_TH'] * 360 // 65536}°；"
+          f"拖尾 {c['BG_TRAIL_N']} 格 × 弧長 {c['BG_TRAIL_ARC_PX']} px"
+          f"（由圓盤外沿 r px 起手）；節點上限 {c['BG_MAX_NODES']} 粒、"
+          f"場環帶 r∈[{c['BG_R_IN'] + 1}, {c['BG_R_OUT'] - 1}]（幕 {c['BG_SCREEN']} px、"
+          f"中心 {c['BG_SCREEN'] // 2}）；場每幀單邊落筆 ≈{field1}（擦＋畫＝{field1 * 2}）")
+
+    # ① 主角格：P 檔＋**唔注入** ⇒ 順風車食料，睇圓粒三帶＋呼吸＋掃描扇同台
+    yield phase(22, "① P 檔 ambient（唔注入，雷達靠車況鏈重連掃描餵料）",
+                f"alive>0、vis>0、`tier=近/中/外` 三檔都有數（上一輪枱架實測 ≈1-2/10-11/8-10）；"
+                f"掃描扇前緣最亮、背後 {c['BG_SWEEP_LEVELS']} 級遞暗；"
+                f"逐粒大細喺 ±1 px 呼吸（相位＝幀時基＋節點 id 哈希 ⇒ 成屏唔准同步閃）；"
+                f"串口旁證（上一輪實測）：plots≈8.5k、rows≈390、push/s≈20、"
+                f"render p50≈40 ms")
+
+    # ② 脈衝插隊 ×2（同場同台：證掃描線唔會啃走粒子、粒子永遠壓喺扇上）
+    yield {"_cmd": "~BLE", "_hold": 2}
+    yield {"_cmd": "~BLE=burst", "_hold": int(6 * TICK)}
+    yield {"_cmd": "~BLE=burst", "_hold": int(7 * TICK)}
+    sweep_s = ((c["BG_R_OUT"] - 1) - c["BG_R_DATA_MIN"]) / c["BG_BURST_SPEED_PX_S"]
+    print(f"[bg168] ② 脈衝插隊 ×2（相隔 6 s，期間照唔注入；自動週期 "
+          f"{c['BG_BURST_PERIOD_MS']} ms ⇒ 就算唔落 cmd 每 5 s 都照樣有一波）")
+    print(f"[bg168]   預期：burst=1、r 由 {c['BG_R_DATA_MIN']}→{c['BG_R_OUT'] - 1} px"
+          f"（{c['BG_BURST_SPEED_PX_S']} px/s ⇒ 成場掃一圈 ≈{sweep_s:.2f} s）、"
+          f"掃到嘅粒閃白＋腫一格（激發窗 {c['BG_EXCITE_HOLD_MS']} ms，前緣 blip 共用）；"
+          f"plots 峰 ≈10k、pb=0/1；扇色同粒子色零重疊 ⇒ 冇互相擦走")
+
+    # ③ 退 P：self-erase 主判詞格（要真注入，板先至食到 D 檔）
+    print("[bg168] ③ 切 D 檔（注入 raw76 gear=D）")
+    print("[bg168]   預期：plots=0、pend=0、push/prows **凍住**（最後一筆包含待擦場像素）"
+          "⇒ 面板冇一圈青痕、冇缺角圓盤；接手嘅係 D 檔星場（要 -cs 映像）")
+    for _ in range(int(10 * TICK)):
+        yield base(gear=4, uiSpeed=8, steeringAngle=8192)
+
+    # ④ 對照格：P 檔但**連住車** ⇒ 雷達構造上食唔到料，場照轉
+    print("[bg168] ④ 切返 P（繼續注入 ⇒ link 常駐，射頻俾連線 scan 佔實）")
+    print(f"[bg168]   預期：alive=0、vis=0、`tier=0/0/0`（呢格係「冇料」唔係「渲染壞」，"
+          f"判詞要同 ① 對住睇）；掃描場照轉：plots≈{field1 * 2}（擦＋畫兩遍）、"
+          f"rows≈341-396、push/s≈20 ⇒ 呢格答「場每幀幾多成本、同粒子有冇関係」")
+    for _ in range(int(12 * TICK)):
+        yield base(gear=1, uiSpeed=0, steeringAngle=8192)
+
+    # ⑤ 放返開：順風車重新餵到 ⇒ 證 ④ 嗰格空嘅係料唔係碼
+    yield phase(18, "⑤ 停注入（返順風車，粒子返嚟）",
+                "`ing=` 由呢一刻繼續爬、alive 重新>0、`tier=` 又有數"
+                "⇒ ④ 嗰格嘅 0/0/0 就係「冇料」嘅實證，唔係渲染壞")
+    yield {"_cmd": "~BLE", "_hold": 2}
+
+    # ⑥ 收尾：再一次退 P 清場（用家最後一眼要係純黑幕＋無残影）
+    print("[bg168] ⑥ 收尾：再切 D 檔清場（self-erase 第二證）")
+    print("[bg168]   預期：同 ③——plots=0、push 凍住；面板得返 D 檔版面")
+    for _ in range(int(8 * TICK)):
+        yield base(gear=4, uiSpeed=8, steeringAngle=8192)
+    r45 = _bg_r_at_dbm(c, -45)
+    r65 = _bg_r_at_dbm(c, -65)
+    print(f"[bg168] 完：未收口兩條要用家答——(a) 近場帶要把手機貼到板先至見到 "
+          f"{c['BG_RAD_NEAR']} px 半徑嗰粒（枱架 ambient 全部弱訊號，中距帶先係主角）；"
+          f"(b) 分帶界 {c['BG_TIER_NEAR_R']}/{c['BG_TIER_MID_R']} px（{dbm_n}/{dbm_m} dBm）"
+          f"vs 參考圖 −45/−65 dBm（換算 {r45}/{r65} px）未拍板；收緊 ⇒ 枱架多數粒跌返外圍帶")
+
+
 SCENARIOS = {
+    # ---- §168 星系雷達演示（**必須 -blegalaxy 映像**；粒子格靠「唔注入」食順風車料）
+    #   判詞＝用家對屏講嘢；串口 `~BLE` 嘅 `tier=近/中/外`／`plots`／`rows`／`pend`／`pb`
+    #   ＋ [FRAMESTAT] render p50 係旁證（預期數字由 _bg_consts_168() 現讀現算）。
+    "radar_demo":      lambda: _s168_radar_demo_seq(),
     # ---- §169 檔位横扫（R→N→D→P）四格版面改動逐格對帳（判詞見 _gear_sweep_seq）
     "gear_sweep":      lambda: _gear_sweep_seq(),
     # ---- §135 複載重現（交通燈＋光毯＋速度＋BSM）：配 -inv env 攞 [INVCHK] ghost bbox
@@ -1121,6 +1306,67 @@ def _envelope_gate():
     return errs
 
 
+def _bg_demo_gate():
+    """§168 雷達演示口徑閘（回傳錯誤 list，空＝通過）。
+    點解要有呢條：`radar_demo` 係本檔第一條**主角唔係 raw76** 嘅劇本——粒子喺射頻順風車
+    嗰邊，注入反而會餓死佢 ⇒ 劇本用 `{"_hold": N}`／`{"_cmd": ...}` 偽狀態講「呢格唔送幀」。
+    偽狀態萬一同 `main()`／`selfcheck()` 嘅 pack 路徑無緣無故接錯線，失效形態係「板冇郁、
+    簿記話跑完咗」＝最難睇嘅假綠。呢度一次過校三樣：
+      ① 固件頭常數全部讀到（正則漂咗 ⇒ 判詞變錯數）；
+      ② 偽狀態結構喺度（≥150 tick 靜默／`~BLE` dump／`~BLE=burst`／至少一格 D 檔注入）；
+      ③ 幾何排序講得通（三帶半徑同分帶界必須 monotone 且落喺場環帶內）。
+    """
+    errs = []
+    try:
+        c = _bg_consts_168()
+    except Exception as e:
+        return [f"讀固件常數失敗 {type(e).__name__}: {e}"]
+    # ① 常數之間的偏序（呢啲先係「分帶」講得通嘅前提，唔係审美）
+    if not (c["BG_RSSI_FLOOR"] < c["BG_RSSI_CEIL"]):
+        errs.append(f"RSSI 端點排序唔啱 FLOOR={c['BG_RSSI_FLOOR']} CEIL={c['BG_RSSI_CEIL']}")
+    if not (c["BG_R_DATA_MIN"] < c["BG_TIER_NEAR_R"] < c["BG_TIER_MID_R"]
+            <= c["BG_R_DATA_MAX"] <= c["BG_R_OUT"]):
+        errs.append(f"分帶界唔喺場環帶內／排序唔啱：{c['BG_R_DATA_MIN']}"
+                    f"<{c['BG_TIER_NEAR_R']}<{c['BG_TIER_MID_R']}≤{c['BG_R_DATA_MAX']}"
+                    f"≤{c['BG_R_OUT']} 唔成立")
+    if not (c["BG_RAD_NEAR"] > c["BG_RAD_MID"] > c["BG_RAD_FAR"] >= c["BG_RAD_MIN"]):
+        errs.append(f"三帶半徑唔係由大細落：{c['BG_RAD_NEAR']}/{c['BG_RAD_MID']}"
+                    f"/{c['BG_RAD_FAR']}，下限 {c['BG_RAD_MIN']}")
+    if c["BG_SWEEP_LEVELS"] < 2 or c["BG_SWEEP_STEP_R"] < 1:
+        errs.append(f"掃描場構造上画唔出：LEVELS={c['BG_SWEEP_LEVELS']} "
+                    f"STEP_R={c['BG_SWEEP_STEP_R']}")
+    f1 = _bg_field_px(c)
+    if not (600 <= f1 <= 3000):
+        errs.append(f"場每幀單邊落筆 {f1} 唔喺 §168 實測包絡（600..3000）⇒ "
+                    f"常數讀錯／場幾何改咗而本檔判詞未跟")
+    # ② 偽狀態結構
+    silent = 0
+    cmds = []
+    gears = set()
+    try:
+        for st in SCENARIOS["radar_demo"]():
+            if "_hold" in st:
+                silent += int(st["_hold"])
+                if st.get("_cmd"):
+                    cmds.append(st["_cmd"].strip())
+                continue
+            g = st.get("gear")
+            if g is not None:
+                gears.add(int(g))
+    except Exception as e:
+        return errs + [f"radar_demo generator 異常 {type(e).__name__}: {e}"]
+    if silent < 150:
+        errs.append(f"靜默格只得 {silent} tick（<150＝15 s）⇒ 雷達根本冇時間食順風車料，"
+                    f"呢條劇本會退化返做「注入餓死雷達」嗰個失效形態")
+    if "~BLE" not in cmds:
+        errs.append("冇 `~BLE` dump cmd ⇒ tier=／plots= 兩條取證線構造上收唔到")
+    if "~BLE=burst" not in cmds:
+        errs.append("冇 `~BLE=burst` cmd ⇒ 脈衝環同掃描場同台嗰條判詞冇劇本可跑")
+    if 4 not in gears:
+        errs.append("冇 D 檔注入格（PRND 索引 4）⇒ self-erase 退 P 主判詞收唔到")
+    return errs
+
+
 def selfcheck():
     """離線全場景體檢：
       ① 欄名必須喺位表內（模拟器由 `Raw76Codec.cpp` 的 `X(...)` 行自動解析，
@@ -1132,7 +1378,10 @@ def selfcheck():
       ⑥ 信封**同位 byte 契約**閘（工具 ENVELOPE × 源碼有冇 check 0x5A）；
       ⑦ LED 仲裁**特權值／次序**閘（本檔判詞 ⇄ `LedLink.cpp` `consider()` 逐格對帳）；
       ⑧ CyberStarfield **鏡像常數**閘（`_cs_expect_q8`／淡入退場時間所食的 CS_* 全部
-         委托 V2 嗰份 `cs_mirror_vs_firmware()` 對帳 `CyberStarfield.h`，唔喺呢度重寫正則）。
+         委托 V2 嗰份 `cs_mirror_vs_firmware()` 對帳 `CyberStarfield.h`，唔喺呢度重寫正則）；
+      ⑨ §168 雷達演示**偽狀態＋固件常數**閘（`_bg_demo_gate()`：正則讀 `BleGalaxyRadar.h`
+         嘅三帶／掃描場常數全部食到，同 `radar_demo` 真係有靜默格＋`~BLE`／`~BLE=burst`
+         ＋D 檔注入格——見落講明：呢條劇本嘅主角係「唔注入」，偽狀態接錯線就係假綠）。
     用假時鐘跑完全部場景 ⇒ 秒級完成，可以掛喺 CI／每次改渲染前跑。
     """
     import check_raw76_alignment as align
@@ -1186,15 +1435,30 @@ def selfcheck():
         cs_errs.append(f"鏡像有／固件冇嘅殭屍欄 {cs_orphan[:6]}")
     if cs_errs:
         failures.append(("CS 鏡像常數", cs_errs))
+    # ⑨ 雷達演示口徑閘：`radar_demo` 嘅全部預期數字食 `_bg_consts_168()`（正則讀固件頭），
+    #   而呢條劇本嘅主角係「**唔注入**」嘅 `_hold` 偽狀態 ⇒ 偽狀態萬一唔俾 main() 認得，
+    #   板就成場乜都冇發生而簿記照睇落「跑完咗」。呢條閘一次過校三樣：常數讀到／
+    #   偽狀態結構喺度（靜默格＋`~BLE` dump＋`~BLE=burst`＋檔位切換格）、幾何排序講得通。
+    bg_errs = _bg_demo_gate()
+    if bg_errs:
+        failures.append(("雷達演示口徑", bg_errs))
     total_states = 0
+    total_silent = 0
     global TPMS_CFG
     try:
         for name in sorted(SCENARIOS):
             TPMS_CFG = None
             n, errs = 0, []
+            n_silent = 0
             tpms_seen = {}
             try:
                 for st in SCENARIOS[name]():
+                    # §168 偽狀態（唔注入格／debug cmd）：呢兩類根本唔 pack，所以都冇
+                    #   「欄名 ⇄ 位表」同 round-trip 可言——照 main() 同一條閘判，
+                    #   唔准隤入下方欄名校驗（否則 `_hold` 會被報做「未知欄位」＝假紅）。
+                    if "_hold" in st:
+                        n_silent += int(st["_hold"])
+                        continue
                     for k in st:
                         if k != "timeStamp" and k not in hs.FIELDS:
                             errs.append(f"未知欄位 {k!r}")
@@ -1235,6 +1499,7 @@ def selfcheck():
                 errs.append(f"generator 異常 {type(e).__name__}: {e}")
             _assert_tpms_seen(TPMS_CFG, tpms_seen, errs)
             total_states += n
+            total_silent += n_silent
             if n == 0:
                 errs.append("場景冇吐出任何狀態")
             if errs:
@@ -1244,7 +1509,7 @@ def selfcheck():
         TPMS_CFG = None
 
     print(f"[selfcheck] scenarios={len(SCENARIOS)} states={total_states} "
-          f"fields_known={len(hs.FIELDS)}")
+          f"silent_ticks={total_silent} fields_known={len(hs.FIELDS)}")
     for name, errs in failures:
         print(f"  ✗ {name}: " + "; ".join(errs))
     if not failures:
@@ -1348,12 +1613,32 @@ def main():
     #   起錨一次 ⇒ 場景換檔之後全部幀食舊 cfg（拆咗「每幀讀返」呢條約定）。
     t_next = time.monotonic()
     print(f"[inject] scenario={name} port={port} @10Hz")
+    silent = 0
     try:
         while True:
             try:
                 st = next(gen)
             except StopIteration:
                 break
+            # §168 偽狀態（`_hold`／`_cmd`）：**一幀 raw76 都唔准 pack**，因為雷達嘅料
+            #   嚟自射頻順風車，而注入本身會令車況鏈 link 常駐 ⇒ 掃描窗永遠俾拒
+            #   （`refuse` 爬、`alive=0`）⇒「粒冇出現」會睇落同「渲染壞咗」一模一樣。
+            #   所以呢度只照 10 Hz 節拍瞓，等場自己跑；`_cmd` 先係唯一會寫落串口嘅嘢
+            #   （`~BLE` dump／`~BLE=burst` 都係 debug 行，唔係車況幀）。
+            if "_hold" in st:
+                cmd = st.get("_cmd")
+                if cmd:
+                    ser.write((cmd.strip() + "\n").encode())
+                    print(f"[inject] cmd→ {cmd.strip()}")
+                for _ in range(int(st["_hold"])):
+                    t_next += 0.1
+                    dt = t_next - time.monotonic()
+                    if dt > 0:
+                        time.sleep(dt)
+                    else:
+                        t_next = time.monotonic()
+                    silent += 1
+                continue
             st["timeStamp"] = int(time.time())
             tpms_cfg = TPMS_CFG or hs.default_tpms_cfg()
             frame = hs.pack_frame(hs.mux_tpms(st, tpms_cfg, tx))
@@ -1375,7 +1660,8 @@ def main():
         stop.set()
         time.sleep(0.1)
         ser.close()
-    print(f"[done] tx_frames={tx} rx_lines={rx_seen} [Tesla] lines={rx_tesla}")
+    print(f"[done] tx_frames={tx} silent_ticks={silent} rx_lines={rx_seen} "
+          f"[Tesla] lines={rx_tesla}")
     if rx_last_tesla:
         print("  last:", rx_last_tesla)
         if not rx_saw_gear:
