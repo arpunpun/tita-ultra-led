@@ -158,7 +158,7 @@ uint32_t g_navi_fullinv[NAVI_FULLINV_N] = {};
 // 1. 動態全屏背景層 (R檔紅底 / N檔灰底 / 其餘透明)
 static lv_obj_t* s_bg_layer = nullptr;
 
-// 1.05（2026-10-18 用家「P 檔刪除中間車的圖片」）：側視 neon Model Y 背景車身圖
+// 1.05（2026-10-19 用家「P 檔刪除中間車的圖片」）：側視 neon Model Y 背景車身圖
 //  成組刪除（物件／檔位邊沿 show-hide／BG_CAR_X-Y 常數），P 檔背景留純黑。
 //  資產檔 `src/lv_bg_neon_car.*` 保留俾工具鏈讀（hud_web 仍 load 佢做資產檢視）；
 //  冇咗消費者之後 gc-sections 自己削走：map 記 `.rodata.lv_bg_neon_car_map 0x3b7cc`
@@ -2662,7 +2662,7 @@ void NaviUI::init() {
     lv_obj_set_style_radius(s_bg_layer, LV_RADIUS_CIRCLE, 0);
     lv_obj_center(s_bg_layer);
 
-    // 2026-10-18 用家「P 檔刪除中間車的圖片」⇒ §115 側視 neon Model Y 背景車身圖
+    // 2026-10-19 用家「P 檔刪除中間車的圖片」⇒ §115 側視 neon Model Y 背景車身圖
     //  （465×262 @ (0,90)）成組刪除，P 檔背景留純黑。
 
     // AEB 紅色背景層（緊貼 s_bg_layer 之後建立 ⇒ 永遠喺所有數字/圖形**之下**，
@@ -3064,9 +3064,11 @@ void NaviUI::init() {
     //   底部中軸帶（screen y）逐項量過嘅值：
     //     334..361  下排胎壓膠囊 RL/RR（82×28 @ CENTER ±115/+125）
     //     361..377  本條
-    //     378..422  檔位徽章 s_gear_box（48×44 @ BOTTOM_MID(0,-44)，x 209..256）
-    //   ⚠ 徽章嘅 -44 係**底緣**偏移（h=44 ⇒ 378 起），唔好當做頂緣 y=422：
+    //     379..423  檔位徽章 s_gear_box（48×44 @ BOTTOM_MID(0,-43)，x 209..256）
+    //   ⚠ 徽章嘅 -43 係**底緣**偏移（h=44 ⇒ 379 起），唔好當做頂緣 y=423：
     //     據錯誤數字行算落去 -64 會同徽章 x 209..256 重疊 49×16。
+    //     （2026-10-19 用家「D 檔外框...向下 1px」：−44→−43，本條同徽章之間嘅縫由
+    //      1px 變 2px ⇒ 能耗條 361..377 更易坐得落，冇新碰撞。）
     //   真正嘅瓶頸唔喺本條，而喺「車速墨底 334 → 本條頂 361 只有 27px，而胎壓膠囊要 28px」
     //   （見上面擺位段）。
     //   滿格闊 222（半寬 111）：底部角 r＝√(111²+145²)≈183 ≤215 安全；再貼屏底就會出圓幕。
@@ -3193,7 +3195,7 @@ void NaviUI::init() {
     lv_obj_center(s_p_loading_box);
     lv_obj_add_flag(s_p_loading_box, LV_OBJ_FLAG_HIDDEN);
 
-    // 2026-10-18 用家「connecting 介面 取消綠色外框」：464 框全圓環（MAIN (20,30,45)
+    // 2026-10-19 用家「connecting 介面 取消綠色外框」：464 框全圓環（MAIN (20,30,45)
     //   ＋INDICATOR 綠 0x00E676，靜態無動畫）成組刪除。只刪綠會留返暗藍底軌做「外框」，
     //   同用家意圖相反 ⇒ 兩條一齊刪。
 
@@ -3433,7 +3435,11 @@ void NaviUI::init() {
     make_clean_box(s_gear_box);
     lv_obj_set_style_radius(s_gear_box, 12, 0);
     lv_obj_set_style_border_width(s_gear_box, 1, 0);  // 2→1px：幼邊框
-    lv_obj_align(s_gear_box, LV_ALIGN_BOTTOM_MID, 0, -44);
+    // 2026-10-19 用家「D 檔外框...向下 1px」：−44 → −43（呢個偏移係**底緣**，h=44
+    //  ⇒ 盒 379..423、中心 401）。R／N／D 共用同一粒盒 ⇒ **三檔一齊落 1 px**
+    //  （用家 2026-10-19 確認唔做 per-gear 偏移）。圓屏 underneath 冇嘢撞：y=423
+    //  條弦半寬 ≈135 px ⇒ x 98..368，徽章 209..256 完全入內。
+    lv_obj_align(s_gear_box, LV_ALIGN_BOTTOM_MID, 0, -43);
 
     s_gear_label = lv_label_create(s_gear_box);
     lv_obj_set_style_text_font(s_gear_label, &lv_font_montserrat_22, 0);
@@ -5331,7 +5337,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
         }
     }
 
-    // 2026-10-18 用家「P 檔刪除中間車的圖片」：呢度原本係「背景車身圖只喺 P 檔
+    // 2026-10-19 用家「P 檔刪除中間車的圖片」：呢度原本係「背景車身圖只喺 P 檔
     // show／其余檔位 hide」嘅檔位邊沿段，物件已連同 init 一齊刪 ⇒ P 檔背景恆純黑。
 
     // ================= 檔位主視圖邏輯 (P:統一版面,D:車速,R:倒車車速,N:N字)=================
@@ -5984,14 +5990,18 @@ void NaviUI::update(const TeslaCarStatus& car) {
         } else { // 'D'
             lv_obj_set_style_bg_color(s_gear_box, lv_color_make(0x05, 0x28, 0x14), 0);
             lv_obj_set_style_bg_opa(s_gear_box, LV_OPA_80, 0);
-            lv_obj_set_style_border_color(s_gear_box, lv_color_make(0x00, 0xE6, 0x76), 0);
+            // 2026-10-19 用家「D 檔外框深色一點」：綠框 0x00E676 → 0x00B85C（約 80% 亮度）。
+            //   只郁邊框——底色 0x052814 同文字 0x00E676 照舊（「D」字要留亮，框收暗先至
+            //   分到有／冇 AP 邊界，得番成粒灰綠就兩樣都唔識）。
+            lv_obj_set_style_border_color(s_gear_box, lv_color_make(0x00, 0xB8, 0x5C), 0);
             lv_obj_set_style_text_color(s_gear_label, lv_color_make(0x00, 0xE6, 0x76), 0);
         }
     }
 
     // P3:檔位徽章縮放彈出 — 切檔瞬間觸發 150ms 彈出動畫（256→320→256）
     // §117⑤ 用家實車指令：恢復常駐外框——§116③「2 秒後退底＋落 y−14 淨低彩色字」
-    //   喺實車睇落係「檔位冇咗外框」，整個撤銷；徽章恆 y−44、bg_opa=80、1px 邊框
+    //   喺實車睇落係「檔位冇咗外框」，整個撤銷；徽章恆 bg_opa=80、1px 邊框、
+    //   @BOTTOM_MID(0,−43)（2026-10-19 用家「向下 1px」：−44→−43）
     //   （樣式由 init 寫死＋上面切檔塊重寫，呢度只保留彈出動畫）。
     {
         static char s_last_gear = '\0';

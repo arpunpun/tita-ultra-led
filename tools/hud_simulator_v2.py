@@ -677,7 +677,9 @@ SCENARIOS += [
     ])),
     ("警示|胎壓突發", 10.0, phases([
         (0.1, {"$preset": "tpms_fl_low"}),                 # 借 V1 preset 拗 TPMS 面板
-        (4.5, {"gear": "D", "uiSpeed": (0, 50), "tpmsTellTale": 1}),
+        # ⚠ 警告框食 preset 帶落嘅 soft/hard mux 位；舊寫法逐幀再寫 tpmsTellTale=1
+        #   係死格（固件冇 vdfGet）⇒ 照 inject §163④ 口徑撤走，判詞只准講「有冇警告框」。
+        (4.5, {"gear": "D", "uiSpeed": (0, 50)}),
         (5.0, {"uiSpeed": 50}),
     ])),
 ]
@@ -1028,7 +1030,7 @@ class AppV2(v1.App):
             self.tpms_vars.append((i, v, soft, hard))
             self._tpms_lbl(v, lbl, i)
             self._refreshers.append(lambda v=v, l=lbl, wi=i: self._tpms_lbl(v, l, wi))
-        self.spin(gf, "胎壓警告燈 tpmsTellTale", "tpmsTellTale", 0, 3)
+        self.spin(gf, "胎壓警告燈 tpmsTellTale（死格：固件冇讀呢欄）", "tpmsTellTale", 0, 3)
 
         gf = self._group(f, "溫度（tempIdx mux：0=車內 1=車外）")
         tmv = tk.BooleanVar(value=self.temp["mux"])
@@ -1521,12 +1523,14 @@ class AppV2(v1.App):
                 self._bg_skipped += s.log_base - self._bg_seen
                 self._bg_seen = s.log_base
                 start = 0
-            new = []
-            for i in range(start, len(s.log_lines)):
-                _stamp, text = s.log_lines[i]
-                if "[BG]" in text:
-                    new.append(text)
-                self._bg_seen += 1
+            # ⚠ 必須原子切片：舊寫法逐格 `s.log_lines[i]`，讀線程喺迴圈生猛時截頭
+            #   （del 頭段 ⇒ 索引移位）會吃移位行甚至 IndexError——而 after() 喺函數
+            #   尾先排，拋錯即雷達 tab 永久凍死（「板上冇講嘢」假象）。同 V1 _log_poll
+            #   嘅封頂切片修復同一口徑：水位追唔上嘅行留返下一輪，截頭由 skipped 落數。
+            limit = s.log_total - self._bg_seen
+            batch = s.log_lines[start:start + limit] if limit > 0 else []
+            new = [text for _stamp, text in batch if "[BG]" in text]
+            self._bg_seen += len(batch)
             if new:
                 self.bg_log.configure(state="normal")
                 for text in new:

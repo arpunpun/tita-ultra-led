@@ -50,7 +50,7 @@ export function renderDisplay(ctx: CanvasRenderingContext2D, s: SimCtx): void {
   const pMain = s.state.hasEverLinked || charge;
 
   if (m.gear === "P") {
-    // 2026-10-18 用家「P 檔刪除中間車的圖片」：§115 背景車身圖（s_bg_car_img，
+    // 2026-10-19 用家「P 檔刪除中間車的圖片」：§115 背景車身圖（s_bg_car_img，
     //   465×262 @ (0,90)）已從韌體成組刪除 ⇒ P 檔背景恆純黑，呢度唔再 drawImage。
     if (pMain) renderChargeView(ctx, s);
     else renderLoadingView(ctx, s);

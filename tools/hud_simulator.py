@@ -1416,9 +1416,10 @@ class App:
             self._refreshers.append(lambda v=v, l=lbl, wi=i: self._tpms_lbl(v, l, wi))
         ttk.Label(tpmsf, foreground="#555", text=(
             "提示：tpmsSoft/Hard bit↔級別次序未定案（韌體只用 soft OR hard 入渲染）；"
-            "另可拉「tpmsTellTale 警告燈」。"
+            "警告框只食呢兩粒 mux 位。⚠ tpmsTellTale 係死格（位表有欄、固件冇 vdfGet）"
+            "⇒ 拉佢板上構造上唔會有反應，唔准攞佢判渲染好壞。"
         )).pack(anchor="w", pady=4)
-        self.spin(tpmsf, "胎壓警告燈 tpmsTellTale", "tpmsTellTale", 0, 3)
+        self.spin(tpmsf, "胎壓警告燈 tpmsTellTale（死格：固件冇讀呢欄）", "tpmsTellTale", 0, 3)
 
         # ================================================== AP / 警示
         self.spin(apf, "autopilotState（3/4/5=ACTIVE，2=ACC灰環）", "autopilotState", 0, 15)
@@ -3035,7 +3036,8 @@ class App:
             base.update(gear=4, uiSpeed=45, forwardCollisionWarning=3,
                         brakeLightStatus=1, autopilotState=0, accState=0)
         elif name == "tpms_fl_low":  # 胎壓警報：FL 低壓＋硬警報，其他輪正常
-            base.update(tpmsTellTale=1)
+            # ⚠ 警告框由下方 soft/hard mux 位驅動（codec 胎壓段 soft||hard）；
+            #   舊寫法照得拗 tpmsTellTale=1——死格（固件冇 vdfGet），照 inject §163④ 口徑撤走。
             tpms_override = {"enabled": True,
                              "pressure": [72, 100, 100, 100],  # FL=1.80 bar
                              "soft": [False, False, False, False],

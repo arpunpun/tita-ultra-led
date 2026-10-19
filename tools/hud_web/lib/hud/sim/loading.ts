@@ -1,6 +1,6 @@
 // Loading 畫面（P 檔＋從未連過線；NaviUI.cpp init s_p_loading_box）。
-// 2026-10-18 用家「connecting 介面 取消綠色外框」⇒ 靜態全圓環（MAIN (20,30,45) ＋
-// INDICATOR 綠 0x00E676）成組刪除，鏡像照删；文字 CENTER 對齊 ⇒ y_top = 233 + ofs − lineHeight/2。
+// 2026-10-19 用家「connecting 介面 取消綠色外框」⇒ 靜態全圓環（MAIN (20,30,45) ＋
+// INDICATOR 綠 0x00E676）成組刪除，鏡像照刪；文字 CENTER 對齊 ⇒ y_top = 233 + ofs − lineHeight/2。
 import type { SimCtx } from "./viewctx";
 
 const C = 233;

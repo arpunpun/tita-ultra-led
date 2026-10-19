@@ -400,14 +400,15 @@ const GEAR_STYLE = {
   R: { bg: 0x320a0f, border: 0xff1e38, text: 0xff6478 }, // L4757-4761
   N: { bg: 0x281905, border: 0xff9500, text: 0xffb432 }, // L4762-4766
   P: { bg: 0x0a193c, border: 0x0070ff, text: 0x40a0ff }, // L4767-4771（P 實際被 L4745-4750 隱藏）
-  D: { bg: 0x052814, border: 0x00e676, text: 0x00e676 }, // L4772-4777
+  D: { bg: 0x052814, border: 0x00b85c, text: 0x00e676 }, // L4772-4777（2026-10-19 用家「D 檔外框深色一點」：綠框 00e676→00b85c，文字照舊）
 } as const;
 
 /** 底部單一檔位徽章（NaviUI.cpp L4736-4816＋建立 L2762-2767；lv_layer_top ⇒ render.ts 最後 call）。
  *  P 隱藏；D/R/N 共用 48×44 盒 @BOTTOM_MID；切檔 150ms zoom 彈出（256→320→256）。
  *  相位推算：只喺切檔嗰刻記低 t0，之後每幀用 (now−t0) 算（線性兩段，照 L4794-4804），唔逐幀累加。
- *  §117⑤（回退 §116③）：外框**常駐**——恒 bg_opa=80／border 1／@BOTTOM_MID(0,−44)
- *  （盒頂 378、中心 400），冇「2 秒退底＋落 (0,−14)」。 */
+ *  §117⑤（回退 §116③）：外框**常駐**——恒 bg_opa=80／border 1／@BOTTOM_MID(0,−43)
+ *  （盒頂 379、中心 401；2026-10-19 用家「向下 1px」由 −44 落去 −43），
+ *  冇「2 秒退底＋落 (0,−14)」。 */
 export function renderGearBadge(ctx: CanvasRenderingContext2D, s: SimCtx): void {
   const m = s.model;
   const now = s.now;
@@ -426,8 +427,10 @@ export function renderGearBadge(ctx: CanvasRenderingContext2D, s: SimCtx): void 
     el < 75 ? 256 + ((320 - 256) * el) / 75 : el < 150 ? 320 - ((320 - 256) * (el - 75)) / 75 : 256;
 
   const style = GEAR_STYLE[m.gear];
-  // 盒 48×44、radius 12、border 1px（建立 L2762-2767）；BOTTOM_MID(0,−44) ⇒ (209,378)、中心 (233,400)
-  const cy = 400;
+  // 盒 48×44、radius 12、border 1px（建立 L2762-2767）；BOTTOM_MID(0,−43) ⇒ (209,379)、中心 (233,401)
+  //  （2026-10-19 用家「向下 1px」：−44→−43 ⇒ 中心 400→401，zoom 樞紐跟住落 1px；
+  //    R／N／D 共用同一盒 ⇒ 三檔一齊落，用家 2026-10-19 確認唔做 per-gear）
+  const cy = 401;
   ctx.save();
   ctx.translate(233, cy); // LVGL transform_zoom 繞物件中心縮放
   ctx.scale(zoom / 256, zoom / 256);

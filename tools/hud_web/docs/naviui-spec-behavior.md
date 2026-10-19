@@ -67,7 +67,7 @@ const bool p_main_view = s_has_ever_linked || charge_view_active(car);
 - `p_main_view == true` → 顯示充電盒 `s_p_charging_box`（L4215）。
 - `false` → 顯示 Loading 盒 `s_p_loading_box`（L4222-4223）。
 
-### 2.3 背景車身圖（2026-10-18 用家「P 檔刪除中間車的圖片」⇒ 已刪除）
+### 2.3 背景車身圖（2026-10-19 用家「P 檔刪除中間車的圖片」⇒ 已刪除）
 舊 §113→§115：`gear == 'P'` 時顯示 `s_bg_car_img`（側視 neon Model Y 465×262 @ (0,90)）。
 現況：物件、`s_bg_car_on` 檔位邊沿段同 `BG_CAR_X/Y` 常數已從 `NaviUI.cpp/.h` 移除，
 P 檔背景恆純黑 ⇒ **模擬器唔准再畫車身圖**。資產 `src/lv_bg_neon_car.c` 保留俾本工具
@@ -173,7 +173,7 @@ out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
 - **任何外環提示弧（車門/BSM/轉向/煞車/大燈）或 AP 頂帶可見 ⇒ 退回 canvas 弄髒路徑**（提示弧永遠贏過充電環）。
 
 ### 2.10 Loading 畫面（未連過線嘅 P 檔）
-- **外框環已刪除**（2026-10-18 用家「connecting 介面 取消綠色外框」）：舊 §106 464×464、stroke 8px、0..360 全圓（MAIN (20,30,45) 底軌＋INDICATOR 綠 0x00E676，源碼從冇逐幀改角度 ⇒ 靜態環）成組移除；只刪綠會留返暗藍底軌做「外框」，同指令相反 ⇒ 兩條一齊刪。
+- **外框環已刪除**（2026-10-19 用家「connecting 介面 取消綠色外框」）：舊 §106 464×464、stroke 8px、0..360 全圓（MAIN (20,30,45) 底軌＋INDICATOR 綠 0x00E676，源碼從冇逐幀改角度 ⇒ 靜態環）成組移除；只刪綠會留返暗藍底軌做「外框」，同指令相反 ⇒ 兩條一齊刪。
 - 文字：`"CONNECTING"` ms_28 白 @CENTER(0,-128)；`"WAITING FOR VEHICLE"` ms_16 (140,170,205) @CENTER(0,-100)。
 
 ### 2.11 BLE 除錯面板（naviui_render_ble_debug L2664-2746；僅 HUD_DEBUG_UI，只喺 Loading 盒內）
@@ -247,8 +247,9 @@ out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
   - R：bg (0x32,0x0A,0x0F)、border (0xFF,0x1E,0x38)、text (0xFF,0x64,0x78)
   - N：bg (0x28,0x19,0x05)、border (0xFF,0x95,0x00)、text (0xFF,0xB4,0x32)
   - P：bg (0x0A,0x19,0x3C)、border (0x00,0x70,0xFF)、text (0x40,0xA0,0xFF)
-  - D：bg (0x05,0x28,0x14)、border (0x00,0xE6,0x76)、text (0x00,0xE6,0x76)
-- 盒：48×44、r12、border 1px、@BOTTOM_MID(0,−44)。
+  - D：bg (0x05,0x28,0x14)、border (0x00,0xB8,0x5C)、text (0x00,0xE6,0x76)
+    （2026-10-19 用家「D 檔外框深色一點」：綠框 0x00E676→0x00B85C，文字同底色照舊）
+- 盒：48×44、r12、border 1px、@BOTTOM_MID(0,−43)（2026-10-19 用家「向下 1px」：−44→−43 ⇒ 盒 379..423、中心 401；R／N／D 共用同一盒 ⇒ **三檔一齊落 1 px**，用家確認唔做 per-gear 偏移）。
 - 切檔彈出（L4440-4466）：`gear_elapsed < 150` 內 zoom：0–75ms `256 + (320−256)*elapsed/75`；75–150ms `320 − (320−256)*(elapsed−75)/75`；150–160ms 復位 256（縮放 256 = 1.0x）。
 
 ### 3.7 航向三角（D 檔專屬；L4271-4277 + heading_update_position L606-626 + 繪製 cb L538-590）
@@ -480,7 +481,7 @@ out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
 
 ## 7. 源碼搵唔到 / 已停用嘅行為（無得模擬，須再查）
 
-1. **Loading 環動畫**：NavIUI.h 舊註聲稱逐幀變角度，但源碼只建一次、從未改角度 ⇒ 靜態。（2026-10-18：成組環已刪除，見 §2.10。）
+1. **Loading 環動畫**：NavIUI.h 舊註聲稱逐幀變角度，但源碼只建一次、從未改角度 ⇒ 靜態。（2026-10-19：成組環已刪除，見 §2.10。）
 2. **哨兵真 trigger**：`sentryModeState` → 閃光**冇 wiring**；只可手動 `~SENT`。
 3. **倒車測距**：raw76 冇欄位；R 檔只顯示車速，無距離雷達（radarValid 恆 false）。
 4. **角距標記**：cornerRadar* 恆 false ⇒ 舊閘死碼；§115④ 已改由舵角觸發（唔再「永不顯示」）；§140 載體由「◀▶ label」換做自繪實心三角（ms22 冇呢兩粒 glyph，placeholder 空心方＝用家 R 檔相片見到的「兩個方型」）。

@@ -19,6 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hud_simulator as hs
+import hud_simulator_v2 as hv
 import serial
 
 PORT_DEFAULT = "/dev/cu.usbmodem101"
@@ -596,10 +597,12 @@ def _s138_tail_seq(hold=4.0):
 #     睇落似「self-erase 壞咗」，其實係場景構造錯。
 # ============================================================================
 def _cs_expect_q8(raw):
-    """固件 Q8 預期值：raw·128/15 後照 `CS_G_CEIL_Q8 768` 鉗位（本檔檔頭口徑：
-    +127 tic ⇒ 768，唔准印 1083）。int() 截斷方向同 C 整數除（向 0）一致。"""
-    v = int(raw * 128 / 15)
-    return max(-768, min(768, v))
+    """固件 Q8 預期值：raw·128/15 後照 CS_G_CEIL_Q8 鉗位（本檔檔頭口徑：+127 tic ⇒
+    768，唔准印 1083）。⚠ 常數唔喺呢度抄第三份手：全部食 hud_simulator_v2 嗰份鏡像
+    （CS_ACCEL_NUM_Q8／CS_ACCEL_DEN／CS_G_CEIL_Q8），鏡像⇄固件由 selfcheck 閘 ⑧
+    `cs_mirror_vs_firmware()` 逐格對帳；cdiv 保 C 向零截斷（int 除同佢一致）。"""
+    return hv.clampi(hv.cdiv(int(raw) * hv.CS_ACCEL_NUM_Q8, hv.CS_ACCEL_DEN),
+                     -hv.CS_G_CEIL_Q8, hv.CS_G_CEIL_Q8)
 
 
 def _s149_g_steps_seq(hold=2.5):
@@ -1030,7 +1033,9 @@ def selfcheck():
       ④ 場景註冊嘅 TPMS_CFG 真係 mux 入幀（唔好再默默用 default cfg）；
       ⑤ 舵角**刻度**閘（0.1°/tic，防「±360 變 ±36」靜靜回流）；
       ⑥ 信封**同位 byte 契約**閘（工具 ENVELOPE × 源碼有冇 check 0x5A）；
-      ⑦ LED 仲裁**特權值／次序**閘（本檔判詞 ⇄ `LedLink.cpp` `consider()` 逐格對帳）。
+      ⑦ LED 仲裁**特權值／次序**閘（本檔判詞 ⇄ `LedLink.cpp` `consider()` 逐格對帳）；
+      ⑧ CyberStarfield **鏡像常數**閘（`_cs_expect_q8`／淡入退場時間所食的 CS_* 全部
+         委托 V2 嗰份 `cs_mirror_vs_firmware()` 對帳 `CyberStarfield.h`，唔喺呢度重寫正則）。
     用假時鐘跑完全部場景 ⇒ 秒級完成，可以掛喺 CI／每次改渲染前跑。
     """
     import check_raw76_alignment as align
@@ -1068,6 +1073,19 @@ def selfcheck():
         led_errs.append(f"鏡像／固件欄名互相唔齊 {led_orphan[:6]}")
     if led_errs:
         failures.append(("LED 仲裁鏡像", led_errs))
+    # ⑧ CS 鏡像常數閘：本檔 `_cs_expect_q8` 嘅 128/15/±768 同淡入退場注釋（16÷8）全部
+    #   食 V2 嗰份鏡像 ⇒ 鏡像漂咗，[g149]/[cs157] 印出嘅「預期 lon/lat」就係錯判詞。
+    #   檢查本身只委托 `cs_mirror_vs_firmware()`（同一條式唔准抄第三份正則，照閘 ⑦ 口徑）。
+    cs_n, cs_bad, cs_orphan = hv.cs_mirror_vs_firmware()
+    cs_errs = []
+    if cs_bad:
+        cs_errs.append(f"鏡像⇄固件常數唔啱 {cs_bad[:4]}")
+    if cs_n < 24:
+        cs_errs.append(f"對帳覆蓋空轉 compared={cs_n}（正則失效／檔頭改結構 ⇒ 假 OK）")
+    if cs_orphan:
+        cs_errs.append(f"鏡像有／固件冇嘅殭屍欄 {cs_orphan[:6]}")
+    if cs_errs:
+        failures.append(("CS 鏡像常數", cs_errs))
     total_states = 0
     global TPMS_CFG
     try:
