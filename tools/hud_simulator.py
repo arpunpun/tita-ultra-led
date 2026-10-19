@@ -160,7 +160,10 @@ BIT_CONFLICTS, BITS_USED, BITS_TOTAL = bit_map_audit(FIELDS)
 #   「冇入清單嘅行就丟」，就变返舊版 `_read_loop()` 嗰種「唔識嘅行即掉」嘅盲點。
 # ============================================================================
 SRC_DIR = Path(__file__).resolve().parent.parent / "src"
-TAG_RE = re.compile(r'"[^"\n]*\[\s*([A-Z][A-Z0-9_]{2,15})\][^"\n]*"')
+# ⚠ 標籤最短兩粒：§157 起星場／雷達的主力取證行就係 [CS]／[BG] 兩字 tag——舊寫法
+#   {2,15}（即成粒標籤最少 3 字）把佢哋兩粒構造性排除咗，V1 console 嘅 tag 下拉＋
+#   逐 tag 計數對最新兩條取證鏈全盲（板上明明吐緊，計數面睇落「冇呢粒 tag」）。
+TAG_RE = re.compile(r'"[^"\n]*\[\s*([A-Z][A-Z0-9_]{1,15})\][^"\n]*"')
 
 def load_log_tags(src_dir: Path):
     tags = {}
@@ -175,7 +178,8 @@ def load_log_tags(src_dir: Path):
 
 LOG_TAGS = load_log_tags(SRC_DIR)
 # 一行裏面嘅 [TAG]（計數用；ESP log 行頭通常係 `I (12345) TAG:`，所以唔靠行首）
-TAG_IN_LINE_RE = re.compile(r'\[([A-Z][A-Z0-9_]{2,15})\]')
+# ⚠ 同 TAG_RE 同一口徑收兩字 tag（[CS]／[BG]）：計數面同下拉面唔准食兩份寬度規則。
+TAG_IN_LINE_RE = re.compile(r'\[([A-Z][A-Z0-9_]{1,15})\]')
 # 崩潰標記：呢啲行一出现就唔係「睇唔見到」而係「要即刻知」⇒ console 標紅＋計數
 LOG_CRASH_RE = re.compile(
     r'Guru Meditation|abort\(\)|panic|Stack canary|__assert_func|Invalid image block|'
