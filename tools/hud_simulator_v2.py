@@ -289,6 +289,64 @@ CS_STREAK_GBRAKE_K = 96    # CyberStarfield.h:173 負 G 收回
 CS_STREAK_F_MAX = 200      # CyberStarfield.h:174 係數上限（鉗死 ⇒ 光柵步數有界）
 
 
+# ============================================================================
+# 鏡像常數 ⇄ 固件 `#define` 逐格對帳（把上面嗰份「改咗固件就要跟住改」嘅註解紀律
+#   收做 `--selfcheck` 一條硬閘）
+# ----------------------------------------------------------------------------
+# 點解要機械化和解：上面成批 CS_* 係固件常數嘅**第二份抄手**，而面板 sf／rl／消失點
+#   全部由佢哋派生 ⇒ 固件郁咗一粒常數、呢度冇跟，枱架就照錯嘅常數吐「預測值」，用家
+#   攞住錯嘅預期去對板上 `[CS]` ⇒ 錯嘅判詞比冇判詞更糟（同 V1 `temp_line()` 改口徑
+#   嗰條紀律同一樣）。舊寫法只靠人眼逐行睇註解，呢度改做 selfcheck 即時讀返固件檔頭。
+# ⚠ 正則只收「值係純整數字面量」嘅 #define：`(20 * 20)`／`((v) >> 8)` 呢類表達式一律
+#   唔收 ⇒ 寧可少比一格，唔准比分錯格（收錯值就係假對帳，仲壞過冇對帳）。
+# ============================================================================
+CS_DEFINE_RE = re.compile(
+    r'^\s*#\s*define\s+(CS_[A-Z0-9_]+)\s+\(?\s*([+-]?\d+)[uUlL]?\s*\)?\s*(?://.*)?$',
+    re.M)
+# 幀距鉗位喺固件係**字面量**（`updateTelemetry()` 入面 `cs_clampi((int)dt, 8, 250)`，
+#   冇 #define）⇒ 呢兩粒要食多一條式先至對得到帳。
+CS_DT_CLAMP_RE = re.compile(
+    r'cs_clampi\(\s*\(\s*int\s*\)\s*dt\s*,\s*(\d+)\s*,\s*(\d+)\s*\)')
+
+
+def load_fw_cs_defines(path: Path) -> dict:
+    """name -> int：固件 `CyberStarfield.h` 嘅純整數 `#define CS_*`。攞唔到檔就回空表
+    （空表由 selfcheck 嗰邊嘅覆蓋下限閘住，唔准默默變「全部通過」）。"""
+    try:
+        txt = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    return {m.group(1): int(m.group(2)) for m in CS_DEFINE_RE.finditer(txt)}
+
+
+def cs_mirror_vs_firmware():
+    """回 (對帳格數, 唔啱清單 [(欄名, 鏡像值, 固件值)], 殭屍欄清單)。
+    ⚠ 格數必須一齊回傳畀 selfcheck 釘下限：正則失效／檔頭改結構 ⇒ 共同欄為零 ⇒
+      「冇 mismatch」構造上會假 OK（同 §158「讀取證面前先設護欄」一口徑）。"""
+    fw = load_fw_cs_defines(REPO_ROOT / "src" / "CyberStarfield.h")
+    mirror = {k: v for k, v in globals().items()
+              if k.startswith("CS_") and isinstance(v, int) and not isinstance(v, bool)}
+    shared = sorted(set(mirror) & set(fw))
+    bad = [(k, mirror[k], fw[k]) for k in shared if mirror[k] != fw[k]]
+    n = len(shared)
+    try:
+        cpp = (REPO_ROOT / "src" / "CyberStarfield.cpp").read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        cpp = ""
+    m = CS_DT_CLAMP_RE.search(cpp)
+    if m:
+        n += 2
+        if int(m.group(1)) != CS_FRAME_DT_MIN:
+            bad.append(("CS_FRAME_DT_MIN", CS_FRAME_DT_MIN, int(m.group(1))))
+        if int(m.group(2)) != CS_FRAME_DT_MAX:
+            bad.append(("CS_FRAME_DT_MAX", CS_FRAME_DT_MAX, int(m.group(2))))
+    # 鏡像有、固件 #define 冇嘅欄名（固件改名／刪咗粒常數，而呢度照抄舊值）：
+    #   呢啲欄對唔住數（唔喺 shared 入面），所以要另外回傳，唔准靠「唔比較」當無事發生。
+    orphan = sorted(set(mirror) - set(fw) - {"CS_FRAME_DT_MIN", "CS_FRAME_DT_MAX"})
+    return n, bad, orphan
+
+
 def cdiv(a, b):
     """C 語言整數除法（向零截斷）。Python // 係 floor ⇒ 負數會錯（例如
     -896//15=-60 而 gcc 俾 -59），呢度構造上唔准同固件行分岔。"""
@@ -1447,6 +1505,13 @@ def _v2_selfcheck() -> int:
         if not ok:
             bad += 1
 
+    # 0) 鏡像常數 ⇄ 固件**逐格對帳**（要喺最前面：下面全部數值斷言——α、sf 62/143/145、
+    #    ±55 px——都以呢批常數為前提 ⇒ 固件郁咗一粒而呢度冇跟，期望值就集體過時，
+    #    面板吐嘅「預測 sf」就係錯嘢（錯嘅判詞比冇判詞更糟）。
+    n_cs, cs_bad, cs_orphan = cs_mirror_vs_firmware()
+    check("鏡像常數 == 固件 #define", not cs_bad, f"{cs_bad[:4]}")
+    check("對帳覆蓋唔准空轉", n_cs >= 24, f"compared={n_cs}")
+    check("鏡像冇殭屍欄（固件已冇呢粒常數）", not cs_orphan, f"{cs_orphan[:6]}")
     # 1) C 截斷除法（gcc 口徑，Python floor 會錯）
     check("cdiv 負數截斷", cdiv(-896, 15) == -59, f"got {cdiv(-896, 15)}")
     check("cdiv 正數", cdiv(896, 15) == 59, f"got {cdiv(896, 15)}")

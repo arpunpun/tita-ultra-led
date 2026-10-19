@@ -672,7 +672,7 @@ def mux_tpms(state: dict, cfg: dict, frame_index: int) -> dict:
     return d
 
 # ---------------------------------------------------------------- 溫度 mux
-# 固件語義（Raw76Codec.cpp:519-531）：`temperature`（11bit）係**單一感知器讀數**，
+# 固件語義（codec「—— 溫度：tempIdx 多工溫度感知器」段）：`temperature`（11bit）係**單一感知器讀數**，
 #   `tempIdx`（3bit）先講緊呢個讀數屬於邊個感測器——0=車內 raw/10−40 °C、
 #   1=車外 raw/2−40 °C，2/3=高壓電池包、6=壓縮機；idx 0/1 之外嘅值**唔入 car 模型**。
 #   raw==0 或 2047（11bit SNA）⇒ 唔寫入、保留舊值。
@@ -721,7 +721,7 @@ def lroundf(v: float) -> int:
 def temp_line(idx: int, raw: int) -> str:
     """一行講清「板會點畫」：有效性 ＋ °C ＋ 固件嗰條「表示得落與否」嘅閘。
 
-    §140b⑥ 收口（2026-10-15）：固件喺寫入端加咗 `°C ≤ 127` 閘（`Raw76Codec.cpp:523+`），
+    §140b⑥ 收口（2026-10-15）：固件喺寫入端加咗 `°C ≤ 127` 閘（codec 溫度段 idx0／idx1 各一條 `if (c <= 127.0f)`），
     超界 ⇒ **唔寫、保留舊值**，所以「+181 °C 睇落 −75 °C」呢種 int8 回繞已唔係板嘅行為。
     呢度跟住改口徑：唔准再預測回繞後嘅假數（預測錯嘅判詞比冇判詞更糟）。
     """
@@ -804,7 +804,7 @@ def fw_view(raw: dict, temp_mux: bool = False) -> dict:
     # 轉向（:398-400 0.1°/tic → 度；光毯另有一層 clamp）
     st01 = raw.get("steeringAngle", 8192) - 8192
     deg = lroundf(st01 / 10.0)
-    note = "光毯用呢個度數：斜率分母 260°／訊號閘 ±360°（NaviUI.cpp:739/742）"
+    note = "光毯用呢個度數：曲率分母 FSD_PRACTICAL_LOCK_DEG 260°／訊號衛生閘 FSD_STEER_CEIL_DEG ±360°（NaviUI.cpp 兩粒 #define，clamp 喺 updateFsdGeometry）"
     if abs(deg) > 360:
         note = f"⚠ |{deg}°| > 360 ⇒ 光毯俾 FSD_STEER_CEIL_DEG 閘住，只有數字跟住變"
     v["steeringAngle"] = (f"{deg}°", note)
@@ -815,7 +815,7 @@ def fw_view(raw: dict, temp_mux: bool = False) -> dict:
     v["uiRange"] = (f"{_mph_to_km(rng)} km" if 0 < rng != 1023 else str(rng),
                     "raw 係英里 ⇒ 固件 ×1.609344" if 0 < rng != 1023
                     else "0／1023(SNA) ⇒ 保留舊值")
-    # 燈（:357-361／:548-559）
+    # 燈（codec「—— 轉向：indicator」＋「—— 大燈：lightingState」兩段）
     for k, lbl in (("indicatorLeft", "左"), ("indicatorRight", "右")):
         r = raw.get(k, 0)
         v[k] = (str(r), f"{lbl}燈：固件只当 ==2 係亮（1＝暗階段，唔入 isTurn*）")
@@ -825,7 +825,7 @@ def fw_view(raw: dict, temp_mux: bool = False) -> dict:
     v["frontFogStatus"] = (str(raw.get("frontFogStatus", 0)), "==1 ⇒ isFogLight ⇒ 夜間亮度判據")
     ls = raw.get("lightSwitch", 0)
     v["lightSwitch"] = (str(ls), {0: "AUTO", 1: "ON", 2: "PARKING", 3: "OFF", 4: "SNA"}.get(ls, "?"))
-    # 顯示（:561-570）
+    # 顯示（codec「—— 車機螢幕同步」＋「—— 車機主題／日夜旗」兩段）
     v["displayBrightness"] = (str(raw.get("displayBrightness", 0)),
                                "7bit ⇒ 0..127（127=最光）")
     v["isDarkMode"] = (str(raw.get("isDarkMode", 0)), "§93 夜間亮度判據（車燈 OR isDarkMode）")
@@ -843,7 +843,7 @@ def fw_view(raw: dict, temp_mux: bool = False) -> dict:
     td = raw.get("tcControlDistance", 255)
     v["tcControlDistance"] = (str(td), "≥254＝SNA ⇒ 有舊值就保留（避免閃爍）"
                               if td >= 254 else "m")
-    # 充電（:444-459）
+    # 充電（codec「—— 充電：官方 BMS_uiChargeStatus」段）
     cs = raw.get("chargeStatus", 0)
     v["chargeStatus"] = (str(cs), f"isChargingNow={cs >= 2}"
                          + ("；chargeComplete=1（SOC≥100 且 ≥2）"
@@ -854,7 +854,7 @@ def fw_view(raw: dict, temp_mux: bool = False) -> dict:
     v["battVoltage"] = (str(raw.get("battVoltage", 0)),
                         f"powerKw = V_raw×A_raw/1e6 = {kw:+.1f} kW（:488）"
                         f"｜驅動量程 {'135' if raw.get('drivetrainType') else '108'} kW")
-    # 溫度（:519-531 ＋ §140b⑥ 「°C ≤ 127 先寫入」閘）
+    # 溫度（codec「—— 溫度：tempIdx 多工」段 ＋ §140b⑥ 「°C ≤ 127 先寫入」閘）
     idx, traw = raw.get("tempIdx", 0), raw.get("temperature", 0)
     c = temp_c(idx, traw)
     v["temperature"] = (f"{c:+.1f}°C" if c is not None else "無效", temp_line(idx, traw))
@@ -863,7 +863,7 @@ def fw_view(raw: dict, temp_mux: bool = False) -> dict:
                        if temp_mux else ""))
     v["brakeTemp"] = (f"{raw.get('brakeTemp', 0) - 40}°C",
                       "°C=raw−40（靜止 raw=70 ⇒ 30°C，codec:281 實證）")
-    # 胎壓（:533-546）
+    # 胎壓（codec「—— 胎壓：每幀一輪 mux」段；收數閘 `s.tpmsLocation <= 3`）
     p = raw.get("tpmsPressure", 0)
     loc = raw.get("TPMSLocation", 0)
     bar = p * TPMS_BAR_PER_RAW
@@ -1248,7 +1248,7 @@ class App:
         # ================================================== 胎壓 TPMS
         ttk.Label(tpmsf, foreground="#555", justify="left", text=(
             "協議每幀只報一輪（mux）：模拟器自動 FL→FR→RL→RR 循環發送，\n"
-            "10Hz 下 0.4 秒一轉（location 編碼 0=FL/1=FR/2=RL/3=RR，Raw76Codec.cpp:437）。\n"
+            "10Hz 下 0.4 秒一轉（location 編碼 0=FL/1=FR/2=RL/3=RR，codec「—— 胎壓：每幀一輪 mux」段）。\n"
             "pressure raw ×0.025 bar；韌體只收 0<raw<200（=4.975 bar），raw=0 ⇒「無數據」。"
         )).pack(anchor="w", pady=2)
         cbv = tk.BooleanVar(value=True)
@@ -1317,7 +1317,7 @@ class App:
         self.var("odometer", odo)
         ttk.Label(misc, text="—— 溫度（tempIdx 係 mux：一幀只報一個感測器）——").pack(anchor="w", pady=(8, 0))
         ttk.Label(misc, foreground="#555", justify="left", text=(
-            "固件 Raw76Codec.cpp:519-531：temperature 係**單一感知器讀數**，tempIdx 先話佢係邊個——\n"
+            "固件 codec「—— 溫度：tempIdx 多工」段：temperature 係**單一感知器讀數**，tempIdx 先話佢係邊個——\n"
             "  0=車內 raw/10−40 °C、1=車外 raw/2−40 °C、2/3=電池包、6=壓縮機（後两者唔落 car 溫度模型）。\n"
             "  raw 0／2047＝SNA ⇒ 唔寫入、膠囊維持舊值。\n"
             "⚠ 舊版只有「單 slider＋單 idx」⇒ 每幀淨係餵到一邊，「車內」膠囊喺枱架結構上永遠攞唔到數\n"
