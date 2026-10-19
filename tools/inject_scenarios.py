@@ -324,6 +324,92 @@ def _charge_restyle_seq(sec=24.0):
                    chargeStatus=chg, chargeHoursRemaining=95, displayOn=1)
 
 
+def _charge_power_seq():
+    """§111 充電功率差分劇本（~72 s，跑前 `seconds` 給 ≥75）。板端算式（Raw76Codec
+    充電段）：kW = ΔkwhChargeTotal×3600/Δms，窗口 ≥8 s 先重算、EMA α=0.5 ⇒ 每段
+    頭一個窗口係起錨（讀 0 屬預期）。⚠ 功率讀數**只由 kwhChargeTotal 差分決定**，
+    battVoltage×smoothBattCurrent 嗰條式唔入呢個計數 ⇒ 舊劇本（pedal_ramp／
+    charge_restyle）從唔攞 ramp，板端 chargingPowerKw 構造上釘住 0。
+
+    ramp 一律由**牆鐘 elapsed × Wh/s** 顯式算出（唔准逐幀 +定值）：`ser.write()`
+    背壓食咗時間（§161 V1 同一條賬），逐幀累加會少加 ⇒ 板端读出嘅 kW 低過設定点。
+
+      ① 0–8 s    chargeStatus=1（未入電）⇒ 面板 kW 必須 0（歸零＋拆錨點分支）
+      ② 8–32 s   chargeStatus=2、uSOE=50、ramp 25 Wh/s ⇒ 窗口穩定後 kW≈90.0
+      ③ 32–48 s  **照插槍但 counter 凍結**（ramp 停）⇒ ΔWh=0 ⇒ kW 落返 0
+                   （呢格同①唔係重復：①係 status 歸零拆錨，③差分路徑食 0）
+      ④ 48–64 s  以凍結值為新起點、6.4 Wh/s 再爬 ⇒ kW≈23.0（驗重新起錨唔吃舊值）
+      ⑤ 64–72 s  chargeStatus=4 ⇒ COMPLETE 分支歸零
+    """
+    WH_A, WH_B = 25.0, 6.4          # ②／④ 段設定点（Wh/s）；kW=Wh/s×3.6
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 72.0:
+        el = time.monotonic() - t0
+        kw = dict(gear=1, uiSpeed=0, uSOE=50, displayOn=1)
+        if el < 8.0:
+            kw.update(chargeStatus=1, kwhChargeTotal=0)
+            lbl, want = "① 未入電", "kW=0"
+        elif el < 32.0:
+            kw.update(chargeStatus=2, kwhChargeTotal=int(WH_A * (el - 8.0)))
+            lbl, want = f"② ramp {WH_A} Wh/s", "首窗 0 ⇒ kW≈90.0"
+        elif el < 48.0:
+            kw.update(chargeStatus=2, kwhChargeTotal=int(WH_A * 24.0))
+            lbl, want = "③ counter 凍結", "kW→0（ΔWh=0 路徑）"
+        elif el < 64.0:
+            kw.update(chargeStatus=2,
+                      kwhChargeTotal=int(WH_A * 24.0 + WH_B * (el - 48.0)))
+            lbl, want = f"④ 再爬 {WH_B} Wh/s", "首窗 0 ⇒ kW≈23.0"
+        else:
+            kw.update(chargeStatus=4, uSOE=100,
+                      kwhChargeTotal=int(WH_A * 24.0 + WH_B * 16.0))
+            lbl, want = "⑤ COMPLETE", "kW=0（狀態分支歸零＋拆錨）"
+        if int(el * 10) % 50 == 0:   # 每 5 s 講一次目前段，方便對 [Tesla] log 時間軸
+            print(f"[chgkw] {lbl} el={el:5.1f}s 預期 {want}")
+        yield base(**kw)
+
+
+def _led_arb_seq():
+    """LED 燈帶仲裁碰撞劇本（~23 s）：四条「兩三粒候選同時成立」嘅疊加情境，
+    逐格目視燈帶**實際生效嗰粒**（判據表見 LedLink.cpp 仲裁段 `consider()`，
+    p=100−特權值，愈細愈贏：AEB85 > 硬煞80 > BSM強55 > BSM warning50 > 門48 >
+    轉向45 > 雙閃42 > AP36/35/30 > 充電30）。串口旁證：`[LED] notify: power=on
+    hsv=…`（有連燈帶先有呢行）。末檔留 3 s 全清 ⇒ 燈帶返回 idle。
+
+      A 0–5 s   BSM 強（blindSpotRearLeft=2）＋打左燈＋車門開＋雙閃
+                ⇒ 贏家 BSM_STRONG 紅（55 壓過 門48／雙閃42）
+      B 5–10 s  AEB（forwardCollisionWarning=2）＋車門開
+                ⇒ 贏家 FX_AEB OrangeRed {255,64,0}（85 壓過 門48）
+      C 10–16 s 行車中急煞（先 60 巡航 1 s，再瞬間落到 0＋driverBrake）＋BSM 強＋門開
+                ⇒ 贏家 FX_HARD_BRAKE 紅 {255,0,0}（80；同 A 格同樣係「紅」，
+                  分界靠節奏：硬煞 50 ms 快閃 vs BSM 350 ms 側閃）。⚠ 60→0 嗰一下
+                  先食到 decel 窗（decelSince(300)≥8），成段恆 0 構造上減速=0 ⇒
+                  硬煞條件唔會成立
+      D 16–21 s AP  engage（autopilotState=3＋handsOn=2）＋充電中（chargeStatus=2）
+                ⇒ 贏家 AP_CRUISE 藍雨虹（p=70 並列壓過充電 70：consider 用嚴格
+                  `p < best.prio`，先考慮者勝）。⚠ handsOn 必須 ≤2：`apAttention` 係
+                  handsOn 3–5，一置起就多出 AP_WEAK（p=65）贏咗 AP_CRUISE ⇒ 成格變咗
+                  測「AP_WEAK>充電」；apEngaged 亦唔係 autopilotState=2（嗰檔只入
+                  apSteeringState，LED 口徑見 Raw76Codec AP 段 `apEngaged` 一條式）
+      E 21–24 s 全清 ⇒ 冇候選
+    ⚠ C 格「instant 60→0」係本檔慣用嘅構造急煞（見 _stress_seq 同款），decelSince
+      窗食得到；若燈帶未連（IDLE／BACKOFF），本劇本只能靠串口行驗邏輯、目視判詞失效。
+    """
+    def hold(sec, **kw):
+        end = time.monotonic() + sec
+        while time.monotonic() < end:
+            yield base(gear=4, **kw)
+    yield from hold(5, uiSpeed=40, blindSpotRearLeft=2, indicatorLeft=2,
+                    doorStatusFL=1, hazardLightRequest=1)
+    yield from hold(5, uiSpeed=40, forwardCollisionWarning=2, doorStatusFL=1)
+    # C：先畀 1 s 嘅 60 km/h 巡航樣本（decel 窗要食到「之前嘅速度」），再瞬間落 0
+    yield from hold(1, uiSpeed=60, driverBrakeApply=0)
+    yield from hold(4, uiSpeed=0, driverBrakeApply=1, brakeLightStatus=3,
+                    blindSpotRearLeft=2, doorStatusFL=1)
+    yield from hold(5, uiSpeed=40, autopilotState=3, autopilotHandsOnState=2,
+                    chargeStatus=2, uSOE=62)
+    yield from hold(3, uiSpeed=0)
+
+
 def _bright_mode_seq(sec=32.0):
     """四個亮度模式接連出現，而 `[DISP]` 只喺**狀態轉換嗰下**印一條 ⇒ log 直接對數，
     唔使靠目視猜：
@@ -501,7 +587,8 @@ def _s138_tail_seq(hold=4.0):
 #     · default env 冇 `-DHUD_CYBERSTAR=1` ⇒ 粒場根本唔喺映像入面（度砌都唔會郁）。
 #   尾檔 deliberately 落 P：測 §152 self-erase（`act=0` 之後面板唔准留殘影）。
 #   ⚠ 尾檔 gear P **一定要連車速歸零**：固件仲裁「P＋車速>0 ⇒ 修正做 D」
-#     （`src/TeslaSerial.cpp:644`，GUI 顯示端同一句提示 `hud_simulator.py:796`）——
+#     （`TeslaSerial::ingestRaw76` 檔位段 `OVR-SPEED` 分支；行號會漂移，用分支名做錨，
+#     GUI 顯示端同一句提示見 `hud_simulator.py` fw_view 嘅 gear 欄）——
 #     本次第一次跑就中咗呢個坑：送 P＋40 km/h ⇒ 板仍然當 D，`lvl` 釘住 16 唔退場，
 #     睇落似「self-erase 壞咗」，其實係場景構造錯。
 # ============================================================================
@@ -623,6 +710,10 @@ SCENARIOS = {
     "pedal_ramp":      lambda: _pedal_ramp_seq(),
     # ---- 充電版面三態（未入電→入電 SOC 3→100→COMPLETE），24 s
     "charge_restyle":  lambda: _charge_restyle_seq(),
+    # ---- §111 充電功率差分劇本（kW 讀數只食 kwhChargeTotal ramp；判詞見 docstring）
+    "charge_power":    lambda: _charge_power_seq(),
+    # ---- LED 仲裁碰撞（AEB>硬煞>BSM>門>轉向>雙閃>AP>充電 逐格壓對家）
+    "led_arb":         lambda: _led_arb_seq(),
     # ---- 亮度模式四段（§93）：預測 [DISP] 四條：200 → 75(dm=1) → 75(headlight=1) → 254
     "bright_mode":     lambda: _bright_mode_seq(),
     # ---- 位對位探針：`lightSwitch`(bit196,3) 同 `lightingState`(bit192,4) 相鄰，
@@ -773,6 +864,7 @@ def _alert_seq():
     """警報視覺回歸：呢啲情境屏幕**應該只剩**非文字視覺：6 區車門紅弧、BSM 紅漸變帶＋弧、
     AP 圓框（藍/琥珀/紅閃）、接管／退出頂帶、AEB 紅背景、四角胎壓膠囊（冇文字膠囊）。
     逐個情境 Hold 2.5 秒方便目視。"""
+    global TPMS_CFG
     cases = [
         dict(gear=4, uiSpeed=40, doorStatusFL=1),
         dict(gear=4, uiSpeed=40, doorStatusFR=1, doorStatusRL=1),
@@ -786,12 +878,26 @@ def _alert_seq():
         dict(gear=4, uiSpeed=40, autopilotState=9),                            # AP 暫停
         dict(gear=4, uiSpeed=40, laneDepartureWarning=3),
         dict(gear=4, uiSpeed=40, forwardCollisionWarning=2),
-        dict(gear=1, uiSpeed=0, tpmsTellTale=2),
     ]
     for c in cases:
         end = time.monotonic() + 2.5
         while time.monotonic() < end:
             yield base(**c)
+    # 胎壓警告格（舊版用 `tpmsTellTale=2`：位表有欄、固件**冇 vdfGet** ⇒ 板上係死格，
+    #   枱架睇落「冇反應」會俾人當渲染壞）。固件口徑（Raw76Codec 胎壓段）：警告係
+    #   **逐輪 mux 位** `tpmsSoftWarning`/`tpmsHardWarning`（任一置位 ⇒ 嗰輪警告框），
+    #   soft↔hard 分級次序未定案 ⇒ 兩輪用唔同組合，判詞只准講「有冇警告框／邊一輪」。
+    # ⚠ 照 _tpms_seq 口徑自己註冊 TPMS_CFG（main 每幀讀返）；跑完清返 None，
+    #   唔好留低呢份 cfg 影響之後嘅場景。
+    cfg = hs.default_tpms_cfg()
+    cfg["pressure"] = [72, 8, 108, 108]        # FL 1.8 bar（低壓）／FR 0.2 bar（無氣級）
+    cfg["hard"] = [1, 0, 0, 0]                 # FL 硬警報
+    cfg["soft"] = [0, 1, 0, 0]                 # FR 軟警報
+    TPMS_CFG = cfg
+    end = time.monotonic() + 2.5
+    while time.monotonic() < end:
+        yield base(gear=1, uiSpeed=0)
+    TPMS_CFG = None
 
 
 def _charge_door_seq(sec=20.0):
@@ -927,7 +1033,7 @@ def selfcheck():
     for deg in (0, 36, 120, 240, 360, -36, -360):
         raw = steer(deg)
         got = int(raw) - 8192
-        dec = (got + 5) // 10 if got >= 0 else -((-got + 5) // 10)   # 同 Raw76Codec.cpp:367
+        dec = (got + 5) // 10 if got >= 0 else -((-got + 5) // 10)   # 同 codec 舵角段 `(raw−8192)` 後 `/10.0f`＋lroundf（行號會漂移，用算式做錨）
         if dec != deg:
             failures.append(f"steer({deg}) ⇒ raw {raw} ⇒ 解碼 {dec}°（唔一致）")
         if not (0 <= raw < (1 << hs.FIELDS["steeringAngle"][1])):

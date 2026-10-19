@@ -40,8 +40,8 @@ MAX_HEADING_RAD = math.radians(55.0)  # 40→55
 #   §132 連帶嘅 ±260 clamp 把 260..355 釘成死區（用家實測「270..360 冇郁」＝0.000 px/°），
 #   §138 改成：斜率照 260、範圍放返 360 ⇒ 260..360 攞返 0.153 px/°（淨移 15.3 px、
 #   逐档單調），360 處彎度 76.2°（maxHeading 55° 嘅語義改做「260° 處彎度」）。
-ANGLE_DENOM_DEG = 260.0             # NaviUI.cpp:1512 分母（§132 斜率）
-STEER_CEIL_DEG = 360.0              # NaviUI.cpp:1499-1500／4582-4583 clamp（§138）
+ANGLE_DENOM_DEG = 260.0             # NaviUI.cpp `FSD_PRACTICAL_LOCK_DEG`（§132 斜率；行號會漂移，用 #define 名做錨）
+STEER_CEIL_DEG = 360.0              # NaviUI.cpp `FSD_STEER_CEIL_DEG`（§138 clamp）
 SAMPLES = 12                        # §130（舊 20）
 PAD = 3                             # §129（舊 6）：8×8 dither＋圓端帽喺 3 px 內閉合
 ARROW_TIP_IN = 6.0                  # §153（舊 14）：圓端帽向外延伸 ~3px，真顶点近乎黐錨點

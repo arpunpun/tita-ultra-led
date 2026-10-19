@@ -793,7 +793,7 @@ def fw_view(raw: dict, temp_mux: bool = False) -> dict:
     g = GEAR_NAME.get(raw.get("gear", 1), "P?")
     v["gear"] = (g, "1P/2R/3N/4D；0/5/6/7 ⇒ 落 P")
     if g == "P" and speed_km > 0:
-        v["gear"] = ("D", "⚠ 固件仲裁：P＋車速>0 ⇒ 修正做 D（TeslaSerial.cpp:644）")
+        v["gear"] = ("D", "⚠ 固件仲裁：P＋車速>0 ⇒ 修正做 D（TeslaSerial::ingestRaw76 檔位段 `OVR-SPEED` 分支）")
     # 時鐘（:302-311，tz 預設 UTC+8）
     ts = raw.get("timeStamp", 0)
     if ts:
@@ -880,7 +880,8 @@ def fw_view(raw: dict, temp_mux: bool = False) -> dict:
     v["kwhChargeTotal"] = (f"{raw.get('kwhChargeTotal', 0)} Wh",
                            "§111 充電功率由呢個累計計 ≥8 s 窗口差分 ⇒ 要揞 sim kW 先有 kW 讀數")
     v["odometer"] = (f"{raw.get('odometer', 0)} km", "raw 直通")
-    v["vehicleHeading"] = (f"{raw.get('vehicleHeading', 0)}°", "0=北、90=東（羅盤三角）")
+    v["vehicleHeading"] = (f"{raw.get('vehicleHeading', 0)}°",
+                           "0=北、90=西（§117⑦ 實車證逆時針；板上渲染取負做水平鏡像）")
     v["sentryModeState"] = (str(raw.get("sentryModeState", 0)),
                             "⚠ 只證 0=關／1=武裝；其餘語義未定案 ⇒ 渲染閘未接")
     return v
@@ -1207,8 +1208,9 @@ class App:
         self.check(drive, "踩腳煞 driverBrake", "driverBrakeApply")
         self.check(drive, "手煞 brakePark", "brakePark")
         self.check(drive, "里製單位 mph", "distanceUnits")
-        # ★ 盲點破解（2026-10-10）：vehicleHeading 係羅盤方位角，0=正北、90=正東
-        self.slider(drive, "羅盤方位 vehicleHeading °（0=北、90=東、180=南、270=西）",
+        # ★ 盲點破解（2026-10-10；口徑 §117⑦ 2026-10-19 跟正）：vehicleHeading 係羅盤
+        #   方位角 0=正北，實車取證係**逆時針** ⇒ 90=正西（板上渲染層取負做水平鏡像）
+        self.slider(drive, "羅盤方位 vehicleHeading °（0=北、90=西、180=南、270=東）",
                     "vehicleHeading", 0, 359)
 
         ttk.Label(drive, text="—— 車機螢幕光暗（§81 亮度＋§93 日夜判據）——").pack(anchor="w", pady=(8, 0))

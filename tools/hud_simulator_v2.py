@@ -865,7 +865,7 @@ class AppV2(v1.App):
                    command=lambda: self.step("steeringAngle", -10)).pack(side="left")
         ttk.Button(bf, text="＋10°", width=5,
                    command=lambda: self.step("steeringAngle", 10)).pack(side="left")
-        self.slider(gf, "羅盤方位 vehicleHeading °（0=北 90=東）", "vehicleHeading", 0, 359)
+        self.slider(gf, "羅盤方位 vehicleHeading °（0=北 90=西 §117⑦）", "vehicleHeading", 0, 359)
 
         gf = self._group(right, "踏板／煞車")
         self.slider(gf, "加速踏板", "accelPedalPos", 0, 255)
