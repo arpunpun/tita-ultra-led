@@ -2,7 +2,7 @@
 #include "NaviRoll.h"
 #include "TeslaSerial.h"
 #include "Tita_CO5300.h"
-// 巨型數字（車速／HOLD／P 檔電量／充電／R 檔車速）由 Universal Sans Display 渲染，
+// 巨型數字（車速／P 檔電量／充電／R 檔車速）由 Universal Sans Display 渲染，
 //  數字 0-9 於產生階段烘焙等寬（tabular）。size 用「墨跡等高」對應值：300→297、
 //  229→226、168→166、108→105（同 nominal size 下 Universal Sans 比 Montserrat
 //  高 ~2%，會溢出 P 檔 214px 數字帶）。
@@ -13,7 +13,6 @@
 #include "lv_font_uni_280.h"
 #include "lv_font_uni_270.h"
 #include "lv_font_uni_226.h"
-#include "lv_font_uni_105.h"
 #include "lv_font_uni_80.h"    // 充電版面時鐘字級（tools/gen_font_universal.py --size 80）
 #include "lv_bg_neon_car.h"     // P 檔背景圖（tools/png_to_lvgl565.py 焗 RGB565）
 #include "lv_ic_fan.h"          // §114 車內風扇圖標（CHROMA_KEYED，黑=透明）
@@ -183,7 +182,7 @@ static lv_obj_t* s_drive_layer = nullptr;
 //  而行車數字／車門／充電版面照舊喺外框之上（順序唔郁）。
 static lv_obj_t* s_rim_layer = nullptr;
 
-// D 檔：時速上下左右絕對置中（uni_270 巨型數字；HOLD 时用同一 label）
+// D 檔：時速上下左右絕對置中（uni_280/270 巨型數字）
 static lv_obj_t* s_speed_box = nullptr;
 static lv_obj_t* s_speed_label = nullptr;
 static lv_obj_t* s_kmh_label = nullptr;
@@ -221,7 +220,7 @@ static lv_obj_t* s_charge_lightning = nullptr;  // 閃電圖標（64x64 RGB565+A
 static lv_obj_t* s_charge_pct_label = nullptr;  // §121「%」細字（montserrat_28，數字右；恆跟成組置中）
 static lv_obj_t* s_charge_power_lbl = nullptr;  // §170 頂帶第 2 行：功率副行「NNN kW」（ms_22，食 accent 色＝AC/DC 標記）
 static lv_obj_t* s_charge_power_icon = nullptr; // §170 副行前嘅 16×16 閃電（墨跡 x=4..12）
-static lv_obj_t* s_charge_time_lbl = nullptr;   // §170 底帶第 2 行：「24 min remaining」／COMPLETE／STOPPED
+static lv_obj_t* s_charge_time_lbl = nullptr;   // §170 底帶第 2 行：「24 min」（§174 刪 `remaining`）／COMPLETE／STOPPED
 static lv_obj_t* s_charge_range_lbl = nullptr;
 static lv_obj_t* s_charge_km_lbl = nullptr;    // 「KM」細字（montserrat_28，§170 起食 accent 色）
 static lv_obj_t* s_charge_clock_lbl = nullptr;   // 時鐘「HH:MM」單段（§170 改 ms_48；§91② 曾用 uni_80）
@@ -334,15 +333,13 @@ static void charge_ring_repaint(int soc_pct, bool comet, uint16_t head_q4,
     const lv_color_t tier = charge_ring_color(soc_pct);
     const lv_color_t track = charge_ring_track_color(soc_pct);   // §110② 跟 tier 嘅暗軌跡
     const uint32_t TAIL_Q4 = (uint32_t)CHARGE_RING_TAIL_DEG * 4u;   // 40°×4 = 160
-    // §170 充電上限刻記：環帶（218..224）上**一整條徑向列**食刻記色 ⇒ 唔使第二份幾何
-    //   （LUT 本來就按度分欄，逐格比 deg 就係嗰條線）。0／>100＝唔畫。
-    //   閾值喺 NVS（`chg_limit`，預設 80）：總線冇「充電上限」讀取源 ⇒ 呢粒係**用家設定**
-    //   而唔係車嘅真相，唔准拿 SOC 反推、亦唔准喺呢度再寫一個 80。
-    //   ⚠ hudCfg() 只准喺呼叫前讀一次：本迴圈 8,000+ 格，逐格讀就係逐格間接唔落 NVS 鏡像。
-    const uint16_t chg_limit_pct = hudCfg().charge_limit_pct;
-    const int tick_deg = (chg_limit_pct > 0u && chg_limit_pct <= 100u)
-                             ? (int)((uint32_t)chg_limit_pct * 360u / 100u) : -1;
-    const uint16_t tick_col = lv_color_hex(CHG_LIMIT_RGB).full;
+    // §174（用家「刪除 80% 嗰粒點」）＋§175（用家「充電上限刻記 刪除」）：§170 嘅充電上限刻記
+    //   （環帶 218..224 上一整條徑向列食 `CHG_LIMIT_RGB`）連欄位一齊退場——環帶由彗星／進度／
+    //   暗軌跡獨有，構造上再冇第三種色，亦冇第二份幾何。§175 屬**全面拆除**（唔係 §173 HOLD
+    //   嗰種「留數據＋取證」）：總線本來就冇「充電上限」載體 ⇒ 冇消費者嘅旋鈕就係殭屍欄，
+    //   故 NVS `chg_limit`／`[CFG] chg=`／config 頁嗰行全部一齊刪（`kCfgVersion` 2→3）。
+    //   日後若車真係俾到 charge limit，先至值得再開新欄，且只准喺本函數同一條 LUT 度分欄上加，
+    //   唔准另開幾何、唔准喺呢度寫死 80。
     int x0 = 466, y0 = 466, x1 = -1, y1 = -1;
 #if HUD_DEBUG_UI   // §106 臨時探針：改變像素數＋首 6 個樣本座標（commit 前刪）
     uint32_t n_ch = 0;
@@ -366,8 +363,6 @@ static void charge_ring_repaint(int soc_pct, bool comet, uint16_t head_q4,
         } else {
             out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
         }
-        // 刻記壓過彗星／進度色：佢講緊「而家充到邊個目標」，掃頭经过都唔准食咗佢。
-        if (tick_deg >= 0 && (int)deg == tick_deg) out = tick_col;
         s_ring_buf[idx] = out;
         // §122：實色弧遮蔽緊呢粒像素 ⇒ s_ring_buf 照寫（canvas 降級路徑要全環真相），
         //   但 fb 鏡像＋bbox 一律唔准郁，否則直寫推送會扯走車門／BSM 提示。
@@ -426,7 +421,7 @@ static lv_obj_t* s_r_corner_r = nullptr;
 // 佈局與 label 完全同位：x 累加用 lv_font_get_glyph_width(含 kern class)、
 //  置中 off 复刻 label 實際座標（见 speed_tiles_off：(466−w)/2 − (233−ADVMAX)）。
 //  任何前提不滿足（kern 越界／字框重疊／PSRAM 配置失敗／三位數／
-//  光毯顯現／HOLD／10 以下）→ 回落 label 路徑，「寧缺勿誤」。
+//  光毯顯現／10 以下）→ 回落 label 路徑，「寧缺勿誤」。
 static lv_obj_t*        s_speed_img = nullptr;      // strip 影像（預設隱藏）
 static lv_img_dsc_t     s_speed_img_dsc;
 static uint16_t*        s_speed_strip = nullptr;    // PSRAM：2×ADVMAX × LH 的 565 緩衝
@@ -3048,7 +3043,7 @@ void NaviUI::init() {
             *lbl_out = lv_label_create(pill);
             // §157b 用家「P 檔顯示溫度嘅文字加大」：ms16→ms22（膠囊同步 96×30，
             //   見 NaviUI.h TEMP_PILL_*）。P 槽同頂槽共用呢兩個物件，靜態字型
-            //   唔使行 §137「HOLD」嗰條運行期換字路。
+            //   唔使行任何運行期換字路（§173 起 HOLD 顯示已整體退場）。
             lv_obj_set_style_text_font(*lbl_out, &lv_font_montserrat_22, 0);
             lv_obj_set_style_text_color(*lbl_out, lv_color_white(), 0);
             lv_label_set_text(*lbl_out, "");
@@ -3150,7 +3145,7 @@ void NaviUI::init() {
     navi_set_pos(s_gm_dot, (GM_BOX_SIZE - GM_DOT_SIZE) / 2, (GM_BOX_SIZE - GM_DOT_SIZE) / 2);
 #endif  // HUD_GMETER
 
-    // ================= D 檔：時速上下左右絕對幾何置中 (168px / 108px HOLD)=================
+    // ================= D 檔：時速上下左右絕對幾何置中 (uni_280/270)=================
     s_speed_box = lv_obj_create(s_drive_layer);
     lv_obj_set_size(s_speed_box, 466, 466);
     make_clean_box(s_speed_box);
@@ -3166,7 +3161,7 @@ void NaviUI::init() {
 
     // §116⑤ 用家指令：呢個標籤由「MPH 停用 ⇒ 恆隱藏」嘅死物件改造成 D 檔**靜態
     //   單位錨**——字串恆定「km/h」，所以車速逐幀變化永遠同佢無關係（唔會跟住重繪）；
-    //   可見性只由「D 檔 ∧ 非 HOLD ∧ 光毯唔喺屏」三個閘切換（見 updateDriveLayer D 段）。
+    //   可見性只由「D 檔 ∧ 光毯唔喺屏」兩個閘切換（見 updateDriveLayer D 段；§173 刪走 HOLD 閘）。
     //   幾何：s_speed_box 係 466×466 置中 ⇒ CENTER 偏移即螢幕座標，y 233+112=345
     //   （ms18 墨跡 ≈345..363），喺主速數（uni_280，底 ≈330）之下、檔位徽章之上。
     s_kmh_label = lv_label_create(s_speed_box);
@@ -3400,9 +3395,12 @@ void NaviUI::init() {
 
     // 底帶第 2 行：剩餘時間／COMPLETE／STOPPED（ms_22，TOP_MID 自動置中）。
     //   文字只准來自 `charge_label_75h` 已證取值＋剩餘時間 ⇒ COMPLETE／STOPPED／
-    //   「24 min remaining」；"CHARGING" 要 `~CHG` 載體有實證先會出。
-    //   幾何：line box 392..416，最長「1 hr 15 min remaining」≈205 寬 ⇒ 極值角
-    //   r=√(103²+183²)=209 <233 ✓（呢條界先至係本行唔准用 ms_28 嘅理由）。
+    //   「24 min」（§174：用家「顯示餘下時間但唔使寫 remaining」⇒ 成個 `remaining` 字尾已刪）；
+    //   "CHARGING" 要 `~CHG` 載體有實證先會出。
+    //   幾何：line box 392..416。最長字串由 §170 嘅「1 hr 15 min remaining」（20 字 ≈205 寬）
+    //   縮做「1 hr 15 min」（11 字）⇒ 照 ms_22 同一支嘅 10.25 px/字 平均推算 ≈113 寬、半寬 57，
+    //   極值角 r=√(57²+183²)=192 <233 ✓。⚠ 呢個係 **advance 估算唔係墨跡實測**（§121 口徑），
+    //   本行唔准用 ms_28 嘅界要改用家實測墨跡重derive，唔准當住呢條縮短後嘅不等式照用。
     s_charge_time_lbl = lv_label_create(s_p_charging_box);
     lv_obj_set_style_text_font(s_charge_time_lbl, &lv_font_montserrat_22, 0);
     lv_obj_set_style_text_color(s_charge_time_lbl, lv_color_white(), 0);
@@ -3658,7 +3656,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
     //  唔造新數值、唔顯示 kW 數字。
     // ⚠ speed 依 km/h 換算（/3.6）；若單位實為 mph，推估加速度會低估約 38%，
     //  ±0.8 / ±0.4 閾值要同步下修。
-    int accel_state = 0;   // +1 加速態 / -1 回收・煞車態 / 0 無回饋（僅 D 檔且非 HOLD 時可能非 0）
+    int accel_state = 0;   // +1 加速態 / -1 回收・煞車態 / 0 無回饋（僅 D 檔時可能非 0）
     float accel_mag = 0.0f; // |a| 幅值 (m/s²)，供能耗條強度分級用
     {
         static float    s_accel_est   = 0.0f;   // EMA 平滑後的推估加速度 (m/s²)
@@ -3677,7 +3675,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
             s_accel_tchg  = now;
         }
 
-        if (car.gear == 'D' && !car.isHold) {
+        if (car.gear == 'D') {
             // car.speed 為 int 原始值（每 10ms 佇列覆蓋；unitIsMph 只影響顯示、
             // 不影響 speed 本身）⇒ 一律用原始值，按 km/h → m/s 換算（/3.6）。
             float v_ms = (float)car.speed / 3.6f;
@@ -3730,7 +3728,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
             accel_state = s_accel_applied;
             accel_mag = fabsf(s_accel_est);
         } else {
-            // HOLD／非 D 檔：回饋無意義，清空取樣（換檔旗標由上方 s_accel_gear 處理）
+            // 非 D 檔：回饋無意義，清空取樣（換檔旗標由上方 s_accel_gear 處理）
             s_accel_est  = 0.0f;
             s_accel_prev = -1;
         }
@@ -5158,20 +5156,24 @@ void NaviUI::update(const TeslaCarStatus& car) {
         //   （印出來就係第二次取捨，對唔返 host 嗰份鏡像）。判據：
         //   · kw 升 ⇒ vr、vt、tail 三樣一齊爬，tail 鉗 10..28；
         //   · dc 必须喺 HUD_DC_PROXY_KW（=前景副行同一粒）翻轉，唔准有第二條色路；
-        //   · rows= ×0.06 ms（§131）＝本場推送賬，host 實測帶 183..189 行 ⇒ 板上
-        //     超過 220 行就係几何漂咗（先查重生帶 195..214 加尾跡有冇越過 216 閘）；
+        //   · rows= ×0.06 ms（§131）＝本場推送賬。§171 修好 cf_polar 位移後 host 實測帶
+        //     345..427 行（均 382）＝22.9 ms/推送，同 CS 星場（p50 413／p95 443）同量級，
+        //     而兩者構造上唔會同場（CF 只喺 P＋充電、CS 只喺 D）⇒ 呢個唔係異常訊號；
+        //     真正嘅反向訊號係 rows= 掉返落 200 以下（＝成班粒又畫唔到，屏上淨返少少嘢）；
         //   · pend=（未結清憑證嘅粒數）退場必返 0：`lvl=0` 而 `pend>0` 就係「簿記自以為
         //     清淨、盤上仲有渣」——host 案底①正正係呢個形態（成圈殘影 1,994 格而簿記話 0）；
+        //     ⚠ 唔准再用 `halo=` 做「場有冇郁」嘅判據：核心呼吸環已刪（§171），而佢喺世嗰時
+        //     正係唯一睇到嘅嘢——粒子一粒都画唔到，簿記照樣扮正常（案底③）；
         //   · 場有冇拖累前景照 [FRAMESTAT] render p50，唔准靠目測。
         static uint32_t s_cf_log_ms = 0;
         if (s_cf_log_ms == 0 || (uint32_t)(now - s_cf_log_ms) >= 1000u) {
             s_cf_log_ms = now;
-            Serial.printf("[CF] kw=%d lvl=%d act=%d dc=%d vr=%d vt=%d tail=%d halo=%d rows=%d pend=%d px=%lu\n",
+            Serial.printf("[CF] kw=%d lvl=%d act=%d dc=%d vr=%d vt=%d tail=%d rows=%d pend=%d px=%lu\n",
                           (int)(cf_kw_q8 >> 8), ChargeEnergyField::level(),
                           ChargeEnergyField::isActive() ? 1 : 0,
                           ChargeEnergyField::isDc() ? 1 : 0,
                           ChargeEnergyField::vrQ8(), ChargeEnergyField::vtQ8(),
-                          ChargeEnergyField::tailPx(), ChargeEnergyField::haloR(),
+                          ChargeEnergyField::tailPx(),
                           ChargeEnergyField::lastBandRows(),
                           ChargeEnergyField::pendingDrawn(),
                           (unsigned long)ChargeEnergyField::drainPixelStat());
@@ -5385,7 +5387,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
         // 一定要夾 `s_fsd_defer_runs < 1`：真車 17.9 幀/秒下數字可以**每幀**都變，
         //  冇上限就會活鎖（光毯永遠唔更新）。最長讓一幀 ⇒ 光毯最慢半頻，屬可接受代價。
         int eff_speed_75j = car.unitIsMph ? (int)roundf(car.speed * 0.621371f) : car.speed;
-        bool digit_will_move = (car.gear == 'D') && !car.isHold
+        bool digit_will_move = (car.gear == 'D')
                                && (eff_speed_75j != s_speed_roll.shown());
         // §123D：大舵角豁免讓幀——泊車減速時數字幾乎每幀都郁、而幀距恒 ≥120 ms，
         //  舊规则會穩定形成「畫一幀光毯、讓一幀」⇒ 有效光毯幀率腰斩。
@@ -5833,10 +5835,10 @@ void NaviUI::update(const TeslaCarStatus& car) {
                     else if (car.isChargingNow && car.chargeRemainMin > 0) {
                         const int mins = (int)car.chargeRemainMin;
                         if (mins >= 60)
-                            snprintf(time_buf, sizeof(time_buf), "%d hr %d min remaining",
+                            snprintf(time_buf, sizeof(time_buf), "%d hr %d min",
                                      mins / 60, mins % 60);
                         else
-                            snprintf(time_buf, sizeof(time_buf), "%d min remaining", mins);
+                            snprintf(time_buf, sizeof(time_buf), "%d min", mins);
                         time_lbl = time_buf;
                     }
                 }
@@ -6003,38 +6005,29 @@ void NaviUI::update(const TeslaCarStatus& car) {
             heading_update_position(s_heading_box, car.vehicleHeading);
         }
 
-        // 巨型時速純白置中；HOLD 模式改用 uni_105 細一級
+        // §173（用家「HOLD 介面全面取消」）：成條 `isHold` 顯示分支已整體退場——
+        //   §137「uni_280 巨型 H」→ §144①「一律 uni_105『HOLD』」→ 本批連字帶閘一齊刪。
+        //   口徑：`isHold` 只留返數據模型＋取證欄（`[UI] hold=`／`[RAW76] hold=`），渲染層
+        //   構造上再無消費者 ⇒ 唔准日後為咗「睇到 HOLD」而喺任何閘門度翻食呢粒旗。
+        // 巨型時速純白置中
         // 滾動插值：時速是連續量，直接 set_text_fmt 會「整格閃一下」。
-        // - HOLD 分支顯示的是字串 "HOLD"，不是數字 → 每次進入都必須 resync，
-        //  否則回到數字時會從上一筆時速滾過來（例如 HOLD@0 → 復行 85 要滾 85 步）。
         // - 同理 N 檔分支顯示 "N"，離開時也要 resync。
         // - 首次使用前要 init（設上限），否則預設上限 999 會讓離群偵測失效。
         static char s_last_gear_in_speed_box = 0;
-        static bool s_was_hold = false;
         bool gear_just_switched = (s_last_gear_in_speed_box != car.gear);
         s_last_gear_in_speed_box = car.gear;
 
-        // 本段嘅樣式／標籤寫入（font、"HOLD"、align ×2）全部經 navi_* 「先讀回、
+        // 本段嘅樣式／標籤寫入（font、align）全部經 navi_* 「先讀回、
         //  比較、才寫」閘門：無條件逐幀寫會令每幀 refresh_style ⇒ 全螢幕 layout
         //  dirty ＋ label 文字重測（obj_align 一次等於三個樣式寫入）。
-        if (car.isHold) {
-            s_was_hold = true;
-            s_speed_roll.resync();
-            // §144①（用家「取消 HOLD H 的顯示」）：§137 嗰條「isHold ∧ 速 0 ⇒ 0 呢個位換做 uni_280
-            //   巨型 H」已整體退場。HOLD 一律回到 §137 之前嘅口徑：uni_105「HOLD」@CENTER(0,−5)，
-            //   同速數係唔係 0 無關。非 HOLD 嘅 0 本來就食下方數字路徑，從來冇受呢條分支影響。
-            navi_set_text_font(s_speed_label, &lv_font_uni_105);
-            navi_label_set_text(s_speed_label, "HOLD");
-            navi_align(s_speed_label, LV_ALIGN_CENTER, 0, -5);  // HOLD 同步上移 10px（5→−5）
-        } else {
+        {
             // 介面唔顯示 MPH ⇒ 主速數唔做 mph 換算，恆顯 km/h（car.speed 內部本來就係 km/h）。
             int effective_speed = car.speed;
             if (!s_speed_roll_init) {
                 s_speed_roll.init(200, 24, 1);
                 s_speed_roll_init = true;
             }
-            if (s_was_hold || gear_just_switched) {
-                s_was_hold = false;
+            if (gear_just_switched) {
                 s_speed_roll.jumpTo(effective_speed);
             } else if (abs(effective_speed - s_speed_roll.shown()) > 6) {
                 // 巨型數字區一次重繪 40–130 ms，24 ms/步「滾動」實則每步都要排一場大面積重繪，
@@ -6085,22 +6078,21 @@ void NaviUI::update(const TeslaCarStatus& car) {
             navi_align(s_speed_label, LV_ALIGN_CENTER, three_digit ? -12 : 0, -7);  // 車速上移 10px（3→−7）；三位數向左 12px 補負字距
         }
 
-        // §116⑤ 單位錨收放（唯一寫點，D 檔分支末端）：HOLD 同光毯上屏時收起 ——
-        //  HOLD 嗰個「HOLD」字本身已係完整語意、光毯會壓住 y 345 一带。
-        //  （§144① 後 HOLD 不再區分速 0，故本閘門語義一字冇郁。）
+        // §116⑤ 單位錨收放（唯一寫點，D 檔分支末端）：光毯上屏時收起（光毯會壓住
+        //  y 345 一带）。§173：舊「HOLD 收起」半條閘已連住 HOLD 顯示一齊退場。
         {
-            const bool kmh_want = !car.isHold && s_fsd_opa == 0;
+            const bool kmh_want = (s_fsd_opa == 0);
             if (kmh_want) navi_show(s_kmh_label);
             else lv_obj_add_flag(s_kmh_label, LV_OBJ_FLAG_HIDDEN);
         }
 
 
-        // D 檔 10–99、無光毯、非 HOLD → 數字改由 tile 路徑繪製。
+        // D 檔 10–99、無光毯 → 數字改由 tile 路徑繪製。
         //  進入/退出只在模式切換時做一次顯隱；期間上方 label 寫入仍按
         //  「讀回比較才寫」節奏餵值（隱藏中零失效），退回時内容即最新。
         {
             int shown = s_speed_roll.shown();
-            bool want_tile = s_tiles_ready && !car.isHold &&
+            bool want_tile = s_tiles_ready &&
                              s_fsd_opa == 0 &&
                              shown >= 10 && shown <= 99;
             if (want_tile != s_speed_img_mode) {

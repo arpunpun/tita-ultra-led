@@ -426,6 +426,17 @@ public:
      * 車況鏈未連線或正在連線（重連引擎要食單例）／射頻物理上已被人掃緊／start 失敗。
      */
     bool requestObservedScanWindow(uint16_t duration_ms);
+    /**
+     * §173 收返**自己起咗**嗰個觀察窗（用家「P 檔掃描時切 D 有 delay」嘅射頻賬）。
+     *   起窗只在 P 檔准（radioTick 條閘），但窗一經起身就會行足 `duration_ms` ⇒
+     *   掇咗檔嗰一刻最多仲有 1 s「active scan @ interval160/window80（50% duty）」
+     *   喺車況鏈同一份射頻單例上面搶氣口，而檔位本身就係經呢條鏈送落嚟嘅事件欄位
+     *   ⇒ 交棒期間延遲嘅正好係要即刻食到嘅嗰啲幀。
+     *   只准喺「已連線而且唔喺連線中」收窗：重連引擎自己嗰啲掃描（未連線／連線中）
+     *   構造上唔俾呢度閂——同 requestObservedScanWindow 嘅拒絕條件逐位對稱。
+     *   回 true ⇒ 本次真係收咗一扇窗（呼叫端只准用作取證，唔准入任何決策）。
+     */
+    bool releaseObservedScanWindow();
     void connectNimBleTarget(const void* addrPtr);
     void onNimBleDisconnect();
 

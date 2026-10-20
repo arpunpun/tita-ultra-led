@@ -2726,6 +2726,73 @@ void TaskDisplay(void *pvParameters) {
         hudFrameStatSample(t_refr_us, millis());
 #endif
 
+        // ---- §173 檔位交棒碼表（用家「P 檔掃描時切到 D 檔有 delay」）----------------
+        //   三條候选載體各有各嘅時間常数，靠眼分唔到邊條食咗嗰一格：
+        //     ① 射頻窗尾——窗一經起身就食足 1 s（§173 已改為離開 P 即刻收窗）；
+        //     ② 雷達退場 ramp——BG 12 級/秒、≤6 級 ⇒ 上限 0.5 s；
+        //     ③ 星場入場 ramp——CS 舊值 16 級 @8 級/秒＝2.0 s（§173 抬到 32 ⇒ 0.5 s），
+        //        而 `ceiling=(s_level-1)-CS_DOT_CORE_BOOST` 令近帶圓點要到 level≥11 先食返原級。
+        //   呢度一次量齊三條，欄位語義：`0`＝到印行嗰刻都未成立、`-1`＝本次唔適用
+        //   （未入 D ⇒ 冇入場賬；上一檔唔係 P ⇒ 冇雷達可退）、`≥1`＝由檔位邊沿計嘅 ms
+        //   （亞 ms 一律抬做 1，唔准讀做「1 毫米秒嘅真相」）。一行一次、只喺檔位邊沿起手，
+        //   3 s 未收齊照印（`n=` 欄冇做：呢條唔准變成長期刷屏，完成即歸零）。
+        //   ⚠ 只讀取證：唔改任何決策路徑，亦唔准日後拿呢行去當渲染閘門。
+#if HUD_DEBUG_UI
+        {
+            static char     s_sw_prev = 0, s_sw_old = 0, s_sw_new = 0;
+            static uint32_t s_sw_t0 = 0, s_sw_arm = 0, s_sw_flush0 = 0;
+            static int32_t  s_sw_first = 0, s_sw_bg = 0, s_sw_cs = 0;
+            const uint32_t t_wall = (uint32_t)millis();
+            if (car.gear != s_sw_prev) {
+                //   開機第一幀（`s_sw_prev == 0`）只係「首次知道檔位」，唔係交棒 ⇒ 唔起手，
+                //   否則每粒板都印多一行假嘅 `?>P`，讀嘅人會當佢係真邊沿。
+                const bool sw_edge = (s_sw_prev != 0);
+                s_sw_old   = s_sw_prev;
+                s_sw_prev  = car.gear;
+                s_sw_new   = car.gear;
+                s_sw_t0    = sw_edge ? t_wall : 0;
+                s_sw_arm   = t_wall;
+                s_sw_flush0 = g_lvFlushCount;
+                s_sw_first = 0;
+                //   模組未編入（旗標 0）⇒ 對應欄直接記「唔適用」，唔准為等唔到嘅
+                //   ramp 空轉 3 秒，亦唔准喺出貨映像印一行假 0。
+#if HUD_BLEGALAXY
+                s_sw_bg = (s_sw_old == 'P') ? 0 : -1;
+#else
+                s_sw_bg = -1;
+#endif
+#if HUD_CYBERSTAR
+                s_sw_cs = (car.gear == 'D') ? 0 : -1;
+#else
+                s_sw_cs = -1;
+#endif
+            }
+            if (s_sw_t0 != 0 && (s_sw_first == 0 || s_sw_bg == 0 || s_sw_cs == 0)) {
+                int32_t el = (int32_t)(t_wall - s_sw_t0);
+                if (el <= 0) el = 1;
+                if (s_sw_first == 0 && g_lvFlushCount != s_sw_flush0) s_sw_first = el;
+#if HUD_BLEGALAXY
+                if (s_sw_bg == 0) {
+                    BleRadarStats sw_st;
+                    BleGalaxyRadar::stats(&sw_st);
+                    if (sw_st.pend == 0 && sw_st.pb == 0 &&
+                        BleGalaxyRadar::activeNodes() == 0) s_sw_bg = el;
+                }
+#endif
+#if HUD_CYBERSTAR
+                if (s_sw_cs == 0 && CyberStarfield::level() >= CS_LEVELS) s_sw_cs = el;
+#endif
+                const bool settled = (s_sw_first != 0 && s_sw_bg != 0 && s_sw_cs != 0);
+                if (settled || (uint32_t)(t_wall - s_sw_arm) >= 3000u) {
+                    Serial.printf("[SWITCH] %c>%c first=%ld bg=%ld cs=%ld\n",
+                                  s_sw_old ? s_sw_old : '?', s_sw_new ? s_sw_new : '?',
+                                  (long)s_sw_first, (long)s_sw_bg, (long)s_sw_cs);
+                    s_sw_t0 = 0;
+                }
+            }
+        }
+#endif  // HUD_DEBUG_UI
+
         // ---- §98 [FREEZE]：渲染任務單次迭代超過 HUD_FREEZE_MS 先印一行 ----------------
         //   判嘅係「渲染任務本身有冇被排到／有冇食住 CPU」，同用家所報「屏幕凍住」直接對應。
         //   欄位讀法（`idle=` 先係最關鍵嗰格）：

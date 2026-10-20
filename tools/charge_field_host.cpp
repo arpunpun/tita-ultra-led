@@ -13,10 +13,12 @@
 //    ④ 收斂      ：退場後 residue == 0 且 pendingDrawn() == 0——三條繪製路徑 ×
 //                  （完整入場／半途硬切）都要過
 //    ⑤ 色表零重疊：DC 幀新墨色集合 ∩ AC 幀新墨色集合 == ∅（§168 認色匹配硬閘）
-//    ⑥ 三口徑分工：形態只跟 kW（同 kW ⇒ 同 vr/vt/tail，同 kW 唔同幀距亦同）、
-//                  呼吸環只跟時間（同 t ⇒ 同 halo，唔管 kW）
+//    ⑥ 口徑分工：形態只跟 kW（同 kW ⇒ 同 vr/vt/tail，同 kW 唔同幀距亦同）；
+//                  §171 刪咗核心呼吸環 ⇒ 時間構造上再都推唔到任何形態
 //    ⑦ 確定性    ：成條劇本跑兩次，逐幀 fb 哈希完全相同
-//    ⑧ 有嘢畫    ：每條劇本繪製段都有亮格（堵死「成場唔畫都算收斂」呢類假 PASS）
+//    ⑧ 有嘢畫    ：每條劇本繪製段都有亮格，而且墨必須**鋪喺環帶嘅多個半徑帶**
+//                  （§171 案底：cf_polar 位移寫錯 ⇒ 成班粒被環帶閘 100% 拒收，屏上淨返
+//                   一圈 Bresenham 環 ⇒ 淨計「有冇亮格」會畀嗰一圈假著通过）
 //
 //  回報（用家要求嘅「DRAM 與每幀落筆像素賬」，唔係閘）：池帳／每幀光柵嘗試格數／
 //    推送帶高 ×0.06 ms（§131 模型）。
@@ -34,8 +36,12 @@
 #endif
 
 #define FB_N ((size_t)CF_SCREEN * CF_SCREEN)
-#define INK_FLOOR 120      // 閘⑧ 下限：40 粒場任何一段都應該有呢多格亮墨（唔係規格數，
-                           //   純為堵死「成場唔畫都算收斂」呢類假 PASS）
+#define INK_FLOOR 200      // 閘⑧ 亮格下限：食**最窄嗰條繪製路**，唔准為咗數字靚而抬
+                           //   （實測全幀 582／細 slice(16) 316／細 slice(7) 271——細 slice
+                           //   每幀只畫到入刀嗰截，呢個係路徑形態唔係故障）
+#define CF_R_BUCKET_PX 16  // 閘⑧ 半徑帶寬（由 CF_R_IN..CF_R_OUT 推 ⇒ 8 帶，唔准抄死數）
+#define BKT_FLOOR 5        // 閘⑧ 半徑帶下限：向心場嘅定義就係「成班粒散喺 90..216 成條
+                           //   路徑」，得返一兩帶＝場根本冇鋪開（旧版得 1 帶，正正被捉住）
 
 // ----------------------------------------------------------------------------
 // 假面板＋推送錄像（行距 466、圓心 233：同板一口徑）
@@ -118,6 +124,30 @@ static long residue(void) {                      // 場自己嘅亮格（前景�
     for (size_t i = 0; i < FB_N; i++) if (g_fb[i] != 0 && !g_fg[i]) n++;
     return n;
 }
+
+// 閘⑧ 半徑分佈：同一趟掃描順手計「亮格覆蓋幾多個 16 px 半徑帶」。
+//   帶界全部由 CF_R_IN／CF_R_OUT／CF_R_BUCKET_PX 推出（唔准抄死數），唔使開根號：
+//   逐格同上一條帶界嘅平方比較（平方差 ≤ 216²，int32 足夠）。
+static void ink_stats(long* n_out, int* bkt_out) {
+    const int nb = (CF_R_OUT - CF_R_IN) / CF_R_BUCKET_PX;   // 8 帶
+    int bmap = 0;
+    long n = 0;
+    for (int y = 0; y < CF_SCREEN; y++)
+        for (int x = 0; x < CF_SCREEN; x++) {
+            if (g_fb[idx(x, y)] == 0 || g_fg[idx(x, y)]) continue;
+            n++;
+            const int dx = x - CF_C, dy = y - CF_C;
+            const int32_t r2 = dx * dx + dy * dy;
+            int b = 0;
+            for (int k = 0; k < nb; k++)
+                if (r2 >= (CF_R_IN + k * CF_R_BUCKET_PX) * (CF_R_IN + k * CF_R_BUCKET_PX)) b = k;
+            bmap |= 1 << b;
+        }
+    int c = 0;
+    for (int k = 0; k < nb; k++) if (bmap & (1 << k)) c++;
+    *n_out = n;
+    *bkt_out = c;
+}
 static uint32_t fb_hash(void) {
     uint32_t h = 2166136261u;
     const uint8_t* b = (const uint8_t*)g_fb;
@@ -187,6 +217,7 @@ struct Audit {
 static Audit g_a;
 static uint32_t g_run_hash = 0;                   // 閘⑦：逐幀 fb 哈希串連
 static long g_run_peak = 0;                       // 閘⑧：本劇本繪製段嘅盤上亮格峰值
+static int g_run_peak_bkt = 0;                    // 閘⑧：同一幀嘅半徑帶覆蓋數
 
 // mode 0 = flush 全幀順風車／1 = 閒置 present() 補推／2 = LVGL 脏區細 slice 連環
 //          ／3 = 板上真實混行（奇數幀細 slice、偶數幀 present）
@@ -240,8 +271,11 @@ static void run_frame(int32_t kw_q8, int on, uint32_t t_ms, int mode, int slice_
             }
         }
     }
-    const long ink = residue();
-    if (ink > g_run_peak) g_run_peak = ink;
+    long ink = 0;
+    int bkt = 0;
+    ink_stats(&ink, &bkt);
+    if (ink > g_run_peak) { g_run_peak = ink; g_run_peak_bkt = bkt; }
+    else if (ink == g_run_peak && bkt > g_run_peak_bkt) g_run_peak_bkt = bkt;
     observe_new_ink();
     //   哈希只串連 fb 逐幀值（唔准混入全局幀數：咁樣兩次劇本嘅幀數一定唔同，
     //   閘⑦ 就變咗恒 FAIL 而捉唔到真嘅非確定性）。
@@ -254,7 +288,7 @@ static void run_frame(int32_t kw_q8, int on, uint32_t t_ms, int mode, int slice_
 //   mode 入場／高峰用邊條繪製路徑，exit_mode 退場用邊條（mode 2 一定要配 exit_mode 1，
 //   判詞先至係「延後但唔漏」——見 run_frame 檔頭）。
 // ----------------------------------------------------------------------------
-struct Outcome { long residue; int pending; uint32_t hash; long peak; };
+struct Outcome { long residue; int pending; uint32_t hash; long peak; int peak_bkt; };
 static Outcome run_scenario(int mode, int slice_step, int32_t kw_peak_q8, int in_peak,
                             int exit_mode) {
     memset(g_fb, 0, sizeof g_fb);
@@ -267,6 +301,7 @@ static Outcome run_scenario(int mode, int slice_step, int32_t kw_peak_q8, int in
     fg_measure();
     g_run_hash = 0;
     g_run_peak = 0;
+    g_run_peak_bkt = 0;
 
     uint32_t t = 1000u;
     const int step = 33;
@@ -281,6 +316,7 @@ static Outcome run_scenario(int mode, int slice_step, int32_t kw_peak_q8, int in
     for (int k = 0; k < 40; k++, f++)                                // 0 kW 都有嘅細尾
         run_frame(0, 1, t, mode, slice_step, f), t += (uint32_t)step;
     o.peak = g_run_peak;                                             // ⑧ 有嘢畫（繪製段峰值）
+    o.peak_bkt = g_run_peak_bkt;
     if (o.peak > g_a.peak_ink) g_a.peak_ink = o.peak;
     for (int k = 0; k < 20; k++, f++)                                // 拔槍：on=0
         run_frame(0, 0, t, exit_mode, slice_step, f), t += (uint32_t)step;
@@ -297,7 +333,7 @@ static Outcome run_scenario(int mode, int slice_step, int32_t kw_peak_q8, int in
 // 閘⑥：只食 getter，唔碰 fb——「kW 推形態、時間推呼吸環」呢條分工要可以用數對帳。
 //   淡入要 ~2 s 先有物理值（level==0 時 updateField 早退），故每種刻度跑足先讀。
 // ----------------------------------------------------------------------------
-struct Probe { int vr, vt, tail, halo; bool dc; };
+struct Probe { int vr, vt, tail; bool dc; };
 static Probe probe_kw(int32_t kw_q8, int frames, int step_ms) {
     ChargeEnergyField::init();
     uint32_t t = 1000u;
@@ -309,7 +345,6 @@ static Probe probe_kw(int32_t kw_q8, int frames, int step_ms) {
     p.vr = ChargeEnergyField::vrQ8();
     p.vt = ChargeEnergyField::vtQ8();
     p.tail = ChargeEnergyField::tailPx();
-    p.halo = ChargeEnergyField::haloR();
     p.dc = ChargeEnergyField::isDc();
     return p;
 }
@@ -318,11 +353,11 @@ int main(void) {
     char b[192];
 
     printf("=== ChargeEnergyField 真碼 host 驗收 ===\n");
-    printf("面板 %dx%d 圓心 %d｜環帶 %d..%d px｜池 %d 粒｜呼吸環 r%d±%d\n\n",
+    printf("面板 %dx%d 圓心 %d｜環帶 %d..%d px｜池 %d 粒｜半徑帶 %d 條×%d px\n\n",
            CF_SCREEN, CF_SCREEN, CF_C, CF_R_IN, CF_R_OUT, CF_MAX_PARTICLES,
-           CF_HALO_R, CF_HALO_AMP_PX);
+           (CF_R_OUT - CF_R_IN) / CF_R_BUCKET_PX, CF_R_BUCKET_PX);
 
-    // —— ⑥ 三口徑分工 ——
+    // —— ⑥ 口徑分工 ——
     {
         const int32_t kws[] = { 0, 5 * 256, 11 * 256, 24 * 256, 25 * 256,
                                 50 * 256, 150 * 256, 250 * 256, 350 * 256, 999 * 256 };
@@ -341,16 +376,11 @@ int main(void) {
         const Probe pa = probe_kw(150 * 256, 80, 33);
         const Probe pb = probe_kw(150 * 256, 27, 100);
         const bool decoupled = (pa.vr == pb.vr && pa.vt == pb.vt && pa.tail == pb.tail);
-        // 呼吸環只食時間：同一 t 落唔同 kW ⇒ halo 相同；唔同 t ⇒ 可以唔同
-        const Probe h1 = probe_kw(11 * 256, 80, 33);
-        const Probe h2 = probe_kw(250 * 256, 80, 33);
-        const bool halo_time_only = (h1.halo == h2.halo);
         snprintf(b, sizeof b, "vr %d..%d Q8｜tail %d..%d px（閘 %d..%d）｜25 kW 翻表 %s｜"
-                              "幀距脫鈐 %s｜halo 只食時間 %s",
+                              "幀距脫鈐 %s",
                  ps[0].vr, ps[n-1].vr, ps[0].tail, ps[n-1].tail,
-                 CF_TAIL_BASE, CF_TAIL_MAX, flip ? "OK" : "錯",
-                 decoupled ? "OK" : "錯", halo_time_only ? "OK" : "錯");
-        check(mono && clipped && flip && decoupled && halo_time_only, "⑥ 口徑分工", b);
+                 CF_TAIL_BASE, CF_TAIL_MAX, flip ? "OK" : "錯", decoupled ? "OK" : "錯");
+        check(mono && clipped && flip && decoupled, "⑥ 口徑分工", b);
     }
 
     // —— 六條劇本：三條繪製路徑 ×（完整入場／半途硬切），加混行 ＋ 「細 slice 延後但唔漏」
@@ -371,9 +401,9 @@ int main(void) {
         if (o.residue != 0 || o.pending != 0) dump_residue(o.residue);
         // ⑧ 有嘢畫：收斂閘本身會畀「成場唔畫」輕鬆穿過（residue=0），所以必須另外
         //    計亮格——細 slice 劇本最早嘅故障就係「簿記收口、屏上一粒都冇」。
-        snprintf(b, sizeof b, "%s：繪製段峰值 %ld 格（下限 %d）",
-                 sc[i].what, o.peak, INK_FLOOR);
-        check(o.peak >= INK_FLOOR, "⑧ 有嘢畫", b);
+        snprintf(b, sizeof b, "%s：繪製段峰值 %ld 格／%d 條半徑帶（下限 %d 格、%d 帶）",
+                 sc[i].what, o.peak, o.peak_bkt, INK_FLOOR, BKT_FLOOR);
+        check(o.peak >= INK_FLOOR && o.peak_bkt >= BKT_FLOOR, "⑧ 有嘢畫", b);
     }
 
     // —— ⑦ 確定性：同一劇本連跑兩次，哈希必相同（init() 清唔淨嘅狀態就係靠呢條捉）——
@@ -430,9 +460,9 @@ int main(void) {
         printf("DRAM 池：%d B（粒子池 40x28=1,120 B ＋ LUT 2x32 B ＋ 共用弦表 2,048 B）\n",
                pool);
         const double avg_push_rows = g_push_n ? (double)g_push_rows_sum / (double)g_push_n : 0.0;
-        printf("光柵嘗試：%u 格 / %d 幀 = %.1f 格/幀（峰盤上亮格 %ld px）\n",
+        printf("光柵嘗試：%u 格 / %d 幀 = %.1f 格/幀（峰盤上亮格 %ld px，閘⑧ 下限 %d）\n",
                g_a.px_sum, g_a.frames, (double)g_a.px_sum / (double)(g_a.frames ? g_a.frames : 1),
-               g_a.peak_ink);
+               g_a.peak_ink, INK_FLOOR);
         printf("推送帶：%d 次，均 %.1f 行（%d..%d 行）×0.06 ms = %.1f ms/推送（§131 模型）\n",
                g_push_n, avg_push_rows, g_push_min_rows == (1 << 30) ? 0 : g_push_min_rows,
                g_push_max_rows, avg_push_rows * 0.06);

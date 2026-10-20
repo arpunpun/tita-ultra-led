@@ -808,7 +808,15 @@ bool BleGalaxyRadar::present(uint32_t now_ms) {
 // ----------------------------------------------------------------------------
 void BleGalaxyRadar::radioTick(uint8_t gear, uint32_t now_ms) {
     if (!s_window_enabled) return;
-    if (gear != 'P') return;
+    // §173：離開 P 唔單止「唔准起新窗」，仲要把**已經喺飛**嘅窗尾即刻收返（最多 1 s
+    //   50% duty 嘅 active scan 唔准拖住車況鏈嘅檔位／車速事件幀）。射頻擁有權仍然只有
+    //   TeslaSerial 一份：呢度只係轉講「唔使再掃」，唔准喺本檔直接碰 NimBLEScan 單例。
+    if (gear != 'P') {
+        if (g_TeslaSerial.releaseObservedScanWindow()) {
+            Serial.println("[BG] scan window closed (left P)");
+        }
+        return;
+    }
     if (s_last_window_ms != 0 &&
         (uint32_t)(now_ms - s_last_window_ms) < BG_WINDOW_PERIOD_MS) return;
     if (g_TeslaSerial.requestObservedScanWindow(BG_WINDOW_MS)) {

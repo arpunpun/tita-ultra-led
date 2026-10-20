@@ -75,11 +75,6 @@ static int      s_level = 0;             // 淡入/淡出閘（0＝完全不畫�
 static uint32_t s_fade_acc = 0;          // 入場計時（檔案層級：init() 要清得返，見下面紅字）
 static uint32_t s_fade_acc_off = 0;      // 退場計時
 static int      s_dc = 0;                // 本幀色表（繪製輸入；擦除食逐粒 plut）
-static int32_t  s_halo_off = 0;          // 呼吸環本幀徑向偏移（−2..+2 px）
-static int      s_halo_li = 0;
-static int16_t  s_halo_pr = 0;           // 上幀環半徑（憑證）
-static uint8_t  s_halo_pli = 0, s_halo_plut = 0, s_halo_drawn = 0;
-static uint32_t s_halo_phid = 0;
 static uint32_t s_last_now_ms = 0, s_last_push_ms = 0, s_frame_id = 1;
 static const ChargeEnergyField::Port* s_port = nullptr;
 // —— 成本/行為取證（只俾 HUD_DEBUG_UI 嗰行 [CF] 食；唔係第二份物理狀態）——
@@ -107,12 +102,15 @@ static inline bool cf_in_band(int x, int y) {
 }
 
 // 極座標 → 屏幕格（全部整數移位；負數算術右移＝確定性，繪製同結清必然同一格）。
-//   r_q8 × cos_q14 = r·cos·2^20 ⇒ >>20 落返整 px。
+//   ⚠ 位移口徑必照 bg_polar：先 `>>8` 落返整 px，再乘 Q14 弦值 `>>14`。舊版一次過 `>>20`
+//     （r_q8 2^8 × 弦 2^14 = 2^22，唔係 2^20）⇒ 半徑被放大 4 倍 ⇒ 40 粒全部落到環帶閘
+//     之外、被閘① 100% 拒收 ⇒ 板上同 host 都係「簿記正常、屏上一粒都冇」（嗰時屏上淨返
+//     睇得住嘅一圈係食 Bresenham、唔經本函數嘅核心呼吸環，§171 已按用家口徑刪走）。
+//     呢條案底留喺度：改弦表口徑一定要連呢個位移一齊改，而且 host 閘⑧ 要食半徑分佈。
 static inline void cf_polar(int32_t r_q8, uint16_t th, int* x, int* y) {
-    const int32_t rx = ((r_q8 * (int32_t)hud_cos_q14(th)) >> 20);
-    const int32_t ry = ((r_q8 * (int32_t)hud_sin_q14(th)) >> 20);
-    *x = CF_C + (int)rx;
-    *y = CF_C + (int)ry;
+    const int32_t r = r_q8 >> 8;                     // 先落返整 px（口徑照 bg_polar，唔准改）
+    *x = CF_C + ((int32_t)hud_cos_q14(th) * r >> 14);
+    *y = CF_C + ((int32_t)hud_sin_q14(th) * r >> 14);
 }
 
 // 重生：向心場嘅「新粒子」由外緣帶擲一個半徑＋隨機角（用家規格 195..214）。
@@ -145,8 +143,6 @@ void ChargeEnergyField::init() {
     s_tail_px = CF_TAIL_BASE; s_cells = CF_TAIL_BASE / CF_TAIL_CELL_PX;
     s_level = 0; s_dc = 0;
     s_fade_acc = 0; s_fade_acc_off = 0;
-    s_halo_off = 0; s_halo_li = 0;
-    s_halo_pr = 0; s_halo_pli = 0; s_halo_plut = 0; s_halo_drawn = 0; s_halo_phid = 0;
     s_last_now_ms = 0; s_last_push_ms = 0; s_frame_id = 1;
     s_band_rows = 0; s_stat_px = 0;
 }
@@ -190,7 +186,7 @@ void ChargeEnergyField::updateField(int32_t power_kw_q8, int on, uint32_t now_ms
             s_fade_acc_off = 0;
             s_vr_q8 = 0; s_vt_q8 = 0;
             s_tail_px = CF_TAIL_BASE; s_cells = CF_TAIL_BASE / CF_TAIL_CELL_PX;
-            s_dc = 0; s_halo_off = 0; s_halo_li = 0;
+            s_dc = 0;
         }
     }
     if (s_level == 0) return;                      // 退場中照樣要推多一次擦殘影（present 嗰邊計）
@@ -198,7 +194,7 @@ void ChargeEnergyField::updateField(int32_t power_kw_q8, int on, uint32_t now_ms
     // —— 色表：一刀決定成場係「冰青」定「霓虹綠」（總線冇 AC／DC 欄 ⇒ 功率代理）——
     s_dc = (power_kw_q8 >= CF_DC_KW_Q8) ? 1 : 0;
 
-    // —— 三口徑分工：kw 推流速＋尾長；r 推色階；時間只推呼吸環 ——
+    // —— 口徑分工：kw 推流速＋尾長＋翻色；r 推色階（§171 刪走呼吸環 ⇒ 時間唔推任何形態）——
     s_vr_q8 = CF_V_R_BASE_Q8 + (int32_t)((power_kw_q8 * CF_V_R_NUM) / CF_V_R_DEN);
     s_vt_q8 = CF_V_T_BASE_Q8 + (int32_t)((power_kw_q8 * CF_V_T_NUM) / CF_V_T_DEN);
     s_tail_px = cf_clampi(CF_TAIL_BASE +
@@ -206,15 +202,6 @@ void ChargeEnergyField::updateField(int32_t power_kw_q8, int on, uint32_t now_ms
                           CF_TAIL_BASE, CF_TAIL_MAX);
     s_cells = s_tail_px / CF_TAIL_CELL_PX;
     if (s_cells > CF_TAIL_CELLS_MAX) s_cells = CF_TAIL_CELLS_MAX;   // 光柵步數有界（＋憑證 u8 唔准溢位）
-
-    // —— 核心呼吸環：只食時間 ⇒ 同粒子形態零耦合（幅度高、色階跟住逆位）——
-    {
-        const uint16_t th_q16 = (uint16_t)(((uint32_t)(now_ms % CF_HALO_PERIOD_MS) * 65536u)
-                                           / CF_HALO_PERIOD_MS);
-        const int32_t s14 = (int32_t)hud_sin_q14(th_q16);        // ±16384
-        s_halo_off = (s14 * CF_HALO_AMP_PX) >> 14;               // −2..+2 px
-        s_halo_li = cf_clampi(CF_HALO_LI_BASE - (int)s_halo_off, 0, CF_LEVELS - 1);
-    }
 
     // —— 逐粒推進（每粒兩條乘加＋一次除法 ⇒ 40 粒全幀 0.02 ms 級）——
     for (int i = 0; i < CF_MAX_PARTICLES; i++) {
@@ -300,34 +287,6 @@ static void cf_cells(uint16_t* buf, int y_base, int y_first, int y_last,
     }
 }
 
-// 核心呼吸能量環：中點圓（Bresenham）——8 重對稱、每步 x+1 ⇒ 周長 1 px 連續、零三角函數。
-//   ⚠ 唔准改做極座標取樣：r=93 周長 584 px，512 樣本步距 1.14 px，喺 45° 帶 rounding
-//     會攞到 2 px 縫 ⇒ 環睇落係虛線（§157 嗰场「樣本距 5.5 px ⇒ cardinal 豁口」同款根因，
-//     只係幅度細到睇唔睇得見嘅分別）。
-//   ⚠ 呢段同 BleGalaxyRadar.cpp 嗰份 bg_ring_at 形式上重咗 12 行：兩檔各自嘅落筆閘
-//     （黑像素＋環帶）唔同、而且 HUD_BLEGALAXY／HUD_CHARGE_FIELD 係**互相獨立**嘅編譯閘
-//     ⇒ 抽公共符號會令出貨環境拖入另一檔，屬得不償失。抄手風險由「八對稱點＋一步 d
-//     更新」呢 12 行零可調參數嚟封死（冇參數就冇漂移空間）。
-static void cf_circle(uint16_t* buf, int y_base, int y_first, int y_last,
-                      int r, uint16_t col, int erase, int* lo, int* hi) {
-    if (lo && hi) { if (CF_C - r < *lo) *lo = CF_C - r; if (CF_C + r > *hi) *hi = CF_C + r; }
-    if (buf == nullptr || r <= 0) return;
-    int x = 0, y = r, d = 3 - 2 * r;
-    while (x <= y) {
-        cf_put(buf, y_base, y_first, y_last, CF_C + x, CF_C - y, col, erase);
-        cf_put(buf, y_base, y_first, y_last, CF_C - x, CF_C - y, col, erase);
-        cf_put(buf, y_base, y_first, y_last, CF_C + x, CF_C + y, col, erase);
-        cf_put(buf, y_base, y_first, y_last, CF_C - x, CF_C + y, col, erase);
-        cf_put(buf, y_base, y_first, y_last, CF_C + y, CF_C - x, col, erase);
-        cf_put(buf, y_base, y_first, y_last, CF_C - y, CF_C - x, col, erase);
-        cf_put(buf, y_base, y_first, y_last, CF_C + y, CF_C + x, col, erase);
-        cf_put(buf, y_base, y_first, y_last, CF_C - y, CF_C + x, col, erase);
-        if (d < 0) { d += 4 * x + 6; }
-        else       { d += 4 * (x - y) + 10; y--; }
-        x++;
-    }
-}
-
 static void cf_paint_slice(uint16_t* buf, int y_base, int y_first, int y_last) {
     const bool drawing = (s_level > 0);
     const uint16_t* lut = s_dc ? s_lut_dc : s_lut_ac;
@@ -347,12 +306,6 @@ static void cf_paint_slice(uint16_t* buf, int y_base, int y_first, int y_last) {
                  p.pli, p.plut ? s_lut_dc : s_lut_ac, 1, &lo, &hi);
         if (cf_clampi(lo, 0, CF_SCREEN - 1) >= y_first &&
             cf_clampi(hi, 0, CF_SCREEN - 1) <= y_last) p.pdrawn = 0;
-    }
-    if (s_halo_drawn && s_halo_phid != s_frame_id) {
-        const uint16_t hcol = (s_halo_plut ? s_lut_dc : s_lut_ac)[s_halo_pli];
-        cf_circle(buf, y_base, y_first, y_last, (int)s_halo_pr, hcol, 1, nullptr, nullptr);
-        if (cf_clampi(CF_C - s_halo_pr, 0, CF_SCREEN - 1) >= y_first &&
-            cf_clampi(CF_C + s_halo_pr, 0, CF_SCREEN - 1) <= y_last) s_halo_drawn = 0;
     }
     if (!drawing) return;
 
@@ -375,26 +328,10 @@ static void cf_paint_slice(uint16_t* buf, int y_base, int y_first, int y_last) {
         p.pli = (uint8_t)li; p.plut = (uint8_t)s_dc;
         p.phid = s_frame_id; p.pdrawn = 1;
     }
-    {   // 呼吸環喺粒子之後（同色表、同閘）：粒子頭優先據位，環只補縫
-        //   ⚠ §168 紅線同樣食呢粒環：上幀環未**成條**結清（細 slice 只擦到一截）就唔准
-        //     畫新環——否則 s_halo_pr/pli 俾人覆蓋，擦唔走嗰半圈永遠冇人認領。host 真碼
-        //     收斂閘實測過：冇呢條閘，細 slice 劇本退場後留低成圈 y139..327 殘影 1,994 格
-        //     而 pendingDrawn()=0（簿記自以為清乾淨＝最難嘅一種漏）。
-        if (s_halo_drawn && s_halo_phid != s_frame_id) { /* 本幀唔准畫新環 */ }
-        else {
-            const uint16_t hr = (int16_t)(CF_HALO_R + (int)s_halo_off);
-            const int li = cf_clampi(s_halo_li, 0, s_level - 1);
-            if (li >= CF_DRAW_MIN_LI) {
-                cf_circle(buf, y_base, y_first, y_last, (int)hr, lut[li], 0, nullptr, nullptr);
-                s_halo_pr = hr; s_halo_pli = (uint8_t)li; s_halo_plut = (uint8_t)s_dc;
-                s_halo_phid = s_frame_id; s_halo_drawn = 1;
-            }
-        }
-    }
 }
 
 // §152 推送帶聯集：「待擦嘅上幀一筆 ∪ 待畫嘅本幀一筆」（漏咗要擦嗰啲就係條碼根因）。
-//   行範圍一律食 cf_cells／cf_circle 同一份幾何，唔准喺呢度抄第二個 ±1。
+//   行範圍一律食 cf_cells 同一份幾何，唔准喺呢度抄第二個 ±1。
 static bool cf_active_band(int* y0o, int* y1o) {
     int y0 = CF_SCREEN, y1 = -1;
     for (int i = 0; i < CF_MAX_PARTICLES; i++) {
@@ -407,15 +344,6 @@ static bool cf_active_band(int* y0o, int* y1o) {
             cf_cells(nullptr, 0, 0, CF_SCREEN - 1, p.r_q8, p.th, p.cells, p.dth,
                      0, s_dc ? s_lut_dc : s_lut_ac, 0, &y0, &y1);
         }
-    }
-    if (s_halo_drawn && s_halo_phid != s_frame_id) {            // 待擦嘅環
-        if (CF_C - s_halo_pr < y0) y0 = CF_C - s_halo_pr;
-        if (CF_C + s_halo_pr > y1) y1 = CF_C + s_halo_pr;
-    }
-    if (s_level > 0) {                                          // 待畫嘅環
-        const int hr = CF_HALO_R + (int)s_halo_off;
-        if (CF_C - hr < y0) y0 = CF_C - hr;
-        if (CF_C + hr > y1) y1 = CF_C + hr;
     }
     if (y1 < y0) { s_band_rows = 0; return false; }
     // 帶高一律先鉗返落面板（0..465）先准計——present() 推嘅就係鉗後嘅範圍，攞原始坐標
@@ -464,8 +392,8 @@ bool ChargeEnergyField::present(uint32_t now_ms) {
 //   · NaviUI.cpp：P 檔充電版面段＝本檔唯一 updateField/present 呼叫點，唔准第二處。
 //
 // 取證判詞（上板先收口，HUD_DEBUG_UI）：1 Hz 印
-//   [CF] lvl= act= kw= dc= vr= vt= tail= halo= n= rows= px= drawn=
-//     · vr=/vt=/tail= 同 [CF] kw= 對帳 ⇒ 三口徑分工有冇跑偏（kw 升而 tail 唔升＝斷咗鏈）；
+//   [CF] lvl= act= kw= dc= vr= vt= tail= n= rows= px= drawn=
+//     · vr=/vt=/tail= 同 [CF] kw= 對帳 ⇒ 口徑分工有冇跑偏（kw 升而 tail 唔升＝斷咗鏈）；
 //     · dc= 係 AC／DC 代理線唯一可見證據（25 kW 上下應翻表）；
 //     · rows= ×0.06 ms（§131 推送模型）＝推送賬；px/s ÷ 幀率＝每幀光柵嘗試格數＝光柵賬；
 //     · drawn= 退場之後必須落到 0（唔係 0 ＝ self-erase 冇收口，即判死）。
@@ -480,7 +408,6 @@ bool ChargeEnergyField::isActive()   { return s_level > 0; }
 int  ChargeEnergyField::vrQ8()       { return (int)s_vr_q8; }
 int  ChargeEnergyField::vtQ8()       { return (int)s_vt_q8; }
 int  ChargeEnergyField::tailPx()     { return s_tail_px; }
-int  ChargeEnergyField::haloR()      { return CF_HALO_R + (int)s_halo_off; }
 bool ChargeEnergyField::isDc()       { return s_dc != 0; }
 int  ChargeEnergyField::lastBandRows() { return s_band_rows; }
 uint32_t ChargeEnergyField::drainPixelStat() {
@@ -490,7 +417,7 @@ uint32_t ChargeEnergyField::drainPixelStat() {
 }
 
 int ChargeEnergyField::pendingDrawn() {
-    int n = s_halo_drawn ? 1 : 0;
+int n = 0;
     for (int i = 0; i < CF_MAX_PARTICLES; i++) if (s_p[i].pdrawn) n++;
     return n;
 }

@@ -909,6 +909,18 @@ bool TeslaSerial::requestObservedScanWindow(uint16_t duration_ms) {
                   (unsigned)dur_s);
     return true;
 }
+
+bool TeslaSerial::releaseObservedScanWindow() {
+    if (s_radioPaused) return false;                    // config mode 已 deinit 棧
+    if (!NimBLEDevice::getInitialized()) return false;  // 棧未來過 ⇒ 冇窗可收
+    //   ★ 同「起窗」用同一把拒絕條件（鐵律 7）：連線中／未連線 ⇒ 而家行緊嘅掃描屬
+    //     重連引擎，呢度閂咗就係「越睇越連唔到」嗰類反向故障。
+    if (!s_nimbleClientConnected || s_nimbleClientConnecting) return false;
+    NimBLEScan* pScan = NimBLEDevice::getScan();
+    if (pScan == nullptr || !pScan->isScanning()) return false;
+    pScan->stop();          // NimBLEScan::stop() 內部 clearResults()（m_maxResults==0 路徑）
+    return true;
+}
 #endif  // HUD_BLEGALAXY
 
 void TeslaSerial::connectNimBleTarget(const void* devPtr) {

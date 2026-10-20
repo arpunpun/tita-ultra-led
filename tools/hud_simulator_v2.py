@@ -312,7 +312,7 @@ CS_TAU_LON_MS = 90         # 縱向 EMA τ（§157 180→90，跟手）
 CS_TAU_LAT_MS = 90         # 橫向 EMA τ
 CS_BRAKE_HOLD_MS = 500     # 熱調（紅/琥珀）保持窗
 CS_LEVELS = 16             # 淡入淡出級數
-CS_FADE_STEP_PER_S = 8     # 每秒 8 級 ⇒ 入/退場 2 s
+CS_FADE_STEP_PER_S = 32    # §173：每秒 32 級 ⇒ 入/退場 0.5 s（旧 8 ⇒ 2 s＝交棒 delay 嘅載體）
 CS_FRAME_DT_MIN = 8        # 幀距鉗位下限（固件係 `cs_clampi((int)dt, 8, 250)` 字面量，冇 #define）
 CS_FRAME_DT_MAX = 250      # 幀距鉗位上限（同上）
 
@@ -330,7 +330,7 @@ CS_RAIL = 298              # 重生平面 = R_OUT + LEN_MAX
 #   落煞／回收由「稍微慢咗」升級做**成場向上掃**（用家判詞②）；下限食 |vy| ⇒ 反轉照郁。
 #   ⚠ §159 起 |G| 加成係**恒正**（舊版負 G 減速嗰條路構造上冇咗）：煞車係「向上掃得更快」
 #     而唔係「慢落嚟」⇒ 呢度唔准再寫 `if g>0 … elif g<0 …` 兩向加減（會同固件分岔）。
-CS_FLOW_BASE_Q8 = 10240    # 40 px/s 漂移（v=0 都郁）
+CS_FLOW_BASE_Q8 = 25600    # 100 px/s 恆動底（§172：40→100；v=0 都郁）
 CS_FLOW_K_Q8 = 1760        # px/s ≈ 6.9·(m/s)
 CS_FLOW_G_SHIFT = 9        # |flow| += |flow|·|g|/512
 CS_FLOW_MIN_Q8 = 5120      # 20 px/s **大小**下限（反轉向上掃之後都要郁）
@@ -781,7 +781,7 @@ def _sc_gclamp(p):
 
 
 def _sc_hold(p):
-    """⑤D 檔靜止漂浮：v=0、G=0 ⇒ flow 食 CS_FLOW_BASE_Q8（40 px/s）、L=0 ⇒ 全場**圓點**
+    """⑤D 檔靜止漂浮：v=0、G=0 ⇒ flow 食 CS_FLOW_BASE_Q8（§172 起 100 px/s）、L=0 ⇒ 全場**圓點**
     （參考圖 111 km/h@0 G 就係圓點；旧 §157 嘅速度加性底會喺呢度憑空拉丝，已刪）。"""
     return {"gear": "D", "uiSpeed": 0, "accelLongitudinal": 0, "accelLateral": 0}
 
@@ -1857,7 +1857,7 @@ def _v2_selfcheck() -> int:
             bad += 1
 
     # 0) 鏡像常數 ⇄ 固件**逐格對帳**（要喺最前面：下面全部數值斷言——剪切 ±CS_TILT_MAX、
-    #    flow 40→346 px/s、sf 7/15/27/45 px——都以呢批常數為前提 ⇒ 固件郁咗一粒而呢度冇跟，
+    #    flow 100→406 px/s（§172 抬底）、sf 7/15/27/45 px——都以呢批常數為前提 ⇒ 固件郁咗一粒而呢度冇跟，
     #    期望值就集體過時，面板吐嘅「預測 sf」就係錯嘢（錯嘅判詞比冇判詞更糟）。
     #    ⚠ 覆蓋下限 40（§159 實算 compared=50：37 粒 CS_* ＋ 2 粒幀距鉗位 ＋ 6 粒餵方 GM_*/FSD_*）：
     #      正則失效／檔頭改結構 ⇒ 共同欄跌穿即報，唔准等到低過舊下限 30 先覺。
@@ -1991,12 +1991,34 @@ def _v2_selfcheck() -> int:
           m_b.flow_q8 == m_a.flow_q8 and m_b.flow_sgn != m_a.flow_sgn,
           f"{m_b.flow_q8}=={m_a.flow_q8}｜sgn {m_b.flow_sgn}/{m_a.flow_sgn}")
     #     ⚠ 舊閘「−120 raw ⇒ flow 拖到 CS_FLOW_MIN_Q8」已刪：§159 加成改做恒正之後，
-    #       flow 大小永遠 ≥ base(10240) > min(5120) ⇒ 下限構造上**休眠**。呢條要老實講：
+    #       flow 大小永遠 ≥ base(25600) > min(5120) ⇒ 下限構造上**休眠**。呢條要老實講：
     #       唔係 bug（佢係保險絲：萬一將來 base 落低過 min，照頂住唔准凍屏），亦唔准
     #       繼續畀枱架吐一個板上唔會發生嘅「拖到下限」判詞。
     check("flow 下限休眠中（base ≥ min ⇒ 恒頂唔到），但不變量 |vy| ≥ min 照守",
           CS_FLOW_BASE_Q8 >= CS_FLOW_MIN_Q8 and m_b.flow_q8 >= CS_FLOW_MIN_Q8,
           f"base={CS_FLOW_BASE_Q8} min={CS_FLOW_MIN_Q8}")
+    # 7e) §172（用家板上判詞「賽博粒子流沒有 G force 只會輕微移動」）：0 G 低中速嗰段每
+    #     **一次推送**（CS_PUSH_MIN_MS，≈30 Hz）深度 1.0 粒要郁到 ≥5 px。條數唔係審美：
+    #     圆點三帶外接 3/5/7 px ⇒ 每幀位移低過一粒本身嘅大細就係「原地震」，構造上睇唔到
+    #     方向。base=10240 嗰陣 40 km/h 實算 3.84 px/幀 ⇒ 呢條閘正正響（反證用過先落地）；
+    #     base=25600 ⇒ 5.82 px/幀（176.4 px/s × 33 ms）。⚠ 呢度釘嘅係**位移**唔係速度：K／base 邊一粒抬都要過，
+    #     但抬 K 會令 160 km/h 嗰格一齊爆（見 7a 嗰條圓點格），故本批只准抬 base。
+    m = _feed(CsGPMirror(), 0, 0, 100, 200, speed=40)
+    px_per_push = m.flow_q8 / 256.0 * CS_PUSH_MIN_MS / 1000.0
+    check("§172 0 G @40km/h 每推送幀位移 ≥ 5 px（唔准再退返原地震）",
+          px_per_push >= 5.0,
+          f"|vy|={m.flow:.1f}px/s × {CS_PUSH_MIN_MS}ms = {px_per_push:.2f} px/幀"
+          f"｜旧 base 10240 = 3.84")
+    # 7f) §173（用家「P 檔掃描時切到 D 檔有 delay」）：星場入/退場 ramp 必須 ≤0.6 s。
+    #     舊值 8 級/秒 ⇒ 16 級要 2.00 s，而 `ceiling=(s_level-1)-CS_DOT_CORE_BOOST` 再令
+    #     近帶圆點要到 level≥11（實算 1.375 s）先食返原級 ⇒ 交棒空窗係**斜率**造成嘅，
+    #     唔係雷達（BG 12 級/秒 ⇒ ≤0.5 s）。呢條閘釘嘅係「ramp 時間」唔係某粒常數：
+    #     改 CS_LEVELS 都要照過；退返 8 就響。
+    ramp_s = CS_LEVELS / float(CS_FADE_STEP_PER_S)
+    check("§173 星場入/退場 ramp ≤ 0.6 s（唔准退返 2 s 嗰格交棒空窗）",
+          ramp_s <= 0.6,
+          f"{CS_LEVELS}/{CS_FADE_STEP_PER_S} = {ramp_s:.2f}s｜旧 8 級/秒 = 2.00s"
+          f"｜近帶圆點全級起點 = {11 / float(CS_FADE_STEP_PER_S):.2f}s")
     # 7a) §158 第三條根（旧 `CS_STREAK_V_SHIFT` 速度加性底 ⇒ 0 G 都拉丝 22 px，屏上永遠
     #     係一張放射图案、「油門→拉丝」無從分辨）：呢度釘死「0 G 高速都係圓點」。
     m = _feed(CsGPMirror(), 0, 0, 100, 200, speed=160)

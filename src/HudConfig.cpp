@@ -12,7 +12,12 @@ static const char kCfgNvsVer[] = "ver";
 // 唔准「舊 NVS 嘅 6 讀成新語義嘅 6」咁靜默錯配。
 //   v1→v2（§170）：加 chg_limit ＋ ring_r 預設 232→224——舊枱架 NVS 有 232 會蓋新預設，
 //   升版先至保证「充電環真係落喺 218..224」係板上而家嘅事實，唔係我講嘅。
-static const uint16_t kCfgVersion = 2;
+//   v2→v3（§175，用家「充電上限刻記 刪除」）：`chg_limit` 連欄位一齊退場（§174 先删咗渲染，
+//   §175 按用家指令連設定欄一齊删，唔留一粒冇消費者嘅旋鈕）。照本檔頭紅線「欄位清單一改就升版」
+//   ⇒ 舊 NVS（含嗰粒孤兒 `chg_limit` key）整表作廢、全部回預設。副產物：§170 未收口嘅
+//   「板上 NVS 舊 `ring_r_out=232` 唔會自己改口」自動解決——**唔使再跑 `tools/bench_reset.sh`**，
+//   ⚠ 但枱架改過嘅亮度／節流／`led_on` 等一律回預設，重校過先至同舊板對照。
+static const uint16_t kCfgVersion = 3;
 
 static HudConfig s_cfg;   // 目前生效配置（開機套用，行中唯讀）
 
@@ -49,10 +54,6 @@ const CfgField kCfgFields[] = {
     {"ring_sweep",    "彗星掃一圈基準",    "毫秒",  500, 20000,  3000, CFG_KIND_INT, offsetof(HudConfig, ring_sweep_ms),   nullptr},
     {"soc_green",     "綠電量門檻",        "%",       2, 100,    50, CFG_KIND_INT, offsetof(HudConfig, soc_green_above),   nullptr},
     {"soc_red",       "紅電量門檻",        "%",       0,  99,    20, CFG_KIND_INT, offsetof(HudConfig, soc_red_above),     nullptr},
-    // 充電上限刻記（用家規格 80%）。⚠ 呢度係**用家設定**，唔係車嘅讀數：raw76／vdfGet
-    //   全部冇 charge limit 欄（2026-10-19 grep 實證）⇒ 唔准拿 SOC 或提示音反推填呢格。
-    //   0＝唔畫刻記（車主用「充電到滿」策略時嘅正當狀態，唔係關功能）。
-    {"chg_limit",     "充電上限刻記",      "%",       0, 100,    80, CFG_KIND_INT, offsetof(HudConfig, charge_limit_pct),  nullptr},
     {"led_on",        "LED 燈帶效果",      "",        0,   1,     1, CFG_KIND_BOOL, offsetof(HudConfig, led_enabled),      nullptr},
     {"trig_src",      "Config 觸發來源",   "",        0,   3,     0, CFG_KIND_ENUM, offsetof(HudConfig, trig_source),      kTrigSourceOpts},
     {"trig_code",     "觸發匹配碼",        "",        0, 255,   255, CFG_KIND_INT, offsetof(HudConfig, trig_code),         nullptr},
@@ -168,7 +169,7 @@ bool hudConfigSave() {
 void hudConfigLog(const char* tag) {
     Serial.printf("[CFG] src=%s br=%u/%u/%u night=%u..%u off=%u/%u/%u/%u "
                   "telem=%u fsd=%u..%u dead=%u ring=%u r=%u tail=%u sweep=%u "
-                  "soc=%u/%u chg=%u led=%u trig=%u/%u/%us\n",
+                  "soc=%u/%u led=%u trig=%u/%u/%us\n",
                   tag ? tag : "?",
                   s_cfg.bright_day, s_cfg.bright_night, s_cfg.bright_day_boost,
                   s_cfg.night_start_hour, s_cfg.night_end_hour,
@@ -178,7 +179,6 @@ void hudConfigLog(const char* tag) {
                   s_cfg.fsd_max_update_ms, s_cfg.fsd_deadband_cdeg,
                   s_cfg.ring_w, s_cfg.ring_r_out, s_cfg.ring_tail_deg,
                   s_cfg.ring_sweep_ms, s_cfg.soc_green_above, s_cfg.soc_red_above,
-                  s_cfg.charge_limit_pct,
                   s_cfg.led_enabled, s_cfg.trig_source, s_cfg.trig_code,
                   s_cfg.trig_hold_s);
 }

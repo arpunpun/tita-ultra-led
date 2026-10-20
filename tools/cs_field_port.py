@@ -515,7 +515,7 @@ def main(argv):
         mm.update(80, "D", 0, 0, 33)
         port.step(mm, 33)
     peak = port.ink
-    for _ in range(300):                       # 2 s fade out（CS_LEVELS/CS_FADE_STEP_PER_S）
+    for _ in range(300):                       # fade out（§173：CS_LEVELS/CS_FADE_STEP_PER_S = 0.5 s）
         mm.update(0, "P", 0, 0, 33)
         port.step(mm, 33)
     for _ in range(100):                       # level 已 0：present 照推，把最後一筆擦清

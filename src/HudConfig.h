@@ -53,9 +53,10 @@ struct HudConfig {
     uint16_t ring_sweep_ms;      // 0 kW 基準週期
     uint16_t soc_green_above;    // SOC 分級：> 呢值＝綠
     uint16_t soc_red_above;      // SOC 分級：<= 呢值＝紅（必須 < green）
-    uint16_t charge_limit_pct;   // 充電上限刻記（§170 用家規格；0＝唔畫）。⚠ 總線冇呢欄
-                                 //   讀取源（2026-10-19 grep 實證）⇒ 呢度係**用家設定**，
-                                 //   唔係車讀數：唔准假扮佢係 bus truth，亦唔准拿 SOC 反推。
+    // §175（用家「充電上限刻記 刪除」）：`charge_limit_pct`／NVS key `chg_limit`／`[CFG] chg=`
+    //   全部退場——§174 先刪咗渲染（環帶上嗰條 80% 徑向列），本批連旋鈕一齊拆，唔留冇消費者嘅
+    //   config 欄（升 `kCfgVersion` 3 ⇒ 舊 NVS 整表回預設）。⚠ 呢度唔係「暫時收埋」：總線本來
+    //   就冇 charge limit 讀取源（2026-10-19 grep 實證），日後若車俾到真值，先至值得再開新欄。
     // LED 燈帶
     uint16_t led_enabled;        // 0=唔 Drive（效果請求亦唔发包）
     // 進入 config mode 嘅觸發源

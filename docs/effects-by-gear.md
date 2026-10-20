@@ -81,7 +81,7 @@ lv_layer_top:
 | ④b | 未插槍（`!isChargingNow && chargeStatusCode==0`）⇒ 收起 **64×64 閃電圖標**，改用「數字＋%」（§121）嘅墨跡寬重新置中 | `NaviUI.cpp:4255-4262` |
 | ④c | 溫度膠囊喺 **P 檔常駐**（泊車＋充電中都顯示），槽位 **@CENTER(∓40, +92) ⇒ y 312..337**（車身墨帶 304 之下、狀態行墨跡 346 之上嘅純黑真空帶——§139 兩行互換後 346 位係狀態行，槽位幾何一字冇改）；D／R 照舊頂槽 y 60..86 | `NaviUI.h:103-108`, `NaviUI.cpp:3537-3601` |
 | ④d | D 檔 AP 頂帶 active 時**收溫度膠囊**（唔同警示帶搶上面空間）；AP 判據上移 hoist，唔讀物件旗標（會慢一幀） | `NaviUI.cpp:3479-3492`, `:3552-3554` |
-| ⑤ | D 檔**靜態暗灰「km/h」單位錨**：`s_kmh_label` 由死物件改成 ms18 `#68707C` @CENTER(0,+112)，可見閘 `gear=='D' && !isHold && s_fsd_opa==0` | `NaviUI.cpp:2468-2478`, `:4685-4691` |
+| ⑤ | D 檔**靜態暗灰「km/h」單位錨**：`s_kmh_label` 由死物件改成 ms18 `#68707C` @CENTER(0,+112)，可見閘 `gear=='D' && s_fsd_opa==0`（§173 刪走 `!isHold`） | `NaviUI.cpp:2468-2478`, `:4685-4691` |
 | ⑥ | TPMS 由 P/R/N 入 **D 檔首 5000 ms** 四角膠囊全Show（資料 valid 時），之後回復「淨故障先顯示」 | `NaviUI.cpp:3922-3934`, `:3969-3971` |
 
 ### 0.4 §117 實車五項回饋（本次改動；兩項係回退 §116）
@@ -190,6 +190,8 @@ lv_layer_top:
 
 **§110①**：SOC 文字**永久白**（低電量跳色已取消）；分級語意由環色獨力承載。
 **§111③（未 commit）**：充電功率唔再有右側獨立標籤，**併入狀態行** ⇒「`7.2kW 2H50M LEFT`」；>99 kW 轉整數；`kW ≤ 0.05` 唔拼；COMPLETE/STOPPED 時功率已歸零 ⇒ 最長組合 ~198px < 底帶可用寬 221px。`NaviUI.cpp:4287-4330`
+**§174（用家兩條口徑）**：①**底帶剩餘時間唔再寫 `remaining`**——`"%d min remaining"`／`"%d hr %d min remaining"` 改成 `"%d min"`／`"%d hr %d min"`（`CHARGE COMPLETE`／`CHARGE STOPPED` 兩格照守，佢哋係狀態唔係冗詞）。呢一行由 §170 起用 ms_22、line box 392..416，最長字串由 20 字變 11 字 ⇒ 半寬由 ~103 px 縮到 ~57 px，極值角 r≈192<233（**advance 估算，唔係墨跡實測**；上表「狀態行 ms16／`2H50M LEFT`」屬 §111 年代版面，已被 §170 三層排版取代）。②**充電環 80% 嗰粒點（徑向刻記）退場**：`charge_ring_repaint` 刪咗 `tick_deg`／`tick_col` 同「刻記壓過彗星色」嗰條覆寫，`NaviUI.h` 連 `CHG_LIMIT_RGB`（#E0FAFA）一齊退 ⇒ 環帶（218..224）構造上得返彗星／進度／暗軌跡三色，§168 跨模組色值零重疊帳少一格。口徑照 §173 HOLD：NVS 欄 `chg_limit`（預設 80）＋`[CFG] chg=` **保留做數據＋取證**，渲染層零消費者 ⇒ 而家改嗰粒閾值唔會改畫面；config 頁個名仍係「充電上限刻記」，改字屬用家可見文案，未擅改。
+**§175（用家「充電上限刻記 刪除」）**：唔留冇消費者嘅旋鈕 ⇒ §174 嗰個「保留做取證」嘅取捨**作廢**，連欄位一齊拆——`HudConfig` 表嗰行、`HudConfig.charge_limit_pct`、`[CFG] chg=` 全部退場，`kCfgVersion` **2→3**（照檔頭紅線「欄位清單一改就升版」）。副產物：舊枱架 NVS（含孤兒 key `chg_limit`）整表回預設 ⇒ §170 未收口嗰條「板上 NVS 舊 `ring_r_out=232` 唔會自己改口」**自動解決，唔使再跑 `tools/bench_reset.sh`**；⚠ 代价係亮度／`telem_ms`／`led_on` 等一律回預設，同舊板對照前要重校。`tools/hud_simulator.py` 嗰份**未提交**（屬 §170／LED 批）嘅鏡像仍寫 `chg=%d`＋`cfg_line_mirror_vs_firmware()`，呢檔唔屬本批檔案集、亦唔准拆 hunk ⇒ 欄位帳留返該批收口（用已入倉版本對住新固件 `--selfcheck` rc=0，已實證）。
 
 ### 2.3 充電功率點樣嚟（無純量欄位 ⇒ 累計差分）
 
@@ -218,7 +220,7 @@ lv_layer_top:
 
 ## 4. 【N 檔】
 
-* 主數字顯示文字 **「N」**，`uni_105`（HOLD 態同檔；§144① 後 HOLD 一律 `uni_105`「HOLD」，§137 嘅「H」已退場），`s_speed_box` 可見。`NaviUI.cpp:4422-4428`
+* 主數字顯示文字 **「N」**，`uni_270`（§173 核對：呢檔由始至终冇食過 `uni_105`——§137「H」用 `uni_280`、§144①「HOLD」先係 `uni_105` 唯一消費者；HOLD 顯示全面取消之後，`lv_font_uni_105` 喺成個 repo **零渲染引用**，得返 `src/lv_font_uni_105.{c,h}` 兩粒檔未刪），`s_speed_box` 可見。`NaviUI.cpp` N 檔段（`else { // 'N'`）
 * 全屏底：靜態灰 **`(65,70,80)`** premul、`cur_opa = LV_OPA_70(178)`，同一套量化＋200 ms 節流。`NaviUI.cpp:3020-3022,3094-3097`
 * 檔位徽章：bg `#281905`、border `#FF9500`、字 `#FFB432`。
 * 光毯、AP、踏板帶、TPMS、轉向以外嘅駕駛元素：**全部唔 show**（`show_fsd` 只 R/D）。
@@ -233,8 +235,8 @@ lv_layer_top:
 |---|---|
 | 字體 | 2 位 `uni_280`；≥100 ⇒ `uni_270` ＋ letter-space −10、x 偏移 −12；@CENTER(0,−7)，白 |
 | 滾動插值 | `s_speed_roll.init(max=200, step_delay=24 ms, step=1)`；**|Δ| > 6 ⇒ 直接 jumpTo**（逐位跳會每次 40–130 ms 重繪大數字） |
-| **Tile 快路徑** | 淨 D 檔、speed 10–99、`s_fsd_opa==0`、非 HOLD ⇒ 用 `uni_280` 嘅 4bpp glyph mask 喺 PSRAM 拼條，16 格 LUT `lv_color_mix(white,black,n·17)`，當 chroma-key TRUE_COLOR img 上屏。任何前提唔啱 ⇒ 落返 label 慢路 |
-| HOLD | **§144①（用家「取消 HOLD H 的顯示」）＝§137 整體退場**：`isHold` 一律「HOLD」`uni_105` @CENTER(0,−5)，**同速數係唔係 0 無關**；§137 加嘅「`isHold ∧ 車速 0` ⇒ 0 位換做巨型 `uni_280`「H」」已刪除（非 HOLD 泊定從來就食數字路徑顯示「0」，呢條冇改）。進入 HOLD 時 roll `resync()`；`s_kmh_label` HOLD 收起（可見閘 `!isHold` 冇改）。web sim `drive.ts` 已同步 |
+| **Tile 快路徑** | 淨 D 檔、speed 10–99、`s_fsd_opa==0`（§173：「非 HOLD」呢半條閘已連住 HOLD 顯示一齊退場）⇒ 用 `uni_280` 嘅 4bpp glyph mask 喺 PSRAM 拼條，16 格 LUT `lv_color_mix(white,black,n·17)`，當 chroma-key TRUE_COLOR img 上屏。任何前提唔啱 ⇒ 落返 label 慢路 |
+| HOLD | **§173（用家「HOLD 介面全面取消」）＝渲染層零消費者**：`isHold` 由「點位換字」退到「完全唔渲染」——§137 巨型「H」→ §144① 一律 `uni_105`「HOLD」→ 本批連 `if (car.isHold)` 成條分支、`s_kmh_label`／tile／加減速回饋／光毯讓幀 四條 `!isHold` 閘一齊刪，D 檔 HOLD 態照普通 D 檔畫實時速數（roll 只食 `gear` 邊沿 resync，唔再食 HOLD 邊沿）。`isHold` 本身**保留**喺數據模型＋取證（`Raw76Codec` 解码、`telemEventKey` bit8 直通、`[UI] hold=`／`[RAW76] hold=`），唔准日後為咗睇 HOLD 而喺任何渲染閘門翻食呢粒旗。⚠ 副產物：`lv_font_uni_105` 構造上再冇渲染層引用 ⇒ 鏈接器 gc-sections 把成粒 bitmap（`glyph_bitmap` 40,856 B）退出映像 ⇒ `-charge` 實測 Flash 2,465,785→2,424,841（**−40,944 B**；基準＝同一棵樹加返 §173 之前嘅形頭，逐字量過兩遍），default 出貨映像 2,444,289→2,403,181（−41,108 B），RAM 兩粒 env 各 **+8 B**（`[SWITCH]` 碼表 statics）；`nm` 確認 `lv_font_uni_105` 符號已唔喺 post-§173 elf、pre-§173 elf 有（`3c14ab18 D`），`uni_270`／`uni_280` 照在；檔未刪（`src/lv_font_uni_105.{c,h}` 留返用家決定）。⚠ web sim `drive.ts`／`naviui-spec-behavior.md` 鏡像**未跟**（呢批未碰 hud_web） |
 | 單位 | 永不顯示 MPH；`s_kmh_label` = D 檔靜態暗灰「km/h」單位錨（§116⑤，ms18 `#68707C` @CENTER(0,+112)，可見閘 `gear=='D' && !isHold && s_fsd_opa==0`） |
 | **§128 壓力訊號** | 每次 `s_speed_roll.changed()` 真寫入 ⇒ 蓋 `s_speed_digit_ms = now`；`gov_tick()` 將「500 ms 內寫過大數字」連同「光毯未收」當**高優先級动态層喺度**嘅證據（呢兩項正係本幀注定貴嘅來源）⇒ 佢哺喺度同幀距塞死同時成立先降檔。見 §1 末條 |
 
@@ -330,7 +332,7 @@ lv_layer_top:
 * **端色恆全飽和——功率只由「高度」表達**（深度階喺 §94④ 被否決）。
 * 節流：寫入最快 **60 ms** 一次（舊 120）；**歸 0 即時**；改高度後必須重新 `align(BOTTOM_MID,0,0)`，否則向下長出屏。淨 D 檔。
 * **§128 負載閘（`HUD_FRAME_GOVERNOR=1` 先生效）**：呢度係被閘嘅兩個低優先級**幾何**寫入之一——`gov_block_geo = !gov_lowprio_due() && target_h != 0`（`NaviUI.cpp:3576`）⇒ 光毯／車速數字正攞住幀預算時，高度步進壓到 200 ms 網格；**鬆腳／歸零同顏色（端色、opa）照樣即時**，contract 見 §1。旗標 0（全部出貨 env）時 `gov_lowprio_due()` 恆 true ⇒ 一個 bit 冇改。
-* 加速/回收背景估測器（EMA 0.3、dt 鉗 50–2000 ms、進入 |a|≥0.8 m/s²／離開 <0.4、3 s 無速變 ⇒ 衰到 0、狀態穩定 ≥800 ms 先影響背景）：淨 D、非 HOLD。
+* 加速/回收背景估測器（EMA 0.3、dt 鉗 50–2000 ms、進入 |a|≥0.8 m/s²／離開 <0.4、3 s 無速變 ⇒ 衰到 0、狀態穩定 ≥800 ms 先影響背景）：淨 D（§173：「非 HOLD」半條閘已連住 HOLD 顯示退場，HOLD 態照食實速差分）。
 
 ### 5.9 煞車
 

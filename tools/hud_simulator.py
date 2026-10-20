@@ -978,7 +978,7 @@ def fw_view(raw: dict, temp_mux: bool = False) -> dict:
     hold = raw.get("vehicleHoldTelltaleOn", 0)
     v["vehicleHoldTelltaleOn"] = (str(hold),
                                   "⚠ 車速>0 ⇒ 固件強制 isHold=false（:333）" if hold and speed_km > 0
-                                  else "isHold ⇒ 板畫 uni_105「HOLD」大字（§144① 已取消 §137 嘅「H」，速 0 都係同一個字）")
+                                  else "§173：HOLD 介面已全面取消 ⇒ 板唔再畫「HOLD」大字，呢格只入數據模型＋取證欄（`[UI] hold=`）")
     # 限速／超速（:501-505）
     fl = raw.get("fusedSpeedLimit", 0)
     v["fusedSpeedLimit"] = (f"{min(fl * 5, 255)} km/h" if fl else "0",
