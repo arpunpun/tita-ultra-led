@@ -340,7 +340,9 @@ CS_LEN_EXT_STEP = 12       # [CS] ext= 取證桶寬（sf px /12 ⇒ 0..6）
 # ---- 逐粒形態（全部由 dq 單調推出）----
 CS_LW_BASE = 2             # 線寬 = 2 + dq>>8 ⇒ 2..4 px
 CS_LI_BASE = 5             # 頭部亮度級 = 5 + dq>>6 ⇒ 7..15
-CS_DOT_CORE_BOOST = 3      # 圓點 2×2 核心 vs 4×4 盒嘅抬級
+CS_DOT_CORE_BOOST = 3      # 圓點 2×2 核心 vs 4×4 盒嘅抬級（t=0 構造上唔食呢條）
+CS_DOT_T1_Q8 = 256         # §158d 圆點尺寸帶：dq < 256 ⇒ t=0（核心 2×2，最遠 1/4）
+CS_DOT_T2_Q8 = 512         # dq ≥ 512 ⇒ t=2（4×4 盒＋四支暗暈臂，跨 6 px，照 §158 原版）
 
 # ---- 彎道剪切（取代消失點偏移：整場斜切，零三角函數）----
 CS_TILT_K = 90             # shear_q8 = (g_lat·90)>>8 每 px 行嘅 X 位移
@@ -535,6 +537,14 @@ class CsGPMirror:
     def stroke_px(self, dq_q8=256):
         """逐粒丝長 = min(L·dq, CS_LEN_MAX)；深度 1.0（dq=256）時即 len_px。"""
         return min((self.len_px * int(dq_q8)) >> 8, CS_LEN_MAX)
+
+    def dot_tier(self, dq_q8=256):
+        """§158d 圆點尺寸帶（固件 `cs_dot_tier()` 逐字抄手）：0=核心 2×2／1=4×4 盒／
+        2=4×4 盒＋四支暗暈臂（跨 6 px）。呢條就係「慢嘅細、快嘅大」嘅載體：速度本身已經
+        食 dq（`px_per_frame`），所以大細同快慢構造上永遠同向，唔准再開第二條旋鈕。
+        ⚠ 呢個帶即固件 `lw` 欄喺圆點形態下嘅**第二義**（憑證 `plw` 存同一份 ⇒ 擦除必然對稱）；
+          拉丝形態下 lw 仍係線寬 px，兩條路由 `ln ≤ CS_DOT_LEN` 分流，構造上撞唔到。"""
+        return 2 if int(dq_q8) >= CS_DOT_T2_Q8 else (1 if int(dq_q8) >= CS_DOT_T1_Q8 else 0)
 
     def px_per_frame(self, dt_ms, dq_q8=256):
         """深度 1.0 每幀向下推进嘅 px（固件 base_q8·dq>>8 嘅同一条式）。"""
@@ -1736,6 +1746,28 @@ def _v2_selfcheck() -> int:
     while mm.g_lon_q8 < 32 and n < 40:        # τ90：3 幀×120 ms 就到 0.94 目標
         mm.update(30, "D", 4, 0, 120); n += 1
     check("τ90 城市目標落定 ≤4 幀（舊 τ180 要 6 幀）", n <= 4, f"frames={n}")
+    # 7d) §158d 圆點尺寸帶（用家判詞「快嘅大粒、慢嘅細粒，做到有遠近之分」）：帶一律由
+    #     **已存在**嘅 dq 推出 ⇒ 呢度唔比較像素，只釘「帶唔准退化成一格」＋「大細同快慢
+    #     構造上同向」兩條。几何／收斂（residual 0）係 host 端口 /tmp/cs158 嗰套實測。
+    mm = CsGPMirror(); mm.level = CS_LEVELS
+    span = range(CS_DQ_MIN_Q8, CS_DQ_MAX_Q8 + 1)
+    tiers = {mm.dot_tier(d) for d in span}
+    frac = {t: sum(1 for d in span if mm.dot_tier(d) == t) / len(list(span)) for t in (0, 1, 2)}
+    check("圆點三帶全部 reachable 且無一帶少過 20%（退化成一格＝远近賬消失）",
+          tiers == {0, 1, 2} and min(frac.values()) >= 0.20,
+          f"tiers={sorted(tiers)} frac={ {k: round(v, 3) for k, v in frac.items()} }")
+    seq = [mm.dot_tier(d) for d in span]
+    check("大細同快慢同向（tier 對 dq 單調非遞減，唔准各開旋鈕）",
+          all(b >= a for a, b in zip(seq, seq[1:])) and seq[0] == 0 and seq[-1] == 2,
+          f"head={seq[0]} tail={seq[-1]} 逆轉位數={sum(1 for a, b in zip(seq, seq[1:]) if b < a)}")
+    # far 帶（t=0）構造上唔准食 CS_DOT_CORE_BOOST：佢只有核心、冇盒冇暈，抬級會令「最遠
+    #   嘅一粒」變成全場最亮 ⇒ 深度判詞直接反轉。呢度釘住兩端嘅有效亮度級次序。
+    far, near = CS_DQ_MIN_Q8, CS_DQ_MAX_Q8
+    far_li = min(CS_LI_BASE + (far >> 6), CS_LEVELS - 1)                 # t=0 ⇒ 無抬級
+    near_core = min(CS_LI_BASE + (near >> 6) + CS_DOT_CORE_BOOST, CS_LEVELS - 1)
+    check("t=0 唔抬級 ⇒ far 有效級必須低過 near 核心（遠嘅暗、近嘅光）",
+          far_li < near_core and mm.dot_tier(far) == 0 and mm.dot_tier(near) == 2,
+          f"far_li={far_li} near_core={near_core}")
     # 8) 淡入/退場閘：P 檔 ⇒ level 落 0 ⇒ 物理唔算（跟隨器＋場形態全部歸零）
     m = _feed(CsGPMirror(), 30, 0, 100, 100)
     for _ in range(300):

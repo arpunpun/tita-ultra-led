@@ -55,7 +55,7 @@ struct CsParticle {
     uint16_t dq;            // 深度 Q8.8（CS_DQ_MIN_Q8..CS_DQ_MAX_Q8）＝形態嘅唯一來源
     uint8_t  ln;            // 本幀丝長 px = min(L·dq, CS_LEN_MAX)
     uint8_t  visible;       // 頭或尾有任何一粒像素落喺盤內
-    uint8_t  pln, plw, pli; // 上幀丝長／線寬／亮度級（憑證）
+    uint8_t  pln, plw, pli; // 上幀丝長／線寬（圆點時＝尺寸帶 0/1/2，見 cs_dot_tier）／亮度級（憑證）
     uint8_t  plut;          // 上幀用邊張表（0=青 1=熱）
     uint8_t  pdrawn;        // 有未結清嘅繪製痕跡（1＝要擦）
 };
@@ -274,13 +274,24 @@ static inline void cs_put(uint16_t* buf, int y_base, int y_first, int y_last,
     if (*px == 0) { *px = col; s_stat_px++; }                // 黑像素先寫（前景墨自保）
 }
 
-// 一筆嘅**行聯集**（頭行 hy、丝長 ln）⇒ 全檔唯一嘅 footprint 真相：
-//   · 圆點分支畫 4×4 盒（hy−1..hy+2）＋四支暗暈臂（hy−2／hy+3）；
+// §158d：圓點尺寸帶——**只食已存在嘅 dq**（唔新開逐粒旋鈕）。深度已經管緊快／長／粗／亮，
+//   呢度補返佢漏咗嘅第五樣：0 G 圓點形態嘅**大細**。鏡像實測（§158 原版）0 G 巡航
+//   逐粒外接高 `p50/p90/max = 6/6/6` ⇒ 成場一樣大，「遠近」淨餘亮度 ⇒ 用家先會讀做
+//   「一張固定圖案」。三帶幾何全部落在原本嘅 footprint 預算之內（far 縮、near 照舊）：
+//     t=0（最遠 1/4）核心 2×2、t=1（中）4×4 盒、t=2（近）4×4 盒＋四支暗暈臂（跨 6 px）。
+static inline int cs_dot_tier(int dq) {
+    return (dq >= CS_DOT_T2_Q8) ? 2 : (dq >= CS_DOT_T1_Q8 ? 1 : 0);
+}
+
+// 一筆嘅**行聯集**（頭行 hy、丝長 ln、圆點尺寸帶 t）⇒ 全檔唯一嘅 footprint 真相：
+//   · 圆點分支按 t 畫 2×2（hy..hy+1）／4×4（hy−1..hy+2）／4×4＋暗暈臂（hy−2..hy+3）；
 //   · 线分支由頭向上排 ln 格（hy−(ln−1)..hy），加粗只向 X ⇒ 行數完全由 ln 決定。
 //   ⚠ cs_paint_slice 嘅收口判據同 cs_active_band 嘅推送帶**必須食呢同一個函數**：兩者
 //     各寫各嘅 ±1 就構造上收唔到口（§155d 嗰刀教開嘅訓）。
-static inline void cs_foot_y(int hy, int ln, int* lo, int* hi) {
-    if (ln > CS_DOT_LEN) { *lo = hy - (ln - 1); *hi = hy; }
+static inline void cs_foot_y(int hy, int ln, int t, int* lo, int* hi) {
+    if (ln > CS_DOT_LEN) { *lo = hy - (ln - 1); *hi = hy; return; }
+    if (t == 0)          { *lo = hy;            *hi = hy + 1; }
+    else if (t == 1)     { *lo = hy - 1;        *hi = hy + 2; }
     else                 { *lo = hy - 2;        *hi = hy + 3; }
 }
 
@@ -293,8 +304,9 @@ static inline uint16_t cs_stroke_col(const uint16_t* lut, int i, int ln, int li)
 }
 
 // 一粒粒子嘅一筆（§158 兩形態，全部只落喺帶閘＋黑像素兩條規之內）：
-//   ln ≤ CS_DOT_LEN ⇒ **圓點**：4×4 盒（核心 2×2 抬 CS_DOT_CORE_BOOST 級）＋四支暗暈臂
-//     ⇒ 參考圖 0 G 嗰種「圓粒＋一圈光暈」，主體 5..6 px；
+//   ln ≤ CS_DOT_LEN ⇒ **圓點**：尺寸帶 t（= 繪製輸入 `lw` 欄，擦除照同一份憑證復原）
+//     t=0 核心 2×2（遠，唔抬級 ⇒ 細而暗）／t=1 4×4 盒＋2×2 亮核／t=2 再加四支暗暈臂
+//     ⇒ 參考圖 0 G 嗰種「圓粒＋一圈光暈」，近嘅主體 5..6 px、遠嘅 2 px；
 //   否則 ⇒ **豈列丝**：i = 0..ln−1 由頭向上，每格 x 加 (shear·i)>>8（整數剪切＝彎道張力），
 //     寬 = lw（尾 4 格收返 1 px ⇒ 尖尾）；lw 只食 dq ⇒ 加粗永遠只喺 X，零推送賬。
 //   落筆次序＝**頭先行**（黑像素閘係先到先得 ⇒ 最亮嘅色必然據住頭位）；冪等口徑照守：
@@ -303,9 +315,15 @@ static void cs_stroke(uint16_t* buf, int y_base, int y_first, int y_last,
                       int hx, int hy, int ln, int lw, int li,
                       const uint16_t* lut, int shear, int erase) {
     if (ln <= CS_DOT_LEN) {
-        const uint16_t c_core = lut[cs_clampi(li + CS_DOT_CORE_BOOST, 0, CS_LEVELS - 1)];
+        // t=0 無盒無臂 ⇒ 核心唔准抬級（抬咗就「遠嘅細但最亮」，深度判詞反向）
+        const uint16_t c_core = lut[cs_clampi(li + (lw ? CS_DOT_CORE_BOOST : 0), 0, CS_LEVELS - 1)];
+        if (lw == 0) {
+            for (int dy = 0; dy <= 1; dy++)
+                for (int dx = 0; dx <= 1; dx++)
+                    cs_put(buf, y_base, y_first, y_last, hx + dx, hy + dy, c_core, erase);
+            return;
+        }
         const uint16_t c_box  = lut[cs_clampi(li - 1, 0, CS_LEVELS - 1)];
-        const uint16_t c_halo = lut[cs_clampi(li - 5, 0, CS_LEVELS - 1)];
         for (int dy = -1; dy <= 2; dy++) {
             for (int dx = -1; dx <= 2; dx++) {
                 const bool core = (dx >= 0 && dx <= 1) && (dy >= 0 && dy <= 1);
@@ -313,6 +331,8 @@ static void cs_stroke(uint16_t* buf, int y_base, int y_first, int y_last,
                        core ? c_core : c_box, erase);
             }
         }
+        if (lw < 2) return;                                   // t=1：盒到此為止（跨 4 px）
+        const uint16_t c_halo = lut[cs_clampi(li - 5, 0, CS_LEVELS - 1)];
         static const int8_t kArm[4][2] = { {-2, 0}, {3, 1}, {0, -2}, {1, 3} };
         for (int k = 0; k < 4; k++)
             cs_put(buf, y_base, y_first, y_last, hx + kArm[k][0], hy + kArm[k][1], c_halo, erase);
@@ -340,7 +360,7 @@ static void cs_paint_slice(uint16_t* buf, int y_base, int y_first, int y_last) {
             cs_stroke(buf, y_base, y_first, y_last, p.phx, p.phy, p.pln, p.plw, p.pli,
                       p.plut ? s_lut_hot : s_lut_cyan, p.pshear, 1);
             int lo, hi;
-            cs_foot_y(p.phy, p.pln, &lo, &hi);
+            cs_foot_y(p.phy, p.pln, p.plw, &lo, &hi);         // 圆點：plw 存嘅就係尺寸帶
             // §155d：收口判據必食**鉗到面板內**嘅範圍——屏外像素構造上寫唔落亦擦唔走，
             //   攞原始坐標同 y_first/y_last 比較會永遠收唔到口 ⇒ 粒卡死喺 pdrawn=1：
             //   ①每幀白擦一筆擦唔到嘅線，②收斂紅線令佢再也画唔出新筆（鏡像實測：舊判據
@@ -363,7 +383,10 @@ static void cs_paint_slice(uint16_t* buf, int y_base, int y_first, int y_last) {
         const int ceiling = (s_level - 1) - (ln <= CS_DOT_LEN ? CS_DOT_CORE_BOOST : 0);
         if (li > ceiling) li = ceiling;
         if (li < 0) continue;                                  // 淡出中：呢粒已黑到唔使畫
-        const int lw = CS_LW_BASE + (int)(p.dq >> 8);
+        //   ⚠ `lw` 呢欄係**雙義**嘅（同 §158 存「繪製輸入」而唔存色值一樣，一律食 ln 分流）：
+        //     圆點時＝尺寸帶 0/1/2（§158d），拉丝時＝線寬 px。憑證 plw 存同一份 ⇒ 擦除必然對稱。
+        const int lw = (ln <= CS_DOT_LEN) ? cs_dot_tier((int)p.dq)
+                                          : CS_LW_BASE + (int)(p.dq >> 8);
         const int hot = s_hot;
         cs_stroke(buf, y_base, y_first, y_last, p.x, hy, ln, lw, li,
                   hot ? s_lut_hot : s_lut_cyan, s_shear, 0);
@@ -382,12 +405,13 @@ static bool cs_active_band(int* y0o, int* y1o) {
         const CsParticle& p = s_p[i];
         int lo, hi;
         if (p.pdrawn && p.phid != s_frame_id) {               // 待擦
-            cs_foot_y(p.phy, p.pln, &lo, &hi);
+            cs_foot_y(p.phy, p.pln, p.plw, &lo, &hi);         // 圆點：plw 存嘅就係尺寸帶
             if (lo < y0) y0 = lo;
             if (hi > y1) y1 = hi;
         }
         if (s_level > 0 && p.visible) {                       // 待畫
-            cs_foot_y((int)(p.y_q8 >> 8), p.ln, &lo, &hi);
+            const int t = (p.ln <= CS_DOT_LEN) ? cs_dot_tier((int)p.dq) : 0;
+            cs_foot_y((int)(p.y_q8 >> 8), p.ln, t, &lo, &hi);
             if (lo < y0) y0 = lo;
             if (hi > y1) y1 = hi;
         }
