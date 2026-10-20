@@ -1,26 +1,10 @@
 // ==============================================================================
 // LVGL 自訂記憶體配置器 — PSRAM 優先、內部 SRAM 回退
-// ==============================================================================
-//
-// 啟用條件：建置旗標 LVGL_MEM_IN_PSRAM（見 src/lv_conf.h 與 platformio.ini）
-//
-// 未啟用時本檔編譯為空物件，對映像零貢獻 —— 這是刻意的設計，
-// 以確保「預設關閉時建置產物與基線完全一致」。
-//
-// 為什麼需要這個檔案
-// ------------------
-// LVGL 預設使用內建靜態堆積（LV_MEM_CUSTOM 0），該堆積位於內部 SRAM 的 .bss。
-// 實測 `.bss.work_mem_int` = 196,608 B，佔 DRAM 用量 227,178 B 的約 86%。
-// 也就是說：拔掉整個 WiFi 只省 22 KB，而 LVGL 一家吃掉 192 KB。
-//
-// ESP32-S3R8 有 8 MB PSRAM，把這 192 KB 移過去可大幅釋放內部 SRAM。
-// 代價是 PSRAM 存取延遲較高，因此本功能預設關閉，需實機量測後決定。
-//
-// 回退策略
-// --------
-// 任何配置都先嘗試 PSRAM，失敗（例如 PSRAM 耗盡或板子沒有 PSRAM）才用內部 SRAM。
-// 因此即使 PSRAM 不可用，LVGL 仍能運作，只是回到與預設模式相近的行為，
-// **不會崩潰**。
+// 啟用條件：建置旗標 LVGL_MEM_IN_PSRAM（見 src/lv_conf.h＋platformio.ini）。未啟用時本檔編譯
+//   為空物件 ⇒「預設關閉時建置產物與基線完全一致」（刻意設計）。
+// 為什麼存在：LVGL 預設用內建靜態堆積（LV_MEM_CUSTOM 0），佢喺內部 SRAM 嘅 .bss（~192 KB，DRAM 嘅大頭）。
+//   ESP32-S3R8 有 8 MB PSRAM ⇒ 搬過去可釋放內部 SRAM；代價係 PSRAM 存取延遲較高，故預設關閉、需實機量測先決定。
+// 回退策略：任何配置先試 PSRAM，失敗（耗盡／冇 PSRAM）先用內部 SRAM ⇒ 即使 PSRAM 唔可用 LVGL 照運作（近似預設行為），**唔會崩潰**。
 // ==============================================================================
 
 #include "lv_mem_psram.h"
@@ -37,10 +21,6 @@
 #define Serial g_FlightLogSerial
 #endif
 
-// ==============================================================================
-// 內部工具
-// ==============================================================================
-
 /// 先試 PSRAM，再退回內部 SRAM。
 static void * psram_first_malloc(size_t size)
 {
@@ -51,9 +31,7 @@ static void * psram_first_malloc(size_t size)
     return heap_caps_malloc(size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 }
 
-// ==============================================================================
-// 對外介面（供 LVGL 的 LV_MEM_CUSTOM_ALLOC / FREE / REALLOC 使用）
-// ==============================================================================
+// 對外介面（供 LVGL 嘅 LV_MEM_CUSTOM_ALLOC / FREE / REALLOC 使用）
 
 extern "C" void * lv_mem_psram_alloc(size_t size)
 {
@@ -77,15 +55,13 @@ extern "C" void * lv_mem_psram_realloc(void * ptr, size_t size)
         return NULL;
     }
 
-    // 路徑一：就地調整（或由 heap 自行搬移）。MALLOC_CAP_8BIT 同時符合
-    // 內部 SRAM 與 PSRAM 的屬性，因此會在原記憶體所在的那個 heap 內處理。
+    // 路徑一：就地調整——MALLOC_CAP_8BIT 同時符合內部 SRAM＋PSRAM ⇒ 喺原 heap 內處理（heap 必要時自行搬移）。
     void * p = heap_caps_realloc(ptr, size, MALLOC_CAP_8BIT);
     if (p != NULL) {
         return p;
     }
 
-    // 路徑二：就地失敗（例如 PSRAM 已滿）→ 重新配置並搬移，以維持
-    // 「PSRAM 優先」的策略，而不是讓它退化成只能在原處成長。
+    // 路徑二：就地失敗（PSRAM 已滿）→ 重新配置＋搬移，維持「PSRAM 優先」唔退化成只喺原處成長。
     size_t old_size = heap_caps_get_allocated_size(ptr);
     p = psram_first_malloc(size);
     if (p == NULL) {
@@ -95,10 +71,6 @@ extern "C" void * lv_mem_psram_realloc(void * ptr, size_t size)
     heap_caps_free(ptr);
     return p;
 }
-
-// ==============================================================================
-// 量測輔助
-// ==============================================================================
 
 extern "C" void lv_mem_psram_report(const char * tag)
 {

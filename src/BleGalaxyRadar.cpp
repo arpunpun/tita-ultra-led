@@ -1,7 +1,5 @@
-// ============================================================================
-//  BleGalaxyRadar.cpp — P 檔藍牙星系粒子流（定點、零 LVGL 物件、零 malloc、只讀射頻）
-//  口徑與設計理由見 BleGalaxyRadar.h 檔頭；本檔只寫實現，唔重複辯護。
-// ============================================================================
+// BleGalaxyRadar.cpp — P 檔藍牙星系粒子流（定點、零 LVGL 物件、零 malloc、只讀射頻）。
+// 口徑與設計理由見 BleGalaxyRadar.h 檔頭；本檔只寫實現。
 #include "BleGalaxyRadar.h"
 
 #if HUD_BLEGALAXY
@@ -16,14 +14,8 @@
 #include "HudSincos.h"
 
 // ----------------------------------------------------------------------------
-// 0) 1024 點弦表（int16 Q14）—— §157 升格根因：舊 256 點 int8 表喺 r=222 嘅
-//    **振幅**格距係 222/127 ≈ 1.75 px、**角度**格距 5.45 px ⇒ 屏幕位構造上 snap
-//    唔齊（外圈拖尾叠死喺亮核頭上、脈衝環 cardinal 豁口 7 px，全部由此嚟）。
-//    1024 點 Q14 ⇒ 角度格距 r·2π/1024 = 1.36 px @r=222、振幅格距 0.0135 px
-//    ⇒ 「2 px 弧長步进」必然落喺唔同像素，唔使第二份插值。
-//    ⚠ 本檔唔再自帶表：成張 SINCOS_LUT_1024 已搬到 src/HudSincos.cpp（充電向心場
-//      需要同一份角度量化，抄第二份就係兩份真相 ⇒ self-erase 收唔到口）。
-//      BG_SIN/BG_COS 改名做薄殼，本檔其餘 40+ 處呼叫一字唔改。
+// 0) 1024 點 Q14 弦表。[紅線 §157] 成張 SINCOS_LUT_1024 只准一份（已搬去 HudSincos.cpp，抄第二份＝兩份真相 ⇒ self-erase 收唔到口）。
+//    BG_SIN/BG_COS 只做薄殼，本檔其餘呼叫一字唔改；1024 點先令「2 px 弧長步进」必然落唔同像素。
 // ----------------------------------------------------------------------------
 #define BG_SIN(th)   hud_sin_q14(th)
 #define BG_COS(th)   hud_cos_q14(th)
@@ -45,30 +37,24 @@ DRAM_ATTR static const uint16_t BG_LUT_BURST[BG_LEVELS] = {
 };
 #define BG_COLOR_EXCITED  0xFFFF     // 脈衝掃過 ⇒ 閃白（實色，唔係混合）
 
-// 品牌→繪製設定：拖尾格數（規格書：6/6/6/4/1）＋亮核尺寸
+// 品牌→繪製設定：拖尾格數（規格書 6/6/6/4/1）＋亮核尺寸
 DRAM_ATTR static const uint8_t BG_TRAIL_LEN[BRAND_COUNT] = { 6, 6, 6, 4, 1 };
 DRAM_ATTR static const uint8_t BG_CORE_MODE[BRAND_COUNT] = { 2, 2, 2, 1, 0 };
-//   0＝微光、1＝其他手機、2＝自家系（apple/xiaomi/google）
-//   §168 起呢份表嘅語義改成**品牌半徑天花板**（尺寸由距離三帶講事，品牌只收上限）：
-//   mode 2→8 px、mode 1→5 px、mode 0→3 px ⇒ 「陌生星塵唔准大過自家手機」條舊紀律照住。
+//   mode 0=微光、1=其他手機、2=自家系；[紅線] 語義＝品牌半徑天花板（尺寸由距離三帶講事）：
+//   BG_RAD_CAP 3/5/8 px ⇒ 「陌生星塵唔准大過自家手機」條舊紀律照住。
 DRAM_ATTR static const uint8_t BG_RAD_CAP[3] = { 3, 5, 8 };
-// §168 雷達掃描扇：前緣（級 0）最亮、向後 12 級遞暗到貼近純黑。呢度係**實色表**唔係
-//   混合（鐵律 4）；青色系同 5 個品牌色全部唔重疊 ⇒ self-erase 嘅 `*px == col` 判據
-//   構造上唔會誤擦粒子（擦扇擦到粒子色就係 §152 嗰類條碼根因）。
+// [紅線 §168] 雷達掃描扇實色表（鐵律 4：查表即色、唔係混合）：前緣級 0 最亮向後 12 級遞暗。
+//   青色同 5 品牌色全部唔重疊 ⇒ self-erase `*px == col` 構造上唔會誤擦粒子。
 DRAM_ATTR static const uint16_t BG_LUT_SWEEP[BG_SWEEP_LEVELS] = {
     0x3464, 0x2B9E, 0x22F9, 0x1A54, 0x19D0, 0x116C, 0x1109,
     0x08C7, 0x08A5, 0x0884, 0x0863, 0x0042, 0x0021
 };
-//   分帶參考環（r = 118／170）用更暗嘅一級：只係「度尺」唔係主角。
-//   ⚠ 0x0A84 係逐格核過先揀嘅：5 個品牌 LUT／脈衝 LUT／掃描 LUT／激發白全部冇呢個值。
-//     舊稿一度用 0x0861，而佢正好 == BG_LUT[UNKNOWN][3]（光暈色）⇒ 同位像素會互相擦走，
-//     「場色唔係粒子色」呢條前提立刻失效（唔係审美問題，係 self-erase 硬閘）。
+//   分帶參考環（r=118/170）用更暗一級：只係「度尺」唔係主角。
+//   [紅線] 0x0A84 逐格核過：全部 LUT／激發白冇呢個值 ⇒「場色唔係粒子色」先成立（self-erase 硬閘，唔係审美問題）。
 #define BG_COLOR_TIER_RING  0x0A84
 
 // ----------------------------------------------------------------------------
-// 2) 軌道桶角速度（開普勒 T ∝ R^1.5；§157 數據帶 65..222 ⇒ 桶中心 75..212 px，
-//    週期 5.0..26.3 s。呢份表同弧長拖尾無關——拖尾唔食時間，只食 r）
-//    單位＝θ 單位/秒（一整圈 65536）；dθ = ω·dt_ms/1000 ⇒ 最大乘積 13107·250 撞唔到 int32
+// 2) 軌道桶角速度：開普勒 T ∝ R^1.5（拖尾唔食時間、只食 r ⇒ 同弧長拖尾無關）；單位＝θ/秒（整圈 65536）、dθ=ω·dt_ms/1000。
 // ----------------------------------------------------------------------------
 DRAM_ATTR static const uint16_t BG_OMEGA[BG_OMEGA_BUCKETS] = {
     13107, 8959, 6615, 5141, 4143, 3431, 2902, 2496
@@ -76,15 +62,10 @@ DRAM_ATTR static const uint16_t BG_OMEGA[BG_OMEGA_BUCKETS] = {
 #define BG_BUCKET_Q8  ((BG_R_DATA_MAX - BG_R_DATA_MIN) * 256 / BG_OMEGA_BUCKETS)   // 5184
 
 // ----------------------------------------------------------------------------
-// 3) 粒子池（DRAM 靜態；鐵律：零 malloc）
-//    寫入權分層（雙核安全）：
-//      · id/brand/rssi_q4/last_seen_ms ＋ 槽認領 ⇒ 只由 **Core 0**（射頻進料）寫
-//      · theta/r_q8/level/trail*/excite/螢幕位 ＋ 槽回收 ⇒ 只由 **Core 1**（渲染）寫
-//    跨核讀取一律 ≤32-bit 對齊欄位（ESP32-S3 單詞存取原子），最坏一幀陈旧 ⇒ 視覺上冇意義。
-//    真正需要鎖嘅得「槽生命週期」兩處（Core 0 認領、Core 1 回收），臨界區長度有界：
-//    最多 36 次 uint32 比較＋一段有界 memset，微秒級，內冇 print／冇阻塞呼叫。
-//    ⚠ 槽身份只存 id（＝MAC 嘅 FNV-1a 32-bit 摘要）；唔存 MAC 字串 ⇒ 省 216 B DRAM，
-//      取證要睺 MAC 就食 [BLEDBG] scan[] 嗰份（車況鏈已有，唔砌第二份）。
+// 3) 粒子池（DRAM 靜態、零 malloc）。[紅線] 雙核寫入權分層：id/brand/rssi_q4/last_seen_ms＋槽認領
+//    只由 Core 0（射頻進料）寫；theta/r_q8/level/excite/螢幕位＋槽回收只由 Core 1（渲染）寫。
+//    跨核只讀 ≤32-bit 對齊欄位（單詞原子、最坏一幀陈旧）；鎖只喺槽生命週期兩處、微秒級、內冇 print。
+//    [紅線] 槽身份只存 id＝FNV-1a(MAC)、唔存 MAC 字串（省 216 B DRAM）；要 MAC 食 [BLEDBG] scan[]。
 // ----------------------------------------------------------------------------
 struct BleStarNode {
     // —— Core 0 ——
@@ -103,11 +84,9 @@ struct BleStarNode {
     uint32_t excite_until_ms;
     uint32_t fade_acc;
     uint8_t  visible;
-    // —— §153 self-erase 憑據：上幀**打算畫**嘅幾何。§157 起只需要 (θ, r) 一對——
-    //   拖尾改「由當前 (θ,r) 倒退固定弧長」解析生成 ⇒ 繪製同結清食同一個函數、
-    //   同一份輸入（判據只准有一份，砌第二份就係 §25⑦ 嗰類分岔缺陷），舊 th[]/tr[]/
-    //   pth[]/ptr[] 四列歷史陣整套撤走（節點 104 B → 48 B，見檔尾帳）。
-    //   色由 (pbrand, plevel, pexcite) 經 LUT 重算 ⇒ 唔使存色、唔使存屏幕位。
+    // —— [紅線] self-erase 憑據：上幀「打算畫」嘅幾何，只需 (θ,r) 一對——拖尾由當前 (θ,r)
+    //   倒退固定弧長解析生成 ⇒ 繪製同結清食同一個函數、同一份輸入（判據只准有一份，砌第二份
+    //   就係分岔缺陷）。色由 (pbrand,plevel,pexcite) 經 LUT 重算 ⇒ 唔使存色／存屏幕位。
     uint16_t ptheta;             // 上幀角
     int32_t  pr_q8;              // 上幀半徑 Q8
     uint8_t  pbrand;             // 上幀品牌
@@ -117,8 +96,7 @@ struct BleStarNode {
     uint32_t phid;               // 痕跡所屬 s_bg_frame_id（同幀多區 composite 唔准重擦）
 };
 static DRAM_ATTR BleStarNode s_node[BG_MAX_NODES];
-// §168：rad/prad 兩粒必須食 level 後面嗰三個填充字节（唔准加長節點）。鎖死喺度——
-//   日後邊位再加欄位加到 49 B 就係 DRAM 帳（36 粒 × 每 4 B＝144 B），要睇住先改呢行。
+// [紅線] rad/prad 兩粒必須食 level 後面嗰三個填充字节（唔准加長節點）：加到 49 B 就爆 DRAM 帳。
 static_assert(sizeof(BleStarNode) == 48, "BleStarNode must stay 48 B (see §157/§168 DRAM ledger)");
 
 static portMUX_TYPE s_bg_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -129,16 +107,13 @@ static uint32_t s_last_push_ms = 0;
 //   §152 星場條碼堆積嘅根因形態）⇒ 改由 bg_active_band() 現計「待擦 ∪ 待畫」聯集。
 static uint32_t s_bg_frame_id = 1;   // 每次 updateFrame 遞增；phid 用佢閘「同幀唔准重擦」
 static uint32_t s_ingested = 0, s_evicted = 0, s_windows = 0, s_refused = 0;
-// §157 落筆賬（照 §155 [CS] 三欄成本口徑；「加強咗但冇代價」呢類說話之前必須有數）：
-//   plots＝本幀**寫入嘗試**數（updateFrame 歸零、跨 composite/present 累積；stats 由
-//     另一支任務讀 ⇒ 可能有半幀抖動，屬調試計數唔係真相帳）；
-//   rows＝最近一次自主補推嘅推送帶行數（呢個先係 USB 成本大頭：§155 量過 466 行 ≈28 ms）；
-//   push ＝累計自主補推筆數（同 [FRAMESTAT] 嘅幀數對帳，判有冇拖慢前景）。
+// [紅線] 落筆賬三欄（照 [CS] 成本口徑；「加強咗但冇代價」之前必須有數）：
+//   plots＝本幀寫入嘗試數（updateFrame 歸零、跨 composite/present 累積，屬調試計數唔係真相帳）；
+//   rows＝最近一次自主補推推送帶行數（USB 成本大頭：466 行 ≈28 ms）；push＝累計補推筆數（對 [FRAMESTAT] 幀數）。
 static uint16_t s_bg_plots = 0;
 static uint16_t s_bg_rows = 0;
 static uint32_t s_bg_pushes = 0;
-// §158 歸因：枱架第一輪實測 `plots=0`／`rows=419`／push 仍 ~2/s ⇒ 需要知道邊個 held 住
-//   推送帶（待擦節點？脈衝環？），否則「空幀都推 419 行」答唔到係 leak 定係取樣錯位。
+// §158 歸因欄：知道空幀時邊個 held 住推送帶（待擦節點／脈衝環），先至答到「空幀都推行」係 leak 定取樣錯位。
 static uint16_t s_bg_pend = 0;          // 本幀 pdrawn 未結清嘅節點數
 static uint8_t  s_bg_pb = 0;            // 脈衝環有未結清痕跡
 static uint32_t s_bg_prows = 0;         // 累計推送行（÷時間軸＝推送賬）
@@ -155,9 +130,8 @@ static uint8_t  s_burst_on = 0;
 static int32_t  s_pb_r_q8 = 0;
 static uint8_t  s_pb_drawn = 0;
 static uint32_t s_pb_phid = 0;
-// §168 掃描扇＋分帶環（Core 1 獨佔）：掃描角每幀變 ⇒ 同脈衝環一樣要「意圖＋幀號」先擦得淨。
-//   注意呢度記嘅係**前緣角**（s_pw_prev），其餘幾何（級數／半徑步距／環位置）全部係編譯期
-//   常數 ⇒ 一個 uint16 就係成個扇嘅真相，唔使存像素清單。
+// [紅線 §168] 掃描扇＋分帶環（Core 1 獨佔）：掃描角每幀變 ⇒ 同脈衝環一樣要「意圖＋幀號」先擦得淨。
+//   記嘅係前緣角（s_pw_prev），其餘幾何（級數／步距／環位）全部編譯期常數 ⇒ 一個 uint16 就係成個扇嘅真相。
 static uint16_t s_pw_lead = 0;
 static uint16_t s_pw_prev = 0;
 static uint8_t  s_pw_drawn = 0;
@@ -184,8 +158,7 @@ static inline bool bg_in_band(int x, int y) {
     return (r2 >= BG_R_IN2) && (r2 <= BG_R_OUT2);
 }
 
-// 極速極座標→屏幕位（查表＋移位；r_q8 係 Q8 px、th 係 Q16 角）
-//   §157：>>7（int8 振幅）→ >>14（int16 振幅），配合 1024 點表先至撑得住 2 px 弧長步进。
+// 極速極座標→屏幕位（查表＋移位；r_q8 係 Q8 px、th 係 Q16 角）；>>14 配合 1024 點表撑住 2 px 弧長步进。
 static inline void bg_polar(int32_t r_q8, uint16_t th, int* x, int* y) {
     const int32_t r = r_q8 >> 8;                      // r ≤ 226 ⇒ |偏移| ≤ 225 ✓
     *x = BG_C + ((int32_t)BG_COS(th) * r >> 14);
@@ -917,26 +890,16 @@ void bleGalaxyDebugCommand(const char* arg) {
 
 // ----------------------------------------------------------------------------
 // INTEGRATION（實際接線見 main.cpp／NaviUI.cpp／TeslaSerial.cpp，全部掛現成口徑）：
-//
-//  ① main.cpp ring-direct attach 嗰段（同 CyberStarfield 排埋一齊、同一對 fb/push）
-//  ② main.cpp flush 三掛鉤（shadow 切片／draw buffer 切片／整屏幀）各加一行 composite
-//  ③ NaviUI.cpp 渲染段（同 CyberStarfield 同一個 tick，唔准第二處叫）updateFrame+present
-//  ④ main.cpp taskReadSerial（ledLinkTick 之後，同支任務、同一把射頻治理）radioTick
-//  ⑤ TeslaSerial.cpp TITAAdvertisedDeviceCallbacks::onResult 順風車（同燈帶同段）
-//     ⚠ own_car_link／own_led 食呼叫端**已經算過**嗰兩條判據 ⇒ 冇第三份名稱比對。
-//
-//  中央品牌統計（規格書 §3）：API 已交齊（BleRadarStats::count[BRAND_*]），但**本批冇
-//  落版面**——P 檔中央目前係充電 hero（§121 閃電＋SOC＋%），再加一行屬版面決定，
-//  唔准单方面改（倉內口徑：顏色/形状承載語義、唔准開第二份文字膠囊）。
-//  拍板邊種表達（色點＋數字／只色點／純密度唔出字）之後先至接 NaviUI.cpp。
-//
-//  取證判詞（上板先收口，HUD_DEBUG_UI）：1 Hz 印
-//    [BG] ios= xiao= goog= oth= unk= alive= vis= ing= evict= win= refuse= burst= r=
-//         plots= rows= push= pend= pb= prows=
-//    · 「連住車時有冇餵到料」＝ing= 遞增 ＋ win=/refuse= 對帳；
-//    · 「有冇拖累前景」照 [FRAMESTAT] render p50 同 [FLUSH_STAT]，唔准目測拍板；
-//    · 「有冇餓死燈帶／車況鏈」＝~LED 嗰行 onAir=/yield= 同 [BLEDBG] scanCount 照舊有值；
-//    · 「空幀有冇照推」＝plots=0 時 pend=/pb= 邊個非零，prows 對時間軸微分＝每秒推送行。
+//  ① main.cpp ring-direct attach（同 CyberStarfield 排埋一齊、同一對 fb/push）
+//  ② main.cpp flush 三掛鉤（shadow／draw buffer／整屏幀）各加一行 composite
+//  ③ NaviUI.cpp 渲染段（同一個 tick，唔准第二處叫）updateFrame+present
+//  ④ main.cpp taskReadSerial（ledLinkTick 之後，同支任務、同一份射頻治理）radioTick
+//  ⑤ TeslaSerial.cpp onResult 順風車（同燈帶同段）：own_car_link／own_led 食呼叫端已算過嗰兩條判據 ⇒ 冇第三份名稱比對
+//  中央品牌統計 API 已交齊（BleRadarStats::count[BRAND_*]）但本批冇落版面（P 檔中央係充電 hero）⇒ 屬版面決定唔准单方面改，拍板後先接 NaviUI.cpp。
+// 取證判詞（HUD_DEBUG_UI）1 Hz 印：
+//  [BG] ios= xiao= goog= oth= unk= alive= vis= ing= evict= win= refuse= burst= r= plots= rows= push= pend= pb= prows=
+//  ing=遞增＋win=/refuse= 對帳＝有冇餵到料；plots=0 時 pend=/pb= 邊個非零＋prows 對時間微分＝空幀有冇照推。
+//  拖累前景照 [FRAMESTAT]/[FLUSH_STAT]、燈帶餓死照 ~LED onAir=/yield=＋[BLEDBG] scanCount，唔准目測拍板。
 // ----------------------------------------------------------------------------
 
 #endif  // HUD_BLEGALAXY

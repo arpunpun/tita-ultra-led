@@ -28,19 +28,12 @@ class HudBleServerCallbacks : public NimBLEServerCallbacks {
 };
 
 void hudBleServerBegin() {
-    // ★ MTU 必須放大：預設 ATT MTU 為 23 → 單次寫入／通知上限只有 20 bytes，
-    //   而一幀 TS$ 約 70 bytes、`[Tesla]` 結果行約 120 bytes，兩者都會被截斷。
-    //   客戶端若協商出更小的 MTU，BleDebug 嘅 processChar 是逐位元組狀態機，分塊傳送仍可正確解析。
-    //   `NimBLEDevice::setMTU()` 只是轉調 `ble_att_set_preferred_mtu()`（NimBLE-Arduino）
-    //   —— 堆疊全域設定，同 init() 冇先後限制。
-    //
-    // init()／setMTU()／安全性參數**無條件執行**，因為佢哋係 NimBLE 協定棧的全域設定，
-    // 三個消費者全部要：
-    //   · LedLink（TL$ 燈帶，GATT client／central）—— 需要 init() 之後先調到 ledLinkBegin()；
-    //   · TeslaSerial::startNimBleFallbackScan()（原生 NimBLE 後備掃描）—— 需要 init()＋scan；
-    //   · 連原廠發射器（TITA…）做 central —— 需要同一組安全性參數。
-    // 即係話「出廠版唔做 peripheral」等如「唔 createServer() ＋ 唔 startAdvertising()」，
-    // 而**唔係**「唔 init()」。
+    // ★ MTU 必須放大：預設 ATT MTU 23 ⇒ 單次寫入／通知上限只有 20 B，而一幀 TS$ ~70 B、[Tesla] 結果行
+    //   ~120 B 都會被截。客戶端協商出更細 MTU 都冇事——BleDebug processChar 係逐位元組狀態機，分塊照解析。
+    //   setMTU() 只轉調 ble_att_set_preferred_mtu()（堆疊全域設定，同 init() 冇先後）。
+    // [紅線] init()／setMTU()／安全性參數**無條件執行**：NimBLE 協定棧全域設定，三個消費者全部要——
+    //   LedLink（GATT client）、TeslaSerial::startNimBleFallbackScan()（後備掃描）、連原廠發射器做 central。
+    //   「出廠版唔做 peripheral」＝唔 createServer()＋唔 startAdvertising()，**唔係**唔 init()。
     NimBLEDevice::init(HUD_BLE_NAME);
     NimBLEDevice::setMTU(512);
     NimBLEDevice::setSecurityAuth(true, true, true);
@@ -59,17 +52,13 @@ void hudBleServerBegin() {
     Serial.print("[BLE] Advertising as ");
     Serial.println(HUD_BLE_NAME);
 #else
-    // 出廠路徑（HUD_DEBUG_UI=0）：冇 GATT server ⇒ 冇 7a1b0001 服務、冇可寫特徵（7a1b0002）、
-    //   亦冇 notify 特徵（7a1b0003）；冇廣播 ⇒ 手機/筆電掃唔到「TITA-HUD-NAVI」。
-    //   bleDebugBegin() 本身喺 BleDebug.cpp 已有 #if !HUD_DEBUG_UI 早退，呢度連
-    //   server 都唔會建，所以「無線注入通道」同「peripheral 身份」一次過消失；
-    //   UART 有線嘅 `~` 指令通道同樣已被閘走（見 TeslaSerial）。
+    // 出廠路徑（HUD_DEBUG_UI=0）：冇 GATT server ⇒ 冇 7a1b0001 服務／7a1b0002 可寫／7a1b0003 notify，冇廣播
+    //   ⇒ 掃唔到 TITA-HUD-NAVI；bleDebugBegin() 本身已有 #if !HUD_DEBUG_UI 早退，UART `~` 指令通道同被閘。
     Serial.println("[BLE] peripheral disabled (HUD_DEBUG_UI=0): no GATT server, no advertising");
 #endif  // HUD_DEBUG_UI
 
 #ifdef ENABLE_LED_LINK
-    // LED 燈帶 client（TL$）：必須在 NimBLEDevice::init() 之後；tick 掛 taskReadSerial。
-    // 協定細節見 src/LedLink.h。
+    // LED 燈帶 client（TL$）：必須喺 NimBLEDevice::init() 之後；tick 掛 taskReadSerial，協定細節見 src/LedLink.h。
     ledLinkBegin();
 #endif
 }

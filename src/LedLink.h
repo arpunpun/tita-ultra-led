@@ -1,41 +1,17 @@
 #pragma once
-// ==============================================================================
-// LedLink — Zengge IOTBT 協議韌體端：幀編碼器 ＋ BLE GATT Client
-// ==============================================================================
-//
-// 為什麼需要
-// ----------
-// HUD 要經藍牙連 LED 燈帶（IOTBTCD0），把車況燈光訊息推送過去。
-// 本模組實作 Zengge IOTBT Segment 分支協議（0x0A 命令族）。
-//
-// 協議詳情
-// --------
-// 見 docs/ZENGGE_IOTBT_PROTOCOL.md
-//
-// 關鍵命令
-// --------
-// - 3B A1：靜態 HSV 色（繞過 effect mode，全條燈帶顯示同一顏色）
-// - 3B 23/3B 24：開燈/熄燈
-// - E1 03：Segment HSV（會被 effect mode 覆蓋，暫時唔用）
-//
-// 分層
-// ----
-// 1. **編碼器是純函式**：只依賴 <cstdint>/<cstddef>，喺 PC 上都可以直接編譯。
-// 2. **BLE GATT Client 狀態機**在 `#ifdef ENABLE_LED_LINK` 之後（預設關閉）。
-// 3. **FF02 訂閱**：必須先訂閱 FF02 notify，設備先會接受命令。
-//
-// ⚠ 動態效果（閃爍/呼吸/流水）暫時未實現，所有效果映射到靜態色。
-//   日後可研究 E1 01 場景命令或軟件模擬。
-// ==============================================================================
+// LedLink — Zengge IOTBT 協議韌體端：幀編碼器 ＋ BLE GATT Client（協議詳情見 docs/ZENGGE_IOTBT_PROTOCOL.md）
+// 關鍵命令：3B A1 靜態 HSV（繞過 effect mode，全條燈帶同一顏色）／3B 23 開燈／3B 24 熄燈；
+//   E1 03 Segment HSV 會被 effect mode 覆蓋 ⇒ 暫時唔用。
+// 分層：編碼器係**純函式**（只依賴 <cstdint>/<cstddef>，喺 PC 上都可以直接編譯）；
+//   BLE GATT Client 狀態機喺 `#ifdef ENABLE_LED_LINK` 之後（預設關閉）。
+// [紅線] 必須先訂閱 FF02 notify，設備先會接受命令。
+// ⚠ 動態效果（閃爍/呼吸/流水）未實現，所有效果映射到靜態色；日後可研究 E1 01 場景命令或軟件模擬。
 
 #include <cstdint>
 #include <cstddef>
 #include <cmath>
 
-// ------------------------------------------------------------------------------
-// Zengge 協議常數（幀格式：0x00 + seq + 0x80 + 0x00 + 0x00 + (len-1) + len +
-// 0x0A + payload + checksum）
-// ------------------------------------------------------------------------------
+// Zengge 協議常數（幀格式：0x00 + seq + 0x80 + 0x00 + 0x00 + (len-1) + len + 0x0A + payload + checksum）
 namespace led {
 
 constexpr uint8_t MARKER = 0x0A;  // Segment/IOTBT 命令族標記
@@ -86,9 +62,7 @@ inline const uint8_t* chargeColor(int socPercent) {
     return color::Green;
 }
 
-// ------------------------------------------------------------------------------
 // RGB → HSV 轉換（Zengge 協議用 HSV：hue 0-0xFF, sat/val 0-0x64）
-// ------------------------------------------------------------------------------
 struct HsvColor {
     uint8_t h, s, v;
 };
@@ -115,9 +89,8 @@ inline HsvColor rgbToHsv(uint8_t r, uint8_t g, uint8_t b) {
     const float s = (maxc > 0.001f) ? (delta / maxc) : 0.0f;
     const float v = maxc;
 
-    // 映射到 Zengge 範圍：hue 0-0xFF, sat/val 0-0x64
     // ⚠ Zengge 用非標準分段線性 hue 映射（唔係簡單嘅 degrees/360*256）：
-    //   Red(0°)→0x00, Green(120°)→0x3C(60), Blue(240°)→0xAA(170)
+    //   映射到 Zengge 範圍 hue 0-0xFF, sat/val 0-0x64 ⇒ Red(0°)→0x00, Green(120°)→0x3C(60), Blue(240°)→0xAA(170)
     HsvColor out;
     uint8_t hue;
     if (h < 120.0f) {
@@ -133,9 +106,7 @@ inline HsvColor rgbToHsv(uint8_t r, uint8_t g, uint8_t b) {
     return out;
 }
 
-// ------------------------------------------------------------------------------
 // 純編碼器（回傳寫入緩衝的位元組數；緩衝不足回 0）
-// ------------------------------------------------------------------------------
 struct EffectSpec {
     uint8_t id;
     uint8_t zone;
@@ -185,10 +156,8 @@ enum Event : uint8_t {
 //   嘅第二條據，由車機掃描嗰邊帶返嚟（見 ledLinkNoteAdvertised）。
 constexpr const char* LED_LINK_SERVICE_UUID = "0000FFFF-0000-1000-8000-00805F9B34FB";
 
-// ------------------------------------------------------------------------------
 // BLE GATT Client（HUD → 燈帶）。預設關閉；-DENABLE_LED_LINK=1 開啟。
 // 非阻塞：tick() 由 taskReadSerial（Core 1, 10 ms 週期）呼叫。
-// ------------------------------------------------------------------------------
 void ledLinkBegin();                 // 需在 NimBLEDevice::init() 之後（hudBleServerBegin 內）
 void ledLinkTick();                  // 狀態機推進一步，不阻塞
 /** 行車／倒車連線門。true ⇒ 唔准發起掃描／連線（阻塞呼叫會釘住遙測主鏈），

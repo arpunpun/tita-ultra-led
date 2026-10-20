@@ -1,15 +1,11 @@
-// Raw76Codec.cpp — VDF 128 欄表 ↔ 76-byte raw notify 解碼
-// 表由 tools/vdf_fields.json 注入（順序、bit offset、位寬、符號逐欄一致）；
-// 守門閘：tools/check_raw76_alignment.py（C 表 ↔ JSON，唔啱即紅）。
+// Raw76Codec.cpp — VDF 128 欄表 ↔ 76-byte raw notify 解碼。
+// 表由 tools/vdf_fields.json 注入（順序、bit offset、位寬、符號逐欄一致）；守門閘：tools/check_raw76_alignment.py（唔啱即紅）。
 #include "Raw76Codec.h"
 #include "TeslaSerial.h"
 
 // ===== VDF 欄位表（128 欄；順序即 JSON 順序，bit＝由 0 起累加，LSB-first）=====
-// ★ 盲點破解（2026-10-10 實車 Log 分析）：
-//   sentryModeState (3u@104): 0=關閉/行車中、1=哨兵武裝待命 (Armed/Standby)
-//   simpleLockStatus (2u@107): 1=駐車上鎖 (Parked & Locked)、2=行車自動落鎖 (Drive Locked)
-//   vehicleHeading (9u@114): 羅盤方位角，單位度 (°)，值域 0~359（0=正北；§117⑦ 實車
-//     取證係**逆時針**：90=正西 ⇒ 渲染層角度取負做水平鏡像）
+// 已證欄義：sentryModeState 3u@104（0=關閉/行車中、1=武裝待命）；simpleLockStatus 2u@107（1=駐車上鎖、2=行車自動落鎖）。
+//   vehicleHeading 9u@114：0~359°（0=正北；§117⑦ 實車證**逆時針**⇒90=正西，渲染層角度取負做水平鏡像）。
 #define RAW76_FIELDS(X) \
 X(protocolVer, 0, 3, false) \
 X(messageType, 3, 2, false) \
@@ -192,7 +188,6 @@ bool raw76Extract(const uint8_t* frame, size_t len, Raw76Snapshot& snap) {
     snap.pedalMap          = uint8_t(vdfGet(frame, F_pedalMap));
     snap.hornSwitchPressed = vdfGet(frame, F_hornSwitchPressed) != 0;
     snap.uiSpeed           = uint16_t(vdfGet(frame, F_uiSpeed));
-    // ★ 羅盤方位：vehicleHeading 9u@114，0~359°（0=正北；§117⑦ 實車證逆時針，90=正西）。
     snap.vehicleHeading    = uint16_t(vdfGet(frame, F_vehicleHeading));
     // §95 哨兵狀態：3u@104（0=關閉／行車中、1=武裝待命；2+ 語義未證 ⇒ 只准入取證行）。
     snap.sentryModeState   = uint8_t(vdfGet(frame, F_sentryModeState));
@@ -223,10 +218,8 @@ bool raw76Extract(const uint8_t* frame, size_t len, Raw76Snapshot& snap) {
     snap.fusedSpeedLimit   = uint8_t(vdfGet(frame, F_fusedSpeedLimit));
     snap.accState          = vdfGet(frame, F_accState) != 0;
     snap.autoparkReady     = vdfGet(frame, F_autoparkReady) != 0;
-    // AEB／LDW 預警直通（表內 2u@224／3u@226）
     snap.forwardCollisionWarning = uint8_t(vdfGet(frame, F_forwardCollisionWarning));
     snap.laneDepartureWarning    = uint8_t(vdfGet(frame, F_laneDepartureWarning));
-    // 交通燈控制（Traffic Control，bit 240-250）
     snap.tcControlLightState = uint8_t(vdfGet(frame, F_tcControlLightState));
     snap.tcControlDistance   = uint8_t(vdfGet(frame, F_tcControlDistance));
     snap.doorBits          = uint8_t(vdfGet(frame, F_doorStatusFL))
@@ -248,9 +241,7 @@ bool raw76Extract(const uint8_t* frame, size_t len, Raw76Snapshot& snap) {
     snap.chargeStatus      = uint8_t(vdfGet(frame, F_chargeStatus));
     snap.chargeHoursRemaining = uint16_t(vdfGet(frame, F_chargeHoursRemaining));
     snap.tpmsLocation      = uint8_t(vdfGet(frame, F_TPMSLocation));
-    // §124 方向盤控制鍵原值（swcLeftButton 3u@272／swcleftScroll 2u@275／
-    //   swcRightButton 3u@280／swcRightScroll 283）：位已喺 X-macro 表解到，
-    //   呢度只係首次攞入 snapshot ⇒ 供 [RAW76] 取證＋config 觸發偵測食。
+    // §124 SWC 四格原值首次入 snapshot（位已喺 X-macro 表解到）⇒ 供 [RAW76] 取證＋config 觸發偵測食。
     snap.swcLeftButton     = uint8_t(vdfGet(frame, F_swcLeftButton));
     snap.swcLeftScroll     = uint8_t(vdfGet(frame, F_swcleftScroll));
     snap.swcRightButton    = uint8_t(vdfGet(frame, F_swcRightButton));
@@ -263,9 +254,7 @@ bool raw76Extract(const uint8_t* frame, size_t len, Raw76Snapshot& snap) {
     snap.temperatureRaw    = uint16_t(vdfGet(frame, F_temperature));
     snap.accelLongitudinal = int8_t(vdfGetS(frame, F_accelLongitudinal));
     snap.accelLateral      = int8_t(vdfGetS(frame, F_accelLateral));
-    // ★ 盲點破解（2026-10-10）：accelLongitudinal/accelLateral 可直接用來繪製 G-Force 動態球標。
-    //   縱向在加速/動能回收時約在 +25 ~ -19 之間跳動；橫向過彎時約在 ±17 之間跳動。
-    //   可除以常數 30 來模擬 0.X G（例如 +25/30 ≈ +0.83G 加速）。
+    // accelLongitudinal/accelLateral：÷30≈G 經驗刻度（縱向加速約 +25／回收約 −19、橫向過彎約 ±17），+＝加速。
     snap.frontPowerRaw     = uint16_t(vdfGet(frame, F_frontPower));
     snap.frontTorqueRaw    = uint16_t(vdfGet(frame, F_frontTorque));
     snap.frontStatorTempRaw= uint8_t(vdfGet(frame, F_frontStatorTemp));
@@ -274,24 +263,19 @@ bool raw76Extract(const uint8_t* frame, size_t len, Raw76Snapshot& snap) {
     snap.rearStatorTempRaw = uint8_t(vdfGet(frame, F_rearStatorTemp));
     snap.kwhChargeTotal    = vdfGet(frame, F_kwhChargeTotal);
     snap.kwhDischargeTotal = vdfGet(frame, F_kwhDischargeTotal);
-    // ★ 盲點破解（2026-10-10 實車驗證）：kwhChargeTotal/kWhDischargeTotal 單位係 Wh（瓦時），
-    //   轉 kWh 需 raw / 1000。慢充 9 秒內 raw 增加 24 ⇒ 換算功率約 9.3kW 完美吻合。
-    //   靜止待機時 frontPower/rearPower raw 值精準停在 1024 ⇒ kW = raw - 1024。
-    //   frontTorque/rearTorque 靜止 raw = 4096 ⇒ Nm = raw - 4096。
-    //   brakeTemp 靜止 raw = 70 ⇒ °C = raw - 40（30°C 符合常溫）。
+    // 已證刻度：kwhChargeTotal/kwhDischargeTotal 單位＝Wh（raw/1000→kWh）；frontPower/rearPower 靜止 raw 停在 1024⇒kW=raw−1024、
+    //   frontTorque/rearTorque 靜止 4096⇒Nm=raw−4096、brakeTemp 靜止 70⇒°C=raw−40。power/torque/temp 有來源未校準⇒只准 log 唔入渲染。
     snap.odometer          = vdfGet(frame, F_odometer);
     snap.valid = true;
     return true;
 }
 
-// 時區：raw76 只有 Unix 秒，無偏移欄位 ⇒ 默認 UTC+8（車喺廣東）。
-// 只影響 car.hour/minute/second（夜間政策輸入），唔影響任何物理量。
+// 時區：raw76 只有 Unix 秒、無偏移欄位⇒預設 UTC+8（車喺廣東）；只影響 car.hour/minute/second（夜間政策輸入），唔影響物理量。
 static int16_t s_tz_offset_minutes = 480;
 void raw76SetTzOffsetMinutes(int16_t m) { s_tz_offset_minutes = m; }
 
-// §111① 充電功率差分狀態：raw76 冇純量充電功率欄位 ⇒ 用累計充電計
-//   `kwhChargeTotal`（單位 Wh，2026-10-10 實車已證：慢充 9 s raw +24 ⇒ 9.6 kW
-//   ≈ 實測 9.3）做滾動窗口差分。錨點每 ≥8 s 滾一次，EMA 半衰抑抖。
+// §111① 充電功率差分狀態：raw76 冇純量充電功率欄⇒用累計充電計 kwhChargeTotal（Wh，已證）做滾動窗口差分。
+//   錨點每 ≥8 s 滾一次，EMA 半衰抑抖。
 static bool     s_chg_pw_have = false;
 static uint32_t s_chg_pw_anchor_ms = 0;
 static uint32_t s_chg_pw_anchor_wh = 0;
@@ -310,31 +294,27 @@ void raw76ApplyTo(TeslaCarStatus& car, const Raw76Snapshot& s) {
         car.second = uint8_t(secOfDay % 60u);
     }
 
-    // —— 車速：官方 9-bit，域 [0|510]，511=SNA ⇒ 無資料唔清欄。
-    //    distanceUnits 置位 ⇒ raw 係**英里**，數據模型統一存 km/h
-    //    （round(1.609344×raw)，同續航同一條換算式）；
-    //    unitIsMph 保留原始旗標俾渲染層選擇顯示單位。——
+    // —— 車速：官方 9-bit 域 [0|510]，511=SNA⇒無資料唔清欄。——
+    //    distanceUnits 置位⇒raw 係**英里**，數據模型統一存 km/h（round(1.609344×raw)，同續航一條換算式）；
+    //    unitIsMph 保留原始旗標俾渲染層揀顯示單位。——
     if (s.uiSpeed <= 510) {
         car.speed = s.distanceUnits
             ? int((uint32_t(s.uiSpeed) * 1609344u + 500000u) / 1000000u)
             : int(s.uiSpeed);
         car.speedRaw = s.uiSpeed;
     }
-    // 單位旗：同 TS$ 鏈路同一 polarity 假設（置位⇒MPH；小程序 formatData 與原廠
-    // 字串選擇兩份獨立實證咁睇）。⚠ 官方 DBC `DI_uiSpeedUnits` 1=KPH 衝突②仍未
-    // 收口 ⇒ 最終要靠實車切 mph 再擷取一次先可定案（docs/DRIVE2_PROTOCOL.md）。
+    // 單位旗：置位⇒MPH（照發射器 re-pack 實證）。⚠ 官方 DBC DI_uiSpeedUnits 係 1=KPH，衝突未收口⇒要靠實車切 mph 再擷取先可定案。
     car.unitIsMph = s.distanceUnits;
 
-    // —— 羅盤方位：vehicleHeading 9u@114，0~359°（0=正北，90=正東）。——
+    // —— 羅盤方位：vehicleHeading 0~359°（0=正北；實車證逆時針，見檔頭）。——
     car.vehicleHeading = s.vehicleHeading;
 
     // —— HOLD：官方 `DI_vehicleHoldTelltaleOn` ＋ 物理仲裁（有車速即唔可能 HOLD）。——
     car.isHold = s.vehicleHoldTelltaleOn;
     if (car.speed > 0) car.isHold = false;
 
-    // —— 檔位：1P/2R/3N/4D；0=INVALID、5/6 未定義、7=SNA ⇒ 無有效檔位（落 P 介面）。
-    //    檔位純食 b12 欄位，HOLD 另有 108px 大字表達 ⇒ 唔做 isHold 覆寫。
-    //    物理仲裁：行車中結構上唔可能食到 P ⇒ 車速 >0 時 P 修正為 D。——
+    // —— 檔位：1P/2R/3N/4D；0=INVALID、5/6 未定義、7=SNA⇒無有效檔位（落 P 介面）；檔位純食欄位，唔做 isHold 覆寫。——
+    //    物理仲裁：行車中結構上唔可能食到 P⇒車速 >0 時 P 修正為 D。——
     char g = 'P';
     switch (s.gear) {
         case 1: g = 'P'; break;
@@ -348,24 +328,20 @@ void raw76ApplyTo(TeslaCarStatus& car, const Raw76Snapshot& s) {
 
     // —— SoC：uSOE 7-bit 係唯一權威格（唔准由 range 反推）——
     if (s.uSOE >= 1 && s.uSOE <= 100) car.batterySoc = int(s.uSOE);
-    // —— 續航：uiRange raw 係英里，無條件 round(1.609344×raw) 轉公里；
-    //    0/1023(SNA) ⇒ 當無資料唔清欄。——
+    // —— 續航：uiRange raw 係英里，恆 round(1.609344×raw) 轉公里；0/1023(SNA)⇒當無資料唔清欄。——
     if (s.uiRangeRaw > 0 && s.uiRangeRaw != 1023u) {
         car.remainRangeKm = int((uint32_t(s.uiRangeRaw) * 1609344u + 500000u) / 1000000u);
     }
 
-    // —— 轉向：indicator raw 2-bit，`2 == p` 先當燈亮（1 係暗階段）。
-    //    raw 嘅 1↔2 交替就係硬件閃爍嘅明/滅兩階段 ⇒ 只有 ==2 入 isTurn*，
-    //    渲染層即刻同車身原廠方向燈物理同步，唔准再加軟體假時鐘。
-    //    turnLevel* 照舊俾 raw 原值（0/1/2）俾「打燈中」判據（BSM 連動）。——
+    // —— 轉向：indicator raw 2-bit，只有 ==2（亮階段）入 isTurn*⇒渲染即刻同車身原廠方向燈物理同步。——
+    //    [紅線] 唔准再加軟體假時鐘：raw 嘅 1↔2 交替就係硬件明滅兩階段；turnLevel* 照俾原值（0/1/2）做「打燈中」判據（BSM 連動）。
     car.turnLevelLeft  = s.indicatorLeft;
     car.turnLevelRight = s.indicatorRight;
     const bool turnLitPhaseL = (s.indicatorLeft  == 2);
     const bool turnLitPhaseR = (s.indicatorRight == 2);
 
-    // —— hazard：raw76 正牌 4-bit 原因碼（0 NONE／1 BUTTON／2 LOCK／3 UNLOCK／
-    //    4 MISLOCK／5 CRASH／6 CAR_ALARM／7 DAS／8 UDS）。D>0 雙閃 ⇒
-    //    左右同時跟「任一側亮階段」閃（x=99）， Hardware 兩側同相位。——
+    // —— hazard：raw76 正牌 4-bit 原因碼（0 NONE／1 BUTTON／2 LOCK／3 UNLOCK／4 MISLOCK／5 CRASH／6 CAR_ALARM／7 DAS／8 UDS）。——
+    //    >0（雙閃）⇒左右同時跟「任一側亮階段」閃，硬件兩側同相位。——
     car.hazardRequestCode = s.hazardLightRequest;
     car.isHazardActive = (s.hazardLightRequest >= 1 && s.hazardLightRequest <= 8);
     if (car.isHazardActive) {
@@ -376,12 +352,10 @@ void raw76ApplyTo(TeslaCarStatus& car, const Raw76Snapshot& s) {
         car.isTurnRight = turnLitPhaseR;
     }
 
-    // —— 盲區：官方 2-bit 四級（0 無／1 LEVEL_1／2 LEVEL_2／3 SNA）；
-    //    raw76 係呢個訊號嘅完整載體。——
+    // —— 盲區：官方 2-bit 四級（0 無／1 LEVEL_1／2 LEVEL_2／3 SNA），raw76 係呢個訊號嘅完整載體。——
     car.blindSpotLeft  = (s.blindSpotRearLeft  == 1 || s.blindSpotRearLeft  == 2);
     car.blindSpotRight = (s.blindSpotRearRight == 1 || s.blindSpotRearRight == 2);
-    // raw 0-3 級別原值直通（0 無／1 L1／2 L2／3 SNA）；
-    // 渲染層未定案前只作取證參考，唔改上面已定案嘅 bool 口徑。
+    // 級別原值直通；渲染層未定案前只作取證參考，唔改上面已定案嘅 bool 口徑。
     car.blindSpotLevelLeft  = s.blindSpotRearLeft;
     car.blindSpotLevelRight = s.blindSpotRearRight;
 
@@ -399,8 +373,7 @@ void raw76ApplyTo(TeslaCarStatus& car, const Raw76Snapshot& s) {
         ? int16_t((s.steeringAngle01 + 5) / 10)
         : int16_t(-((-s.steeringAngle01 + 5) / 10));
 
-    // —— §124 方向盤控制鍵原值直通（碼值語義未實車定案 ⇒ 只俾取證行＋config 觸發
-    //    偵測食；偵測側用「非零＝有動作」＋可配置碼，唔准渲染層其他地方食）。——
+    // —— §124 SWC 原值直通（碼值語義未實車定案⇒只俾取證行＋config 觸發偵測食；偵測側用「非零＝有動作」＋可配置碼，渲染其他地方唔准食）。——
     car.swcLeftButton  = s.swcLeftButton;
     car.swcLeftScroll  = s.swcLeftScroll;
     car.swcRightButton = s.swcRightButton;
@@ -409,31 +382,23 @@ void raw76ApplyTo(TeslaCarStatus& car, const Raw76Snapshot& s) {
     // —— 駕駛模式：`UI_pedalMap` 值比較 0 CHILL/1 SPORT/2 PERFORMANCE（3 clamp CHILL）——
     car.driveMode = (s.pedalMap <= 2) ? s.pedalMap : 0;
 
-    // —— AP：`DAS_autopilotState` {3,4,5}＝ACTIVE_* ⇒ 已 engage；
-    //    hands-on 警示集 = {3,4,5}（REQD_VISUAL／CHIME_1／CHIME_2）；
-    //    2（REQD_NOT_DETECTED）喺官方係早期提示階段，唔當佢係警示。——
+    // —— AP：`DAS_autopilotState` {3,4,5}＝ACTIVE_*⇒已 engage；hands-on 警示集 = {3,4,5}（REQD_VISUAL／CHIME_1／CHIME_2）；
+    //    2（REQD_NOT_DETECTED）喺官方係早期提示階段⇒唔當佢係警示。——
     car.apStateCode = s.autopilotState;
     car.apEngaged   = (s.autopilotState >= 3 && s.autopilotState <= 5);
     car.apAttention = (s.autopilotHandsOnState >= 3 && s.autopilotHandsOnState <= 5);
     car.apDisplayGate = car.apEngaged || car.apAttention;
-    // autopilotState==2 ⇒ ACC 巡航（灰方向盤），>=3 ⇒ AP 自動輔助（藍/彩虹）
-    // ——apSteeringState 0/1/2 俾渲染層分級圖標（NaviUI AP 環）。
+    // apSteeringState 0/1/2 俾渲染分級圖標（NaviUI AP 環）：autopilotState==2⇒ACC 巡航（灰），>=3⇒AP 自動輔助（藍/彩虹）。
     car.apSteeringState = (car.apEngaged ? 2 : (s.autopilotState == 2 ? 1 : 0));
     car.apHandsOnAlert  = car.apAttention;
     // hands-on 原值直通（渲染分級：3/4=扶手請求⇒藍閃、5=CHIME_2 最終警告⇒琥珀閃）。
     car.apHandsOnCode   = s.autopilotHandsOnState;
-    // 官方 `DAS_autopilotState` 嘅 8=ABORTING／9=ABORTED／14=FAULT（DBC 原值）
-    //   一路留喺 car.apStateCode，退出提醒由 apStateCode==8 或 apHandsOnCode>=5 驅動。
-    // 用正牌 hands-on {3,4,5} 驅動原廠 k8–k12「APPLY STEERING／PAY ATTENTION」
-    // 橫幅（請輕轉方向盤警示）。
+    // 8=ABORTING／9=ABORTED／14=FAULT（DBC 原值）一路留喺 apStateCode⇒退出提醒由 apStateCode==8 或 apHandsOnCode>=5 驅動。
+    // 正牌 hands-on {3,4,5} 驅動原廠 k8–k12「APPLY STEERING／PAY ATTENTION」橫幅（請輕轉方向盤警示）。
     car.apMainState = car.apAttention ? 3 : 0;
 
-    // —— 煞車：bit159 腳煞 ＋ bit160 3u 手煞（==1 著）。
-    //    ★ 盲點破解（2026-10-10）：driverBrakeApply 僅在「實體踩下腳煞車」時為 1；
-    //    brakeLightStatus 係車身煞車燈，即使實體踏板未踩，只要動能回收 (Regen) 的
-    //    減速 G 值達到亮燈標準，brakeLightStatus 即會變為 1。UI 應綁定 brakeLightStatus
-    //    來渲染車模煞車燈（唔係 driverBrakeApply）。
-    //    Auto-HOLD 另食 vehicleHoldTelltaleOn（見上方 isHold，108px HOLD 大字）。——
+    // —— 煞車：bit159 腳煞＋bit160 3u 手煞（==1 著）；Auto-HOLD 另食 vehicleHoldTelltaleOn（見上面 isHold）。——
+    //    ★ driverBrakeApply 只喺**實體踩踏板**先 1；brakeLightStatus 係車身煞車燈（Regen 減速達標都亮）⇒ 車模煞車燈食 brakeLightStatus，唔係 driverBrake。——
     car.driverBrake = s.driverBrakeApply;
     car.brakePark   = (s.brakePark == 1);
     car.brakeLightOn = (s.brakeLightStatus != 0);
@@ -445,19 +410,16 @@ void raw76ApplyTo(TeslaCarStatus& car, const Raw76Snapshot& s) {
     car.fcwWarning = s.forwardCollisionWarning;   // AEB 預警直通
     car.laneDepWarning = s.laneDepartureWarning;
 
-    // —— 充電：官方 `BMS_uiChargeStatus` 0..5；>=2 已算充電中；
-    //    充滿 = 充電中 且 SOC>=100；剩餘時間單位係**分鐘**（VDF 欄名
-    //    chargeHoursRemaining 係歷史誤名，勿望文生義）。
-    //    ★ 盲點（2026-10-10）：當電池電量 (uSOE) 極高（如 >90%）進入涓流/平衡狀態時，
-    //    chargeHoursRemaining 會輸出 0。UI 需做好防呆，避免顯示「0 分鐘充滿」。——
+    // —— 充電：官方 `BMS_uiChargeStatus` 0..5；>=2 已算充電中；充滿＝充電中 且 SOC>=100。——
+    //    chargeHoursRemaining 實際單位係**分鐘**（VDF 欄名係歷史誤名，勿望文生義）。
+    //    ⚠ uSOE 極高（>90%）入涓流/平衡時佢會輸出 0⇒UI 要防呆，唔好顯示「0 分鐘充滿」。——
     car.chargeStatusCode = (s.chargeStatus <= 5) ? s.chargeStatus : 0xFF;
     car.isChargingNow    = (s.chargeStatus >= 2);
     car.chargeComplete   = (s.chargeStatus >= 2 && s.uSOE >= 100);
     car.chargeRemainMin  = s.chargeHoursRemaining;
 
-    // §111① 充電功率（kW）＝ ΔkwhChargeTotal/Δt 差分（Wh 累計計，實證見上）。
-    //   窗口 ≥8 s 先重算（counter 每幺增加，短窗分辨率唔夠）；EMA α=0.5 抑抖。
-    //   未插／完成／停止 ⇒ 歸零＋拆錨點（下次入電重新起算，唔吃舊值）。
+    // §111① 充電功率 kW＝ΔkwhChargeTotal/Δt 差分（Wh 累計計，刻度見上面實證）。窗口 ≥8 s 先重算（counter 每幺增加，短窗分辨率唔夠）；EMA α=0.5。
+    //   未插／完成／停止⇒歸零＋拆錨點（下次入電重新起算，唔吃舊值）。
     if (!car.isChargingNow || car.chargeComplete || car.chargeStatusCode == 5u) {
         s_chg_pw_have = false;
         car.chargingPowerKw = 0.0f;
@@ -484,10 +446,8 @@ void raw76ApplyTo(TeslaCarStatus& car, const Raw76Snapshot& s) {
         }
     }
 
-    // —— 功率：kW = battVoltageRaw × smoothBattCurrentRaw / 1e6（rawV=/100 V、
-    //    rawA=/10 A ⇒ V·A/1000）。
-    //    正=驅動、負=回收；條長 222px 量程：驅動 108 kW（雙電機 drivetrainType=1
-    //    用 135）、回收 81 kW；小數閾歸零（驅動 ≤3、回收 ≤2 px）。——
+    // —— 功率：kW = battVoltageRaw × smoothBattCurrentRaw / 1e6（rawV=/100、rawA=/10）；正=驅動、負=回收。——
+    //    條長 222px 量程：驅動 108 kW（雙電機 drivetrainType=1 用 135）、回收 81 kW；歸零閾 驅動≤3／回收≤2 px。——
     car.powerKw = (float(s.battVoltageRaw) * float(s.smoothBattCurrentRaw)) / 1e6f;
     {
         const bool regen = car.powerKw < 0.0f;
@@ -507,9 +467,7 @@ void raw76ApplyTo(TeslaCarStatus& car, const Raw76Snapshot& s) {
     car.speeding = (limitKmh > 0 &&
                     car.speed >= int((limitKmh * 11u) / 10u) && car.speed >= 60);
 
-    // —— 交通燈控制（Traffic Control，bit 240-250）：
-    //    tcControlLightState 0=無/1=紅燈/2=綠燈；tcControlDistance 距離停止線 (m)，
-    //    254/255=SNA（無偵測）⇒ 保留舊值。——
+    // —— 交通燈（bit 240-250）：tcControlLightState 0=無/1=紅/2=綠；tcControlDistance＝距停止線 m，254/255=SNA（無偵測）——
     car.trafficLightState = s.tcControlLightState;
     if (s.tcControlDistance < 254) {
         car.trafficLightDistance = s.tcControlDistance;
@@ -519,28 +477,15 @@ void raw76ApplyTo(TeslaCarStatus& car, const Raw76Snapshot& s) {
         car.trafficLightDistance = s.tcControlDistance;
     }
 
-    // —— 溫度：tempIdx 多工溫度感知器（2026-10-10 盲點破解）：
-    //    0=車內 raw/10−40 °C、1=車外 raw/2−40 °C、2/3=高壓電池包溫度（慢充時升溫至 30°C+）、
-    //    6=冷氣壓縮機/蒸發器溫度（充電散熱時降至 2°C）。
-    //    raw==0 或 2047（11-bit SNA）= 無效，保留舊值。——
-    //  §140b⑥ 收口（2026-10-15）：喺上面「0／2047」之外多加一條**表示得落與否**嘅閘。
-    //    理由唔係「猜車嘅物理上限」，而係兩條結構事實：
-    //      · 唯一消費者 `NaviUI.cpp:4249-4250` 將 °C `lroundf()` 之後 cast 做 `int8_t`
-    //        ⇒ 任何 °C > 127 會二補數回繞，把「+181 °C」變成「−75 °C」呢種**睇落合法
-    //        嘅錯數**（用家相片實測；idx1 raw 442 ⇒ 442/2−40 = 181.0）。
-    //      · 而渲染層用 `INT8_MIN`(−128) 做「冇效」sentinel ⇒ 回繞仲可以撞入「呢個數
-    //        代表冇數據」嗰個域，令膠囊永遠唔更新（第二個独立缺陷，同 lines 域）。
-    //    閘放喺**寫入端**唔放喺渲染端：本檔係 `insideTempC/outsideTempC` 嘅唯一寫入者
-    //    （`TeslaSerial.h:250-253` 只有宣告），收喺呢度之後
-    //    `*TempValid ⇒ |°C| ≤ 127` 先成為不變量，渲染層可以直接信（真相只有一份）。
-    //    下界唔入閘：`raw ≥ 1 ⇒ °C ≥ −39.9`，構造上不可能 <-128 ⇒ 唔寫死碼。
-    //    唔合理值嘅處理沿用本檔 mux 既有語義：**唔寫、保留舊值**（同 0/2047、同 TPMS
-    //    `raw<200` 一條路）；唔做 clamp 到 127 —— 嗰種寫法會喺感知器出錯時畫出一個
-    //    「好似真」嘅 127 °C，HUD 口徑寧缺勿誤。
-    //  ⚠ 本閘唔影響下面嘅內容靜默 `k.tIn/k.tOut`（:607-608，0.5 °C 步進嘅 int8 ⇒
-    //    ±63.5 °C 以外照樣回繞）：嗰邊只決定「有冇內容變更」，失配方向係「漏計」，
-    //    而已立例嘅 fail-safe 係「漏計 ⇒ 熄屏後一有變即返來」⇒ 唔屬於顯示錯誤，
-    //    改佢等於郁熄屏政策，本批唔碰。
+    // —— 溫度 mux（tempIdx）：0=車內 raw/10−40 °C、1=車外 raw/2−40 °C、2/3=高壓電池包、6=冷氣壓縮機/蒸發器。
+    //    raw==0 或 2047（11-bit SNA）＝無效⇒唔寫、保留舊值（同 TPMS `raw<200` 一條路；宁缺勿誤，唔做 clamp 到 127）。——
+    //  §140b⑥ [紅線] 寫入端另加「°C ≤127」閘，理由係兩條結構事實：
+    //    · 唯一消費者（NaviUI 溫度膠囊）將 °C lroundf() 之後 cast 做 int8_t⇒任何 °C>127 二補數回繞變「睇落合法嘅錯數」。
+    //    · 渲染用 INT8_MIN(−128) 做「冇效」sentinel⇒回繞可以撞入「冇數據」域，令膠囊永遠唔更新。
+    //    閘必須放寫入端（本檔係 insideTempC/outsideTempC 唯一寫入者，TeslaSerial.h 只有宣告）⇒
+    //    「*TempValid ⇒ |°C|≤127」先成為不變量，渲染層可以直接信（真相只有一份）。下界唔入閘：raw≥1⇒°C≥−39.9，構造上唔可能 <−128。
+    //  ⚠ 本閘唔影響下面內容靜默 k.tIn/k.tOut（0.5 °C 步進嘅 int8⇒±63.5 °C 以外照樣回繞）：嗰邊只決定「有冇內容變更」，
+    //    失配方向係漏計⇒熄屏後一有變即返來（已立例嘅 fail-safe）；改佢等於郁熄屏政策。
     if (s.temperatureRaw != 0 && s.temperatureRaw != 2047u) {
         if (s.tempIdx == 0) {
             const float c = float(s.temperatureRaw) / 10.0f - 40.0f;
@@ -563,36 +508,30 @@ void raw76ApplyTo(TeslaCarStatus& car, const Raw76Snapshot& s) {
         car.tpms[s.tpmsLocation] = float(s.tpmsPressureRaw) * 0.025f;
         car.tpmsReceived[s.tpmsLocation] = true;
     }
-    // ⚠ soft/hard bit↔級別次序 VDF↔DBC 相反（未定案）⇒ 渲染只可以用「soft OR hard」
-    //    呢個次序无关嘅合併語義（任一置位即觸發對應輪警告）；
-    //    分級（邊個軟邊個硬）定案前仍唔准入渲染。
+    // ⚠ soft/hard bit↔級別次序 VDF↔DBC 相反（未定案）⇒ 渲染只用「soft OR hard」呢個次序无关嘅合併語義；分級（邊個軟邊個硬）定案前唔准入渲染。
     if (s.tpmsLocation <= 3) {
         car.tpmsSoftWarning[s.tpmsLocation] = s.tpmsSoftWarning;
         car.tpmsHardWarning[s.tpmsLocation] = s.tpmsHardWarning;
         car.tpmsWarning[s.tpmsLocation] = (s.tpmsSoftWarning || s.tpmsHardWarning);
     }
 
-    // —— 大燈：lightingState==4 近光、highBeamStatus==1 遠光、frontFogStatus 霧燈；
-    //    任一燈著 ⇒ isHeadlightOn=true（同時置 headlightSourceSet）⇒ main.cpp 夜間
-    //    亮度政策可以用真車燈訊號；渲染接駁見 NaviUI 頂部車燈圖標。——
+    // —— 大燈：lightingState==4 近光、highBeamStatus==1 遠光、frontFogStatus 霧燈；任一著⇒isHeadlightOn＋headlightSourceSet
+    //    ⇒ main.cpp 夜間亮度政策可以用真車燈訊號（渲染接駁見 NaviUI 頂部車燈圖標）。——
     car.isLowBeam   = (s.lightingState == 4);
     car.isHighBeam  = (s.highBeamStatus == 1);
     car.isFogLight  = s.frontFogStatus;
     car.isHeadlightOn = (car.isLowBeam || car.isHighBeam || car.isFogLight);
     car.headlightSourceSet = true;
-    // 開關**位置**直通（raw76 lightSwitch 0 AUTO/1 ON/2 PARKING/3 OFF/4 SNA）。
-    //   main.cpp 食呢個欄去分早／晚亮度模式，唔使等燈號；SNA／AUTO 時照樣以
-    //   `isHeadlightOn` 為準（AUTO 喺暗處會亮燈）。
+    // 開關**位置**直通（lightSwitch 0 AUTO/1 ON/2 PARKING/3 OFF/4 SNA）：main.cpp 食呢欄分早／晚亮度模式，唔使等燈號；
+    //   SNA／AUTO 時照樣以 isHeadlightOn 為準（AUTO 喺暗處會亮燈）。
     car.lightSwitch = s.lightSwitch;
 
-    // —— 車機螢幕同步：bit64（displayOn）／bit67（displayBrightness，0..127）
-    //    ⇒ 直接入 TeslaCarStatus 俾 TaskDisplay／LedLink 食
+    // —— 車機螢幕同步：bit64 displayOn／bit67 displayBrightness（0..127）直接入 TeslaCarStatus 俾 TaskDisplay／LedLink 食
     //    （OFF 方向熄屏閘＋亮度 ×2 映射見 main.cpp／LedLink.cpp）。——
     car.displayOn = s.displayOn;
     car.displayBrightness = s.displayBrightness;
-    // —— 車機主題／日夜旗（§93）：`isDarkMode`（bit66）俾 TaskDisplay 當夜間亮度模式
-    //    （晚上冇開大燈都唔會再食早上 +56／托底 200）。
-    //    ⚠ `isSunUp`（bit65）語義未經實車證實 ⇒ 只准落取證欄，唔准入任何決策。——
+    // —— §93 日夜旗：isDarkMode（bit66）俾 TaskDisplay 當夜間亮度模式（冇開大燈都唔食早上 +56／托底 200）。
+    //    ⚠ isSunUp（bit65）語義未經實車證實⇒只准落取證欄，唔准入任何決策。——
     car.isDarkMode = s.isDarkMode;
     car.isSunUp = s.isSunUp;
 

@@ -1,6 +1,4 @@
-// ============================================================================
-//  HudConfig.cpp — 設定表 ＋ NVS 讀寫（見 HudConfig.h 檔頭設計說明）
-// ============================================================================
+// HudConfig.cpp — 設定表 ＋ NVS 讀寫（設計說明見 HudConfig.h 檔頭）
 #include "HudConfig.h"
 #include <Preferences.h>
 #include <stddef.h>
@@ -8,18 +6,14 @@
 
 static const char kCfgNvsNs[]  = "hudcfg";
 static const char kCfgNvsVer[] = "ver";
-// 欄位清單一改（加／刪／改語義）就升呢個數：版本唔夾 ⇒ 全部回預設，
-// 唔准「舊 NVS 嘅 6 讀成新語義嘅 6」咁靜默錯配。
-//   v1→v2（§170）：加 chg_limit ＋ ring_r 預設 232→224——舊枱架 NVS 有 232 會蓋新預設，
-//   升版先至保证「充電環真係落喺 218..224」係板上而家嘅事實，唔係我講嘅。
+// [紅線] 欄位清單一改（加／刪／改語義）就升呢個數：版本唔夾⇒全表回預設，唔准「舊 NVS 值讀成新語義」靜默錯配。
+//   v2：加 chg_limit、ring_r 預設 232→224（舊枱架 NVS 有 232 會蓋新預設）。
 static const uint16_t kCfgVersion = 2;
 
 static HudConfig s_cfg;   // 目前生效配置（開機套用，行中唯讀）
 
-// ----------------------------------------------------------------------------
-// 單一真相表：NVS key／網頁 form 名／顯示名／單位／範圍／預設／類型／結構偏移
-//   預設值逐項等於 §124 改動前嘅 #define（HudConfig.h 檔頭紅線）。
-// ----------------------------------------------------------------------------
+// 單一真相表：NVS key／網頁 form 名／顯示名／單位／範圍／預設／類型／結構偏移。
+//   [紅線] 預設值逐項等於改動前嘅 #define（見 HudConfig.h 檔頭）；改表就要升 kCfgVersion。
 static const char* const kTrigSourceOpts[] = {
     "方向盤右滾輪值", "方向盤右控制鍵", "方向盤左控制鍵", "危險燈原因碼", nullptr
 };
@@ -40,18 +34,13 @@ const CfgField kCfgFields[] = {
     {"fsd_max",       "光毯退避封頂",      "毫秒",  200, 5000,  1200, CFG_KIND_INT, offsetof(HudConfig, fsd_max_update_ms), nullptr},
     {"fsd_dead",      "舵角噪音閘",        "0.1°",    0, 1000,    15, CFG_KIND_INT, offsetof(HudConfig, fsd_deadband_cdeg), nullptr},
     {"ring_w",        "充電環寬",          "像素",    2,   7,     6, CFG_KIND_INT, offsetof(HudConfig, ring_w),            nullptr},
-    // §170：預設 232→224——充電背景場（ChargeEnergyField）外緣閘 216，SOC 環要落返喺
-    //   218..224 先至同「向心場／前景數字」三者有得分；232 係舊預設（屏半徑），max 照留
-    //   232 俾枱架同 D/R/N 警告弧（呢啲唔食 ring_r）對照。⚠ 舊 NVS 已經存入 232 嘅板
-    //   ⇒ kCfgVersion 升呢會整表回預設，需 `bash tools/bench_reset.sh` 一次先見新几何。
+    // ring_r：環要落返喺 218..224（充電背景場外緣閘 216 留 2 px 縫）；max 照留 232＝屏半徑，俾枱架同 D/R/N 警告弧對照。
     {"ring_r",        "充電環外緣半徑",    "像素",  200, 232,   224, CFG_KIND_INT, offsetof(HudConfig, ring_r_out),        nullptr},
     {"ring_tail",     "彗星帶長度",        "度",      5, 180,    40, CFG_KIND_INT, offsetof(HudConfig, ring_tail_deg),     nullptr},
     {"ring_sweep",    "彗星掃一圈基準",    "毫秒",  500, 20000,  3000, CFG_KIND_INT, offsetof(HudConfig, ring_sweep_ms),   nullptr},
     {"soc_green",     "綠電量門檻",        "%",       2, 100,    50, CFG_KIND_INT, offsetof(HudConfig, soc_green_above),   nullptr},
     {"soc_red",       "紅電量門檻",        "%",       0,  99,    20, CFG_KIND_INT, offsetof(HudConfig, soc_red_above),     nullptr},
-    // 充電上限刻記（用家規格 80%）。⚠ 呢度係**用家設定**，唔係車嘅讀數：raw76／vdfGet
-    //   全部冇 charge limit 欄（2026-10-19 grep 實證）⇒ 唔准拿 SOC 或提示音反推填呢格。
-    //   0＝唔畫刻記（車主用「充電到滿」策略時嘅正當狀態，唔係關功能）。
+    // chg_limit＝**用家設定**唔係車讀數（raw76／vdfGet 全部冇 charge limit 欄）⇒ 唔准拿 SOC 或提示音反推填呢格；0＝唔畫刻記（正常狀態）。
     {"chg_limit",     "充電上限刻記",      "%",       0, 100,    80, CFG_KIND_INT, offsetof(HudConfig, charge_limit_pct),  nullptr},
     {"led_on",        "LED 燈帶效果",      "",        0,   1,     1, CFG_KIND_BOOL, offsetof(HudConfig, led_enabled),      nullptr},
     {"trig_src",      "Config 觸發來源",   "",        0,   3,     0, CFG_KIND_ENUM, offsetof(HudConfig, trig_source),      kTrigSourceOpts},

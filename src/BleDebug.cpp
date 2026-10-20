@@ -1,6 +1,4 @@
-// ==============================================================================
-// BleDebug.cpp — 無線調試通道實作（詳見 BleDebug.h 的設計說明）
-// ==============================================================================
+// BleDebug.cpp — 無線調試通道實作（設計紅線詳見 BleDebug.h 檔頭）
 #include "BleDebug.h"
 #include "HudFeatures.h"   // HUD_DEBUG_UI = 出廠版唔建立無線調試服務的總閘
 
@@ -21,8 +19,7 @@
 #define BLE_DEBUG_WRITE_UUID   "7a1b0002-6c3d-4e5f-9a8b-1c2d3e4f5061"
 #define BLE_DEBUG_NOTIFY_UUID  "7a1b0003-6c3d-4e5f-9a8b-1c2d3e4f5061"
 
-// 緩衝大小：一幀約 70 bytes；工具以 ≤50 Hz 送，taskReadSerial 每 10 ms 排空一次
-// → 峰值需求約 350 bytes。2048 留足餘裕，並可容忍一次連送多幀。
+// 緩衝 2048 B：一幀~70B、工具 ≤50Hz、taskReadSerial 每 10ms 排空 ⇒ 峰值~350B，留餘裕容忍連送多幀。
 #define BLE_DEBUG_RX_BUF 2048
 
 static StreamBufferHandle_t s_rx = nullptr;
@@ -31,17 +28,9 @@ static volatile uint32_t s_rxBytes = 0;
 static volatile uint32_t s_rxDropped = 0;
 static volatile uint32_t s_subscribed = 0;
 
-// ------------------------------------------------------------------------------
 // §優化#7 通知出口（渲染任務 ⇒ Queue ⇒ Core 0 任務 ⇒ NimBLE）
-// ------------------------------------------------------------------------------
-// 點解要第三隻任務：`notify()` 係同步入 BLE 棧（分配 mbuf、可能要等 controller
-//   返還）。以往 TaskDisplay（Core 1／pri 4）每 2 s 直接叫佢 ⇒ 棧一塞就凍屏，
-//   同 §115 點解要將 nimble_host 釘去 Core 0 係同一條理由。而 taskReadSerial 都係
-//   Core 1（pri 5）⇒ 放去嗰度等於換咗一個會搶渲染嘅任務，唔算修法。
-// 口徑：調試流幀永遠允許丟（丢咗最多係主機端少一行取證，唔會錯）⇒
-//   **非阻塞** `xQueueSend(..., 0)`，Queue 長 4，超出就累加 `s_tx_dropped`。
-//   固定大小 slot（而唔係 StreamBuffer）係刻意：逐 byte 流要自己處理分幀，
-//   而分幀錯位會令主機收到半行 ⇒ 對帳時最難查嘅一種假象。
+// 點解要第三隻任務：notify() 同步入 BLE 棧（分配 mbuf、可能等 controller 返還）；TaskDisplay 若直接叫 ⇒ 棧一塞就凍屏 ⇒ 挪去 Core 0（同 BleDebug.h 核隔離紅線）。taskReadSerial 都係 Core 1，放去嗰度唔算修法。
+// 口徑：調試流幀永遠允許丟 ⇒ 非阻塞 xQueueSend(…,0)，Queue 長 4、超出累加 s_tx_dropped；用固定大小 slot（唔係 StreamBuffer）係刻意——逐 byte 流要自己分幀，分幀錯位會令主機收到半行＝最難查嘅假象。
 #if HUD_DEBUG_UI
 #define BLE_DEBUG_TX_LINE_MAX   245u   // 244 B payload（= ATT_MTU 247 − 3）＋ NUL
 #define BLE_DEBUG_TXQ_DEPTH     4u
@@ -54,16 +43,12 @@ static TaskHandle_t s_tx_task = nullptr;
 static volatile uint32_t s_tx_dropped = 0;
 #endif
 
-// ------------------------------------------------------------------------------
-// 特徵層 callbacks
-// ------------------------------------------------------------------------------
-// ⚠ 只掛在特徵上，不動 NimBLEServer 的 callbacks（後者屬於 HudBleServer）。
+// 特徵層 callbacks：⚠ 只掛喺特徵上，唔准動 NimBLEServer 嘅 callbacks（server 層歸 HudBleServer）。
 class BleDebugCharCB : public NimBLECharacteristicCallbacks {
     void onWrite(NimBLECharacteristic* chr) override {
         std::string v = chr->getValue();
         if (v.empty() || s_rx == nullptr) return;
-        // 不等待：滿了就丟，並累計丟棄量（幀是自帶結尾的，部分丟棄會由
-        // 幀同步狀態機自然復原 —— 見 TeslaSerial::processChar 的 'T'/'S'/'$' 重同步）
+        // 唔等：滿即丟並累計丟棄；幀自帶結尾，部分丟棄由 processChar 嘅 'T'/'S'/'$' 狀態機自然重同步。
         size_t sent = xStreamBufferSend(s_rx, v.data(), v.size(), 0);
         s_rxBytes += (uint32_t)sent;
         if (sent < v.size()) {
@@ -79,12 +64,8 @@ class BleDebugCharCB : public NimBLECharacteristicCallbacks {
     }
 };
 
-// ------------------------------------------------------------------------------
-// §優化#7 出口任務：唯一會喺呢度叫同步 `bleDebugNotify()` 嘅地方。
-//   佢行喺 Core 0、pri 1 ⇒ 永遠俾 nimble_host(pri 21) 同 taskReadSerial 壓住，
-//   但**永遠唔會 occupy Core 1** ⇒ 渲染任務交完行字就返去畫下一幀。
-//   portMAX_DELAY 阻塞：無通知時零 CPU（任務永远喺 Blocked）。
-// ------------------------------------------------------------------------------
+// §優化#7 出口任務：唯一喺呢度叫同步 bleDebugNotify() 嘅地方。
+//   佢行 Core 0/pri1 ⇒ 永遠俾 nimble_host(pri21) 壓住、唔 occupy Core 1 ⇒ 渲染任務交字就返去畫下一幀；portMAX_DELAY ⇒ 無通知時零 CPU。
 #if HUD_DEBUG_UI
 static void bleNotifyTxTask(void *) {
     BleNotifyMsg m;
@@ -97,13 +78,9 @@ static void bleNotifyTxTask(void *) {
 }
 #endif
 
-// ------------------------------------------------------------------------------
 void bleDebugBegin(NimBLEServer* server) {
 #if !HUD_DEBUG_UI
-    // 出廠版不建立 BLE 調試服務（可寫特徵 = 無線注入通道）。
-    //   呢個係**唯一**的總閘：服務唔存在 ⇒ bleDebugRead 永遠回 0、
-    //   bleDebugNotify 因為 s_notify==nullptr 而自己唔發出，串列/渲染兩邊
-    //   都唔需要各自再判一次旗標。
+    // 出廠版唔建 BLE 調試服務（可寫特徵＝無線注入通道）。呢個係唯一總閘：服務唔存在 ⇒ bleDebugRead 回 0、bleDebugNotify 因 s_notify==nullptr 自己唔發出 ⇒ 串列/渲染兩邊唔使各自再判旗標。
     (void)server;
     return;
 #else
@@ -124,9 +101,8 @@ void bleDebugBegin(NimBLEServer* server) {
         return;
     }
 
-    // 可寫特徵：WRITE（需回應）與 WRITE_NR（無回應）都接受。
-    // 刻意**不**加 *_ENC / *_AUTHEN 旗標 —— 否則 Windows 必須先配對才能寫入，
-    // 而本通道是桌上型調試用，不該有配對門檻。
+    // 可寫特徵：WRITE + WRITE_NR 都接受。
+    // ⚠ 唔准加 *_ENC / *_AUTHEN 旗標——否則 Windows 要先配對先寫到；本通道係桌上型調試用、唔該有配對門檻。
     NimBLECharacteristic* wr = svc->createCharacteristic(
         BLE_DEBUG_WRITE_UUID,
         NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
@@ -137,8 +113,7 @@ void bleDebugBegin(NimBLEServer* server) {
 
     svc->start();
 
-    // §優化#7：起 Core 0 嘅通知出口任務（失敗唔影響主功能，只是通知退回「無出口」）。
-    //   先起 Queue 再起任務 ⇒ 任務一入場就一定有嘢等，唔會見到 nullptr。
+    // §優化#7：起 Core 0 通知出口任務（失敗只係通知退回「無出口」）；先起 Queue 再起任務 ⇒ 任務一入場一定有嘢等，唔會見 nullptr。
     s_txq = xQueueCreate(BLE_DEBUG_TXQ_DEPTH, sizeof(BleNotifyMsg));
     if (s_txq == nullptr) {
         Serial.println("[BLEDBG] !! notify queue alloc failed (async notify disabled)");
@@ -176,8 +151,7 @@ void bleDebugNotify(const char* text) {
 
     size_t len = strlen(text);
     if (len == 0) return;
-    // 單次通知上限 = ATT_MTU - 3。MTU 由 HudBleServer 設為 247 → 244 bytes。
-    // 超過就截斷：寧可少一段，也不要讓 notify() 因長度不合法而失敗。
+    // 單次通知上限 244 B；超過就截斷：寧少一段，都唔好俾 notify() 因長度不合法而失敗。
     if (len > 244) len = 244;
     s_notify->setValue(reinterpret_cast<const uint8_t*>(text), len);
     s_notify->notify();
@@ -185,9 +159,7 @@ void bleDebugNotify(const char* text) {
 
 bool bleDebugSubscribed() { return s_subscribed != 0; }
 
-// ------------------------------------------------------------------------------
 // §優化#7 非阻塞出口（渲染任務專用；口徑見 BleDebug.h 同上面出口任務註解）
-// ------------------------------------------------------------------------------
 void bleDebugNotifyAsync(const char* text) {
 #if !HUD_DEBUG_UI
     (void)text;                    // 出廠版：無線調試服務根本唔存在 ⇒ 空函数
@@ -204,8 +176,7 @@ void bleDebugNotifyAsync(const char* text) {
     memcpy(m.text, text, len);
     m.text[len] = '\0';
     if (xQueueSend(s_txq, &m, 0) != pdTRUE) {
-        // Queue 滿 ⇒ 丟，並攞一個**限流**嘅警告出去（唔准每丢一行就叫一次 Serial：
-        //   本函式喺渲染任務，Serial.println 又係 Core 1 ⇒ 同病未医）。
+        // Queue 滿 ⇒ 丟並攞一個限流警告（唔准每丢一行就叫 Serial：本函式喺渲染任務、Serial.println 又喺 Core 1 ⇒ 同病未医）。
         const uint32_t d = ++s_tx_dropped;
         static uint32_t s_last_warn_ms = 0;
         const uint32_t now = millis();
@@ -225,9 +196,7 @@ uint32_t bleDebugNotifyDrops() {
 #endif
 }
 
-// §124：見 BleDebug.h 註解——一定要喺 NimBLEDevice::deinit() 之前清，
-//   否則 s_notify 變 dangling pointer，而 notify 使用點（diag 行、[Tesla] 行）
-//   喺 config mode 照跑，就會喺完全唔相關嘅渲染路徑上當機。
+// §124：一定要喺 NimBLEDevice::deinit() 之前清 s_notify，否則佢變 dangling 而 notify 使用點（diag／[Tesla] 行）喺 config mode 照跑 ⇒ 喺唔相關渲染路徑當機。
 void bleDebugInvalidate() {
     s_notify = nullptr;
     s_subscribed = 0;

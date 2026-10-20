@@ -1,64 +1,27 @@
 // ==============================================================================
-// FlightLog — 實車調試的持久化日誌（實作）
-// ==============================================================================
-// 設計理由見 FlightLog.h 的檔首說明。此處只補充實作層面的取捨：
-//
-// · **為什麼用 RingBuffer 而不是直接寫檔**：SPIFFS 寫入會做 flash 抹除，
-//   單次可達數十毫秒。若在 Serial.println 的呼叫點同步寫檔，等於在
-//   taskReadSerial（Core 1, Pri 1）上插入數十毫秒延遲 —— 而該任務正在
-//   與 CH9141 的 10 秒阻塞探測賽跑。故必須「呼叫端只入環，背景才落盤」。
-//
-// · **為什麼背景任務優先權是 1 且綁 Core 1**：與 taskReadSerial 同核同優先權，
-//   由 FreeRTOS 時間切片輪替，不會搶佔。日誌可以延遲，車況解析不行。
-//
-// · **flush 節流**：累積 ≥16 KB 或最舊未落盤 ≥30 s 先 flush（見下方
-//   FLUSH_MIN_BYTES／FLUSH_MAX_AGE_MS）。flush 會觸 flash 寫入（含偶發 sector
-//   erase），期間 SPI0 cache 暫停、雙核凍結 ⇒ 必須稀薄化，唔可以每批都 flush。
-//   代價：斷電最壞損失一段未落盤嘅 staging（關鍵事件仍可用 flightLogSync() 立即落盤）。
-//
-// · **littlefs write() 都要節流**：環排空後唔直接 write()，而是先進 16 KB RAM
-//   staging，湊滿 12 KB 或最舊位元組超過 20 s 先寫一次。瓶頸係**呼叫頻率**
-//   而非流量：每次 write() 都可能觸發頁寫入／元資料 RMW，期間 SPI0 cache 暫停、
-//   PSRAM（LVGL 繪圖緩衝）一起凍結 ⇒ Core 0 渲染被打斷。寧愿一批大、不要頻繁。
+// FlightLog — 實車調試的持久化日誌（實作）；設計理由見 FlightLog.h，此處只講取捨：
+// [紅線] 寫日誌絕唔准阻塞呼叫端：任何 flash 操作期間 SPI0 cache 暫停 ⇒ 雙核凍結，
+//   Core 0 渲染由 5–7 ms 劣化到 50–250 ms。故呼叫端只入環（µs 級），背景任務才落盤。
+// · 背景任務綁 Core 1、優先權 1 ＝ 同 taskReadSerial 同核同級、時間切片輪替唔搶佔。
+// · staging 湊滿 12 KB 或最舊 >20 s 先 write()；flush 門檻 ≥16 KB 或最舊 ≥30 s
+//   （唯一權威來源係下方 constexpr）。瓶頸係**呼叫頻率**唔係流量 ⇒ 寧一批大、莫頻繁。
+// · 代價：斷電最壞損 ~30 s 未落盤日誌；關鍵事件用 flightLogSync() 即時落盤。
 //
 // ==============================================================================
-// ★★★ 容量預算 —— 這一段是這個檔案最重要的事
-// ------------------------------------------------------------------------------
-// 失敗症狀（分區爆滿時）：
-//     [E][vfs_api.cpp:332] VFSFileImpl(): fopen(/spiffs/boot.log) failed
-//     [FlightLog] WARNING: cannot open log file; flash logging disabled.
-//
-// 分區佈局（唯讀傾印裝置 SPIFFS 分區，esptool read_flash 0x690000 0x160000）：
-//   partitions_ota.csv  spiffs = 0x690000, 0x160000 = 1,441,792 B（1408 KB）
-//   由裝置實際佈局解出：block = 4096 B（★不是 64 KB）、16 頁/塊、
-//                        每塊第 0 頁是物件查找表（256 B）、其餘 15 頁是資料頁。
-//     ⇒ 352 塊 × 16 頁 = 5,632 頁；可用資料頁 = 352 × 15 = 5,280 頁
-//     ⇒ **可用資料容量只有 5,280 × 256 = 1,351,680 B（1.29 MB）**
-//       查找表本身就吃掉 352 × 256 = 90,112 B。
-//
-// ⇒ 硬約束：**雙檔輪替（boot.log + boot.log.1）的總上限必须 ≤ 可用容量的約一半**，
-//   因為 SPIFFS 是日誌式檔案系統，寫入要「先配置新頁、舊頁才標為 deleted」，
-//   回收靠 GC（CONFIG_SPIFFS_GC_MAX_RUNS=10）；空間不足時
-//   rename(boot.log → boot.log.1) 只改索引會成功，但之後
-//   open("/boot.log", "a") 配置唔到全新頁 → ENOSPC → s_ready = false。
-//   320 KB × 2 = 640 KB（47%），餘下 53%（約 711 KB）作為 GC 餘裕 ——
-//   這是本檔選 320 KB 的理由。
-//   以 135 B/s 的日誌速率計，320 KB ≈ 40 分鐘，足夠涵蓋一次實車行程。
-//
-// ★ 由此衍生的兩條硬規則（都已在此檔落實）：
-//   ① **`FILE_APPEND`（"a"）在分區滿時不會建立檔案**，必須先確認檔案存在
-//      （用 `FILE_WRITE` 建）再以 APPEND 開啟。
-//   ② **寫入失敗不可靜默**：`File::write()` 的回傳值必須檢查，否則
-//      `s_bytes` 會繼續累加而實際位元組早已丟失。
+// ★★★ 容量預算（本檔最重要嘅事）★★★
+// spiffs @ 0x690000 size 0x160000 = 1,441,792 B；實測 block=4096 B（★唔係 64 KB）、
+// 16 頁/塊、每塊第 0 頁係查找表（256 B）⇒ 可用資料頁 352×15 = 5,280 × 256 = 1,351,680 B。
+// [紅線] 雙檔輪替（boot.log + boot.log.1）總上限必须 ≤ 可用容量一半 ⇒ 320 KB × 2 = 640 KB，
+//   餘 53% 留俾 GC：SPIFFS 寫入先配新頁、舊頁先標 deleted，空間不足時 rename 只改索引會成功，
+//   但之後 open("/boot.log", "a") 配唔到頁 → ENOSPC → s_ready = false。
+// 兩條衍生硬規則：① 分區滿時 `FILE_APPEND`（"a"）唔會建檔 ⇒ 先用 `FILE_WRITE` 建、再 APPEND 開；
+//   ② `File::write()` 嘅回傳值必須檢查，否則 `s_bytes` 照累加而位元組早已丟失。
 // ==============================================================================
 
 #include "FlightLog.h"
 
-// ★ 替身的定義必須在 `#define Serial g_FlightLogSerial` 生效之前 ——
-//   否則建構子的引數會拿到替身自己（遞迴）。
-//   本檔**不**定義該巨集，故這裡的 `Serial` 仍是真正的 USB CDC（HWCDC）。
-//   （巨集只在 main.cpp / TeslaSerial.cpp 等需要鏡射的檔案定義，
-//     順序理由見 FlightLog.h 文末。）
+// [紅線] 替身定義必須排喺 `#define Serial g_FlightLogSerial` 生效**之前**，否則建構子食到替身自己（遞迴）。
+//   本檔**唔**定義該巨集 ⇒ 這裡嘅 `Serial` 仍係真正 USB CDC（HWCDC）；順序理由見 FlightLog.h 文末。
 FlightLogSerial g_FlightLogSerial(Serial);
 
 #include <SPIFFS.h>

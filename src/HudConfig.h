@@ -1,25 +1,11 @@
 // ============================================================================
-//  HudConfig.h — 用家可改設定（NVS 持久層，§124）
-//  ----------------------------------------------------------------------------
-//  做咩要獨立一層：
-//    今日呢啲旋鈕全部係 `#define`／`static const`（main.cpp:322-331、
-//    NaviUI.h:55-81、NaviUI.cpp:719-720）。要經 WiFi 改，就得有「開機讀 NVS →
-//    覆蓋預設值 → 使用點食變數」呢一條鏈；表格式（key/min/max/default/label）
-//    令 NVS 讀寫、網頁欄位、輸入鉗位用**同一份**定義，唔會兩處漂移。
-//
-//  生效時機：**只喺開機套用**（config 頁save完即重啟，見 HudPortal）。
-//    唔做 live 重配：充電環 LUT／canvas 幾何喺 NaviUI::init 一次砌好，
-//    行中改會搞到 LUT 同筆畫帶不一致（§106/§109 嗰類切口 bug）。
-//
-//  「燒錄唔影響配置」點做到：
-//    配置喺 NVS 分區（partitions.csv 起點 0x9000），OTA／USB 燒錄只寫 app 槽
-//    （0x20000 / 0x3A0000）⇒ 換 bin 照保留。呢個同 `diag` 命名空間嘅崩潰計數
-//    跨重燒生存（main.cpp logBootCause）係同一條實證路徑。
-//    ⚠ 例外：§124 換分區表嗰一次（nvs 20KB→64KB）會清 NVS ⇒ 配置同
-//      wchAddress／ledlink MAC 回到預設，要重新配對；之後先係「換 bin 唔郁配置」。
-//
-//  預設值口徑：**逐項等於改動前嘅 #define 數值** ⇒ 全新板／NVS 清空後嘅行為
-//    同今日出货映像零分別（呢條係回歸红线，唔准「順手改好啲嘅預設」）。
+//  HudConfig.h — 用家可改設定（NVS 持久層）：一張 kCfgFields 表同時餵 NVS 讀寫／
+//  網頁欄位／輸入鉗位（key/min/max/default/label），唔會兩處漂移。
+//  [紅線] 只喺**開機**套用：充電環 LUT／canvas 幾何喺 NaviUI::init 一次砌好，
+//    行中改會令 LUT 同筆畫帶切口 ⇒ config 頁 save 完即重啟（見 HudPortal），唔做 live 重配。
+//  [紅線] 預設值逐項等於改動前嘅 #define ⇒ 全新板／清 NVS 後行為＝出貨映像；唔准「順手改好啲嘅預設」。
+//  配置喺 NVS 分區（partitions.csv 0x9000），OTA／USB 只寫 app 槽（0x20000/0x3A0000）⇒ 換 bin 照保留；
+//    例外：換分區表嗰次會清 NVS（配置＋wchAddress／ledlink MAC 回預設，要重新配對）。
 // ============================================================================
 #ifndef TITA_HUD_CONFIG_H
 #define TITA_HUD_CONFIG_H
@@ -47,15 +33,12 @@ struct HudConfig {
     uint16_t fsd_deadband_cdeg;  // 舵角噪音閘，0.1°/tic
     // 充電環幾何＋動態
     uint16_t ring_w;             // 環寬（LUT cls 欄 4 bit＋遮蔽表 7 槽 ⇒ 上限 7）
-    uint16_t ring_r_out;         // 墨跡外緣（上限 232＝屏半徑，唔准超出；§170 預設 224
-                                 //   ⇒ 環落 218..224，同充電背景場外緣閘 216 留 2 px 縫）
+    uint16_t ring_r_out;         // 墨跡外緣（上限 232＝屏半徑，唔准超出；預設 224 ⇒ 環落 218..224，同充電背景場外緣閘 216 留 2 px）
     uint16_t ring_tail_deg;      // 彗星帶長度（度）
     uint16_t ring_sweep_ms;      // 0 kW 基準週期
     uint16_t soc_green_above;    // SOC 分級：> 呢值＝綠
     uint16_t soc_red_above;      // SOC 分級：<= 呢值＝紅（必須 < green）
-    uint16_t charge_limit_pct;   // 充電上限刻記（§170 用家規格；0＝唔畫）。⚠ 總線冇呢欄
-                                 //   讀取源（2026-10-19 grep 實證）⇒ 呢度係**用家設定**，
-                                 //   唔係車讀數：唔准假扮佢係 bus truth，亦唔准拿 SOC 反推。
+    uint16_t charge_limit_pct;   // 充電上限刻記（用家設定；0＝唔畫）。⚠ 總線冇呢欄讀取源⇒唔准假扮 bus truth／唔准拿 SOC 反推
     // LED 燈帶
     uint16_t led_enabled;        // 0=唔 Drive（效果請求亦唔发包）
     // 進入 config mode 嘅觸發源
@@ -64,8 +47,7 @@ struct HudConfig {
     uint16_t trig_hold_s;        // 長按秒數
 };
 
-// 開機早期讀 NVS（必須喺 initNVS() 之後、任何使用點之前）。
-// 讀唔到／首次出货 ⇒ 全部預設值，印一行 [CFG] src=fresh。
+// 開機早期讀 NVS（必須喺 initNVS() 之後、任何使用點之前）；讀唔到／版本唔夾⇒全部預設值。
 void hudConfigLoad();
 
 // 寫回 NVS（網頁 save 用）。回 true ＝ 全部落盤成功。
@@ -98,8 +80,7 @@ extern const size_t kCfgFieldCount;
 uint16_t hudCfgFieldValue(const CfgField& f);
 void     hudCfgSetFieldValue(const CfgField& f, uint16_t v);
 
-// 按 NVS key 搵欄位定義（唔識 ⇒ nullptr）。網頁直接行 kCfgFields 全表，
-// 呢個入口係留給 `~CFGSET=key=val`（USB/BLE 枱架改單項）用。
+// 按 NVS key 搵欄位定義（唔識⇒nullptr）；呢個入口係俾 `~CFGSET=key=val` 枱架改單項，網頁直接行 kCfgFields 全表。
 const CfgField* hudConfigFind(const char* key);
 
 // ---- 單位換算 helper（NVS 存「秒」，使用點食「毫秒」；散落 `*1000u` 就係漂移源）----

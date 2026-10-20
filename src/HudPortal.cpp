@@ -1,6 +1,4 @@
-// ============================================================================
-//  HudPortal.cpp — §124 熱點設定頁＋WiFi OTA 實作（設計見 HudPortal.h 檔頭）
-// ============================================================================
+// HudPortal.cpp — §124 熱點設定頁＋WiFi OTA 實作（設計見 HudPortal.h 檔頭）
 #include "HudPortal.h"
 
 #if HUD_WIFI_CONFIG
@@ -81,9 +79,7 @@ struct Jout {
     void send() { s += "}"; if (s_server) s_server->send(200, "application/json", s); }
 };
 
-// ==============================================================================
-// 進入：閂 BLE 鏈 → 起 AP → captive DNS → HTTP → portal task
-// ==============================================================================
+// 進入序：閂 BLE 鏈 → AP → captive DNS → HTTP → portal task（細節見 HudPortal.h）
 static void portalBuildApIdentity() {
     uint8_t mac[6] = {0};
     // SSID 加尾兩 byte ⇒ 枱架兩塊板唔會撞名；QR 內容跟住實際 SSID，唔使人手改。
@@ -104,9 +100,8 @@ static void portalEnterNow() {
 
     Serial.printf("[CFG] === config mode === reason=%s\n", s_reason);
 
-    // ① 閂埋所有 BLE 使用點，先可以交還控制器記憶體俾 WiFi。
-    //    順序紅線：bleDebugInvalidate（清 dangling 指標）→ teslaSetRadioPaused
-    //    → NimBLEDevice::deinit。反咗就會喺 diag／渲染路徑碰到已釋放嘅特徵物件。
+    // ① [紅線] 交還控制器記憶體俾 WiFi 前必照此序：bleDebugInvalidate（清 dangling）
+    //    → teslaSetRadioPaused → NimBLEDevice::deinit；反序⇒渲染／diag 碰已釋放特徵當機。
     bleDebugInvalidate();
     teslaSetRadioPaused(true);
     NimBLEDevice::deinit(true);
@@ -175,15 +170,10 @@ void hudPortalEnterIfNeeded() {
     portalEnterNow();
 }
 
-// ==============================================================================
-// §124 進入偵測：方向盤鍵長按 N 秒（用家指定「右邊控制鍵向左 5 秒」）
-// ------------------------------------------------------------------------------
-// 判據點解咁保守：SWC 四格嘅**碼值語義完全未實車證實**（Raw76Codec.h 同一口径），
-//   所以呢度只食兩件事：①選定嗰格有冇值（非零／等於指定碼）；②呢個狀態有冇
-//   **連續**維持 trig_hold 秒。用家實車觀察後喺 config 頁填實測碼即可收口。
-// 安全閘：P 檔＋速 0 先准（行車中唔准斷車況鏈）；一次長按之後一定要**放手**
-//   先可以再觸發（防滾輪卡值／連續脈衝反复入 mode）。
-// ==============================================================================
+// 進入偵測（§124）：方向盤鍵長按 trig_hold 秒入 config mode。
+// [紅線] SWC 四格碼值語義完全未實車證實（Raw76Codec.h 同口徑）⇒ 判據只食①選定嗰格有冇值
+//   （非零／等於指定碼）②狀態有冇**連續**維持 trig_hold 秒；用家實車觀察後喺 config 頁填實測碼收口。
+// 安全閘＝P 檔＋速 0（行車中唔准斷車況鏈）；長按後一定要放手先可再觸發（防滾輪卡值反复入 mode）。
 static uint32_t s_hold_since_ms = 0;      // 0＝未喺長按中
 static bool     s_hold_latched  = false;  // 已觸發過、仲等緊放手
 static volatile uint16_t s_hold_permille = 0;
@@ -211,8 +201,7 @@ void hudPortalTriggerTick(const TeslaCarStatus& car, uint32_t now_ms) {
     const uint16_t code = hudCfg().trig_code;
     const uint8_t  v    = trigFieldValue(car, src);
 
-    // 危險燈做來源時，「任一非零」會俾「泊車開住雙閃」5 秒後自動入 mode ⇒ 拒絕該組合
-    //   （要用呢格請喺 config 頁填明確碼，例如 1=BUTTON）。
+    // src=3(hazard)＋code=255「任一非零」會俾泊車開雙閃 5 秒自動入 mode ⇒ 拒絕（要呢格請喺 config 頁填明確碼）。
     if (src == 3u && code == 255u) {
         if (!s_trig_cfg_warned) {
             s_trig_cfg_warned = true;
@@ -266,9 +255,7 @@ void hudPortalTriggerTick(const TeslaCarStatus& car, uint32_t now_ms) {
     }
 }
 
-// ==============================================================================
 // portal task：handleClient + DNS + 倒數／重啟
-// ==============================================================================
 static void portalTask(void*) {
     while (true) {
         if (s_dns) s_dns->processNextRequest();
@@ -286,9 +273,6 @@ static void portalTask(void*) {
     }
 }
 
-// ==============================================================================
-// 只讀 getter（俾 NaviUI 喺 TaskDisplay 畫 QR／PIN／進度）
-// ==============================================================================
 const char* hudPortalSsid() { return s_ssid; }
 const char* hudPortalPin()  { return s_pin; }
 bool        hudPortalActive() { return s_active; }
@@ -317,10 +301,8 @@ static String portalStatusText() {
     return t;
 }
 
-// ==============================================================================
-// 網頁（PROGMEM）：欄位一律由 /api/config 落 ⇒ 頁面唔抄清單，加設定項只改 HudConfig.cpp
+// 網頁（PROGMEM）：欄位一律由 /api/config 落 ⇒ 頁面唔抄清單，加設定項只改 HudConfig.cpp。
 // ⚠ 呢段係 RAW string：結尾 delimiter 必須喺行首，前面唔准有空白。
-// ==============================================================================
 static const char kPageHtml[] PROGMEM = R"HTMLDOC(<!doctype html>
 <html lang="zh-HK"><head><meta charset="utf-8">
 <meta name=viewport content="width=device-width,initial-scale=1">
@@ -408,9 +390,6 @@ load();
 setInterval(()=>{J("/api/config?act=status").then(d=>{document.getElementById("st").textContent=d.status}).catch(()=>{})},2000);
 </script></body></html>)HTMLDOC";
 
-// ==============================================================================
-// API handlers
-// ==============================================================================
 static void handleConfigGet() {
     String out = "{\"fields\":[";
     for (size_t i = 0; i < kCfgFieldCount; i++) {
@@ -472,9 +451,8 @@ static void handleConfigSave() {
     if (ok) portalScheduleReboot("配置已儲存 → 重啟套用", 2000);
 }
 
-// OTA 點解要切塊＋base64：WebServer 收 body 時行 `arg.value = String(plainBuf)`
-//   （Parsing.cpp:194），係 C 字串語義 ⇒ 二進位入面一個 0x00 就截断。
-//   所以網頁逐塊 base64＋urlencoded，板呢邊 mbedtls_base64_decode 落 s_chunk 再寫 flash。
+// OTA 切塊＋base64 原因：WebServer 收 body 行 `arg.value = String(plainBuf)`（C 字串語義），
+//   二進位一個 0x00 就截断 ⇒ 網頁逐塊 base64＋urlencoded，板邊 mbedtls_base64_decode 落 s_chunk 再寫 flash。
 static void handleOtaBegin() {
     const uint32_t size = (uint32_t)strtoul(s_server->arg("size").c_str(), nullptr, 10);
     Jout j;
@@ -600,9 +578,8 @@ static void portalRegisterRoutes() {
     s_server->on("/api/ota/begin", HTTP_GET, handleOtaBegin);
     s_server->on("/api/ota/chunk", HTTP_POST, handleOtaChunk);
     s_server->on("/api/ota/end", HTTP_POST, handleOtaEnd);
-    // 呢條唔係擺設：iOS／Android 連上熱點後會探 captive.apple.com／
-    //   connectivitycheck.gstatic.com 呢舊 URL，收到 302 先會**自動彈出**頁面。
-    //   所以未識嘅路徑一律 302 返本機首頁（順便刷新倒數）。
+    // onNotFound 唔係擺設：iOS／Android 連熱點後探 captive.apple.com／connectivitycheck.gstatic.com，
+    //   收 302 先會**自動彈出**頁面 ⇒ 未識路徑一律 302 返本機首頁（順便刷新倒數）。
     s_server->onNotFound([]() {
         s_last_http_ms = portalNowMs();
         const String host = s_server->hostHeader();

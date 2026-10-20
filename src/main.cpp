@@ -1,41 +1,9 @@
-// ==============================================================================
 // TITA HUD Ultra — 主程式（無 WiFi / Web / OTA，車況鏈經 CH9141 UART）
-// ==============================================================================
-//
-// 架構定位
-// --------
-// 本版冇 WiFi / SoftAP / WebServer / WebOTA。資料來源只有一條：
-//
-//   車況（速度/檔位/里程/電量…）— 與原廠一致
-//     CH9141 BLE 發射器 → UART2 (RX:5 / TX:4) → TeslaSerial 解析 TS$ 幀
-//     另可經 USB CDC 注入同格式幀，供無車實測
-//
-//   冇導航版面（轉向/距離/路名／限速牌顯示）：導航資料源係手機通知（ANCS），
-//     實車 TS$ 訊號冇對應欄位 ⇒ 冇替代來源；限速牌喺 NaviUI 恆隱藏，
-//     解碼欄（car.speedLimitKmh／car.speeding）照留。
-//     BLE 骨幹由 src/HudBleServer.cpp 持有（BleDebug／LedLink／發射器後備掃描靠佢）。
-//
-// 執行模型（比照原廠 ELF 的雙核配置）
-// ----------------------------------
-//   Core 0  NimBLE host     (Pri 21, 钉死 core 0) — §115：Core 0 專留蓝牙棧
-//   Core 1  TaskDisplay     (Stack 8192, Pri 4) — 取用最新車況，LVGL 渲染
-//   Core 1  taskReadSerial  (Stack 6144, Pri 5) — 讀取並解析車況，覆寫佇列
-//     §115 調度改動：TaskDisplay 由 Core 0 移入 Core 1，同通訊鏈共核；
-//     taskReadSerial 優先級 1→5（>**渲染任務**）⇒ 佇列唯一餵食點永遠唔會俾
-//     渲染長突發餓死。串口/ notify 數據由 UART ISR＋BLE host 緩衝，任務嘅
-//     每輪工作有界（drain available + 非阻塞 tick）， Blocking BLE 呼叫喺
-//     Blocked 狀態唔食 CPU ⇒ 搶返嚟嘅係 µs 級時間片，唔傷 62.5Hz 幀距。
-//   兩者以深度 1 的 xQueue 通訊（永遠只保留最新一筆，避免畫面落後）
-//
-// 明確不在架構內（勿重新引入）
-// --------------------------
-//   WiFi / WebServer / DNSServer / HTTPClient / ArduinoOTA / Update
-//   → 呢啲網路／OTA 元件一律唔准再出現在建置
-//
-//   注意：<Preferences.h> 仍在架構內（僅用於讀取發射器 MAC），
-//   它只是 ESP-IDF NVS 的封裝，不會拉入網路棧。
-//
-// ==============================================================================
+// 資料源只一條：CH9141 BLE → UART2 (RX:5 / TX:4) → TeslaSerial 解 TS$ 幀；USB CDC 可注入同格式幀。BLE 骨幹喺 src/HudBleServer.cpp。
+// 冇導航版面：導航源＝手機通知（ANCS），實車 TS$ 冇對應欄位 ⇒ 冇替代來源；限速牌喺 NaviUI 恆隱藏，解碼欄（car.speedLimitKmh／car.speeding）照留。
+// 執行模型：Core 0 專留 NimBLE host（Pri 21、钉死）；Core 1 = TaskDisplay（Pri 4，渲染）＋taskReadSerial（Pri 5）。
+// [紅線 §115] taskReadSerial 優先級必須 > 渲染任務 ⇒ 佇列唯一餵食點唔會俾渲染長突發餓死；兩者用深度 1 的 xQueue（只留最新一筆）。
+// [紅線] 勿重新引入 WiFi/WebServer/DNSServer/HTTPClient/ArduinoOTA/Update；<Preferences.h> 只讀發射器 MAC（NVS 封裝，唔拉入網路棧）。
 
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
@@ -54,35 +22,25 @@
 #include "HudPortal.h"    // §124 熱點 config＋OTA（HUD_WIFI_CONFIG=0 時成段唔編譯）
 #include "FlightLog.h"
 #include "lv_bg_farewell.h"   // §96② 落車告別圖素材（§101③ 365×446 RGB565，crop 起點見此 .h）
-// 版本／建置編號：讀取映像內 app_desc.version（格式 `<version>+b<build>`，
-// 由建置程序寫入固定偏移 0x30）。見下方 setup() 的開機橫幅。
+// 版本／建置編號：讀映像內 app_desc.version（`<version>+b<build>`，建置寫入固定偏移 0x30），見 setup() 開機橫幅。
 #include <esp_ota_ops.h>
 
-// ------------------------------------------------------------------------------
-// FlightLog：把後續所有 Serial 輸出同時鏡射到板載 flash（實車調試用）
-// ------------------------------------------------------------------------------
-// 必須放在**所有 #include 之後**：#include <Arduino.h> 會宣告全域物件
-// `HardwareSerial Serial;`，若在此之前就改掉 Serial，那行會變成重複定義。
-// 詳細理由見 src/FlightLog.h 的「使用方式」。
+// FlightLog：把後續所有 Serial 輸出同時鏡射到板載 flash（實車調試用）。
+// [紅線] 必須放喺**所有 #include 之後**：<Arduino.h> 先宣告全域 `HardwareSerial Serial;`，次序錯嗰行變重複定義。
 #if FLIGHTLOG_ENABLE
 #define Serial g_FlightLogSerial
 #endif
 
-// LVGL 實際推送到面板嘅**筆數**（pushes）同完整螢幕幀計數（frames）—— 供 [UI]／喚醒閘量測。
-// g_lvFlushCount: **真係推出去**嘅筆數（§99 口徑變更，唔再係 QSPI 分塊 chunks）
-//   · 非合併模式：每區一筆 ⇒ 同舊版「flush_cb 呼叫次數」一致。
-//   · HUD_MERGED_FLUSH=1：一幀只喺 `is_last` 推一筆 bbox ⇒ 每幀 +1；中途抄檔入陰影
-//     而冇推送嘅區 **+0**。呢個先係 §97 喚醒閘（「有冇新幀真係上屏」）要嘅語義。
-// g_lvFrameCount: 完整螢幕幀刷新次數（frames，透過 lv_disp_flush_is_last 判定）
+// g_lvFlushCount／g_lvFrameCount：真係推出去嘅**筆數**／完整螢幕幀數（供 [UI]／喚醒閘量測）。
+// [紅線 §99] flush 口徑＝推送筆數，唔再係 QSPI 分塊 chunks：合併模式下中途抄檔入陰影而冇推送嘅區 +0
+//   ⇒ 呢個先係「有冇新幀真係上屏」要嘅語義（frames 由 lv_disp_flush_is_last 判定）。
 static volatile uint32_t g_lvFlushCount = 0;
 static volatile uint32_t g_lvFrameCount = 0;
 
 #define SCREEN_WIDTH  466
 #define SCREEN_HEIGHT 466
 
-// ==============================================================================
-// 1:1 逆向自原廠韌體 ELF (0x42011f17..0x42011f55 / 0x420151b0 / 0x42014ea8)
-// ==============================================================================
+// 面板／按鍵腳位：1:1 逆向自原廠韌體 ELF（逐腳出處見各 #define 行尾）。
 #define AMOLED_PWR_PIN 18  // 螢幕供電/背光開關 (原廠: 0x420151b2)
 #define AMOLED_RST_PIN 9   // 螢幕硬體復位 RST (原廠: 0x42011f4d)
 #define AMOLED_CS_PIN  14  // QSPI 片選 CS (原廠: 0x42011f23)
@@ -109,136 +67,35 @@ static lv_color_t *buf2;
 #define HUD_DRAW_BUF_LINES 0
 #endif
 
-// ★ 殘影驗證器（ghost verifier）：1 = 在 PSRAM 另外維護一份「影子面板」，
-//   由每次 flush 的區域重組出「我們認為面板現在長什麼樣子」，並在輸入靜音
-//   （車輛狀態 500 ms 沒變）時**強制整屏重繪**取得真值，逐像素比對兩者。
-//   目的：把「縮小 invalidated 區域」這條優化從「必須用眼睛看螢幕」變成
-//   「`[INVCHK] diff=0` 才算過」的機器守衛——任何漏繪都會以**座標**形式露出來。
-//   成本只活在驗證版：影子面板 2 × 434 KB PSRAM ＋每秒一次全屏重繪。
+// ★ 殘影驗證器（HUD_INV_VERIFY）：由每次 flush 的區域重組影子面板，輸入靜音（狀態 500 ms 冇變）時
+//   強制整屏重繪取真值逐像素比對 ⇒ `[INVCHK] diff=0` 先算過，任何漏繪以**座標**露出（成本只喺驗證版）。
 #ifndef HUD_INV_VERIFY
 #define HUD_INV_VERIFY 0
 #endif
 
-// ==============================================================================
-// §99 「一幀一筆 bbox」合併推送（`HUD_MERGED_FLUSH`）
-// ------------------------------------------------------------------------------
-// 痛點兩條，唔係同一件事，唔准用同一招混住解：
-//   (1) 撕裂／拼接：`HUD_FULL_REFRESH=0` 時 LVGL 8.3 係「渲染完一區即刻推一區」
-//       （`lv_refr_join_area` **只合併互相重疊嘅區**，唔重疊就分幾筆推），
-//       枱架實測 1.28 筆/幀、區間渲染等待（面板「A 新 B 舊」同時可見嘅窗口）
-//       中位 22–23 ms、最大 492 ms。
-//   (2) 花屏（碎塊／雜色噪點）：呢個同撕裂無關——見下方「前提②」。
-//
-// 做法（唔改 LVGL 源碼，喺我哋嘅 flush_cb 度做）：
-//   ① 每區照舊由 LVGL 渲染落 draw buffer（區起點對齊）；我哋喺 flush_cb 將佢
-//      **原樣抄入 PSRAM 陰影全幅圖**（= 我哋認為面板而家應該長嘅樣子），
-//      再將該區併入本幀外接矩形；
-//   ② 只有 `lv_disp_flush_is_last()`（本幀最後一區）先真係推**一次**，推嘅係 bbox；
-//      其餘區即刻 `lv_disp_flush_ready()` 令 LVGL 繼續渲染下一區（抄檔係 memcpy，
-//      唔使等匯流排）。
-//   ⇒ 一幀**只有一筆**推送 ⇒ 構造上冇拼接窗口（同 full_refresh 一樣嘅保證）；
-//     而推送面積 = 本幀所有髒區嘅外接矩形 ⇒ 局部變動先至有得慳。
-//
-// ⚠ 硬件層嘅硬限制（唔知就當自己「一幀一筆」咁報，係假報）：
-//   CO5300 收到 0x2C（RAMWR）之後，面板指標由視窗左上開始**逐像素自動遞增**，
-//   行尾直接落去下一行同一個 x。所以「一個視窗 ＋ 一段連續記憶體」先係真正一筆；
-//   而陰影圖嘅行距係 466（全幅），bbox 窄過 466 時嗰段記憶體**唔連續**
-//   （每行之間夾住 466−bw 個屬於視窗以外嘅像素）⇒ 只能：
-//     · 全寬（bw==466）：視窗一次＋`draw16bitRGBBitmap` 一筆過 ⇒ 同今日全刷一樣平；
-//     · 其他：視窗一次＋**逐行** `writePixels`（行數＝bh，每行一次 CS＋cmd/addr）。
-//   逐行有固定開銷（枱架要量：`rows=` 欄），所以 bbox 唔係越小越抵——
-//   `mf_push_bbox()` 因此有第三條出路：面積大過全屏 60% 就索性推**成個屏**
-//   （一筆過、零逐行開銷），慳唔到就唔好賠上額外成本。
-//   ⚠ 呢個都係点解 §99-B（canvas 收細到實際幾何、唔好成日弄污 466×466）先至係
-//     真正嘅槓桿：光毯條帶係「全高 × 窄」，逐行推送開銷最大、面積慳最少嘅形態。
-//
-// 前提（缺一不可，唔准只改旗標）：
-//   ① 陰影圖要容得下一整屏 ⇒ 434 KB PSRAM。攞唔到 ⇒ 自動退回 `full_refresh=1`
-//      並喺開機印一行（唔准靜默降級）。
-//   ② **每個髒區必須可以獨立由零重建** ⇒ 屏底要唔透明。若屏底 `bg_opa=TRANSP`，
-//      髒區內冇物件覆蓋嘅像素會讀到 buffer 入面「上一區留低喺同一塊緩衝、
-//      但對應唔同螢幕位置」嘅像素 ⇒ 就係用家見到嘅碎塊／雜色。
-//      見 `NaviUI::init()` 嗰行顯式 `lv_obj_set_style_bg_opa(lv_scr_act(), LV_OPA_COVER, 0)`。
-//      （`full_refresh=1` 之所以「睜眼睇住都冇事」，係因為佢每幀都重建成幅畫面，
-//        緩衝內容永遠係完整一幀 ⇒ 呢類依賴舊像素嘅 bug 被掩蓋咗。）
-//   ③ 全幅物件（466×466 光毯 canvas、背景圖）喺 visible 時會把 bbox 撐到接近整屏，
-//      所以真正收益要等 §99-B「canvas 收細到實際幾何 bbox」落地；
-//      `[FSD86] bb=` 就係為呢一步取實數（枱架預測：光毯實際幾何只係 37.1%–68.5% 全屏，
-//      而且 y 恒全高 ⇒ 收嘅係寬度，466→173 最斜／319 最壞，唔係「收成一细塊」）。
-//   ④ 量測口徑要改：`[FLUSH_STAT]` 嘅 `n=`／`px_sum=` 而家計「真係推出去」嘅筆數
-//      同一筆嘅面積，`reg=`／`regmax=` 先係本幀區數 ⇒ 同 full_refresh 版直接比較；
-//      `rows=` 係逐行推送嘅行數（每行一次 CS ⇒ 開銷可见）、`all=` 係「估到逐行唔抵，
-//      索性推成個屏」嘅幀數；`[FR_FRAME] gap_max` 應該恒 0（一幀一筆 ⇒ 冇區間等待）。
-//      呢個「0」就係冇撕裂嘅正面證據，唔使靠肉眼。
-//   ⑤ ⚠ 陰影抄檔本身有代價，唔計佢就係自欺：每一區要 PSRAM→PSRAM memcpy
-//      （讀 draw buffer ＋寫陰影 = **2×bytes** 行車在同一條 OPI PSRAM 總線上）。
-//      以本板 PSRAM 實際複製吞吐 ~20 MB/s 計（保守值，同 `t_sum` 一齊校），
-//      再擺 `tools/fsd_bbox_sim.py` 實測嘅光毯幾何 bbox（y 恒 0..465 = 全高，
-//      x 由 147 漲到 319，即 173×466 最斜 ～ 319×466 最壞）：
-//        · 整屏一幀：434 KB×2 ⇒ 抄檔 ~43 ms ＋推送 ~11–27 ms ⇒ **比今日 full_refresh 貴**；
-//        · 最斜 173×466＝80,618 px（37.1% 全屏）：抄檔 ~16 ms；推送按成本模型行 C 逐行
-//          （466 行 × ~15 µs ＋ 80,618×2 B ÷ 20 MB/s ≈ 15 ms）⇒ 合計 **~31 ms**，
-//          而今日 full_refresh 只係推送 ~21.7 ms（無抄檔）⇒ **仍然貴**；
-//        · 300°/360°（68.5%）模型直接判 B「索性全屏」⇒ 抄檔＋全幅推送，更貴。
-//      ⇒ 換言之：合并推送慳到嘅係「推送」嗰截，但佢要拿「抄檔」嗰截去換，而本板
-//        兩截同量級 ⇒ 呢條路而家**唔係省電招，係結構招**（見下面 (a)(b)）。
-//      ⇒ 所以 `HUD_MERGED_FLUSH` **預設 0**，呢條路只喺台架用 mf env 量，
-//        唔准未有數就當優化交付。佢真正嘅價值有兩樣：
-//          (a) 令 `full_refresh=0` 都**構造上唔會拼接**（撕裂同花屏分家處理）；
-//          (b) 提供「陰影 == 面板」呢個不變量，日後要落地面板局部更新（真省電）就一定要有。
-//        而「省電」呢條槓桿本身仍然係 §99-B：**唔好把 466×466 全幅物件弄污**
-//        （光毯 canvas／背景圖收到實際幾何、`bb=`／`bbw=` 取實數），
-//        因為 reg/幀≈1 ＋ 面積細 ⇒ 現行逐區推送已經係一幀一筆，根本唔使合併。
-// ==============================================================================
-// ==============================================================================
-// §107 時間維度：合併推送＋rounder 全寬鎖 ⇒ 局部刷新正式接管（2026-10-11）
-//   §99 時 mf 只係台架結構招（partial-X bbox 有凹口風險、抄檔成本又抵返）。
-//   §106g/h 定咗治理規則（**所有直接推送必須 X=0..465 全寬，只准裁 Y**）之後，
-//   rounder_cb 將每個髒區鎖成全寬＋偶數 Y：
-//     · 推送形態 ≡ §106h Y-band（陰影行距 466 == 區寬 ⇒ 天然連續、免 staging）；
-//     · 一幀一筆嘅構造保證唔變（係 is_last 先推合併 bbox）；
-//     · 渲染成本由「整屏 217k px（~116 ms）」跌到「全寬 h 行」⇒ 功率帶／AP 頂帶
-//       等低频跳色嘅更新從「每秒幾步」升到同 LVGL 節拍同步（60Hz 結構上可达）。
-//   full_refresh=1 保留作降級路徑（陰影攞唔到／`HUD_MERGED_FLUSH=0` env 重編）。
-// ==============================================================================
+// §99 合併推送（`HUD_MERGED_FLUSH`）：每區照舊渲染落 draw buffer＋原樣抄入 PSRAM 陰影全幅圖＋併入本幀 bbox；只有 `lv_disp_flush_is_last()` 先真係推一筆，
+//   其餘區即刻 `lv_disp_flush_ready()` 繼續渲染（抄檔係 memcpy，唔使等匯流排）。撕裂＝LVGL 8.3「渲完一區即刻推一區」（`lv_refr_join_area` 只合併重疊區）；花屏（碎塊／雜色）＝同撕裂無關（見前提②）。
+// [紅線 硬件] CO5300 收 0x2C（RAMWR）後指標由視窗左上**逐像素自動跨行**遞增 ⇒「一個視窗＋一段連續記憶體」先係一筆；
+//   陰影行距 466 ⇒ bbox 窄過 466 嗰段記憶體唔連續，只能：全寬（bw==466）一筆過，或視窗一次＋**逐行** `writePixels`。
+// [紅線] 陰影==面板呢個不變量係 direct 模式（§127）局部更新嘅前提，唔准為慳抄檔而拆走陰影。
+// [紅線] 前提（缺一不可，唔准只改旗標）：① 陰影攞唔到 ⇒ 自動退回 `full_refresh=1`＋開機印一行，唔准靜默降級；
+//   ② 屏底唔准 `bg_opa=TRANSP`（見 `NaviUI::init()` 顯式 LV_OPA_COVER）⇒ 冇物件覆蓋嘅像素會讀到緩衝內「上一區留低但對應唔同螢幕位置」嘅舊像素＝碎塊／雜色；
+//   ③ 全幅物件（466×466 光毯 canvas／背景圖）會把 bbox 撐到接近整屏；④ 陰影抄檔有代價：每區 PSRAM→PSRAM memcpy＝2×bytes 行同一條 OPI 總線。
+// [紅線] ⑤ 揀推法用**成本模型**估，唔准靠「bbox 細就一定慳」：殺死收益嘅係**行數**（bh）唔係面積（光毯條帶＝全高 466 行 × 窄 ⇒ 逐行反而更貴）；模型唔計抄檔固定成本。
+// [量測] `[FLUSH_STAT]`：`n=`／`px_sum=` 計「真係推出去」嘅筆數同一筆面積；`reg=`／`regmax=` 先係本幀區數；`rows=`＝逐行推送行數（每行一次 CS）、`all=`＝索性推成個屏嘅幀數；`[FR_FRAME] gap_max` 应恒 0＝冇撕裂。
+// [紅線 §106g] **所有直接推送必須 X=0..465 全寬，只准裁 Y**；rounder_cb 將每個髒區鎖成全寬＋偶數 Y ⇒ 推送形態 ≡ §106h Y-band（陰影行距 466 == 區寬 ⇒ 天然連續、免 staging），渲染成本由整屏跌到「全寬 h 行」。
+// full_refresh=1 保留作降級路徑（陰影攞唔到／`HUD_MERGED_FLUSH=0` env 重編）。
 #ifndef HUD_MERGED_FLUSH
 #define HUD_MERGED_FLUSH 1
 #endif
 
-// ==============================================================================
-// §127 Exp-A：`HUD_SHADOW_DIRECT`——陰影面板 = LVGL 唯一 draw buffer（direct_mode）
-// ------------------------------------------------------------------------------
-// 痛點：合併推送（§99/§107）每幀要付「陰影抄檔」——LVGL 渲染入 draw buffer，
-//   flush_cb 再逐區 memcpy 入陰影（讀＋寫 2×bytes 行同一條 OPI PSRAM 總線，
-//   全屏 ~43 ms）。但 draw buffer 而家已經係**整屏大細**（466 行雙緩衝 868 KB），
-//   陰影再佔 434 KB ⇒ 1.3 MB PSRAM 做緊兩份重疊職責。
-// 做法（LVGL 8.3 原生 `direct_mode`，唔改 LVGL 源碼；源碼實證）：
-//   · `lv_refr.c:638-652`：direct_mode 之下 `buf_area`=整屏、`clip_area`=髒區
-//     ⇒ 渲染**直接寫入緩衝嘅絕對座標**（像素 (x,y) 就係 buf[y*466+x]）；
-//   · ⇒ draw_buf 直接指陰影（單緩衝 buf2=NULL）、full_refresh=0、rounder 照鎖全寬；
-//   · flush_cb 抄檔循環整個消失：is_last 時由 `inv_areas`（join 後嘅本幀髒區清單）
-//     反推 bbox，寫回 DCache 後照 `mf_push_bbox` 推一筆（推嘅本來就係陰影 ⇒ 零改）。
-// ⚠ 坑（全部有源碼根據，唔係推測）：
-//   ① direct_mode 之下 flush_cb 收到嘅 `area` 恒係**整屏**、`color_p` 恒係**基址**
-//      （lv_refr.c:1302 傳 `draw_ctx->buf_area`/`draw_ctx->buf`）⇒ 舊「逐區 join bbox」
-//      口徑失效，bbox 一定要從 inv_areas 反推，唔准用 area 參數（用咗就恒全屏）。
-//   ② `_lv_inv_area`（lv_refr.c:212）喺渲染期間拒絕任何髒區修改 ⇒ inv_areas
-//      喺 flush 時就係本幀完整清單，冇「渲染中補髒」漏網（LVGL 會 log error，
-//      我哋嘅代碼本来就要遵守呢條紀律）。
-//   ③ 髒區清單溢出（>LV_INV_BUF_SIZE）時 LVGL 直接落**整屏**一條（:255-257）
-//      ⇒ 反推出嚟嘅 bbox 自動變全屏，推送與陰影同步降級，唔會推少。
-//   ④ 單緩衝 ⇒ 渲染下一區前要等上一筆 flush 返嚟（lv_refr.c:709）；我哋 flush_cb
-//      係同步推送＋即刻 `lv_disp_flush_ready` ⇒ 構造上唔會 deadlock。
-//   ⑤ 充電環（canvas 已摘走、LVGL 唔畫）保護要改時機：舊路徑喺抄檔**前**複寫入
-//      區 buffer；direct 無抄檔 ⇒ 改喺 is_last 推送**前**將環像素複寫入陰影 bbox 行，
-//      再寫回、再推（§106b 教訓平移，唔准省略）。
-// 紅線自查：一幀一筆構造唔變（紅線 1）；只推全寬 Y-band／全屏（治理規則照守）；
-//   屏底 COVER 前提照用（陰影就係渲染底，花屏風險同 mf 同一個口徑）。
-// 對帳口：同 mf env 逐變數對照——`t_sum=`／`px_sum=` 口徑唔變（仍計真推送）；
-//   幀時間睇 `[UI] fps=` 同 `[FREEZE]` 嘅 refr 段；`n=` 應該 ≈ mf（一幀一筆）。
-// ⚠ 預設 **0**：產線（default／lean／mf／navi）一個 bit 冇改；只喺
-//   `env:esp32-s3-devkitc-1-sd` 開。枱架未跑對帳之前，呢條路唔准交付。
-// ==============================================================================
+// §127 `HUD_SHADOW_DIRECT`：陰影面板 = LVGL 唯一 draw buffer（原生 direct_mode，唔改 LVGL 源碼）：`buf_area`＝整屏、`clip_area`＝髒區
+//   ⇒ 渲染直接寫絕對座標（像素 (x,y)＝buf[y*466+x]）；draw_buf 直接指陰影（單緩衝 buf2=NULL）、full_refresh=0、rounder 照鎖全寬 ⇒ flush_cb 抄檔循環整個消失。
+// [紅線] 坑① direct_mode 下 flush_cb 收到嘅 `area` 恒係**整屏**、`color_p` 恒係**基址** ⇒ bbox 一定要從 `inv_areas` 反推，唔准用 area 參數（用咗就恒全屏）。
+//   ② `_lv_inv_area` 渲染期間拒絕改髒區 ⇒ flush 時 inv_areas 就係本幀完整清單。③ 清單溢出（>LV_INV_BUF_SIZE）時 LVGL 直接落整屏 ⇒ 自動變全屏唔會推少。
+//   ④ 單緩衝 ⇒ 渲染下一區前要等上一筆 flush 返嚟；flush_cb 係同步推送＋即刻 ready ⇒ 構造上唔會 deadlock。
+//   ⑤ 充電環（canvas 已摘走、LVGL 唔畫）保護：direct 無抄檔 ⇒ 必須喺 is_last 推送**前**將環像素複寫入陰影 bbox 行，再寫回 DCache、再推（§106b 教訓，唔准省略）。
+// 口徑：`t_sum=`／`px_sum=` 仍計真推送、`n=` 應該 ≈ mf；屏底 COVER 前提照用（陰影就係渲染底）。只做 LVGL 渲染＋推送對帳，唔准把 direct 模式當成省電招交付。
 #ifndef HUD_SHADOW_DIRECT
 #define HUD_SHADOW_DIRECT 0
 #endif
@@ -248,28 +105,15 @@ static lv_color_t *buf2;
 #warning "HUD_SHADOW_DIRECT 係合併推送嘅子模式（靠陰影==面板不變量）；HUD_MERGED_FLUSH=0 時強制熄滅"
 #endif
 #if HUD_SHADOW_DIRECT && HUD_INV_VERIFY
-// 殘影驗證器假設「flush_cb 逐區抄檔」先至守得住 shadow；direct 模式陰影就係渲染底，
-// 對帳語義唔同 ⇒ 寧願熄驗證器，唔准靜默半開（同 s_panelTruth 失敗收口同一口徑）。
+// [紅線] 驗證器假設「flush_cb 逐區抄檔」先至守得住 shadow；direct 模式陰影就係渲染底 ⇒ 寧可熄驗證器，唔准靜默半開。
 #undef HUD_INV_VERIFY
 #define HUD_INV_VERIFY 0
 #warning "HUD_SHADOW_DIRECT 與 HUD_INV_VERIFY 互斥 => INV_VERIFY 強制 0（驗證器要另外改寫先適用 direct）"
 #endif
 
-// 合併推送揀邊條推法，用**成本模型**估，唔准用「bbox 細就一定慳」呢種直覺：
-//   逐行推送嘅成本 = 行數 × 每行事務開銷 ＋ bytes ÷ 匯流排吞吐
-//   成個屏嘅成本　 = 434 KB ÷ 匯流排吞吐（一筆過，冇逐行事務）
-//   ⇒ 殺死收益嘅係**行數**（bh），唔係面積：光毯條帶正正係「全高 466 行 × 窄」，
-//     行數同全屏一樣多、bytes 又只少一截 ⇒ 逐行反而更貴。所以呢度係估兩條邊平，
-//     邊條平行邊條（`mf_push_bbox` 回傳真 bytes，`rows=`／`t_sum=` 落盤對帳）。
-//   ⚠ 呢個模型**唔計陰影抄檔**：抄檔係「開咗 HUD_MERGED_FLUSH 就要付」嘅固定成本，
-//     同揀邊條推法無關（見上面 ⑤）；呢度只喺「已經要抄檔」嘅前提下選推送形態。
-// ⚠ 呢兩個數係**起手 estimate**，唔係實測：
-//   · HUD_MERGED_BUS_BYTES_PER_US：QSPI 4 線 @80 MHz 理論 40 MB/s，但本板實測
-//     一筆全屏 27–170 ms（遠大於 10.9 ms 硬下限）⇒ 實際有效吞吐俾 PSRAM 讀＋
-//     每 1024 px 一次 DMA 釘死。用 20（即 20 MB/s）做保守值，枱架用 `t_sum` 校。
-//   · HUD_MERGED_ROW_XACT_US：一行 = 一次 CS＋cmd/addr＋DMA poll。冇計時器量過，
-//     依 15 µs 估（同 2 KB chunk 嘅 poll 同量級）。枱架判詞：`rows=` 大同時 `t_sum=`
-//     比 default 大 ⇒ 估低咗，調高呢個數（或乾脆停用路徑 C）。
+// 揀推法嘅成本模型常數（口徑見上 §99）：QSPI 4 線 @80 MHz 理論 40 MB/s，但本板有效吞吐俾 PSRAM 讀＋每 1024 px
+//   一次 DMA 釘死 ⇒ 20（=20 MB/s）；一行＝一次 CS＋cmd/addr＋DMA poll ⇒ 15 µs。**兩個數都唔係實測**，枱架用
+//   `t_sum` 校；判詞：`rows=` 大同時 `t_sum=` 比 default 大 ⇒ 估低咗，調高呢個數（或停用路徑 C）。
 #ifndef HUD_MERGED_BUS_BYTES_PER_US
 #define HUD_MERGED_BUS_BYTES_PER_US 20u
 #endif
@@ -277,13 +121,9 @@ static lv_color_t *buf2;
 #define HUD_MERGED_ROW_XACT_US 15u
 #endif
 
-// 本幀**髒區數**（`reg=`）：兩條模式都要計，唔准只喺合併模式先有呢欄。
-// 點解呢個數最要緊：佢決定 §99 有冇存在價值——
-//   · reg/幀 ≈ 1 ⇒ 現行逐區推送本來就係「一幀一筆」，冇拼接窗口 ⇒ 合併推送
-//     要付嘅陰影抄檔（見上面 ⑤）根本買唔到嘢，應該停用；
-//   · reg/幀 明顯 >1 ⇒ 先有「A 新 B 舊」窗口，先值得為一幀一筆付抄檔代價。
-// ⇒ 所以量產路徑都留緊呢個計數（一次 `++` 加一次 min/max，成本可忽略），
-//   判詞唔使改旗標、用 default 映像插線睇 `[FLUSH_STAT] reg=` 就讀到。
+// 本幀**髒區數**（`reg=`）：兩條模式都要計，唔准只喺合併模式先有呢欄。reg/幀 ≈1 ⇒ 現行逐區推送本來就係一幀一筆
+//   （冇拼接窗口，合併要付嘅抄檔買唔到嘢）；明顯 >1 ⇒ 先有「A 新 B 舊」窗口，先值得為一幀一筆付抄檔代價。
+//   量產路徑都留緊計數（一次 ++ ＋ min/max），default 映像插線睇 `[FLUSH_STAT] reg=` 就讀到，唔使改旗標。
 static uint32_t s_reg = 0, s_reg_sum = 0, s_reg_max = 0;
 #define MF_REG_SUM ((unsigned)s_reg_sum)
 #define MF_REG_MAX ((unsigned)s_reg_max)
@@ -296,55 +136,28 @@ static uint32_t  s_mf_rows = 0, s_mf_rows_sum = 0, s_mf_all = 0;
 #define MF_ROWS_SUM ((unsigned)s_mf_rows_sum)
 #define MF_ALL_N    ((unsigned)s_mf_all)
 #else
-// 冇合併：`rows=`／`all=` 恒 0，意即「呢條映像唔適用呢欄」——
-// 留低欄位而唔係用 #if 拆兩份格式字串，避免兩條映像嘅日誌口徑唔同、
-// 主機端對帳腳本要寫兩個 branch。
+// 冇合併：`rows=`／`all=` 恒 0（＝「呢條映像唔適用呢欄」）；留欄位而唔用 #if 拆兩份格式字串，
+//   免得兩條映像日誌口徑唔同、主機端對帳腳本要寫兩個 branch。
 #define MF_ROWS_SUM 0u
 #define MF_ALL_N    0u
 #endif
 
-// 合併推送嘅判詞欄（`reg=`／`rows=`／`all=`）要睇到，就得靠 `[FLUSH_STAT]` 呢行。
-// ⚠ §98 已證：`FLIGHTLOG_ENABLE` 喺 default／mf env 都**冇定義** ⇒ 呢行預設嗰條
-//   `flightLogPrintf` 係啞嘅（編譯期就冇掛），USB 端自然乜都睇唔到。
-//   唔准為咗睇數而喺 default env 補 `-DFLIGHTLOG_ENABLE=1`（flash 寫入正正係卡屏嫌疑人，
-//   補落去 default vs lean 呢輪 A/B 即刻報銷）。
-// ⇒ 所以用**獨立旗標**將呢一行多照一份去 Serial：預設跟 `HUD_MERGED_FLUSH`
-//   （只有 mf 條映像會鏡像），default／lean 行為逐位元唔變。
-//   代價要寫明：呢個 1 Hz 寫入喺渲染路徑（flush_cb 內）。本專案已
-//   `Serial.setTxTimeoutMs(0)`（main.cpp:1858）⇒ 環滿即**丟行**，唔會 stall 任務；
-//   所以風險係「呢行偶爾唔齊」，唔係「卡屏」。要最乾淨嘅 `t_sum=` 對照就唔好插 USB，
-//   或者改睇 flash 版（`-DFLIGHTLOG_ENABLE=1`）。
+// 合併推送判詞欄（`reg=`／`rows=`／`all=`）要睇到就得靠 `[FLUSH_STAT]` 呢行，但 `FLIGHTLOG_ENABLE` 喺
+//   default／mf env 冇定義 ⇒ 嗰條 `flightLogPrintf` 編譯期就係啞嘅 ⇒ 用**獨立旗標**將呢行多照一份去 Serial。
+// [紅線] 唔准為睇數喺 default env 補 `-DFLIGHTLOG_ENABLE=1`（flash 寫入正係卡屏嫌疑人，default vs lean A/B 即刻報銷）。
+//   代價：呢個 1 Hz 寫入喺渲染路徑（flush_cb 內），本專案已 `Serial.setTxTimeoutMs(0)` ⇒ 環滿即**丟行**唔會
+//   stall 任務 ⇒ 風險係「呢行偶爾唔齊」唔係「卡屏」；預設跟 `HUD_MERGED_FLUSH` ⇒ default／lean 行為逐位元唔變。
 #ifndef HUD_FLUSH_STAT_SERIAL
 #define HUD_FLUSH_STAT_SERIAL HUD_MERGED_FLUSH
 #endif
 
-// ============================================================================
-// §優化#4 渲染量測基建（2026-10-14 Batch 1）
-// ----------------------------------------------------------------------------
-// 動機（審計 P-5）：現有取證全部係「每秒彙總」＋「最差一筆」⇒ 只能回答
-//   「平均幾貴」同「最壞幾長」，答唔到流暢度真正嘅問題「分佈點喺邊」。
-//   實例：§141 嘅 default vs `-sd` 對帳用 114/123/141 ms 三個樣本講 −24%，
-//   而 [FREEZE] 只喺 ≥300 ms 先開口 ⇒ 中段（60–200 ms）嗰一大段完全係黑盒。
-// 本節加兩條分佈＋一條「真幀率」：
-//   ① render=  每**有畫嘅**一輪 `lv_timer_handler()` 耗時 µs 直方圖（p50/p95/max/mean）
-//              —— 呢個先係「UI 任務食咗幾多 CPU」嘅直接量化（用家方向 #4 原話）。
-//   ② period=  相鄰兩次「真係推出去嘅幀」之間嘅 ms 直方圖 ⇒ 面板實際更新間距，
-//              「掉幀／卡一格」喺呢度現形（亦係提議 #3 消除節拍 aliasing 嘅判詞欄）。
-//   ③ miss33=  period >33 ms 嘅幀數（即低于 30 fps 嘅帧距），一個數就係流暢度評分。
-// 口徑定義（唔准同其他欄混淆）：
-//   · 「有畫嘅一輪」= 本輪 LVGL 有髒區、行咗 `_lv_disp_refr_timer()` 並回過
-//     `monitor_cb`（`lv_refr.c:351` 只喺 `inv_p!=0` 先回呼 ⇒ 唔會將「空轉」計入 p50）。
-//   · render 嘅分佈窗口係 `lv_timer_handler()` 全程（含 flush_cb 內嘅抄檔＋推送），
-//     所以佢 ≥ [FLUSH_SEG] 嘅 copy+push 總和；blit 段要用 `render − copy − push` 反推
-//     （§131 已經噉做，呢度唔重複拆段，只補分佈）。
-//   · 空轉輪（冇 monitor_cb 回呼）另外計 `idle_n=`：佢哋代表「tick 有跑但冇嘢畫」，
-//     idle_n 大而 fr 細 ⇒ 遞交端冇嘢俾 LVGL（查 NaviUI 閘／[S134G]），唔係渲染慢。
-// ⚠ 治理：直方圖樣本本身只係「一次 micros() − 一次比較 ＋ 一次自增」（每幀 <1 µs），
-//   但**印行**係 USB 寫入 ⇒ 全部收喺 `HUD_FRAME_STAT`，預設跟 `HUD_RENDER_DIAG`
-//   （出廠 default／lean／mf／sd／gov 五條 env 全 0 ⇒ 編譯期就冇呢段代碼）。
-//   百份位係**桶邊界**（對數級距，唔係線性插值）⇒ 讀作「p50 ∈ (前一格, 呢格]」，
-//   唔准當精確值同別人嘅毫秒位對齊。要更幼就加桶，唔准改口徑。
-// ============================================================================
+// §優化#4 渲染量測基建（欄位語義）：① `render=` 每**有畫嘅**一輪 `lv_timer_handler()` 耗時 µs 直方圖（p50/p95/max/mean）＝UI 任務食咗幾多 CPU；
+//   ② `period=` 相鄰兩次「真係推出去嘅幀」之間嘅 ms 直方圖＝面板實際更新間距（掉幀／卡一格喺呢度現形）；③ `miss33=` period>33 ms 嘅幀數（低于 30 fps 嘅帧距）。
+// 口徑（唔准同其他欄混淆）：「有畫嘅一輪」＝本輪有髒區、行咗 `_lv_disp_refr_timer()` 並回過 `monitor_cb`（LVGL 只喺 `inv_p!=0` 先回呼 ⇒ 唔會將空轉計入 p50）；
+//   空轉另外計 `idle_n=`＝「tick 有跑但冇嘢畫」（idle_n 大而 fr 細 ⇒ 遞交端冇嘢俾 LVGL，查 NaviUI 閘／[S134G]，唔係渲染慢）。
+//   render 窗口係 `lv_timer_handler()` 全程（含 flush_cb 抄檔＋推送）⇒ ≥ [FLUSH_SEG] copy+push 總和，blit 段用三者反推。
+// [紅線] 樣本本身只係「一次 micros() ＋一次比較 ＋一次自增」（每幀 <1 µs），但**印行**係 USB 寫入 ⇒ 全部收喺 `HUD_FRAME_STAT`（預設跟 `HUD_RENDER_DIAG`，出廠 env 全 0 ⇒ 編譯期就冇呢段代碼）。
+//   百份位係**桶邊界**（對數級距，唔係線性插值）⇒ 讀作「p50 ∈ (前一格, 呢格]」；要更幼就加桶，唔准改口徑。
 #ifndef HUD_RENDER_DIAG
 #define HUD_RENDER_DIAG 0
 #endif
@@ -352,8 +165,8 @@ static uint32_t  s_mf_rows = 0, s_mf_rows_sum = 0, s_mf_all = 0;
 #define HUD_FRAME_STAT HUD_RENDER_DIAG
 #endif
 
-// 陰影面板：合并推送靠佢維持「面板而家應該係乜」呢個不變量，
-// 殘影驗證器靠佢做逐像素對帳 ⇒ 邊個要就分配，兩邊共用同一塊（唔准分兩次 malloc）。
+// 陰影面板：合并推送靠佢維持「面板而家應該係乜」不變量，殘影驗證器靠佢做逐像素對帳 ⇒ 邊個要就分配，
+// 兩邊共用同一塊（唔准分兩次 malloc）。
 #if HUD_INV_VERIFY || HUD_MERGED_FLUSH
 static uint16_t *s_panelShadow = nullptr;   // flush 區域重組 → 我們以為面板的樣子
 #define PANEL_PX (SCREEN_WIDTH * SCREEN_HEIGHT)
@@ -366,84 +179,45 @@ static bool s_primed = false;               // 影子是否已被一次全屏重
 // FreeRTOS 雙核通訊佇列 (比照原廠 0x3fca93c8)
 static QueueHandle_t s_telemetryQueue = nullptr;
 
-// TS$ 套用節流（跳幀／合併）：
-//   連續數值（speed / radarDistanceM / steeringAngle / SOC…）最快每 HUD_TELEM_APPLY_MIN_MS
-//   才套用一次到 UI；其間到達的更新封包被佇列覆寫合併，只保留最新值。
-//   效果：把「25 Hz 車速流逐個數值失效重繪」壓到 ≤20 Hz 資料驅動重繪，
-//   直接降低 QSPI 推屏頻率（全螢幕 434 KB @ 80 MHz 有 ~43 ms 硬下限）。
-//   事件欄位（檔位／HOLD／車門／轉向／AP／連線／單位／錯誤碼）不受限，即時套用——
-//   呢啲先係安全相關、而且本身already觸發大面積層切換。
-//   §124：呢個節拍（預設 50 ms）升做 NVS 設定 `telem_ms` ⇒ 使用點食
-//         `hudCfgTelemApplyMinMs()`；其餘節拍檔（P 檔／充電／熄屏）照舊寫死。
+// TS$ 套用節流（跳幀／合併）：連續數值（speed／radarDistanceM／steeringAngle／SOC…）最快每
+//   `HUD_TELEM_APPLY_MIN_MS` 先套用一次到 UI，其間到達嘅封包俾佇列覆寫合併只留最新值 ⇒ 壓低 QSPI 推屏頻率。
+// [紅線] 事件欄位（檔位／HOLD／車門／轉向／AP／連線／單位／錯誤碼）不受節流、即時套用：呢啲先係安全相關。
+// §124：呢個節拍（預設 50 ms）升做 NVS `telem_ms` ⇒ 使用點食 `hudCfgTelemApplyMinMs()`；其餘節拍檔照舊寫死。
 
-// 「一幀一推」＝**預設開**：
-//   開：同一幀幾個不相交髒區合併做一筆整屏推送 ⇒ Δflush/Δframes 恆等 1.000，
-//       構造上唔可能出现「面板上 A 區新、B 區舊」嘅撕裂。
-//   關（逐區推送）：枱架實測同一場景平均 1.28 次 flush/幀，區間渲染等待
-//       （面板上「A 新 B 舊」同時可見嘅時間）中位 22–23 ms、最大 492 ms，
-//       超過一個掃描週期嘅屬肉眼可見撕裂；fps 差異則喺量測噪音內
-//       （兩者都俾 ~1 Mpx/s 嘅渲染＋推屏吞吐上限釘住）。
-//   要對比量測：`-DHUD_FULL_REFRESH=0`。
+// 「一幀一推」（HUD_FULL_REFRESH）：同一幀幾個不相交髒區合併做一筆整屏推送 ⇒ Δflush/Δframes 恆等 1.000，
+//   構造上唔可能出现「面板上 A 區新、B 區舊」嘅撕裂（逐區推送先有區間等待窗口）。對比量測：`-DHUD_FULL_REFRESH=0`。
 #ifndef HUD_FULL_REFRESH
 #define HUD_FULL_REFRESH 1
 #endif
 
 // ==============================================================================
-// 顯示電源政策：熄屏／喚醒／日夜亮度
-// ------------------------------------------------------------------------------
-//   常數以本檔為單一真相；亮度／門檻一律喺度改。
-//   四條熄屏證據（全部都要「P 檔＋速 0」或「完全無封包 ≥3 min」呢類正向證據，
-//   行車中永不熄屏 —— 安全紅線）：
-//     ① 斷流 ≥8 s ＋ P 檔静止              → 離車／發射器断电
-//     ② 完全無封包 ≥180 s（唔使等 P 證據） → 車輛已休眠、殘值過期
-//     ③ 封包照送但**內容指紋凍結 ≥120 s** ＋ P 檔静止
-//        → 車機螢幕關咗但 App 仍喺背景輪詢同一份快照相
-//     ④ 見過「開門→全部關門」嘅落車邊沿，之後 ≥45 s 冇再開門、
-//        一直 P 檔靜止、內容指紋亦冇變 → 判定人已離開、車輛進入待機（③ 嘅快速版）
+// 顯示電源政策：熄屏／喚醒／日夜亮度（常數以本檔為單一真相，亮度／門檻一律喺度改）
+// [紅線] 行車中永不熄屏：四條證據全部要「P 檔＋速 0」或「完全無封包 ≥3 min」呢類**正向**證據。
+//   ① 斷流 ≥8 s ＋ P 檔静止 → 離車／發射器断电；② 完全無封包 ≥180 s（唔使等 P 證據）→ 車輛已休眠、殘值過期
+//   ③ 封包照送但**內容指紋凍結 ≥120 s** ＋ P 檔静止 → 車機螢幕關咗但 App 仍背景輪詢同一份快照相
+//   ④ 見過「開門→全部關門」嘅落車邊沿、之後 ≥45 s 冇再開門＋P 檔靜止＋指紋冇變 → 人已離開（③ 嘅快速版）
 //   喚醒硬性條件：封包仲 fresh 而門開住 ⇒ **永不熄屏**（上車／落貨／等人）。
-//   亮度：大燈亮起（car.isHeadlightOn／lightSwitch，來源 raw76）或夜間時間窗 → 75；
-//   白天無大燈 → 200；熄屏 → 0 ＋ 面板 Display OFF(0x28)。
-//   車機螢幕 fresh 時用**車燈＋車機主題**分早／晚兩個模式（§93）：
-//   晚上（亮燈 OR isDarkMode）＝車機亮度 ×2、托底 75；早上＝車機亮度 ×2 **+56**、托底 200。
-//   取證行加 `ls=`（lightSwitch 原值）＋`dm=`／`su=`（§93 判據來源欄）。
+// 亮度：大燈亮起（car.isHeadlightOn／lightSwitch，來源 raw76）或夜間時間窗 → 75；白天無大燈 → 200；熄屏 → 0 ＋ 0x28。
+//   車機螢幕 fresh 時用**車燈＋車機主題**分早／晚（§93）：晚（亮燈 OR isDarkMode）＝車機亮度 ×2、托底 75；
+//   早＝車機亮度 ×2 **+56**、托底 200。取證欄：`ls=`＝lightSwitch 原值、`dm=`／`su=`＝§93 判據來源、`why=`＝熄屏證據。
 // ==============================================================================
-// §124：以下旋鈕由 `#define` 升做 NVS 設定（src/HudConfig.cpp 係**單一真相**，
-//   含每項嘅 min/max/預設）。預設值逐項等於原本寫死嘅數 ⇒ 新板行為零變化。
-//   生效時機＝開機（config 頁 save 完即重啟），使用點一律食 hudCfg()／helper。
+// §124：以下旋鈕由 `#define` 升做 NVS 設定（src/HudConfig.cpp 係**單一真相**，含每項 min/max/預設）；預設逐項
+//   等於原本寫死嘅數 ⇒ 新板行為零變化。生效時機＝開機（config 頁 save 完即重啟），使用點一律食 hudCfg()／helper。
 #define HUD_DISP_MODE_LOG_MIN_MS 1000u  // 淨日夜判據邊沿（亮度冇變）嘅 [DISP] 行節流
 
 // ==============================================================================
 // §96 落車告別圖（熄屏前 5 秒）
-// ------------------------------------------------------------------------------
-//   口徑：**熄屏嘅「決定」一字不改**——上面四條證據＋`displayOn` 閘照原樣跑，
-//   只係将「熄屏嘅動作」（0x51=0 ＋ 0x28）延後 5 秒，期間擺一張告別圖。
-//   方向性：告別階段只准**延後**熄屏，唔准提早；期間任何喚醒證據
-//     （`screen_off` 變 false：開門／封包先返／檔位郁／§95 哨兵閃動）⇒ 即時取消，
-//     螢幕即刻返還正式 UI。
-//   安全：告別圖只喺「已经判定要熄屏」之後出現，而熄屏本身有「行車中永不熄屏」
-//     紅線撐住 ⇒ 行車中結構上睇唔到告別圖。
-//   一次性：一次「亮屏→熄屏」只 show 一次（`s_farewell_armed`）⇒ 5 秒完結後
-//     照原路徑落熄屏指令，唔會循環重show、把面板永久拖喺亮。
-//   素材：src/lv_bg_farewell.c（§118 換圖：新 neon 側視車身，430×325 RGB565 TRUE_COLOR，
-//     279,500 B flash；舊 §101③ 365×446／325,580 B）。來源
-//     `assets/farewell_neon_v2_src.png`（1536²，近黑底）→ LANCZOS 0.28 → 近黑地板
-//     （max<28 ⇒ 純黑，令圓幕無縫＋俾 bake 工具削邊）→ 無損 crop（起點 x=0,y=105）
-//     ⇒ 擺位 (18,78)：車身帶中心 y≈232 ≈ 屏心 233，左右各留 18 px 圓幕餘量。
-//   §120 動畫（用家規格；v2 按「彩色外框好卡～吾用 24 段的方法～參考充電動畫」重做）：
-//     ① **彩色外框＝連續掃描**（同充電環彗星同一節奏口徑：填滿邊緣每 tick 連續推进，
-//        唔係逐段「啪」）：sweep_end = 270° + _elapsed×360°/5000 ms_ ⇒ 16 ms tick
-//        每幀 ~1.15°（r232 周長上 ~4.7 px 步），5000 ms 恰好填滿一圈 ⇒ **填滿即熄屏**。
-//        色相由 72 片×5° 切片分擔（0°→360° 一圈彩虹；5° 色阶肉眼唔會睇到格），
-//        每片一個**只佔自身外接矩形**嘅自繪 box（create_arc_helper 口徑）＋
-//        DRAW_MAIN lv_draw_arc(start..live_end)：每 tick 淨得「頭片」live_end 變
-//        ⇒ 只髒佢幾十×十幾 px，其他 71 片寫入為零（寫只變更紅線）。
-//        外緣 r=232、筆畫帶 [224,232]（紅線：唔准超出圓幕，同充電環 R_OUT 232 黐邊）。
-//        ⚠ live_end<=start 嘅空切片必須早退：LVGL 8 把 start==end 當**整圈**畫。
-//        ⚠ 節拍：告別期 park_idle 恆真 ⇒ 冇豁免就跌入 P 檔 50 ms 檔（每步 ~11°，
-//          正係 v1 被鬧卡嘅元兇之一）⇒ hudFarewellActive() 加入 anim_must_be_smooth。
-//     ② **中間圖片 1 秒漸入**：`img_opa` 由 TRANSP 16 級量化升到 COVER（每 ~62 ms
-//        寫一級，寫只變更；全 1 秒 ⇒ 16 次局部渲染，每次 430×325）。
-//     熄屏判定／一次性／取消語義一字不改（只延後、唔提早）。
+// [紅線] 口徑：**熄屏嘅「決定」一字不改**——四條證據＋`displayOn` 閘照原樣跑，告別階段只准將「熄屏嘅動作」
+//   （0x51=0 ＋ 0x28）**延後**、唔准提早；期間任何喚醒證據（`screen_off` 變 false：開門／封包先返／檔位郁／
+//   §95 哨兵閃動）⇒ 即時取消，螢幕即刻返還正式 UI。行車中結構上睇唔到告別圖（熄屏有「行車中永不熄屏」紅線撐住）。
+// [紅線] 一次性：一次「亮屏→熄屏」只 show 一次（`s_farewell_armed`）⇒ 完結照原路徑落熄屏，唔准循環重 show。
+// 素材 src/lv_bg_farewell.c：430×325 RGB565 TRUE_COLOR，近黑底 ⇒ 圓幕無縫；擺位 (18,78)：車身帶中心 y≈232 ≈ 屏心 233。
+// §120 動畫：① **彩色外框＝連續掃描**（同充電環彗星同一節奏：每 tick 連續推进，360°/5000 ms ⇒ 恰好填滿一圈＝**填滿即熄屏**）；
+//   色相由 FAREWELL_RING_SEGS 片分擔，每片一個**只佔自身外接矩形**嘅自繪 box＋DRAW_MAIN lv_draw_arc(start..live_end)
+//   ⇒ 每 tick 淨得「頭片」live_end 變，其他片寫入為零（寫只變更紅線）。
+// [紅線] 外緣 r=232、筆畫帶 [224,232]：唔准超出圓幕（同充電環 R_OUT 232 黐邊）。live_end<=start 嘅空切片必須早退：
+//   LVGL 8 把 start==end 當**整圈**畫。節拍：告別期 park_idle 恆真 ⇒ hudFarewellActive() 必須喺 anim_must_be_smooth 內，
+//   否则跌入 P 檔 50 ms 檔（每步角度太大＝睇落卡）。② **中間圖片漸入**：`img_opa` 由 TRANSP 16 級量化升到 COVER。
 // ==============================================================================
 #define HUD_FAREWELL_MS        5000u  // 告別圖停留時長＝彩框填滿時長（用家指定 5 秒，填滿即熄屏）
 #define FAREWELL_IMG_X           18   // §118 換圖：crop 起點(0,105)＋畫布(18,−27)
@@ -456,18 +230,11 @@ static QueueHandle_t s_telemetryQueue = nullptr;
 
 // ==============================================================================
 // §97 渲染節拍自適應（P 檔／熄屏降頻）＋喚醒出幀次序
-// ------------------------------------------------------------------------------
-//   成本模型：`full_refresh=1` ⇒ **任何一次失效就係一筆整屏 434 KB QSPI 推送**
-//   （枱架實測 27–170 ms）。所以省電嘅杠桿唔係「畫得靚啲」，而係
-//   「邊一幀值得推」⇒ 閒置時把失效頻率壓落去。
-//   分檔（事件欄位照舊經 `telemEventKey()` 直通，降頻只影響連續數值）：
-//     行車      16 ms / 50 ms —— 流暢度紅線，唔准动
-//     P 檔靜止  50 ms / 400 ms —— 用家所報「P 檔想慳電」
-//     P 檔充電  33 ms / 150 ms —— 充電環有流水動畫，压太盡就變卡
-//     熄屏     100 ms / 1000 ms —— 只留「偵測喚醒」所需嘅心跳
-//   喚醒次序：面板由熄轉亮時**先推一幀新內容上 GRAM、後落 0x29**，
-//     否則用家會先見到瞓前嗰幀殘影（§97 把 update() 喺熄屏期間停咗）。
-//     逾時上限係安全網：寧可見到一幀舊內容，都唔准出現「叫唔醒嘅黑屏」。
+//   成本模型：`full_refresh=1` ⇒ 任何一次失效就係一筆整屏 434 KB QSPI 推送 ⇒ 省電槓桿係「邊一幀值得推」，閒置時壓頻率。
+//   分檔（事件欄位照舊經 `telemEventKey()` 直通，降頻只影響連續數值）：行車 16/50 ms——流暢度紅線唔准动；
+//   P 檔靜止 50/400；P 檔充電 33/150（充電環有流水動畫，压太盡就變卡）；熄屏 100/1000——只留偵測喚醒所需心跳。
+// [紅線] 喚醒次序：面板由熄轉亮時**先推一幀新內容上 GRAM、後落 0x29**，否則用家會先見到瞓前嗰幀殘影
+//   （熄屏期間 update() 係停咗）。逾時上限（HUD_WAKE_FRAME_MAX_MS）係安全網：寧可見到一幀舊內容，都唔准出現「叫唔醒嘅黑屏」。
 // ==============================================================================
 #define HUD_TICK_DRIVE_MS        16u
 #define HUD_APPLY_DRIVE_MS  hudCfgTelemApplyMinMs()  // §124：食 NVS `telem_ms`（預設 50）
@@ -480,63 +247,40 @@ static QueueHandle_t s_telemetryQueue = nullptr;
 #define HUD_WAKE_FRAME_MAX_MS   500u   // 喚醒等首幀上屏嘅上限（逾時照樣點亮）
 
 // ==============================================================================
-// §98 卡屏／黑屏取證（用家所報：落車再上車、敲檔時屏幕凍住，亦有過黑屏）
-// ------------------------------------------------------------------------------
-//   用家嘅假設係「除錯工具太多」。呢個唔係靠討論定案嘅嘢，要靠**兩條映像 A/B**
-//   （`env:esp32-s3-devkitc-1` フル調試面 vs `env:esp32-s3-devkitc-1-lean` 精簡面），
-//   而兩條映像都要輸出**同一組**取證行，先至分得到「邊個食咗 CPU」。
-//   所以呢度加嘅全部係「超過門檻先印一行」嘅事件行，閒時零流量：
-//
-//   ① `[FREEZE]`（渲染任務，§115 起喺 Core 1）：一次迭代超過 `HUD_FREEZE_MS` ⇒ 印出
-//      分段耗時（政策／update／lv_timer_handler＝渲染＋推屏）＋當時面板狀態。
-//      呢條回答「凍嘅嗰陣，渲染核究竟喺邊一步、定根本冇被排到」。
-//      ⚠ 特別要睇 `nh_prio=`／`nh_core=`：NimBLE host 任務由
-//        `.pio/libdeps/.../nimble_port_freertos.c:67` 以
-//        `configMAX_PRIORITIES-4`（=21）**钉死喺 core 0**（`CONFIG_BT_NIMBLE_PINNED_TO_CORE`
-//        預設 0）。§98 嗰陣 TaskDisplay 仲喺 core 0 pri **4** ⇒ 任何一次 BLE 掃描／連線
-//        活動都會把渲染任務完全壓住 ⇒ 「敲檔凍喺最後一幀」呢個症狀結構上成立，
-//        呢個正正係 §115 把渲染任務移去 Core 1 嘅原因（`self_core=` 應該恒 1）。
-//        呢個唔係推測：`nh_=` 就係喺卡住嗰一刻讀返嚅嘅事實。
-//   ② `[RXSTALL]`（Core 1 通訊任務）：`g_TeslaSerial.update()` 或 `ledLinkTick()`
-//      任何一步超過 `HUD_RXSTALL_MS` ⇒ 印行。為什麼要獨立一條：呢兩行
-//      （update／xQueueOverwrite）係佇列唯一嘅餵食點，一旦阻塞，渲染任務就
-//      「照渲染但永遠食唔到新值」＝畫面凍住；而 `startNimBleFallbackScan()`
-//      （3 s active scanning）／`connect()`（低頻但阻塞）正正喺呢兩行入面。
-//      落車再上車嗰陣發射器未連返 ⇒ 重連引擎每 2 s 起一輪掃描 ⇒ 命中窗口最大。
-//   ③ `[DISP] … why=`：熄屏係邊條證據判嘅（ev1_link／ev2_nopkt／ev3_frozen／
-//      ev4_egress／raw76_off）。黑屏最容易分唔清嘅就係「政策判熄」定「面板死咗」，
-//      呢一格將兩者分開；`wake=` 欄再講「喚醒等唔等到首幀」。
-//   安全紅線：呢三行全部只讀＋只喺事件發生時印，唔改任何決策路徑。
+// §98 卡屏／黑屏取證：全部係「超過門檻先印一行」嘅事件行，閒時零流量；兩條映像（`-devkitc-1` 調試面 vs `-lean`
+//   精簡面）都要輸出**同一組**取證行，先至分得到「邊個食咗 CPU」。
+//   ① `[FREEZE]`（渲染任務，§115 起喺 Core 1）：一次迭代超過 `HUD_FREEZE_MS` ⇒ 印分段耗時
+//      （政策／update／lv_timer_handler＝渲染＋推屏）＋當時面板狀態 ⇒ 答「凍嘅嗰陣渲染核喺邊一步、定根本冇被排到」。
+//      ⚠ `nh_prio=`／`nh_core=`：NimBLE host 以 `configMAX_PRIORITIES-4`（=21）**钉死喺 core 0**；TaskDisplay 若同佢哋
+//      挤 core 0（pri 4）⇒ 任何一次 BLE 掃描／連線都會把渲染任務完全壓住 ⇒ 呢個正正係 §115 移去 Core 1 嘅原因：
+//      `self_core=` 应恒 1。
+//   ② `[RXSTALL]`（Core 1 通訊任務）：`g_TeslaSerial.update()` 或 `ledLinkTick()` 任何一步超過 `HUD_RXSTALL_MS` ⇒ 印行。
+//      呢兩行係佇列唯一嘅餵食點，一旦阻塞渲染任務就「照渲染但永遠食唔到新值」＝畫面凍住；
+//      阻塞源：`startNimBleFallbackScan()`（3 s active scanning）／`connect()`（低頻但阻塞）。
+//   ③ `[DISP] … why=`：熄屏由邊條證據判（ev1_link／ev2_nopkt／ev3_frozen／ev4_egress／raw76_off）⇒ 分開「政策判熄」
+//      定「面板死咗」；`wake=` 欄＝喚醒有冇等到首幀。
+// [紅線] 呢三行全部只讀＋只喺事件發生時印，唔准改任何決策路徑。
 // ==============================================================================
 #define HUD_FREEZE_MS          300u   // 渲染任務（Core 1，§115）單次迭代超過 ⇒ [FREEZE]
 #define HUD_FREEZE_LOG_MIN_MS 1000u   // [FREEZE] 節流（持續慢就用 n= 累計，唔刷屏）
 #define HUD_RXSTALL_MS         200u   // 通訊任務（Core 1）單步超過 ⇒ [RXSTALL]
 #define HUD_RXSTALL_LOG_MIN_MS 1000u
 
-// 階段標記：只係一個指針赋值（常量字串），成本可忽略；俾 [FREEZE] 講得出
-//   「上一輪停喺邊一步」。⚠ `volatile` 修飾嘅係**指針本身**（跨迭代共享嘅标记），
-//   唔係字串內容 ⇒ 讀出嚟就係普通 `const char*`，可以直接俾 `%s` 食。
-//   只喺渲染任務（§115 起 Core 1）寫、同一任務讀 ⇒ 唔使鎖。
+// 階段標記：只係一個指針赋值（常量字串），成本可忽略；俾 [FREEZE] 講得出「上一輪停喺邊一步」。
+//   ⚠ `volatile` 修飾嘅係**指針本身**唔係字串內容 ⇒ 讀出嚟就係普通 `const char*`，可以直接俾 `%s` 食。只喺渲染任務寫/讀 ⇒ 唔使鎖。
 static const char* volatile s_hud_phase = "boot";
 static inline void hudPhase(const char* p) { s_hud_phase = p; }
 static inline const char* hudPhaseGet()    { return s_hud_phase; }
 
-// `nimble_host` 任務嘅優先級／綁定核——**編譯期事實**，唔靠運行期掃任務表：
-//   `.pio/libdeps/esp32-s3-devkitc-1/NimBLE-Arduino/src/nimble/porting/npl/
-//    freertos/src/nimble_port_freertos.c:67`
-//     xTaskCreatePinnedToCore(host_task, "nimble_host", …,
-//                             (configMAX_PRIORITIES - 4), &host_task_h, NIMBLE_CORE);
-//   `…/src/nimconfig.h:170` ⇒ `CONFIG_BT_NIMBLE_PINNED_TO_CORE` 未覆寫時 = **0**
-//   `…/include/esp_additions/freertos/FreeRTOSConfig.h:81` ⇒ configMAX_PRIORITIES = 25
-//   ⇒ nimble_host ＝ core 0、優先級 21。§98 嘅診斷期 TaskDisplay 仲同佢哋擠
-//     core 0（pri 4），「任何 BLE 活動都會把渲染任務完全壓住」係結構性事實；
-//     §115 已把 TaskDisplay 移去 **core 1**，Core 0 專留蓝牙棧。
-//   ⚠ 點解唔掃任務表：`uxTaskGetSystemState()`／`TaskStatus_t` 需要
-//     `CONFIG_FREERTOS_USE_TRACE_FACILITY`，而本 package 嘅預-build SDK
-//     （tools/sdk/esp32s3/qio_opi/include/sdkconfig.h）**冇**開呢條 ⇒ 行到都係
-//     「查唔到」。改用 `self_prio=`／`self_core=` 做運行期交叉核對
-//     （`uxTaskPriorityGet` 唔使 trace facility，任何配置都可用）：§115 起應該
-//     恒 4／1，若某日唔係，就係有人改咗建檔順序。
+// `nimble_host` 任務嘅優先級／綁定核＝**編譯期事實**（唔靠運行期掃任務表）：
+//   nimble_port_freertos.c 用 `xTaskCreatePinnedToCore(host_task, "nimble_host", …, configMAX_PRIORITIES - 4,
+//   &host_task_h, NIMBLE_CORE)`；nimconfig.h 未覆寫時 `CONFIG_BT_NIMBLE_PINNED_TO_CORE` = **0**；
+//   本 package 嘅 FreeRTOSConfig.h ⇒ configMAX_PRIORITIES = 25 ⇒ nimble_host ＝ core 0、優先級 21。
+//   §115 已把 TaskDisplay 移去 **core 1**，Core 0 專留蓝牙棧。
+// [紅線] 唔准改用 `uxTaskGetSystemState()`／`TaskStatus_t` 掃任務表：要 `CONFIG_FREERTOS_USE_TRACE_FACILITY`，
+//   而本預-build SDK（tools/sdk/esp32s3/qio_opi/include/sdkconfig.h）**冇**開 ⇒ 行到都係「查唔到」。
+//   交叉核對用 `self_prio=`／`self_core=`（`uxTaskPriorityGet` 唔使 trace facility）：§115 起應該恒 4／1，
+//   若某日唔係，就係有人改咗建檔順序。
 static void hudBleHostInfo(uint8_t* nh_prio, int8_t* nh_core,
                            uint8_t* self_prio, int8_t* self_core) {
     *nh_prio = (uint8_t)(configMAX_PRIORITIES - 4);
@@ -552,15 +296,10 @@ static void hudBleHostInfo(uint8_t* nh_prio, int8_t* nh_core,
 #if HUD_MERGED_FLUSH
 // 推一筆「本幀外接矩形」——三條出路，揀邊條以**實際 bytes＋事務開銷**為準：
 //   A. 全寬（bw==466）：陰影嗰段記憶體本来就連續 ⇒ `draw16bitRGBBitmap` 一筆過。
-//   B. bbox 太大（> 全屏 60%）：索性推成個屏 ⇒ 都係一筆過，零逐行開銷。
-//   C. 其餘：視窗一次 ＋ 逐行 `writePixels`（面板指標自動跨行；唔准逐行重设視窗，
-//      因為 0x2C 會將指標 reset 返視窗左上 ⇒ 行行重疊＝畫面變一條橫帶）。
-// ⚠ `writeAddrWindow`／`writePixels` 係 `Arduino_TFT` 層嘅 public 方法（見
-//   lib/Arduino_GFX/src/Arduino_TFT.h:21,38），`gfx` 嘅靜態類型係 `Arduino_GFX*`
-//   ⇒ 一定要 cast，唔准喺 Arduino_GFX 上搵呢兩個名（搵唔到就_compile 唔過_，
-//   唔會靜默行錯路徑，呢個 cast 就係唯一出入口）。
-// 回傳：**實際落匯流排嘅畫素數**（路徑 B 會大過 bbox ⇒ 統計一定要用回傳值，
-//   唔准照 bbox 面積報，否則 `px_sum=` 就係假綠）。
+//   B. bbox 太大（估到逐行買唔返）：索性推成個屏 ⇒ 一筆過、零逐行開銷。
+//   C. 其餘：視窗一次 ＋ 逐行 `writePixels`（[紅線] 唔准逐行重设視窗：0x2C 會將指標 reset 返視窗左上⇒行行重疊＝橫帶）。
+// [紅線] `writeAddrWindow`／`writePixels` 係 `Arduino_TFT` 層 public 方法，`gfx` 靜態類型係 `Arduino_GFX*` ⇒ 一定要 cast。
+// 回傳：**實際落匯流排嘅畫素數**（路徑 B 會大過 bbox ⇒ 統計一定要用回傳值，唔准照 bbox 面積報，否則 `px_sum=` 係假綠）。
 static uint32_t mf_push_bbox(const lv_area_t *bb) {
     Arduino_TFT *tft = static_cast<Arduino_TFT *>(gfx);
     const int16_t  x1 = bb->x1, y1 = bb->y1;
@@ -570,8 +309,7 @@ static uint32_t mf_push_bbox(const lv_area_t *bb) {
     const uint32_t bb_px   = (uint32_t)bw * bh;
     const uint32_t full_px = (uint32_t)SCREEN_WIDTH * SCREEN_HEIGHT;
 
-    // 成本估算（µs）：兩條都係「bytes ÷ 有效吞吐」，逐行嗰條先加事務開銷。
-    //   整數除唔使放大：呢度數值都係千級，誤差 <1 µs 可以忽略。
+    // 成本估算（µs）：兩條都係「bytes ÷ 有效吞吐」，逐行嗰條先加事務開銷（整數除誤差 <1 µs）。
     const uint32_t est_full_us = (full_px * 2u) / (uint32_t)HUD_MERGED_BUS_BYTES_PER_US;
     const uint32_t est_bbox_us = (uint32_t)bh * (uint32_t)HUD_MERGED_ROW_XACT_US
                                  + (bb_px * 2u) / (uint32_t)HUD_MERGED_BUS_BYTES_PER_US;
@@ -605,14 +343,10 @@ static uint32_t mf_push_bbox(const lv_area_t *bb) {
 #endif  // HUD_MERGED_FLUSH
 
 #if HUD_SHADOW_DIRECT
-// §127 Exp-A：由 LVGL 內部「本幀髒區清單」反推外接矩形。
-//   direct_mode 之下 flush_cb 嘅 area 參數恒係整屏（見上面坑①），真髒區只喺
-//   `lv_disp_t.inv_areas[]`（public struct：hal/lv_hal_disp.h:186-188）。
-//   flush 回調發生喺 `refr_invalid_areas()` 迴圈內 ⇒ 清單尚未清（lv_refr.c:344），
-//   `lv_refr_join_area()` 已將重疊區合併進非 joined 嘅條目 ⇒ 取 all non-joined
-//   嘅外接矩形，正好等於本幀實際渲染範圍（溢出降整屏嘅場景自動包含，坑③）。
-//   ⚠ `_lv_refr_get_disp_refreshing()` 係 lv_refr.h 嘅內部符號（LVGL 自帶 driver
-//     example 都用佢）；呢度只讀欄位、唔改任何清单內容。
+// §127：由 LVGL 內部「本幀髒區清單」反推外接矩形（direct_mode 下 flush_cb 嘅 area 參數恒係整屏，見坑①）。真髒區只喺
+//   `lv_disp_t.inv_areas[]`；flush 回調發生喺 `refr_invalid_areas()` 迴圈內 ⇒ 清單未清、`lv_refr_join_area()` 已合併重疊區
+//   ⇒ 取 all non-joined 嘅外接矩形正好＝本幀實際渲染範圍（溢出降整屏自動包含，坑③）。⚠ `_lv_refr_get_disp_refreshing()`
+//   係 lv_refr.h 內部符號：呢度只讀欄位，唔准改任何清单內容。
 extern "C" lv_disp_t * _lv_refr_get_disp_refreshing(void);
 
 static bool sd_frame_bbox(lv_area_t *out) {
@@ -638,11 +372,10 @@ static bool sd_frame_bbox(lv_area_t *out) {
 #endif  // HUD_SHADOW_DIRECT
 
 #if HUD_MERGED_FLUSH
-// §107 全寬鎖：LVGL 8.3 喺 `_lv_inv_area`（partial 模式）對每個髒區呼叫 rounder，
-//   再喺 `get_max_row` 用同一 rounder 校行數 ⇒ 函數必須純幾何、冪等、唔准讀外部狀態。
-//   做法：x 鎖死 0..465（治理規則：partial-X 窗口遇 0x3C 分塊 ⇒ CO5300 column
-//   counter 行內折返＝黑凹口源頭，§106h 用家實證）、Y 向外擴到偶數界
-//   （y1 取偶、y2 取奇 ⇒ 對齊 GRAM 32-bit 字，外擴行內容照舊正確）。
+// §107 全寬鎖：LVGL 8.3 喺 `_lv_inv_area`（partial 模式）對每個髒區呼叫 rounder，再喺 `get_max_row` 用同一
+//   rounder 校行數 ⇒ [紅線] 函數必須純幾何、冪等、唔准讀外部狀態。
+//   x 鎖死 0..465（partial-X 窗口遇 0x3C 分塊 ⇒ CO5300 column counter 行內折返＝黑凹口源頭）、
+//   Y 向外擴到偶數界（y1 取偶、y2 取奇 ⇒ 對齊 GRAM 32-bit 字，外擴行內容照舊正確）。
 static void disp_rounder_fullwidth(lv_disp_drv_t *drv, lv_area_t *area) {
     (void)drv;
     area->x1 = 0;
@@ -653,32 +386,22 @@ static void disp_rounder_fullwidth(lv_disp_drv_t *drv, lv_area_t *area) {
 }
 #endif
 
-// ---- §106c DCache 寫回：CPU 寫入（composite／repaint 鏡像）行 DCache，----
-//   整屏推送嘅 SPI 交易若直接讀 PSRAM，會讀到**未落盤**嘅舊內容 ⇒ 剛寫過嘅環形段
-//   推唔上屏（用家所見「隨住亮帶走嘅黑凹口」）。ROM 函數，S3 專屬。
+// ---- §106c DCache 寫回：CPU 寫入（composite／repaint 鏡像）行 DCache，整屏推送嘅 SPI 交易若直接讀 PSRAM 會讀到
+//   **未落盤**嘅舊內容 ⇒ 剛寫過嘅環形段推唔上屏（「隨住亮帶走嘅黑凹口」）。ROM 函數，S3 專屬。
 #include "esp32s3/rom/cache.h"
 
 // ---- §106 充電環直寫推送 API（俾 NaviUI；理由／讓位規則見 NaviUI.h CHARGE_RING 段）----
-//   s_ringFlushFb = 最近一次**整屏推上面板**嗰塊 draw buffer ⇒「面板所見」。
-//   §107 起 mf 模式都准直寫：嗰陣鏡像係陰影面板（見 s_ringMirrorShadow），
+//   s_ringFlushFb = 最近一次**整屏推上面板**嗰塊 draw buffer ⇒「面板所見」。§107 起 mf 模式都准直寫：嗰陣鏡像就係
+//   陰影面板（s_ringMirrorShadow，shadow==面板 invariant 由 flush 維持），full_refresh 降級路徑仍用整屏 draw buffer；
 //   兩邊都攞唔到 ⇒ NaviUI 退回 canvas 弄污路徑（唔准靜默半直寫）。
 static uint16_t* s_ringFlushFb = nullptr;
-// §107：mf（局部刷新）模式底下嘅「面板所見」就係陰影面板（shadow==面板 invariant
-//   由 flush 維持），環直寫鏡像改指佢；full_refresh 降級路徑仍用整屏 draw buffer。
 static bool s_ringMirrorShadow = false;
-// §106c 臨時 A/B 探針（`~RG=0/1`）：0 ⇒ hudRingPushRect 變 no-op，環只靠
-//   整屏 composite 更新（~2 fps、內容啱）；用家目測凹口會唔會跟住消失。
-//   Phase A 定案（2026-10-11）：OFF 時凹口消失、帶一卡一卡 ⇒ 元兇係 60Hz 逐行
-//   rect 寫同面板掃描赛跑（無 TE）。对策見下面嘅單筆 staging；探針保留待定案。
-// §106h 推送模式（`~RG=<0..3>`）：
-//   1 = bbox（變化像素矩形——partial-X 窗口，黑凹口源頭）
-//   2 = 全幀漸進（X=0..465 全寬由上推落；bench 實測 pu=27.5 ms、~25 Hz、零凹口）
-//   3 = 全寬 Y-band（§106h 用家提議）：X 鎖死 0..465、只裁變動 Y 區 ⇒ 同 2 一樣
-//       行內連續零折返風險，但 fb 內存段直接指過去（免 staging memcpy），高度
-//       ~80–120 行 ⇒ 預算 5–7 ms/幀，60Hz 有數。
-//   用家物理分析（2026-10-11）：相鄰幀 95% 重疊，純 Tear 解釋唔到「綠色亮帶中間
-//   嘅純黑凹口」；27.5 ms 全屏每幀必被掃描追尾卻零凹口 ⇒ 元兇係 partial-X 窗口
-//   遇 0x3C 分塊時 CO5300 column counter 行內折返/錯位，將背景黑像素寫入弧線區。
+// §106c A/B 探針（`~RG=0/1`）：0 ⇒ hudRingPushRect 變 no-op（環只靠整屏 composite 更新）。已定案：OFF 時凹口消失但帶一卡
+//   一卡 ⇒ 元兇唔係 tear，rect 寫要改單筆 staging／全寬（見 RG_YBAND）。
+// §106h 推送模式（`~RG=<0..3>`）：1=BBOX（變化像素矩形＝partial-X 窗口，黑凹口源頭）；2=全幀漸進（X=0..465 全寬由上推落）；
+//   3=全寬 Y-band（X 鎖死 0..465、只裁變動 Y ⇒ 同 2 一樣行內連續零折返風險，但 fb 內存段直接指過去＝免 staging memcpy，
+//   高度 ~80–120 行 ⇒ 預算 5–7 ms/幀，60Hz 有數）。判詞根據：27.5 ms 全屏每幀必被掃描追尾卻零凹口 ⇒ 元兇係 partial-X
+//   窗口遇 0x3C 分塊時 CO5300 column counter 行內折返/錯位，將背景黑像素寫入弧線區。
 enum { RG_OFF = 0, RG_BBOX = 1, RG_FULLFRAME = 2, RG_YBAND = 3 };
 static uint8_t s_rg_mode = RG_YBAND;   // §106h 默認 baked Y-band（port 一開就 reset，runtime 指令留唔住）
 static inline bool rg_push_on(void) { return s_rg_mode != RG_OFF; }
@@ -701,12 +424,10 @@ static uint16_t s_rg_scratch[9216];   // 18 KB：夠最壞 136×135，實測最�
 static uint32_t s_rg_push_us_max = 0; // §106d 臨時探針：本窗口單筆 push 最大耗時 µs
 
 // ---- §106f Route A：CO5300 0x45 Get Scanline 閘 --------------------------------
-//   Phase A 實證：黑凹口＝rect 寫窗（~0.4–1.4 ms）被面板掃描（無 TE）撞中半寫狀態。
-//   修法：推送前讀掃描線，若佢喺 [y0-GUARD, y1+GUARD] 內就等佢出行先推；
-//   等唔使犧牲 60Hz（區高 ~40–90 行 ⇒ 典型等待 1.5–3 ms，封頂 2 幀 = 34 ms 強推）。
-//   讀路徑係 TITA patch：Arduino_ESP32QSPI::readDcs4line（0x33 4-4-4 表頭）。
-//   證據先決：頭 8 次原始讀入 [SLRD] log；讀唔到（恆 0/0xFFFF/不變）⇒ 自動 dead，
-//   退回無閘推送，唔會卡死。`~SL=0/1` 做 A/B（默認 baked ON）。
+//   黑凹口＝rect 寫窗（~0.4–1.4 ms）被面板掃描（無 TE）撞中半寫狀態 ⇒ 推送前讀掃描線，若佢喺 [y0-GUARD, y1+GUARD] 內
+//   就等佢出行先推；等唔使牺牲 60Hz（區高 ~40–90 行 ⇒ 典型等待 1.5–3 ms，封頂 2 幀 = 34 ms 強推）。讀路徑係 TITA patch：
+//   Arduino_ESP32QSPI::readDcs4line（0x33 4-4-4 表頭）。證據先決：頭 8 次原始讀入 [SLRD] log；
+//   讀唔到（恆 0/0xFFFF/不變）⇒ 自動 dead，退回無閘推送唔會卡死。`~SL=0/1` 做 A/B。
 #define SL_GUARD_ROWS 24
 static bool s_sl_gate_enabled = false;   // §106f A/B：默認 OFF——閘碼變死碼，測注入是否照樣死（環境定韌體）
 static bool s_sl_dead = false;
@@ -735,9 +456,8 @@ static bool hudRingScanline(uint16_t *v) {
     }
     uint8_t rx[2] = {0xFF, 0xFF};
     const uint32_t dcs = s_sl_dcs;   // 默認 0x45 GETSL；~SLF 第 4 欄可改探測目標（0x04/0x0A 等）
-    // §106f sweep6：MIPI DBI-2 QSPI 表頭低字節嘅 bit0 = **W/R#**（寫交易 addr=(c<<8)
-    //   所以 bit0 恒 0）。之前 7 組 framing 全部 bit0=0 ⇒ 面板當寫處理、永不驅動
-    //   MISO ⇒ 全部 floating 0xEEEE。am4/am5 先係真正嘅讀表頭。
+    // §106f：MIPI DBI-2 QSPI 表頭低字節嘅 bit0 = **W/R#**（寫交易 addr=(c<<8) ⇒ bit0 恒 0）。bit0=0 時面板
+    //   當寫處理、永不驅動 MISO ⇒ 讀到嘅係 floating 垃圾；addrmode 4/5/6 先係真正嘅讀表頭。
     const uint32_t addr24 =
         (s_sl_addrmode == 0) ? (dcs << 8) :
         (s_sl_addrmode == 1) ? ((dcs << 1) << 8) :
@@ -809,37 +529,27 @@ static void hudRingPushRect(int x0, int y0, int x1, int y1) {
     if (!fb) return;
     if (x0 < 0 || y0 < 0 || x1 < x0 || y1 < y0) return;
     if (x1 >= SCREEN_WIDTH || y1 >= SCREEN_HEIGHT) return;
-    // §106g 全幀漸進推送（~RG=2）：Route A（0x45 掃描線閘）已被實測判死——
-    //   21 組 framing × 探測寄存器（04/0A/45）讀值只隨主機 dummy/opcode 變、
-    //   永不隨目標寄存器變 ⇒ 面板永不驅動讀線，無從知掃描相位。
-    //   實證旁證：LVGL 整屏推送（2–3 fps）從冇凹口，rect 推送有 ⇒ 整屏由上推到落
-    //   嘅漸進寫法同掃描方向同质，old/new 縫只有帶位移 ~1 px，視覺唔見。
-    //   呢度把 ring 嘅 bbox 推擴成成屏（fb 本来就係全屏），行漸進 1024px 一筆。
-    // §106h 全寬 Y-band（~RG=3，用家提議＋目測實證）：X 鎖 0..465、只裁 Y 區。
-    //   用家矛盾分析：相鄰幀 95% 重疊，純 Tear 頂多錯位 1–2 px，切唔出「純黑凹口」；
-    //   反觀 27.5 ms 全幀每幀必被掃描追尾卻零凹口 ⇒ 元兇係 partial-X 窗口遇 0x3C
-    //   分塊交易時 CO5300 column counter 行內折返／錯位，把背景黑像素寫入弧線區。
-    //   全寬行內連續 ⇒ 同全幀一樣免疫；又因為 fb 行距==寬（466），Y-band 内存段
-    //   天然連續 ⇒ 免逐行 memcpy staging，直接指過去；80–120 行 ≈ 全屏 1/4
-    //   ⇒ 預算 5–7 ms/幀，60Hz 同零凹口兼得。
+    // §106g 全幀漸進推送（~RG=2）：Route A（0x45 掃描線閘）已被判死——21 組 framing × 探測寄存器（04/0A/45）讀值只隨
+    //   主機 dummy/opcode 變、永不隨目標寄存器變 ⇒ 面板永不驅動讀線，無從知掃描相位。旁證：LVGL 整屏推送從冇凹口、
+    //   rect 推送有 ⇒ 整屏由上推到落嘅漸進寫法同掃描方向同质。呢度把 ring 嘅 bbox 推擴成整屏，行漸進 1024px 一筆。
+    // §106h 全寬 Y-band（~RG=3）：X 鎖 0..465、只裁 Y ⇒ 同全幀一樣行內連續（免疫 partial-X 窗口遇 0x3C 分塊時 column
+    //   counter 行內折返把背景黑像素寫入弧線區）；fb 行距==寬（466）⇒ Y-band 内存段天然連續＝免逐行 memcpy staging；
+    //   80–120 行 ≈ 全屏 1/4 ⇒ 60Hz 同零凹口兼得。
     if (s_rg_mode == RG_FULLFRAME) {
         x0 = 0; y0 = 0; x1 = SCREEN_WIDTH - 1; y1 = SCREEN_HEIGHT - 1;
     } else if (s_rg_mode == RG_YBAND) {
         x0 = 0; x1 = SCREEN_WIDTH - 1;   // 全寬
-        // §106h 用家公式：Y 偶數對齊（y1 向下取偶、y2 向上取奇）——外擴行取自 fb
-        //   真相源，推出去嘅內容照舊正確，同 2px padding 一樣無害。
+        // §106h：Y 偶數對齊（y1 向下取偶、y2 向上取奇）——外擴行取自 fb 真相源，推出去嘅內容照舊正確、無害。
         y0 &= ~1;
         y1 |= 1;
         if (y1 >= SCREEN_HEIGHT) y1 = SCREEN_HEIGHT - 1;
     }
-    // §106 用家指令：推**變化咗嘅像素**（本幀 bbox），唔准由上推到落。
-    // ⚠ writeAddrWindow/writePixels 係 Arduino_TFT 層方法，`gfx` 靜態類型
-    //   Arduino_GFX* ⇒ 一定要 cast（同 mf_push_bbox 同一出入口）。
+    // [紅線] 推**變化咗嘅像素**（本幀 bbox），唔准預設由上推到落（RG_FULLFRAME 係刻意嘅 A/B 模式先准）。
+    // ⚠ writeAddrWindow/writePixels 係 Arduino_TFT 層方法，`gfx` 靜態類型 Arduino_GFX* ⇒ 一定要 cast。
     Arduino_TFT *tft = static_cast<Arduino_TFT *>(gfx);
-    // §106d CO5300 偶數對齊：GRAM 以 32-bit 字（2 px）為最小寫入單位 ⇒ odd x0／odd 寬
-    //   令成行內容錯位半字 ⇒ 弧邊「垂直梳齒黑紋＋斜向錯位」（實拍覆核所見）。
-    //   整屏推送之所以冇事：視窗 0,0,466,466 天然全偶。向外擴到偶數；多出嘅像素取自
-    //   fb 鏡像（同樣係真相）⇒ 推出去都係正確內容，無害。
+    // §106d CO5300 偶數對齊：GRAM 以 32-bit 字（2 px）為最小寫入單位 ⇒ odd x0／odd 寬令成行內容錯位半字
+    //   ⇒ 弧邊「垂直梳齒黑紋＋斜向錯位」（整屏推送冇事：視窗 0,0,466,466 天然全偶）。
+    //   向外擴到偶數：多出嘅像素取自 fb 鏡像（同樣係真相）⇒ 推出去都係正確內容。
     if (x0 & 1) { if (x0 > 0) x0--; else x1++; }
     if ((x1 - x0 + 1) & 1) { if (x1 + 1 < SCREEN_WIDTH) x1++; else if (x0 > 0) x0--; }
     if (x0 < 0 || x1 >= SCREEN_WIDTH || x1 < x0) return;
@@ -868,19 +578,15 @@ static void hudRingPushRect(int x0, int y0, int x1, int y1) {
     tft->startWrite();
     tft->writeAddrWindow(x0, y0, w, h);
     if (s_rg_mode == RG_FULLFRAME) {
-        // §106g：fb 本来就係行-major 全屏緩衝 ⇒ 整屏一次過交俾 writePixels
-        //   （內部 1024px 一筆、WRMC 指標自增，同 LVGL 整屏 flush 同一條路）。
+        // §106g：fb 本来就係行-major 全屏緩衝 ⇒ 整屏一次過交俾 writePixels（1024px 一筆、WRMC 指標自增）。
         tft->writePixels(fb, (uint32_t)SCREEN_WIDTH * SCREEN_HEIGHT);
     } else if (s_rg_mode == RG_YBAND) {
-        // §106h：全寬 ⇒ 帶內 h 行喺 fb 完全連續（行距==寬）⇒ 唔使 staging，
-        //   直接交段指針俾 writePixels（同上，1024px 一筆、WRMC 指標自增）。
+        // §106h：全寬 ⇒ 帶內 h 行喺 fb 完全連續（行距==寬）⇒ 唔使 staging，直接交段指針。
         tft->writePixels(&fb[(uint32_t)y0 * SCREEN_WIDTH], npx);
     } else if (npx <= (uint32_t)(sizeof(s_rg_scratch) / sizeof(s_rg_scratch[0]))) {
-        // §106c：逐行推送＝每行一次交易（~25 µs 頭＋POLL），h 行拉長成 ~2–3 ms
-        //   寫窗 ⇒ 面板掃描（無 TE）经常撞入半寫好嘅帶：帶頭已亮、帶尾未清（或反
-        //   返）嘅混合態被掃出嚟，就係跟住亮帶走嘅黑凹口（Phase A 實證）。
-        //   歸併一筆之後寫窗只剩資料時間（典型 875 px ≈ 0.1–0.2 ms），撞中概率
-        //   同縫長同時縮细 ⇒ 凹口變成唔察覺。
+        // §106c：逐行推送＝每行一次交易 ⇒ h 行拉長成 ~2–3 ms 寫窗，面板掃描（無 TE）撞入半寫狀態
+        //   ＝跟住亮帶走嘅黑凹口。歸併一筆之後寫窗只剩資料時間（典型 875 px ≈ 0.1–0.2 ms）⇒ 凹口唔察覺。
+        //   [紅線] 呢度係 staging 歸併，唔准改返逐行 writePixels。
         for (uint16_t r = 0; r < h; r++) {
             memcpy(&s_rg_scratch[(uint32_t)r * w],
                    &fb[(uint32_t)(y0 + r) * SCREEN_WIDTH + x0],
@@ -889,7 +595,7 @@ static void hudRingPushRect(int x0, int y0, int x1, int y1) {
         tft->writePixels(s_rg_scratch, npx);
     } else {
         // 超大 rect（理論上唔會：實測 w×h ≤ ~8.7k px）：退回逐行，視窗一次唔重设
-        //   （0x2C 重设指標返左上 ⇒ 行行重疊變橫帶，舊教訓照守）。
+        //   （0x2C 重设指標返左上 ⇒ 行行重疊變橫帶）。
         for (uint16_t r = 0; r < h; r++) {
             tft->writePixels(&fb[(uint32_t)(y0 + r) * SCREEN_WIDTH + x0], w);
         }
@@ -903,11 +609,9 @@ static void hudRingPushRect(int x0, int y0, int x1, int y1) {
 }
 static NaviUIRingDirect s_ring_direct_api = { hudRingFb, hudRingPushRect };
 
-// §131 幀成本三段歸因（量測手，預設 env 生效、唔改任何行為）：
-//   copy=「抄陰影＋DCache 寫回」逐區累計；push=is_last 推送累計＋最差一筆；
-//   blit 屬 LVGL 內部冇計時點 ⇒ 用 `refr − copy − push` 反推（refr 見 [PERF]）。
-//   目的：光毯幁 500–650 ms 得返 canvas 14 ms 認咗帳，剩低嘅未歸因段一直係推測；
-//   §129／§130 兩刀都押錯位（拆矩形／減段數），要實數先定得到下一刀落喺 blit 定 push。
+// §131 幀成本三段歸因（量測手，預設 env 生效、唔改任何行為）：copy=「抄陰影＋DCache 寫回」逐區累計；
+//   push=is_last 推送累計＋最差一筆；blit 屬 LVGL 內部冇計時點 ⇒ 用 `refr − copy − push` 反推（refr 見 [PERF]）。
+//   目的：未歸因段唔准靠推測定罪，要實數先定到下一刀落喺 blit 定 push。
 static uint32_t s_s131_copy_us = 0, s_s131_copy_max = 0, s_s131_copy_px = 0;
 static uint32_t s_s131_push_us = 0, s_s131_push_max = 0, s_s131_push_n = 0;
 static uint32_t s_s131_push_px = 0;
@@ -915,13 +619,10 @@ static uint32_t s_s131_refr_us = 0;   // 本窗口最差一輪 `lv_timer_handler
 
 #if HUD_FRAME_STAT
 // ───────────────────────────────────────────────────────────────────────────
-// §優化#4 分佈量測（詳盡口徑見上面 `HUD_FRAME_STAT` 段）
-//   樣本源只有兩條，全部零堆分配、全靜態：
-//     · `disp_monitor_stat()` ＝ LVGL `monitor_cb` ⇒ 「本幀真係推完並清咗髒區」呢個事件
-//       （`lv_refr.c:351`，只喺 inv_p≠0 先回呼 ⇒ 天然過濾空轉）＋ 本幀重繪畫素數。
-//     · `hudFrameStatSample()` ＝ TaskDisplay 每輪 `lv_timer_handler()` 之後喂一次耗時。
-//   百份位用「桶上界（ms）」，唔做線性插值：插值會俾到人「p95=47.3 ms」呢種假精確，
-//   而桶嘅存在本身就係分佈形狀嘅取證（印行時附上 `hist=` 縮寫）。
+// §優化#4 分佈量測（詳盡口徑見上面 `HUD_FRAME_STAT` 段）：樣本源只有兩條，全部零堆分配、全靜態
+//   · `disp_monitor_stat()`＝LVGL `monitor_cb` ⇒「本幀真係推完並清咗髒區」呢個事件（只喺 inv_p≠0 先回呼 ⇒ 天然過濾
+//     空轉）＋本幀重繪畫素數；`hudFrameStatSample()`＝TaskDisplay 每輪 handler 後喂一次耗時。
+//   · [紅線] 百份位用「桶上界（ms）」，唔做線性插值：插值會俾到人「p95=47.3 ms」呢種假精確，而桶本身係分佈形狀嘅取證。
 // ───────────────────────────────────────────────────────────────────────────
 // render 桶上界（ms）：1/2/5/10/15/20/30/40/60/80/120/160/250/400，第 15 桶 = >400
 static const uint32_t s_fs_render_edges[] = {1, 2, 5, 10, 15, 20, 30, 40, 60, 80, 120, 160, 250, 400};
@@ -1056,13 +757,10 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
 #if HUD_MERGED_FLUSH
     if (s_panelShadow) {
 #if HUD_SHADOW_DIRECT
-        // §127 Exp-A（direct_mode）：LVGL 已將每區渲染入陰影嘅**絕對座標**
-        //   ⇒ 冇抄檔、冇逐區 bbox join（呢度收到嘅 area 恒係整屏，見旗標段坑①）。
-        //   中間區只 `lv_disp_flush_ready()` 放行；唯一一筆推送喺 is_last：
-        //   由 inv_areas 反推本幀真髒區 → 複寫充電環行（坑⑤）→ DCache 寫回（§106c）
-        //   → `mf_push_bbox`（推嘅本來就係陰影 ⇒ 同 mf 共用，零改）。
-        //   ⚠ inv_p 溢出降整屏（坑③）／rounder 失效冇全寬 ⇒ mf_push_bbox 自有
-        //     三條出路兜底，呢度唔准自作聰明收窄。
+        // §127 direct_mode：LVGL 已將每區渲染入陰影嘅**絕對座標** ⇒ 冇抄檔、冇逐區 bbox join（呢度收到嘅
+        //   area 恒係整屏，見旗標段坑①）。中間區只 `lv_disp_flush_ready()` 放行；唯一一筆推送喺 is_last：
+        //   由 inv_areas 反推本幀真髒區 → 複寫充電環行（坑⑤）→ DCache 寫回（§106c）→ `mf_push_bbox`。
+        //   ⚠ inv_p 溢出降整屏（坑③）／rounder 失效冇全寬 ⇒ mf_push_bbox 自有三條出路兜底，呢度唔准自作聰明收窄。
         if (is_last) {
             lv_area_t bb;
             if (sd_frame_bbox(&bb)) {
@@ -1071,22 +769,19 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
                     naviui_ring_composite_rows(&s_panelShadow[(uint32_t)bb.y1 * SCREEN_WIDTH],
                                                bb.y1, bb.y2);
 #if HUD_CYBERSTAR
-                    // §147：粒子行複寫夾喺環複寫之後、寫回之前 ⇒ 星場像素一併落 PSRAM，
-                    //   且黑像素閘天然贏唔過環／前景（模組鐵律 4）。
+                    // §147：粒子行複寫夾喺環複寫之後、寫回之前 ⇒ 星場像素一併落 PSRAM（模組鐵律 4）。
                     CyberStarfield::composite(&s_panelShadow[(uint32_t)bb.y1 * SCREEN_WIDTH],
                                              bb.y1, bb.y2);
 #endif
 #if HUD_BLEGALAXY
-                    // §151：星系雷達同星場食同一個切片口徑（P／D 檔構造上唔會同屏，
-                    //   順序只決定誰先佔黑像素；兩者都受「黑像素先寫」閘約束）。
+                    // §151：星系雷達同星場食同一個切片口徑（P／D 檔構造上唔會同屏，兩者都受黑像素先寫閘約束）。
                     BleGalaxyRadar::composite(&s_panelShadow[(uint32_t)bb.y1 * SCREEN_WIDTH],
                                               bb.y1, bb.y2);
 #endif
 #if HUD_CHARGE_FIELD
                     // §170：充電能量場照抄同一對參數（行距 466、只複寫 [y1,y2]）。
-                    //   ⚠ 次序一定係**環複寫 → 場複寫 → 寫回**：場嘅黑像素先寫閘要读到
-                    //   已經喺 buffer 入面嘅環／前景像素，排喺寫回之後就變咗「擦 PSRAM、
-                    //   閘食 cache 舊值」，同一格可以兩邊都畫（§106c 教訓嘅另一面）。
+                    //   [紅線] 次序一定係**環複寫 → 場複寫 → 寫回**：場嘅黑像素先寫閘要读到已經喺 buffer 入面
+                    //   嘅環／前景像素；排喺寫回之後就變「擦 PSRAM、閘食 cache 舊值」，同一格可以兩邊都畫。
                     ChargeEnergyField::composite(&s_panelShadow[(uint32_t)bb.y1 * SCREEN_WIDTH],
                                                  bb.y1, bb.y2);
 #endif
@@ -1106,11 +801,9 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
         }
 #else
         const uint16_t *src = (const uint16_t *)&color_p->full;
-        // §107：direct 模式下 LVGL 唔畫環（canvas 已摘走）⇒ 任何同環帶重疊嘅區
-        //   未複寫就抄陰影，會用「冇環嘅背景」抹走環像素（§106b 教訓喺 mf 模式移植）。
-        //   rounder 已鎖 x=0..465 ⇒ 區 buffer 行距 == 466 == 全屏行距，直接當切片複寫。
-        //   （x 唔全寬嘅話 buffer 行距係 w，切片假設唔成立 ⇒ 寧願唔複寫，
-        //     由 is_last 後嘅環 tick 自行補返。）
+        // §107：direct 模式下 LVGL 唔畫環（canvas 已摘走）⇒ 任何同環帶重疊嘅區未複寫就抄陰影，會用「冇環
+        //   嘅背景」抹走環像素（§106b 教訓喺 mf 模式移植）。rounder 已鎖 x=0..465 ⇒ 區 buffer 行距 == 466
+        //   == 全屏行距，先可以當切片複寫（x 唔全寬時 buffer 行距係 w，假設唔成立 ⇒ 寧願唔複寫）。
         if (area->x1 == 0 && area->x2 == SCREEN_WIDTH - 1) {
             naviui_ring_composite_rows((uint16_t *)&color_p->full, area->y1, area->y2);
 #if HUD_CYBERSTAR
@@ -1126,17 +819,14 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
             ChargeEnergyField::composite((uint16_t *)&color_p->full, area->y1, area->y2);
 #endif
         }
-        // §131 量測手：以下「抄檔＋DCache 寫回＋is_last 推送」分段計時（只累加唔印，
-        //   判詞行喺 [FLUSH_SEG]）——blit 屬 LVGL 內部、唔能直接包圈，用
-        //   `refr − copy − push` 反推。幀成本归因呢家先有三段實數。
+        // §131 量測手：以下「抄檔＋DCache 寫回＋is_last 推送」分段計時（只累加唔印，判詞行喺 [FLUSH_SEG]），
+        //   blit 屬 LVGL 內部唔能直接包圈 ⇒ 用 `refr − copy − push` 反推。
         const uint32_t t_seg0 = micros();
-        // ① 本區原樣抄入陰影（陰影 = 我哋認為面板而家應該係嘅完整內容）
-        //   §優化#2：rounder 已鎖 X=0..465 ⇒ **全寬係常態**，而全寬時區 buffer 嘅
-        //   行距（w=466）正好等於陰影行距（SCREEN_WIDTH=466）⇒ h 行喺兩邊都係
-        //   同一段連續位址，一条 memcpy 就係整區（舊寫法逐 row call 466 次 memcpy：
-        //   每次 ~932 B，函式開銷＋指針重算同數據本身同量級，屬純浪费）。
-        //   ⚠ 呢個等價性只喺「全寬」成立：x1≠0 或 w≠466 時 buffer 行距係 w、
-        //     陰影行距係 466 ⇒ 必須照舊逐行抄（下方 else）。
+        // ① 本區原樣抄入陰影（陰影 = 我哋認為面板而家應該係嘅完整內容）。
+        //   §優化#2：rounder 已鎖 X=0..465 ⇒ **全寬係常態**，而全寬時區 buffer 行距（w=466）正好等於陰影
+        //   行距（466）⇒ h 行喺兩邊都係同一段連續位址，一条 memcpy 就係整區（逐 row call 466 次 memcpy
+        //   每次先 932 B，函式開銷＋指針重算同數據同量級＝純浪费）。
+        //   ⚠ 呢個等價性只喺「全寬」成立：x1≠0 或 w≠466 時 buffer 行距係 w、陰影行距係 466 ⇒ 必須照舊逐行抄。
         const bool full_row_pitch = (area->x1 == 0 && w == SCREEN_WIDTH);
         if (full_row_pitch) {
             memcpy(&s_panelShadow[(uint32_t)area->y1 * SCREEN_WIDTH],
@@ -1246,13 +936,10 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
 #endif
 
     static uint32_t s_last_flush_log = 0;
-    // ★ 以「每秒彙總」統計 flush（唔係每秒取樣一條）：
-    //   單睇一條 flush 無法回答「每秒到底推咗幾多像素」，亦無法區分
-    //   「1 條全屏」與「4 條小區域」（兩者畫素可能相同）。
-    //   流暢度嘅成本模型係 `Σ 區域畫素 × 每畫素匯流排時間`，所以要嘅係加總量。
-    //   ⚠ §99：n=/px_sum= 計嘅係**真係推出去**嘅筆數與面積（合併模式一幀一筆），
-    //   reg_sum/reg_max 先係「本幀有幾多個髒區」⇒ 兩組一齊睇先分得開
-    //   「合併有效（reg 大而 n 細）」定「根本冇得合併（reg≈n）」。
+    // ★ 以「每秒彙總」統計 flush（唔係每秒取樣一條）：單條 flush 答唔到「每秒推咗幾多像素」，亦分唔開
+    //   「1 條全屏」同「4 條小區域」；流暢度成本模型係 `Σ 區域畫素 × 每畫素匯流排時間` ⇒ 要嘅係加總量。
+    //   ⚠ §99 口徑：`n=`／`px_sum=`＝**真係推出去**嘅筆數與面積，`reg_sum`／`reg_max`＝本幀髒區數 ⇒ 兩組一齊睇
+    //   先分得開「合併有效（reg 大而 n 細）」定「根本冇得合併（reg≈n）」。
     static uint32_t s_fs_n = 0, s_fs_full = 0, s_fs_px = 0, s_fs_px_max = 0;
     static uint32_t s_fs_t = 0, s_fs_t_max = 0;
     uint32_t now = millis();
@@ -1267,13 +954,10 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
     }
     if (now - s_last_flush_log >= 1000) {
         s_last_flush_log = now;
-        // ★ 流暢度：呢行預設「只進 FlightLog 環」（微秒級、不碰 USB）——
-        //   若無條件走 `Serial.printf`，等於喺**渲染路徑正中央**做 USB CDC 輸出。
-        //   本專案已經 `Serial.setTxTimeoutMs(0)`（main.cpp:1858）⇒ 環滿即丟行、唔會
-        //   stall 任務，但丟行就等于「呢個判詞冇數」⇒ 所以照舊唔准無條件印。
-        //   要線上串流除錯：`-DHUD_RENDER_DIAG=1`；
-        //   只要呢一行可见（合併推送嘅判詞）：`-DHUD_FLUSH_STAT_SERIAL=1`
-        //   （預設已經跟住 `HUD_MERGED_FLUSH`，即 mf env 天然可见、default／lean 唔印）。
+        // ★ [紅線] 呢行預設「只進 FlightLog 環」（微秒級、唔碰 USB）：無條件走 `Serial.printf` 等於喺**渲染路徑
+        //   正中央**做 USB CDC 輸出；已 `Serial.setTxTimeoutMs(0)` ⇒ 環滿即丟行唔會 stall，但丟行＝呢個判詞冇數。
+        //   線上串流：`-DHUD_RENDER_DIAG=1`；只要呢一行可見（合併推送判詞）：`-DHUD_FLUSH_STAT_SERIAL=1`
+        //   （預設跟 `HUD_MERGED_FLUSH` ⇒ mf env 天然可見、default／lean 唔印）。
 #if HUD_RENDER_DIAG || HUD_FLUSH_STAT_SERIAL
         Serial.printf("[FLUSH_STAT] n=%u full=%u px_sum=%u px_max=%u t_sum=%u us t_max=%u us reg=%u/%u rows=%u all=%u src=bg%u,show%u,flash%u,arc%u\n",
                       (unsigned)s_fs_n, (unsigned)s_fs_full, (unsigned)s_fs_px,
@@ -1318,18 +1002,15 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
     }
 
 #if HUD_RENDER_DIAG || HUD_MERGED_FLUSH
-    // 每幀嚴格歸因（renderdiag env ＋ §99 合併推送 env）：
-    //   FLUSH_STAT 以「每秒」彙總，分不清「同一幀 2 區＝拼接窗口」與「兩幀各 1 區」。
-    //   `lv_disp_flush_is_last` 畀咗每幀邊界 ⇒ 逐幀統計：r=區數、push=真推送筆數、
-    //   px=幀推送總面積、bus=推送總時間、
-    //   gap_max=**同一幀內**對上筆推送完 → 下一筆推送開始嘅間隔
-    //   （即面板上「A 新 B 舊」同時可見嘅窗口，呢個先係多區拼接嘅直接觀測量）。
-    //   ⚠ 幀邊界一定要清 `s_fr_prev_end`：合併推送模式一幀只有一筆，
-    //     唔清就會將「幀同幀之間嘅空閒」誤報成撕裂窗口（假紅）。
+    // 每幀嚴格歸因（renderdiag env ＋ §99 合併推送 env）：`[FLUSH_STAT]` 以每秒彙總，分唔清「同一幀 2 區＝
+    //   拼接窗口」同「兩幀各 1 區」⇒ 靠 `lv_disp_flush_is_last` 逐幀統計：`r=`區數、`push=`真推送筆數、
+    //   `px=`幀推送總面積、`bus=`推送總時間、`gap_max=`**同一幀內**對上筆推完 → 下一筆開始嘅間隔
+    //   （即面板「A 新 B 舊」同時可見嘅窗口＝多區拼接嘅直接觀測量）。
     //   判詞：合併版應該 `r>=2`（有得合併）而 `push=1`、`gap_max=0` ⇒ 拼接窗口構造上唔存在。
-    //   ⚠ 印行節流：合併推送（冇 renderdiag）之下每幀都印會講緊 20–60 行/秒，
-    //     USB 端一定丟行、渲染路徑又多一份工作量 ⇒ 每 1 s 至多一條（照樣計全所有幀，
-    //     呢行變唔再係「呢一幀」而係「呢 1 s 內 r>=2 嘅幀」嘅最差值）。
+    // [紅線] 幀邊界一定要清 `s_fr_prev_end`：合併模式一幀只一筆，唔清就會將「幀同幀之間嘅空閒」
+    //   誤報成撕裂窗口（假紅）。
+    //   ⚠ 印行節流：合併推送（冇 renderdiag）之下每幀都印係 20–60 行/秒 ⇒ USB 一定丟行＋渲染路徑多一份
+    //     工作 ⇒ 每 1 s 至多一條（照樣計全所有幀，该行變「呢 1 s 內 r>=2 嘅幀」嘅最差值）。
     static uint32_t s_fr_r = 0, s_fr_push = 0, s_fr_px = 0, s_fr_bus = 0,
                     s_fr_gap_max = 0, s_fr_prev_end = 0;
     static uint32_t s_fr_multi = 0;             // 本窗口 r>=2 嘅幀數
@@ -1414,32 +1095,27 @@ void taskReadSerial(void *pvParameters) {
         }
 
 #if HUD_WIFI_CONFIG
-        // §124 config mode 生命週期（兩步都喺本任務、Core 1 行）：
-        //   ①enterIfNeeded：有請求 ⇒ 閂 BLE 鏈 → 起 AP／DNS／網頁／portal task
-        //   ②triggerTick：方向盤鍵長按偵測（已入 mode 就自己唔做）
-        //   ⚠ 位置紅線：一定要排喺 xQueueOverwrite **之後**——進入 config mode 會
-        //     deinit 成個 NimBLE，呢一刻佇列照舊有完整副本 ⇒ TaskDisplay 唔會食到
-        //     半截狀態；反之若喺 update() 中間做就會喺回調裡碰到已釋放嘅特徵物件。
+        // §124 config mode 生命週期（兩步都喺本任務、Core 1 行）：①enterIfNeeded＝有請求 ⇒ 閂 BLE 鏈 → 起
+        //   AP／DNS／網頁／portal task；②triggerTick＝方向盤鍵長按偵測（已入 mode 就自己唔做）。
+        // [紅線] 位置一定要排喺 xQueueOverwrite **之後**：進入 config mode 會 deinit 成個 NimBLE，呢一刻佇列
+        //   照舊有完整副本 ⇒ TaskDisplay 唔會食到半截狀態；喺 update() 中間做就係喺回調裡碰到已釋放嘅特徵物件。
         hudPortalEnterIfNeeded();
         hudPortalTriggerTick(currentStatus, millis());
 #endif
 
 #ifdef ENABLE_LED_LINK
-        // LED 燈帶（TL$）：BLE client 狀態機＋信號→燈效映射。
-        // 掛本任務而非開新任務：內部 SRAM 只剩 ~36 KB，再養一支 6 KB 棧嘅任務會
-        // 擠迫 xTaskCreate；tick 本身非阻塞（connect 除外，低頻）。
-        // ⚠ connect／掃描喺本任務內係**阻塞**呼叫 ⇒ 一发起，上面嗰兩行
-        //   （update／xQueueOverwrite）就停擺，畫面凍喺最後一幀。行車／倒車期間
-        //   先把「发起權」閂咗（燈帶照推送，唔中斷）：只有 P 檔泊定
-        //   （或未接到車況）先准扫描/重連。
+        // LED 燈帶（TL$）：BLE client 狀態機＋信號→燈效映射。掛本任務而非開新任務：內部 SRAM 只剩 ~36 KB，
+        //   再養一支 6 KB 棧嘅任務會擠迫 xTaskCreate；tick 本身非阻塞（connect 除外，低頻）。
+        // [紅線] connect／掃描喺本任務內係**阻塞**呼叫 ⇒ 一发起，上面嗰兩行（update／xQueueOverwrite）就停擺，
+        //   畫面凍喺最後一幀 ⇒ 行車／倒車期間先把「发起權」閂咗（燈帶照推送，唔中斷）：只有 P 檔泊定
+        //   （或未接到車況）先准扫描／重連。
         const bool led_drive_busy = currentStatus.isLinked &&
             (currentStatus.gear == 'R' || currentStatus.gear == 'D' ||
              currentStatus.speed > 0);
-        // §124 `led_on`：0 ⇒ 燈帶 BLE client 成段唔跑（唔 scan、唔連、唔推送效果）。
-        //   配置只喺開機套用 ⇒ 唔會發生「連住燈帶中途熄」，所以唔使補發 FX_OFF。
-        //   顺便攞返一條實車痛點：呢度嘅 scan/connect 係本任務內嘅**阻塞**呼叫。
-        //   ⚠ 第二條閘（結構性、唔係偏好）：config mode 已 `NimBLEDevice::deinit()`
-        //     ⇒ 燈帶 client 攞住嘅全部係已釋放物件，呢度唔准再 tick。
+        // §124 `led_on`：0 ⇒ 燈帶 BLE client 成段唔跑（唔 scan、唔連、唔推送效果）。配置只喺開機套用 ⇒ 唔會
+        //   發生「連住燈帶中途熄」，所以唔使補發 FX_OFF。
+        //   ⚠ 第二條閘（結構性、唔係偏好）：config mode 已 `NimBLEDevice::deinit()` ⇒ 燈帶 client 攞住嘅全部
+        //     係已釋放物件，呢度唔准再 tick。
         const bool led_enabled = (hudCfg().led_enabled != 0)
 #if HUD_WIFI_CONFIG
                                  && !hudPortalActive()
@@ -1458,26 +1134,20 @@ void taskReadSerial(void *pvParameters) {
 #endif
 
 #if HUD_BLEGALAXY
-        // §151 星系雷達射頻窗：掛**本任務**（Core 1／taskReadSerial）而唔係渲染任務——
-        //   起掃食嘅係車況鏈嗰份 NimBLEScan 單例＋同一把射頻治理，兩邊要喺同一支任務
-        //   先至冇 race；start(...,nullptr,false) 本身非阻塞。
-        //   ⚠ 呢度**唔另設 config mode 閘**：paused 判據嘅真相係 TeslaSerial 嗰份
-        //     s_radioPaused（§124），requestObservedScanWindow 內部已經呢條閘拒絕 —— 抄第二份
-        //     就係 §25⑦ 講嘅分岔缺陷。
+        // §151 星系雷達射頻窗：掛**本任務**（Core 1／taskReadSerial）而唔係渲染任務——起掃食嘅係車況鏈嗰份
+        //   NimBLEScan 單例＋同一把射頻治理，兩邊要喺同一支任務先至冇 race；start(...,nullptr,false) 非阻塞。
+        // [紅線] 呢度**唔准另設 config mode 閘**：paused 判據嘅真相係 TeslaSerial 嗰份 s_radioPaused（§124），
+        //   requestObservedScanWindow 內部已經用呢條閘拒絕 ⇒ 抄第二份就係分岔缺陷（兩份真相）。
         BleGalaxyRadar::radioTick((uint8_t)currentStatus.gear, (uint32_t)millis());
 #endif
 
-        // ---- §98 [RXSTALL]：Core 1 有任何一步超過 HUD_RXSTALL_MS ⇒ 印一行 -------------
-        //   呢條先係「落車再上車、敲檔屏幕凍住」嘅**頭號嫌疑人**：本任務係佇列唯一
-        //   餵食點，`g_TeslaSerial.update()` 入面埋咗重連引擎（每 2 s 起一輪 3 s active
-        //   scanning）＋`connect()`，`ledLinkTick()` 入面埋咗燈帶 client 嘅 scan/connect；
-        //   呢啲呼叫一旦阻塞，渲染任務就「照渲染但食唔到新值」＝畫面凍喺最後一幀，
-        //   而且 P 檔係 LED gate 開住嘅狀態 ⇒ 落車再上車嗰陣命中窗口最大。
-        //   判讀：
-        //     upd= 大 ⇒ 車況鏈自己阻塞（掃描／連線／UART AT 往返）
-        //     led= 大 ⇒ 燈帶 client 阻塞（lean 映像冇 LED_LINK，直接對證）
-        //     兩段都細但 iter 大 ⇒ §115 後本任務（pri5）已壓住渲染（pri4），仲搶唔到
-        //     CPU 即有更短命高優先級任務／中斷臨界區 ⇒ 同時間核對 [FREEZE] 嘅 upd=/refr= 邊步肥
+        // ---- §98 [RXSTALL]：Core 1 有任何一步超過 HUD_RXSTALL_MS ⇒ 印一行 ----------------
+        //   本任務係佇列唯一餵食點：`g_TeslaSerial.update()` 入面埋咗重連引擎（每 2 s 起一輪 3 s active
+        //   scanning）＋`connect()`，`ledLinkTick()` 入面埋咗燈帶 client 嘅 scan/connect ⇒ 呢啲呼叫一旦阻塞，
+        //   渲染任務就「照渲染但食唔到新值」＝畫面凍喺最後一幀（P 檔係 LED gate 開住嘅狀態）。
+        //   判讀：`upd=` 大 ⇒ 車況鏈自己阻塞（掃描／連線／UART AT 往返）；`led=` 大 ⇒ 燈帶 client 阻塞
+        //   （lean 映像冇 LED_LINK，直接對證）；兩段都細但 `iter=` 大 ⇒ §115 後本任務（pri5）已壓住渲染
+        //   （pri4），仲搶唔到 CPU 即有更短命高優先級任務／中斷臨界區 ⇒ 同時核對 [FREEZE] 嘅 upd=/refr= 邊步肥。
         {
             const uint32_t iter_us = micros() - t_iter0_us;
             if (iter_us >= (HUD_RXSTALL_MS * 1000u)) {
@@ -1526,16 +1196,12 @@ static void initNVS() {
 
 // ==============================================================================
 // 開機原因記錄
-// ------------------------------------------------------------------------------
-// 背景：「系統自動重啟」可以無 panic 痕跡——panic backtrace 由 ESP-ROM 直接寫
-//   UART，**唔經 Arduino Serial 物件**，FlightLog 嘅鏡射攔唔到。要判定重啟種類，
-//   唯一可靠來源是開機時讀 `esp_reset_reason()`（硬體暫存器，不受前一次當機影響）。
-//
-// 為什麼要「累計」而不只看單次：單次 `ESP_RST_TASK_WDT` 可能只是偶發；
-//   連續多次同一原因 = 穩定重現的缺陷。計數存在 NVS（每次開機最多寫一次）。
-//
-// ⚠ 順序要求：必須在 FlightLog 掛載之後、且在任何可能失敗的初始化之前呼叫，
-//   這樣即使後面的初始化把板子搞掛，日誌尾端仍留有本次開機原因。
+// 背景：「系統自動重啟」可以無 panic 痕跡——panic backtrace 由 ESP-ROM 直接寫 UART，**唔經 Arduino Serial
+//   物件**，FlightLog 鏡射攔唔到 ⇒ 判定重啟種類唯一可靠來源係開機讀 `esp_reset_reason()`（硬體暫存器）。
+// 累計而唔單看一次：單次 `ESP_RST_TASK_WDT` 可能只係偶發，連續多次同一原因先係穩定重現嘅缺陷；
+//   計數存 NVS（每次開機最多寫一次）。
+// [紅線] 順序：必須喺 FlightLog 掛載**之後**、且在任何可能失敗的初始化**之前**呼叫 ⇒ 後面初始化把板搞掛，
+//   日誌尾端仍留有本次開機原因。
 // ==============================================================================
 #include <esp_system.h>
 #include <esp_sleep.h>
@@ -1652,13 +1318,10 @@ bool hudSeamProbeActive() {
 
 void hudSeamProbeStop(const char* why) {
     // 只記「要求」，實際刪除交俾 TaskDisplay：指令任務唔准直接動 LVGL 物件。
-    // ⚠ 條件一定要連 `s_seam_until` 一齊睇：物件係**惰性**起（要等渲染迴圈行到
-    //   嗰度先起），所以「已武装但未起物件」係一個真實存在嘅中間態。若 guard 只認
-    //   `s_seam_bar || s_seam_stop_req`，行車中啟動 `~SEAM` 時，安全紅線嗰次
-    //   `hudSeamProbeStop()` 會被 guard 自己吞咗 ⇒ 探針永久卡喺武装狀態，而
-    //   `hudSeamProbeActive()` 因為 `(until != 0) && !stop_req` 恆真 ⇒ **熄屏政策被
-    //   永久壓住**（熄唔到屏＝AMOLED 烙印＋耗電）；「預設時長完結」同用家嘅
-    //   `~SEAM=OFF` 都會同樣被吞，行車期間唯一出路係 reboot。
+    // [紅線] guard 條件一定要連 `s_seam_until` 一齊睇：物件係**惰性**起（等渲染迴圈行到嗰度）⇒「已武装但未起
+    //   物件」係真實中間態。只認 `s_seam_bar || s_seam_stop_req` 會令行車中嗰次安全紅線 stop 被 guard 自己吞咗
+    //   ⇒ 探針永久卡喺武装態，而 `hudSeamProbeActive()` 因 `(until != 0) && !stop_req` 恆真 ⇒ **熄屏政策被永久
+    //   壓住**（熄唔到屏＝AMOLED 烙印＋耗電）；行車期間唯一出路係 reboot。
     if (!s_seam_bar && !s_seam_stop_req && !s_seam_until) return;
     s_seam_stop_req = true;
     s_seam_stop_why = why ? why : "stop";
@@ -1962,16 +1625,13 @@ static void hudFarewellTick(uint32_t now_ms) {
 }
 
 // ============================================================================
-// §124 config mode 圓屏畫面：QR（連熱點）＋ SSID ＋ PIN ＋ 網址＋狀態／OTA 進度
-// ----------------------------------------------------------------------------
-// 跨核紀律：呢度只**讀** HudPortal 嘅 getter（portal task 喺 Core1 pri3 寫），
-//   改 LVGL 物件一律喺 TaskDisplay 渲染迴圈內（同告別圖／探針同一個模式）。
-// 版面（466 圓幕，y 越大半弦越闊 ⇒ 全部釘喺中下半部）：
-//   QR 176² @ (145,58)；SSID 265；PIN 297；網址 322；狀態 348；OTA 372。
-//   ⚠ 圓幕約束：y=58 半弦 = √(232²−175²) ≈ 150 ⇒ QR 寬 176（±88）留 62 px 餘量。
-// 字體：本專案冇 CJK 點陣字體 ⇒ 屏上字全部 ASCII（狀態行由呢度自己拼，
-//   唔准直接把 HudPortal 嘅中文 `s_msg` 落 label，否則食到「冇字形＝空白」）。
-// 寫只變更：每格先同上次比對，冇變就零 LVGL 寫入（唔使每 tick 弄污一圈）。
+// §124 config mode 圓屏畫面：QR（連熱點）＋ SSID ＋ PIN ＋ 網址／狀態／OTA 進度
+// [紅線] 跨核紀律：呢度只**讀** HudPortal 嘅 getter（portal task 喺 Core 1 pri 3 寫），改 LVGL 物件一律喺
+//   TaskDisplay 渲染迴圈內（同告別圖／探針同一個模式）。
+// 圓幕約束：y 越大半弦越闊 ⇒ 全部釘喺中下半部；QR 176² @ (145,58)：y=58 半弦 = √(232²−175²) ≈ 150 ⇒
+//   QR 寬 176（±88）留 62 px 餘量。
+// [紅線] 本專案冇 CJK 點陣字體 ⇒ 屏上字全部 ASCII：狀態行由呢度自己拼，唔准直接把 HudPortal 嘅中文 `s_msg`
+//   落 label（冇字形＝空白）。寫只變更：每格先同上次比對，冇變就零 LVGL 寫入（唔使每 tick 弄污一圈）。
 // ============================================================================
 #if HUD_WIFI_CONFIG
 #define CFG_SCR_QR_SIZE   176
@@ -2008,8 +1668,7 @@ static lv_obj_t* cfgScrLabelCreate(lv_coord_t y, const lv_font_t* font, lv_color
 }
 
 // 只在文字真係改變時寫入（同 §112 「write-only-on-change」同一口径）。
-//   ⚠ 一定要帶 capacity：前值緩衝大細由呼叫端講，函式自己唔可以寫死 96，
-//     否則細緩衝（OTA 嗰啲）會被 snprintf 越界寫爆。
+//   ⚠ 一定要帶 capacity：前值緩衝大細由呼叫端講，函式自己唔可以寫死 96，否則細緩衝（OTA 嗰啲）俾 snprintf 越界寫爆。
 static void cfgScrSetText(char* prev, size_t cap, lv_obj_t* lb, const char* txt)
 {
     if (!lb || cap == 0) return;
@@ -2298,74 +1957,51 @@ void TaskDisplay(void *pvParameters) {
         // 開機尋接階段 (lastUpdateMs == 0) 或連線中/8秒內有數據為活躍狀態；
         // 熄屏另需「最後快照為 P 檔靜止」或「≥3 分鐘完全無封包」的正向證據（見下）。
         const uint32_t t_loop0 = now_ms;   // ★ 防禦：判斷本迭代是否已吃掉整個 16 ms 週期
-        // ★ 時間差一律經 `hud_elapsed_ms()`：`car` 係從佇列攞嘅解析端快照，
-        //   `lastUpdateMs`／`dataChangedMs` 由**另一顆核**喺本輪 `now_ms` 取樣之後先寫
-        //   ⇒ 裸 `now_ms - ts` 會回捲成 ≈49.7 天，即「啱啱收到封包」被讀成
-        //   「180 秒完全冇封包」。呢個唔係純觀感問題：`long_dead` 係**唔使 P 檔證據**
-        //   嘅熄屏路徑，而 `is_active` 又靠 `isLinked`／`lastUpdateMs` 兩者撐住
-        //   ⇒ 行車中理論上可以一次取樣就湊齊 `!is_active && long_dead`，「行車中唔准
-        //   全黑」呢條紅線就係靠構造而非概率。
+        // ★ 時間差一律經 `hud_elapsed_ms()`：`car` 係從佇列攞嘅解析端快照，`lastUpdateMs`／`dataChangedMs` 由**另一顆核**
+        //   喺本輪 `now_ms` 取樣之後先寫 ⇒ 裸 `now_ms - ts` 會回捲成 ≈49.7 天（「啱啱收到封包」讀成「180 秒冇封包」）。
+        //   `long_dead` 係**唔使 P 檔證據**嘅熄屏路徑 ⇒ 行車中理論上可以一次取樣湊齊 `!is_active && long_dead`，
+        //   「行車中唔准全黑」呢條紅線就係靠構造而非概率。
         bool is_active = car.isLinked || (car.lastUpdateMs == 0) ||
                          (hud_elapsed_ms(car.lastUpdateMs, now_ms) < hudCfgLinkIdleOffMs());
 
-        // 安全紅線：熄屏唔能只看 is_active。
-        // 為什麼：行車中 BLE 斷流 >8 秒（手機離開、2.4G 干擾、發射器瞬斷）係常見事件，
-        //   純 is_active 判定會把「斷流」誤當成「離車」→ 儀表喺行駛中直接全黑，
-        //   呢個係行車安全上嘅一票否決級缺陷。故熄屏要「最後一次收到嘅 car 快照」
-        //   做正向證據：gear 為 'P'（char 型別，'P'/'R'/'N'/'D'）且 speed（int，
-        //   整數值、唔使再四捨五入）為 0，才算「確定停車」，此時斷流熄屏先係預期行為。
+        // [紅線] 熄屏唔能只看 is_active：行車中 BLE 斷流 >8 s（手機離開／2.4G 干擾／發射器瞬斷）係常見事件，純 is_active
+        //   判定會把「斷流」誤當「離車」→ 儀表喺行駛中直接全黑（一票否決級缺陷）⇒ 熄屏要 car 快照做正向證據：gear=='P' 且 speed==0。
         bool park_idle = (car.gear == 'P') && (car.speed == 0);
-        // 防呆 fallback：斷流後 gear/speed 是殘值（例如收工流程瞬間檔位殘留非 P），
-        //   單靠 park_idle 可能永遠不成立 → 螢幕常亮耗電且 AMOLED 有烙印風險。
-        //   ≥180 秒完全無封包 ≈ 車輛已休眠（sleep）、人已離開，此時殘值早已過期不可信，
-        //   即便是非 P 殘值也一律允許熄屏省電。門檻取 180s（遠大於 8s 活躍窗口）
-        //   是為了排除「行車中偶發長斷流」仍被誤熄的窗口。
+        // 防呆 fallback：斷流後 gear/speed 係殘值 ⇒ 單靠 park_idle 可能永遠不成立（常亮耗電＋AMOLED 烙印）。
+        //   ≥180 s 完全無封包 ≈ 車輛已休眠、殘值過期 ⇒ 非 P 殘值也准熄；門檻取 180 s 係為排除行車中偶發長斷流被誤熄。
         bool long_dead = (car.lastUpdateMs != 0) &&
                          (hud_elapsed_ms(car.lastUpdateMs, now_ms) >= hudCfgNoPktForceOffMs());
 
-        // ★ 第三條熄屏證據：**車機螢幕關／車輛休眠但封包照送**。
-        //   熄屏條件本要 `!is_active`，即 BLE 真的靜 >8 s。但發射器由手機 App 餵
-        //   （車→App→BLE→發射器），車機螢幕熄咗之後 App 常常仲喺背景輪詢同一份快照相
-        //   ⇒ 封包唔會斷 ⇒ 條件永不成立 ⇒ HUD 通宵長亮（AMOLED 烙印＋耗電）。
-        //   處理：睇「內容」而唔係「封包」—— TeslaSerial 對記錄做指紋
-        //   （剔除時間戳＋輪流/抖動欄位），指紋凍結 ≥120 s ＋ P 檔静止 ⇒ 判定車機已熄屏/休眠。
-        //   ⚠ 方向性保守：任何一格真・live 欄位變咗就會喚醒，所以最壞情況係「該熄未熄」，
-        //   唔會出現行車中被熄呢種安全問題（同上條「行車中永不熄屏」紅線）。
+        // ★ 第三條熄屏證據：**車機螢幕關／車輛休眠但封包照送**。發射器由手機 App 餵（車→App→BLE→發射器），車機熄咗之後
+        //   App 常常仲喺背景輪詢同一份快照相 ⇒ 封包唔會斷 ⇒ `!is_active` 永不成立 ⇒ HUD 通宵長亮（烙印＋耗電）。
+        //   處理：睇「內容」而唔係「封包」——TeslaSerial 對記錄做指紋（剔除時間戳＋輪流/抖動欄位），
+        //   指紋凍結 ≥120 s ＋ P 檔静止 ⇒ 判定車機已熄屏/休眠。
+        //   ⚠ 方向性保守：任何一格真・live 欄位變咗就會喚醒 ⇒ 最壞情況係「該熄未熄」，唔會出現行車中被熄。
         bool data_frozen = (car.dataChangedMs != 0) &&
                            (hud_elapsed_ms(car.dataChangedMs, now_ms) >= hudCfgDataFrozenOffMs());
         bool head_unit_off = park_idle && data_frozen;
 
-        // ★ 門訊號：把「人在唔喺車上」呢格用**車門**講清楚，而唔係只等指紋凍結 120 s。
-        //   ① `door_open_live`（硬性喚醒）：封包仲 fresh（<8 s）而門開住 ⇒ 永不熄屏。
-        //      上車、落貨、等人全部喺呢個窗口內，呢段時間面板必須亮。
-        //      ⚠ 只喺「封包 fresh」時可信：斷流後嘅殘值門位一律唔准當「有人開住門」，
-        //        否則「收工前最後一個幀剛好開住門」會令 HUD 通宵長亮 —— 正正係證據③
-        //        要擋嘅 AMOLED 烙印情境。證據①②本來就要 `!is_active`（封包已靜 >8 s），
-        //        所以同呢條喚醒硬性條件結構上唔會衝突。
-        //   ② `egress_off`（熄屏證據④）：見過一次「有門開 → 全部關」嘅邊沿（呢一刻記做
-        //      落車），之後 45 s 內 ①冇再開門 ②一直 P 檔速 0 ③內容指紋亦冇變
-        //      ⇒ 判為「人已離開、車機進入待機」。呢條係證據③嘅**快速版**：泊車時指紋
-        //      可以 40 s 零變化，所以「關門後 45 s 完全冇變化」先係「人離開」而唔係
-        //      「人坐喺車入面郁嘢」嘅分別點；人坐喺車入面只要掇檔／重新開門／車機有
-        //      任何 live 欄位變動，④即刻唔成立。
-        //   ⚠ 方向性：兩條規則都只准「延後熄屏／提前喚醒」，非 P 或 speed>0 會把
-        //      落車錨點清零 ⇒ 行車中被熄嘅路徑結構上唔存在（安全紅線）。
+        // ★ 門訊號：把「人在唔喺車上」用**車門**講清楚，而唔係只等指紋凍結 120 s。
+        //   ① `door_open_live`（硬性喚醒）：封包仲 fresh（<8 s）而門開住 ⇒ 永不熄屏（上車／落貨／等人）。
+        //      ⚠ 只喺「封包 fresh」時可信：斷流後嘅殘值門位一律唔准當「有人開住門」，否則「收工前最後一幀剛好開住門」
+        //        會令 HUD 通宵長亮（正係證據③要擋嘅烙印情境）；證據①②本来就要 `!is_active` ⇒ 同呢條硬性條件結構上唔衝突。
+        //   ② `egress_off`（熄屏證據④）：見過「有門開 → 全部關」嘅邊沿（記做落車），之後 45 s 內 ①冇再開門 ②一直 P 檔速 0
+        //      ③內容指紋亦冇變 ⇒ 判「人已離開、車機進入待機」。呢條係證據③嘅**快速版**：泊車時指紋可以 40 s 零變化，
+        //      所以「關門後 45 s 完全冇變化」先係「人離開」同「人坐喺車入面郁嘢」嘅分別點。
+        //   ⚠ 方向性：兩條規則都只准「延後熄屏／提前喚醒」，非 P 或 speed>0 會把落車錨點清零 ⇒ 行車中被熄嘅路徑結構上唔存在。
         bool any_door_open = car.doorDriverOpen || car.doorPassOpen ||
                              car.doorRearLeftOpen || car.doorRearRightOpen;
         bool door_open_live = any_door_open && (car.lastUpdateMs != 0) &&
                               (hud_elapsed_ms(car.lastUpdateMs, now_ms) < hudCfgLinkIdleOffMs());
         static bool s_door_open_seen = false;      // 開住門 ⇒ 未算落車
         static uint32_t s_egress_closed_ms = 0;    // 「門全部關咗」嘅時刻；0＝未構成落車事件
-        // §126③：落車錨點要食「行前證」——本次關門之前必須見過一段「非 P 或 speed>0」
-        //   （行過車／掇過檔），先至有「落車」語義。舊寫法把「上車關門」嘅開→關邊沿
-        //   同樣記做落車 ⇒ 用家稟報「P 檔未落車就自動關屏」：上車坐低、關門、45 s 冇
-        //   郁（DisplayKey 冇踩煞欄，輕踩腳煞都不算內容變更）⇒ ④誤判成立。
-        //   口徑：行前證**唔係**喺開門嗰刻清（否则「行車→泊→開門落車」呢個正字流程
-        //   會俾自己嘅車門邊沿拆撐），而係喺錨點成立嗰刻**消耗**——每個「關門邊沿」
-        //   最多食一次行前證。因此：行車→泊 P→開門→關門（落車）錨點成立✓；之後
-        //   「再上車坐住不動」嘅第二個開→關邊沿冇行前證可用 ⇒ 唔會誤判落車✓。
-        //   方向：只准「延後熄屏」；「上車未行過就直接落車」由 ③指紋凍結 120 s／
-        //   ②180 s 無封包／bit64 車機熄 兜底 ⇒ AMOLED 烙印窗口冇重開。
+        // §126③：落車錨點要食「行前證」——本次關門之前必須見過一段「非 P 或 speed>0」（行過車／掇過檔），先至有「落車」語義。
+        //   舊寫法把「上車關門」嘅開→關邊沿同樣記做落車 ⇒「P 檔未落車就自動關屏」：上車坐低、關門、45 s 冇郁
+        //   （DisplayKey 冇踩煞欄，輕踩腳煞都唔算內容變更）⇒ ④誤判成立。
+        //   口徑：行前證**唔係**喺開門嗰刻清（否則「行車→泊→開門落車」正字流程俾自己嘅車門邊沿拆撐），而係喺錨點成立嗰刻
+        //   **消耗**——每個「關門邊沿」最多食一次。⇒ 行車→泊 P→開門→關門（落車）錨點成立✓；之後「再上車坐住不動」嘅
+        //   第二個開→關邊沿冇行前證可用 ⇒ 唔會誤判落車✓。
+        //   方向：只准「延後熄屏」；「上車未行過就直接落車」由 ③指紋凍結 120 s／②180 s 無封包／bit64 車機熄 兜底。
         static bool s_egress_drive_seen = false;   // 見過行駛段 ⇒ 下一個關門邊沿有落車語義
         if (any_door_open) {
             s_door_open_seen = true;
@@ -2382,80 +2018,55 @@ void TaskDisplay(void *pvParameters) {
         bool data_quiet = (car.dataChangedMs != 0) &&
                           (hud_elapsed_ms(car.dataChangedMs, now_ms) >= hudCfgEgressOffMs());
         bool egress_off = park_idle && !any_door_open && (s_egress_closed_ms != 0) &&
-                          // ★ 呢度**唔准**經 `hud_elapsed_ms()`：該 helper 專治「時間戳喺
-                          //   `now` 取樣**之後**先寫」（跨核佇列／同核後續賦值）⇒ `then > now`
-                          //   時裸減法回捲成 ≈49.7 日假「早就過咗」。但落車錨點只喺**同一輪、
-                          //   同一個 `now_ms`** 之下寫（上面 `= now_ms`），構造上永遠唔會係
-                          //   未來時間戳 ⇒ 裸減法先係正確嘅模運算口徑：錨點喺回捲前、`now_ms`
-                          //   喺回捲後時，`now_ms - anchor` 照樣俾返真正經過嘅毫秒數。
-                          //   反過嚟用 helper 嘅 `now >= then` 上限位會持續返 0，而且係**返足
-                          //   49.7 日**（直到 `now_ms` 再次行到該值）⇒ 證據④條 45 s 快速倒數整個
-                          //   死咗（方向只係「該熄未熄」，唔會提早熄 ⇒ 冇碰「行車中永不熄屏」紅線，
-                          //   但 ③ 嘅快速路徑會靜靜變成永不成立）。
+                          // ★ 呢度**唔准**經 `hud_elapsed_ms()`：該 helper 專治「時間戳喺 `now` 取樣**之後**先寫」⇒ `then > now`
+                          //   時裸減法回捲成 ≈49.7 日假「早就過咗」。但落車錨點只喺**同一輪、同一個 `now_ms`** 之下寫，
+                          //   構造上永遠唔會係未來時間戳 ⇒ 裸減法先係正確嘅模運算口徑：錨點喺回捲前、`now_ms` 喺回捲後時，
+                          //   `now_ms - anchor` 照樣俾返真正經過嘅毫秒數。反過嚟用 helper 嘅 `now >= then` 上限位會持續返 0，
+                          //   而且返足 49.7 日 ⇒ 證據④條 45 s 快速倒數整個死咗（方向只係「該熄未熄」，冇碰安全紅線）。
                           (now_ms - s_egress_closed_ms >= hudCfgEgressOffMs()) && data_quiet;
 
-        // 撕裂光學探針期間唔准熄屏（熄咗就無嘢好望，探針形同白做）。
-        //   探針本身只喺 P 檔静止先准運行（見 hudSeamProbeTick 嘅安全紅線），
-        //   所以呢條豁免唔會打開「行車中被熄／行車中被遮」嗰條紅線；探針一停
-        //   （手停或到時自動收工），下面三條證據即刻恢復原樣。
-        //   ⚠ 豁免寫成獨立一行、唔塞入上面嗰個三元運算式：`screen_off` 嘅形狀
-        //   `screen_off = !is_active ? (park_idle || long_dead) : standby_off` 係取證
-        //   閘門釘住嘅規格（改咗就要過閘門，唔許悄悄繞過）。
+        // 撕裂光學探針期間唔准熄屏（熄咗就無嘢好望，探針形同白做）；探針本身只喺 P 檔静止先准運行 ⇒ 唔會打開「行車中被熄」紅線。
+        //   ⚠ 豁免寫成獨立一行、唔塞入上面嗰個三元運算式：`screen_off = !is_active ? (park_idle || long_dead) : standby_off`
+        //   呢個形狀係取證閘門釘住嘅規格（改咗就要過閘門，唔許悄悄繞過）。
         //   standby_off ＝「(③指紋凍結 || ④落車待機) && !門開住」，只准加閘、唔准減閘。
         bool standby_off = (head_unit_off || egress_off) && !door_open_live;
         bool screen_off = !is_active ? (park_idle || long_dead) : standby_off;
-        // ★ 斷流窗口唔准憑殘值熄屏：`!is_active` 只要封包靜 >8 s 就成立，而
-        //   `park_idle` 係睺**最後一幀殘值**（gear=='P' && speed==0）⇒ 收工時最後一幀
-        //   係 P 檔（天天如此）嘅話，隔親早一上車、發射器未 reconnect 就已經
-        //   「靜 >8 s ＋殘值 P」＝熄屏；而唯一嘅硬性喚醒 `door_open_live` 要
-        //   fresh 封包 ⇒ 開住門都叫唔返 ⇒ 全黑＋零提示＋零自救，要等封包先返嚟。
+        // ★ 斷流窗口唔准憑殘值熄屏：`!is_active` 只要封包靜 >8 s 就成立，而 `park_idle` 係睺**最後一幀殘值**（gear=='P'&&speed==0）
+        //   ⇒ 收工時最後一幀係 P 檔（天天如此）嘅話，隔親早一上車、發射器未 reconnect 就已經「靜 >8 s＋殘值 P」＝熄屏；
+        //   而唯一嘅硬性喚醒 `door_open_live` 要 fresh 封包 ⇒ 開住門都叫唔返 ⇒ 全黑＋零提示＋零自救。
         //   處理：斷流時只准用證據②（≥180 s 完全冇封包，先係真・車輛休眠）熄屏。
-        //   方向性：呢行只准「延後熄屏／提前喚醒」，唔准減閘 ⇒ 冇碰「行車中永不熄屏」
-        //   紅線；通宵泊車（封包完全靜）照樣喺 180 s 後熄，證據③／④（有封包但
-        //   內容凍結／關門待機）行於 `is_active` 分支，完全唔受影響。
+        //   方向性：只准「延後熄屏／提前喚醒」，唔准減閘；通宵泊車照樣 180 s 後熄，③／④ 行於 `is_active` 分支唔受影響。
         if (!is_active && !long_dead) screen_off = false;
         if (hudSeamProbeActive()) screen_off = false;
 #if HUD_WIFI_CONFIG
-        // ★ §124 config mode 豁免：QR＋PIN 就係要喺圓屏睇到，熄屏等于冇入口。
-        //   呢條尤其必要：入 mode 之後 BLE 已閂 ⇒ 封包必然靜，180 s 後證據②
-        //   （ev2_nopkt）一定成立。口徑同撕裂探針：豁免寫成獨立一行，唔准改
-        //   `screen_off` 嘅形狀（取證閘門釘住嘅規格）。
+        // ★ §124 config mode 豁免：QR＋PIN 就係要喺圓屏睇到，熄屏等于冇入口。呢條尤其必要：入 mode 之後 BLE 已閂 ⇒
+        //   封包必然靜，180 s 後證據②（ev2_nopkt）一定成立。口徑同撕裂探針：豁免寫成獨立一行，唔准改 `screen_off` 形狀。
         //   方向：只准「延後熄屏」；portal 结束即 esp_restart ⇒ 唔會永久壓住政策。
         if (hudPortalActive()) screen_off = false;
 #endif
 
-        // ★ 車機螢幕狀態 = HUD 待機：raw76 bit64（car.displayOn）==0 ＝ 車機螢幕自己
-        //   熄咗 ⇒ HUD 跟住待機。三重閘：封包 fresh（殘值唔算）＋泊車＋冇門開 ——
-        //   缺任何一閘都可能行車中熄屏（安全紅線）或開門時黑屏（硬性喚醒優先）。
-        //   只做 OFF 方向：bit64==1 唔准叫醒 —— 否則車機任何一次亮屏都壓過證據③
-        //   （指紋凍結熄屏），AMOLED 燒屏窗口重開。
+        // ★ 車機螢幕狀態 = HUD 待機：raw76 bit64（car.displayOn）==0 ＝車機自己熄咗 ⇒ HUD 跟住待機。
+        //   三重閘：封包 fresh（殘值唔算）＋泊車＋冇門開——缺任何一閘都可能行車中熄屏或開門時黑屏。
+        //   只做 OFF 方向：bit64==1 唔准叫醒——否則車機任何一次亮屏都壓過證據③，AMOLED 燒屏窗口重開。
         bool raw76_disp_fresh = (car.lastUpdateMs != 0) &&
                                 (hud_elapsed_ms(car.lastUpdateMs, now_ms) < hudCfgLinkIdleOffMs());
         if (raw76_disp_fresh && park_idle && !door_open_live && !car.displayOn) screen_off = true;
 
-        // ★ §126② 踩腳煞 = 人在場嘅正向證據（硬性豁免，獨立一行，口徑同探針／哨兵／portal）：
-        //   `driverBrake`（raw76 bit159，已證「僅實體踩落先為 1」）喺封包 fresh 時成立 ⇒
-        //   唔准熄屏，亦壓過 bit64 強制熄（未踩落車機先熄、跟手一踩 ⇒ 人要嘅係 HUD 即刻返）。
-        //   舊政策嘅結構洞：人在車上嘅三大動作（掇檔／開門／踩煞）入面，**踩煞完全唔算數**
-        //   ——佢唔喺 DisplayKey（唔渲染）、唔喺任何豁免 ⇒ 「坐低輕踩腳煞試屏」反而俾 ③④
-        //   判得更似「人唔喺車」。fresh 閘同 `door_open_live` 同一理由：斷流殘值「最後一幀
-        //   剛好踩住煞」唔准撐通宵長亮（AMOLED 烙印窗口）。方向：只准「延後熄屏／提前喚醒」。
+        // ★ §126② 踩腳煞＝人在場嘅正向證據（硬性豁免，獨立一行，口徑同探針／哨兵／portal）：`driverBrake`（raw76 bit159，
+        //   已證「僅實體踩落先為 1」）喺封包 fresh 時成立 ⇒ 唔准熄屏，亦壓過 bit64 強制熄（車機先熄、跟手一踩 ⇒ 人要嘅係 HUD 即刻返）。
+        //   舊政策嘅結構洞：人在車上三大動作（掇檔／開門／踩煞）入面**踩煞完全唔算數**（唔喺 DisplayKey、唔喺任何豁免）。
+        //   fresh 閘同 `door_open_live` 同一理由：斷流殘值「最後一幀剛好踩住煞」唔准撐通宵長亮。方向：只准「延後熄屏／提前喚醒」。
         if (raw76_disp_fresh && car.driverBrake) screen_off = false;
 
-        // §95 哨兵閃動期間唔准熄屏：閃動狀態機喺 `NaviUI::update()` 內行，熄屏又會
-        //   把 update() 停咗 ⇒ 兩者撞埋就係「請求咗但螢幕冇嘢」。口徑同撕裂探針：
-        //   豁免寫成獨立一行，唔准改上面 `screen_off` 嘅形狀（取證閘門釘住嘅規格）。
-        //   方向：只准「延後熄屏」；`naviui_sentry_flash_active()` 係自我收結嘅旗
-        //   （狀態機跑完 ~0.9 s 就清零），唔會永久壓住熄屏政策。
-        //   ⚠ 呢個係**真・哨兵觸發**嘅前提：哨兵模式正正跑喺泊車＋熄屏狀態，
-        //     冇呢條豁免，閃動三次永遠睇唔到。觸發語義仍未定案（見 NaviUI.h §95），
-        //     所以而家只有 `~SENT` 注入會行到呢度。
+        // §95 哨兵閃動期間唔准熄屏：閃動狀態機喺 `NaviUI::update()` 內行，熄屏又会把 update() 停咗 ⇒ 撞埋就係「請求咗但螢幕冇嘢」。
+        //   口徑同撕裂探針：豁免寫成獨立一行，唔准改上面 `screen_off` 嘅形狀。方向：只准「延後熄屏」；
+        //   `naviui_sentry_flash_active()` 係自我收結嘅旗（狀態機跑完 ~0.9 s 清零），唔會永久壓住政策。
+        //   ⚠ 呢條係**真・哨兵觸發**嘅前提：哨兵模式正正跑喺泊車＋熄屏狀態，冇呢條豁免閃動三次永遠睇唔到；
+        //     觸發語義仍未定案（見 NaviUI.h §95）⇒ 而家只有 `~SENT` 注入會行到呢度。
         if (naviui_sentry_flash_active()) screen_off = false;
 
-        // §98 取證：`why=` ＝「邊條證據判咗熄屏」。黑屏最難分嘅就係
-        //   「政策判熄（正常）」定「面板／渲染死咗（缺陷）」，呢一格一次過講清。
-        //   順序要跟閘門本身嘅順序一致：raw76 `displayOn` 係最後強制置 true 嘅一條，
-        //   所以佢優先；再落 `!is_active` 分①②，`is_active` 分支分③④。
+        // §98 取證：`why=`＝「邊條證據判咗熄屏」⇒ 分開「政策判熄（正常）」定「面板／渲染死咗（缺陷）」。
+        //   順序要跟閘門本身嘅順序一致：raw76 `displayOn` 係最後強制置 true 嘅一條 ⇒ 佢優先；再 `!is_active` 分①②、`is_active` 分③④。
         const char* off_why = "";
         if (screen_off) {
             if (!car.displayOn && raw76_disp_fresh && park_idle && !door_open_live)
@@ -2464,14 +2075,12 @@ void TaskDisplay(void *pvParameters) {
             else off_why = head_unit_off ? "ev3_frozen" : "ev4_egress";
         }
 
-        // §96 告別圖：上面所有閘行完先至改「動作」，唔改「決定」。
-        //   `panel_lit`：面板而家係咪真係亮住（`lastBrightness`＝上次落給面板嘅 0x51 值；
-        //   0xFF＝開機未同步過、0＝熄緊 ⇒ 兩者都唔擺告別圖：開機唔應該有「再見」）。
+        // §96 告別圖：上面所有閘行完先至改「動作」，唔改「決定」。`panel_lit`＝面板而家係咪真係亮住
+        //   （`lastBrightness`＝上次落給面板嘅 0x51 值；0xFF＝開機未同步過、0＝熄緊 ⇒ 兩者都唔擺告別圖：開機唔應該有「再見」）。
         const bool farewell_phase = hudFarewellActive();
         const bool panel_lit = (lastBrightness != 0 && lastBrightness != 0xFF);
         if (s_farewell_preview) {
-            // 台架預覽（`~BYE`）：唔使凑落車證據，亦唔准因為「螢幕仲亮」就即刻取消。
-            //   倒數照 5 s 行；期間 `panel_off_request` 恆 false ⇒ 熄屏指令被hold住。
+            // 台架預覽（`~BYE`）：唔使凑落車證據，亦唔准因為「螢幕仲亮」就即刻取消；倒數照 5 s 行，期間 `panel_off_request` 恆 false。
             if (!farewell_phase) { s_farewell_preview = false; }
         } else if (!screen_off) {
             s_farewell_armed = true;          // 螢幕亮住 ⇒ 下次熄屏可以再 show 一次
@@ -2490,29 +2099,18 @@ void TaskDisplay(void *pvParameters) {
         const bool lights_lit = car.isHeadlightOn ||
                                 car.lightSwitch == LS_ON ||
                                 car.lightSwitch == LS_PARKING;
-        // ★ §93 夜間判據：**車燈著** 或 **車機深色主題**（raw76 bit66 `isDarkMode`）。
-        //   補嘅係 §91① 嘅洞：夜間行車但冇開大燈（路燈夠、或者撥桿留喺 AUTO／OFF）
-        //   ⇒ `lights_lit=false` 會俾成個屏幕食早上政策（+56、托底 200），即用家所報
-        //   「晚上喺車上冇開大燈～屏太亮」。深色主題係車機自己講「而家係夜間」，
-        //   所以佢有權單獨把 mode 拉返夜間；反之佢唔准把已亮嘅燈推返早上（OR 語義）。
+        // ★ §93 夜間判據：**車燈著** 或 **車機深色主題**（raw76 bit66 `isDarkMode`）。補嘅係 §91① 嘅洞：夜間行車但冇開大燈
+        //   （路燈夠、或撥桿留喺 AUTO／OFF）⇒ `lights_lit=false` 會俾成個屏幕食早上政策（+56、托底 200）＝「晚上喺車上冇開
+        //   大燈～屏太亮」。深色主題係車機自己講「而家係夜間」⇒ 有權單獨把 mode 拉返夜間；反之唔准把已亮嘅燈推返早上（OR 語義）。
         const bool night_mode = lights_lit || car.isDarkMode;
-        // §96：呢度由 `!screen_off` 改成 `!panel_off_request`——告別圖階段照算亮度、
-        //   照落 0x51（面板要亮住先睇到圖）；除咗呢個 guard，亮度政策一行冇改。
+        // §96：呢度由 `!screen_off` 改成 `!panel_off_request`——告別圖階段照算亮度、照落 0x51（面板要亮住先睇到圖）。
         if (!panel_off_request) {
-            // ★ 車機亮度同步（raw76 bit67，7-bit 0–127）×2 ⇒ 0–254 送 0x51；
-            //   晚上（亮燈**或**深色主題）下限 HUD_BRIGHT_NIGHT（75）—— HUD 係行車安全件，車機校到
-            //   最暗都唔會暗過夜間值；上限 254（127×2，避免 0xFF 特殊值）。
+            // ★ 亮度政策（§124：75／56／200 同夜間時間窗一律食 NVS 設定）：車機亮度（raw76 bit67，7-bit 0–127）×2 送 0x51。
+            //   晚上（亮燈 OR 深色主題）＝×2、下限 cfg_bright_night、上限 254（避免 0xFF 特殊值）；
+            //   早上（冇燈＋開關唔喺 ON/PARKING＋唔係深色主題）＝×2 **外加亮** cfg_day_boost、托底 cfg_bright_day：
+            //   早上車機通常校到 20–40 ⇒ ×2 得 40–80，若統一向夜間下限托底，白天實際跑嘅就係夜間亮度。
             //   後備＝時間窗：斷流／車機螢幕熄／bit67=0 時行返夜間 19:00~06:00 政策。
-            // ★ **用車燈開關＋車機主題分早／晚**，而唔靠時間窗判「早上」：
-            //   早上（冇任何燈著＋開關唔喺 ON／PARKING＋車機唔係深色主題）
-            //       ⇒ 車機亮度 ×2 **外加亮**（+HUD_BRIGHT_DAY_BOOST），托底 HUD_BRIGHT_DAY(200)
-            //   晚上（亮燈或深色主題）⇒ 車機亮度 ×2、下限 75、上限 254
-            //   早上要另設托底＋加亮嘅原因：早上車機通常校到 20–40 ⇒ ×2 得 40–80，
-            //   若統一向夜間下限 75 托底，白天實際跑嘅就係夜間亮度（面板推唔推得頂係
-            //   另一回事：0x51 係 8-bit，開機寫 0xFF、init 都寫 0xFF，254 只係軟件留底）。
-            //   ⚠ 已知取捨：如果車機主題設做**恆深色**（唔跟日夜），白天都會被當夜間
-            //   ⇒ 朝早唔再 +56／200。呢條要靠 `dm=`／`su=` 實車取證先定得落（§5.18）。
-            //   §124：75／56／200 同夜間時間窗一律食 NVS 設定（HudConfig）。
+            //   ⚠ 已知取捨：車機主題設做**恆深色**（唔跟日夜）時白天都會被當夜間 ⇒ 朝早唔再 +56／200；靠 `dm=`／`su=` 實車取證先定得落。
             const int cfg_bright_day   = (int)hudCfg().bright_day;
             const int cfg_bright_night = (int)hudCfg().bright_night;
             const int cfg_day_boost    = (int)hudCfg().bright_day_boost;
@@ -2536,8 +2134,7 @@ void TaskDisplay(void *pvParameters) {
             car.screenBrightness = targetBrightness;
         }
 
-        // §93 判據來源指紋：把「邊條腿把 mode 拉落夜間」變成可印嘅嘢。
-        //   `ls` 只有 0–4 ⇒ 取 3 bit；`su`／`dm` 係 bit65／66 原值（su 語義未證，§5.18）。
+        // §93 判據來源指紋：把「邊條腿把 mode 拉落夜間」變成可印嘅嘢。`ls` 只有 0–4 ⇒ 取 3 bit；`su`／`dm` 係 bit65／66 原值。
         const uint8_t disp_mode_key =
             (night_mode ? 0x01u : 0u) | (car.isHeadlightOn ? 0x02u : 0u) |
             (car.isDarkMode ? 0x04u : 0u) | (car.isSunUp ? 0x08u : 0u) |
@@ -2550,18 +2147,12 @@ void TaskDisplay(void *pvParameters) {
         const bool mode_only_log = (!bright_changed) && (disp_mode_key != lastDispModeKey) &&
                                    (lastDispModeKey == 0xFF ||
                                     now_ms - lastDispModePrintMs >= HUD_DISP_MODE_LOG_MIN_MS);
-        // ---- §97 喚醒出幀次序 ---------------------------------------------------
-        //   由熄轉亮（或日夜亮度轉換）嗰一刻：**先推一幀、後點亮**。
-        //   為什麼必要：§97 把熄屏期間嘅 `update()` 停咗省推屏 ⇒ GRAM 停在瞓前舊幀；
-        //     照原次序（0x29 喺 update 之前）用家會先見到「隔夜嘅檔位／車速」再跳新值，
-        //     正正係用家最敏感嘅「卡住／畫面凍咗」觀感。
-        //   放行條件用 `g_lvFlushCount` 有冇遞增（＝真係有一幀推進咗 GRAM），
-        //     唔靠猜時長；`lv_obj_invalidate(lv_scr_act())` 保證等待期間必然產生整屏推送。
-        //   ⚠ 兩條紅線：
-        //     ① 未放行之前**唔准**更新 `lastBrightness`——否則「亮屏邊沿」被一次冇發出
-        //        嘅指令消費咗，面板永久停喺 OFF，就係用家所報「黑屏叫唔醒」。
-        //     ② 逾時上限 HUD_WAKE_FRAME_MAX_MS 係安全網：等唔到幀都照樣點亮，
-        //        寧可見到一幀舊內容，都唔准出現無嘢睇嘅黑屏（行車安全件）。
+        // ---- §97 喚醒出幀次序：由熄轉亮（或日夜亮度轉換）嗰一刻**先推一幀、後點亮** ------------------
+        //   熄屏期間 `update()` 停咗 ⇒ GRAM 停在瞓前舊幀；照原次序（0x29 喺 update 之前）用家會先見到「隔夜嘅檔位／車速」
+        //   再跳新值＝最敏感嘅「卡住／畫面凍咗」觀感。放行條件用 `g_lvFlushCount` 有冇遞增（＝真係有一幀推進 GRAM），
+        //   唔靠猜時長；`lv_obj_invalidate(lv_scr_act())` 保證等待期間必然產生整屏推送。
+        // [紅線] ① 未放行之前**唔准**更新 `lastBrightness`——否則亮屏邊沿被一次冇發出嘅指令消費咗，面板永久停喺 OFF（黑屏叫唔醒）。
+        //   ② 逾時上限 HUD_WAKE_FRAME_MAX_MS 係安全網：等唔到幀都照樣點亮，寧可見到一幀舊內容，都唔准出現無嘢睇嘅黑屏。
         if (bright_changed && targetBrightness != 0 && !s_wake_pending) {
             s_wake_pending = true;
             s_wake_flush_base = g_lvFlushCount;
@@ -2592,75 +2183,49 @@ void TaskDisplay(void *pvParameters) {
         }
         if (bright_changed && panel_cmd_ready) {
             Tita_CO5300* co5300 = static_cast<Tita_CO5300*>(gfx);
-            // ★ 熄屏 = setBrightness(0) ＋**面板級 Display OFF (0x28)**。
-            //   只差一格電流：0x51=0 係 PWM 壓暗、像素驅動照舊（AMOLED 依然有電流、
-            //   長時間靜態圖像會烙印）；0x28 先係真正停掉顯示掃描。喚醒時 0x29(Display ON)
-            //   再補返 0x51（displayOn() 內含 0xFF），所以要喺佢之後先 setBrightness。
-            //   GRAM 唔會因 0x28 清空 ⇒ 面板會留返瞓前嗰幀。⚠ §97 之後熄屏期間
-            //   `update()` 係停緊嘅，嗰幀必然係舊 ⇒ 所以唤醒一定要經上面嘅
-            //   「先推一幀、後 0x29」次序（`wake=` 欄就係量緊呢一段）。
+            // ★ 熄屏 = setBrightness(0) ＋**面板級 Display OFF (0x28)**：0x51=0 只係 PWM 壓暗、像素驅動照舊（AMOLED 仍有電流、
+            //   長時間靜態圖會烙印），0x28 先真正停掉掃描。喚醒時 0x29 內含 0xFF ⇒ 要喺佢之後先 setBrightness。
+            //   GRAM 唔會因 0x28 清空 ⇒ 留返瞓前嗰幀；§97 之後熄屏期間 `update()` 停緊 ⇒ 嗰幀必然舊 ⇒ 唤醒一定要經「先推幀後 0x29」。
             if (targetBrightness == 0) {
                 co5300->setBrightness(0);
                 co5300->displayOff();
             } else {
-                // ★ `lastBrightness` 開機初值 0xFF（「強制第一次同步」）：首輪都要當
-                //   「由熄屏喚醒」處理，即照發 0x29（呢條指令冪等）。若只喺 `== 0` 邊沿
-                //   先發 0x29，第一次同步就會只 setBrightness 而**永遠唔補 Display ON**
-                //   —— 一旦面板被任何路徑置成 OFF，就係「板仔活、LVGL 照畫、螢幕全黑」
-                //   且冇任何自救邊沿。
+                // ★ `lastBrightness` 開機初值 0xFF（強制第一次同步）：首輪照當「由熄屏喚醒」發 0x29（冪等）。若只在 `==0` 邊沿
+                //   先發，第一次同步就會只 setBrightness 而**永遠唔補 Display ON** ⇒「板仔活、LVGL 照畫、螢幕全黑」冇自救邊沿。
                 if (lastBrightness == 0 || lastBrightness == 0xFF) co5300->displayOn();
                 co5300->setBrightness(targetBrightness);
             }
         }
-        // ★ 呢條係「熄屏／喚醒／日夜判據」嘅**取證行**，交付版都要喺車上睇到 ⇒
-        //   一定要有一份落 Serial（純靠 FlightLog 唔夠：佢嘅落盤唔可靠，
-        //   匯出可以整段丟晒呢啲行，到時冇嘢可對帳）。
-        //   一次狀態轉換先印一行（泊車 2 分鐘先至一條），唔屬於渲染路徑正中央
-        //   嗰種每秒彙總 ⇒ 唔會拖慢渲染。
-        //   格式字串只寫一次，兩路共用（避免 Serial／FlightLog 兩份格式漂移）。
-        //   ⚠ §97：`panel_cmd_ready` 都要睇——等待首幀嗰輪會「冇落指令」，若照樣印行＋
-        //     更新 `lastBrightness`，邊沿就被假紀錄消費咗 ⇒ 面板永久停喺 OFF（黑屏）。
+        // ★ 呢條係「熄屏／喚醒／日夜判據」嘅**取證行**，交付版都要喺車上睇到 ⇒ 一定要有一份落 Serial（純靠 FlightLog 唔夠：
+        //   佢嘅落盤唔可靠，匯出可以整段丟晒呢啲行，到時冇嘢可對帳）。一次狀態轉換先印一行，唔屬於渲染路徑嗰種每秒彙總。
+        //   格式字串只寫一次、兩路共用（避免 Serial／FlightLog 兩份格式漂移）。
+        //   ⚠ §97：`panel_cmd_ready` 都要睇——等待首幀嗰輪會「冇落指令」，若照樣印行＋更新 `lastBrightness`，
+        //     邊沿就被假紀錄消費咗 ⇒ 面板永久停喺 OFF（黑屏）。
         if ((bright_changed || mode_only_log) && panel_cmd_ready) {
             char disp_line[176];
-            // 欄位預算（可證最壞）：`[DISP] `7 ＋ `OFF`3 ＋ ` bright=254`11 ＋
-            //   ` night=1`8 ＋ ` headlight=1`12 ＋ ` ls=4`5 ＋ `(src=1)`7 ＋
-            //   ` frozen=4294967295`18 ＋ ` door=1`7 ＋ ` egress=4294967295`18 ＋
-            //   ` dp=1`5 ＋ ` br=127`7 ＋ ` dm=1`5 ＋ ` su=1`5 ＋
-            //   ` why=raw76_off`14 ＋ ` wake=500t`10 ＋ NUL = **150** ≤ 176。
-            //   （§93 加 `dm=`／`su=`＝10 ⇒ 119→129；§98 加 `why=`／`wake=`＝24 ⇒ 129→150，
-            //   緩衝 136→176。新加欄要重算呢條數。）
-            //   `night=` ＝ **mode 判據本身**（§93 起＝亮燈 OR 深色主題）；
-            //   `headlight=` ＝ 淨 `isHeadlightOn`（語義同 §91，冇改）；
-            //   `ls=` ＝ raw76 lightSwitch 原值；
-            //   `dm=` ＝ isDarkMode 原值、`su=` ＝ isSunUp 原值（⚠ su 語義未證，只准取證）；
-            //   `why=` ＝ §98 熄屏證據（ev1_link／ev2_nopkt／ev3_frozen／ev4_egress／
-            //            raw76_off；亮住就係空字串）⇒ 黑屏事件一睇就分得到「判熄」定「死機」；
-            //   `wake=` ＝ §98 喚醒等首幀用時（ms，尾綴 `t`＝碰過逾時安全網；0＝本次冇等）。
-            //   實車早上／夜晚各跑一次先分得到 AUTO 有冇誤判、以及「恆深色」會唔會
-            //   將白天拖落夜間亮度（§5.18）。
+            // 欄位預算（可證最壞，新加欄要重算）：`[DISP] `7＋`OFF`3＋` bright=254`11＋` night=1`8＋` headlight=1`12＋
+            //   ` ls=4`5＋`(src=1)`7＋` frozen=4294967295`18＋` door=1`7＋` egress=4294967295`18＋` dp=1`5＋` br=127`7＋
+            //   ` dm=1`5＋` su=1`5＋` why=raw76_off`14＋` wake=500t`10＋NUL ＝ **150** ≤ 176。
+            //   `night=`＝mode 判據本身（§93 起＝亮燈 OR 深色主題）；`headlight=`＝淨 isHeadlightOn（語義同 §91 冇改）；
+            //   `ls=`＝raw76 lightSwitch 原值；`dm=`＝isDarkMode 原值、`su=`＝isSunUp 原值（⚠ su 語義未證，只准取證）；
+            //   `why=`＝§98 熄屏證據（ev1_link／ev2_nopkt／ev3_frozen／ev4_egress／raw76_off；亮住＝空字串）；
+            //   `wake=`＝§98 喚醒等首幀用時 ms（尾綴 `t`＝碰過逾時安全網；0＝本次冇等）。
             snprintf(disp_line, sizeof(disp_line),
                      "[DISP] %s bright=%u night=%d headlight=%d ls=%d(src=%d) frozen=%lus door=%d egress=%lus dp=%d br=%u dm=%d su=%d why=%s wake=%lu%s",
                      targetBrightness == 0 ? "OFF" : "ON",
                      (unsigned)targetBrightness,
                      night_mode ? 1 : 0,
                      car.isHeadlightOn ? 1 : 0, (int)car.lightSwitch, car.headlightSourceSet ? 1 : 0,
-                     // 取證行都要用 `hud_elapsed_ms()` helper —— 否則 `frozen=` 會印出
-                     //   ≈4,294,967 秒（回捲），而呢行正正係證據③喺實車 log 對帳嘅唯一數字來源。
+                     // 取證行都要用 `hud_elapsed_ms()`：否則 `frozen=` 會印出 ≈4,294,967 秒（回捲），而呢行係證據③實車對帳唯一來源。
                      (unsigned long)(car.dataChangedMs ? hud_elapsed_ms(car.dataChangedMs, now_ms) / 1000 : 0),
                      any_door_open ? 1 : 0,
-                     // `egress=`：同證據④ —— 自寫自比嘅錨點用裸模減法。經 helper 嘅話，
-                     //   跨回捲錨點之後 `egress=` 會印 0 印足 49.7 日（＝「啱啱先關門」講成永久），
-                     //   都係假佐證。
+                     // `egress=`：同證據④——自寫自比嘅錨點用裸模減法；經 helper 嘅話跨回捲之後會印 0 印足 49.7 日＝假佐證。
                      (unsigned long)(s_egress_closed_ms ? (now_ms - s_egress_closed_ms) / 1000 : 0),
-                     // 車機螢幕電源（bit64）＋車機 raw 亮度（bit67，0–127）——
-                     //   歸因「車機叫熄／車機亮度幾多」嘅實車 log 來源（同 [RAW76] br= 同義）。
+                     // 車機螢幕電源（bit64）＋車機 raw 亮度（bit67，0–127）＝歸因「車機叫熄／車機亮度幾多」嘅實車 log 來源。
                      car.displayOn ? 1 : 0, (unsigned)car.displayBrightness,
-                     // §93：`dm=`／`su=` 係判據來源欄。⚠ 實參一定要同格式串**逐位對齊**：
-                     //   得格式冇實參係 UB，板上會印出 `dm=44`（棧垃圾）而唔會報錯。
+                     // §93 `dm=`／`su=`＝判據來源欄。⚠ 實參一定要同格式串**逐位對齊**：得格式冇實參係 UB，板上會印出 `dm=44`（棧垃圾）。
                      car.isDarkMode ? 1 : 0, car.isSunUp ? 1 : 0,
-                     // §98：`why=`（熄屏證據）＋`wake=`（喚醒等首幀用時）。
-                     //   `wake=` 只喺「本次就係亮屏邊沿」時先有數，其餘印 0 ⇒
-                     //   唔會將上一次嘅等待時間講成這一次。
+                     // §98 `why=`（熄屏證據）＋`wake=`（喚醒等首幀用時；只在本次係亮屏邊沿時先有數，其餘印 0）。
                      screen_off ? off_why : "",
                      (unsigned)((bright_changed && targetBrightness != 0) ? s_wake_wait_ms : 0),
                      (bright_changed && targetBrightness != 0 && s_wake_timeout) ? "t" : "");
@@ -2671,24 +2236,18 @@ void TaskDisplay(void *pvParameters) {
             if (mode_only_log) lastDispModePrintMs = now_ms;
         }
 
-        // §96/§97 渲染閘門：告別圖階段（底下已被純黑盖住）＋熄屏期間都唔再算正式 UI
-        //   ⇒ 直接省掉嗰段時間嘅整幀渲染＋QSPI 推屏（`full_refresh=1`：任何一次失效
-        //     ＝一筆 434 KB 推送，27–170 ms）。呢兩個狀態下面係「睇唔到」嘅，推咗都係白推。
-        //   復出路徑都有補幀：告別圖結束由 `hudFarewellTick` 做整屏 invalidate；
-        //     熄屏→亮屏由上面 §97 嘅 wake 邊沿做，所以唔會見到凍住嘅舊幀。
-        //   ⚠ §95 哨兵閃動嘅狀態機住喺 `update()` 內 ⇒ 閃動期間 `screen_off` 俾豁免壓住、
-        //     呢度自然放行，唔會出現「請求咗但畫面冇嘢郁」。
-        // §98 分段計時：`policy=` 由本輪開頭到呢度（佇列＋熄屏政策＋面板指令），
-        //   `upd=` 係 NaviUI 重建失效區，`refr=` 係渲染＋推送。三段加埋就係迭代總耗時，
-        //   [FREEZE] 靠呢三個數分得出「慢喺畫、慢喺推、定慢喺等唔到 CPU」。
+        // §96/§97 渲染閘門：告別圖階段（底下已被純黑盖住）＋熄屏期間都唔再算正式 UI ⇒ 省咗嗰段嘅整幀渲染＋QSPI 推屏
+        //   （`full_refresh=1`：任何一次失效＝一筆 434 KB 推送，27–170 ms）；呢兩個狀態下面係「睇唔到」嘅，推咗都係白推。
+        //   復出路徑都有補幀：告別圖結束由 `hudFarewellTick` 整屏 invalidate；熄屏→亮屏由 §97 wake 邊沿做 ⇒ 唔會見到凍住舊幀。
+        //   ⚠ §95 哨兵閃動嘅狀態機住喺 `update()` 內 ⇒ 閃動期間 `screen_off` 俾豁免壓住、呢度自然放行。
+        // §98 分段計時：`policy=`＝本輪開頭到呢度（佇列＋熄屏政策＋面板指令）、`upd=`＝NaviUI 重建失效區、`refr=`＝渲染＋推送；
+        //   三段加埋＝迭代總耗時 ⇒ [FREEZE] 分得出「慢喺畫、慢喺推、定慢喺等唔到 CPU」。
         hudPhase("update");
         const uint32_t t_policy_us = micros() - t_iter0_us;
         const uint32_t t_upd0 = micros();
 #if HUD_WIFI_CONFIG
-        // §124：config mode 期間唔跑正式 UI（畫面由下面嘅 QR 畫面全權承載）。
-        //   唔係「唔捨得 CPU」咁簡單：NaviUI 嘅充電環有 canvas **直寫像素＋局部推送**
-        //   嘅旁路（§106），繞過 LVGL 物件層 ⇒ 留低佢就可能會喺 dim 上面擦出一舊舊
-        //   舊像素。呢度同時好处：封包已靜，渲染嘅都係 freeze 內容。
+        // §124：config mode 期間唔跑正式 UI（畫面由下面嘅 QR 畫面全權承載）。唔係「唔捨得 CPU」咁簡單：NaviUI 嘅充電環有
+        //   canvas **直寫像素＋局部推送**（§106）嘅旁路，繞過 LVGL 物件層 ⇒ 留低佢可能會喺 dim 上面擦出一舊舊舊像素。
         const bool cfg_mode = hudPortalActive();
         if (!farewell_now && targetBrightness != 0 && !cfg_mode) {
             g_NaviUI.update(car);
@@ -2718,25 +2277,17 @@ void TaskDisplay(void *pvParameters) {
         uint32_t t_refr_us = micros() - t_refr0;
         if (t_refr_us > s_s131_refr_us) s_s131_refr_us = t_refr_us;   // §131 歸因用
 #if HUD_FRAME_STAT
-        // §優化#4：餵分佈樣本（每輪一次；函式自己判「本輪有冇真畫幀」＋自己管 1 s 窗口）。
-        //   放喺呢度而唔係 flush_cb：`t_refr_us` 係 handler 全程（渲染＋抄檔＋推送），
-        //   同 §131 三段歸因同源 ⇒ p50/p95 可以直接減 copy/push 反推 blit 分佈。
-        //   ⚠ 窗口時刻一律現取 `millis()`：本迴圈重幀時 `now_ms` 可以舊到 100+ ms，
-        //     用佢會將 1 s 窗口量成 1.1 s ⇒ `fps=` 假低。
+        // §優化#4：餵分佈樣本（每輪一次；函式自己判「本輪有冇真畫幀」＋自己管 1 s 窗口）。放喺呢度而唔係 flush_cb：
+        //   `t_refr_us` 係 handler 全程（渲染＋抄檔＋推送），同 §131 三段歸因同源 ⇒ p50/p95 可以直接減 copy/push 反推 blit。
+        //   ⚠ 窗口時刻一律現取 `millis()`：本迴圈重幀時 `now_ms` 可以舊到 100+ ms ⇒ 用佢會將 1 s 窗口量成 1.1 s，`fps=` 假低。
         hudFrameStatSample(t_refr_us, millis());
 #endif
 
-        // ---- §98 [FREEZE]：渲染任務單次迭代超過 HUD_FREEZE_MS 先印一行 ----------------
-        //   判嘅係「渲染任務本身有冇被排到／有冇食住 CPU」，同用家所報「屏幕凍住」直接對應。
-        //   欄位讀法（`idle=` 先係最關鍵嗰格）：
-        //     refr= 大 ⇒ 慢喺 LVGL 渲染＋QSPI 推送（幀太大／髒區太多）
-        //     upd= 大 ⇒ 慢喺 NaviUI 重建失效區
-        //     **idle= 大而三段都細 ⇒ 本任務冇被排到 CPU** ⇒ 就係被人搶：
-        //       §115 前係 `nh=21/0` vs `self=4/0` ⇒ 同核、優先級差 17 級，任何 BLE 活動
-        //       （掃描／連線／notify）都足以把畫面釘喺最後一幀——呢個正正係 §115 把
-        //       渲染移去 core1 嘅原因。今日 `self=4/1` 之下 `idle=` 變大而 refr= 細 ⇒
-        //       先睇 core1 有冇 pri>4 嘅嘢（taskReadSerial 而家 pri5，佢自己俾 [RXSTALL]）。
-        //     pkt_age 大 + link=0 ⇒ 其實係佇列冇餵新值（去睇 [RXSTALL]）
+        // ---- §98 [FREEZE]：渲染任務單次迭代超過 HUD_FREEZE_MS 先印一行（判「渲染任務有冇被排到／食住 CPU」）--------
+        //   欄位讀法（`idle=` 先係最關鍵嗰格）：refr= 大 ⇒ 慢喺 LVGL 渲染＋QSPI 推送；upd= 大 ⇒ 慢喺 NaviUI 重建失效區；
+        //   **idle= 大而三段都細 ⇒ 本任務冇被排到 CPU** ⇒ 就係被人搶：§115 前係 `nh=21/0` vs `self=4/0`（同核、優先級差 17 級，
+        //   任何 BLE 活動都足以把畫面釘喺最後一幀——正正係 §115 移去 core1 嘅原因）。今日 `self=4/1` 之下 `idle=` 大而 refr= 細
+        //   ⇒ 先睇 core1 有冇 pri>4 嘅嘢（taskReadSerial 而家 pri5，佢自己俾 [RXSTALL]）。pkt_age 大 + link=0 ⇒ 佇列冇餵新值。
         //   ⚠ 呢行唔准變成長期刷屏：持續超標時用 `n=`／`max=` 累計，1 s 最多一行。
         {
             const uint32_t iter_us = micros() - t_iter0_us;
@@ -3587,3 +3138,4 @@ void setup() {
 void loop() {
     vTaskDelay(pdMS_TO_TICKS(100));
 }
+                                                                                                                                                                                     
