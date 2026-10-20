@@ -54,8 +54,7 @@ let rollShown = 0; // m_shown
 let rollTarget = 0; // m_target
 let rollLastMs = 0; // m_last_ms
 let rollResync = true; // m_resync（初值 true：開機第一幀直接對齊，唔由 0 滾上來，NaviRoll.h L74-77）
-let wasHold = false; // s_was_hold（L4614）
-let lastGearInSpeedBox = ""; // s_last_gear_in_speed_box（L4613；'\0' 初值）
+let lastGearInSpeedBox = ""; // s_last_gear_in_speed_box（'\0' 初值）
 
 /** jumpTo（NaviRoll.cpp L52-57）：立即跳到目標（唔滾動）＋下一次 update 直接對齊。 */
 function rollJumpTo(v: number): void {
@@ -207,51 +206,40 @@ export function renderDrive(ctx: CanvasRenderingContext2D, s: SimCtx): void {
   // ---- 巨型時速（L4607-4683）----
   const gearJustSwitched = lastGearInSpeedBox !== "D"; // L4613-4616（本分支只跑 gear=='D'）
   lastGearInSpeedBox = "D";
-  if (m.isHold) {
-    // HOLD 分支（L4621-4634）：顯示字串唔係數字 ⇒ 每次 resync（L4623），
-    // 否則回到數字時會由上一筆時速滾過來（L4608-4611）
-    wasHold = true;
-    rollResync = true; // s_speed_roll.resync()
-    // §144①（用家「取消 HOLD H 的顯示」）：§137 嗰條「速 0 ⇒ 0 呢個位換做 uni_280 巨型 H」
-    //  已整體退場。HOLD 一律 uni_105 "HOLD" 白 @CENTER(0,−5)，同速數係唔係 0 無關
-    //  （固件鏡像 NaviUI.cpp §144①）；非 HOLD 嘅 0 照食下方數字路徑，從來冇受呢條分支影響。
-    f.uni105.draw(ctx, "HOLD", 0, CY - 5 - f.uni105.lineHeight / 2, {
-      color: WHITE,
-      align: "center",
-      containerW: SCREEN,
-    });
+  // §173（用家「HOLD 介面全面取消」）：固件成條 `if (car.isHold)` 顯示分支已整體退場
+  //  （uni_105 "HOLD" 大字、`s_was_hold`、`kmh_want`／`want_tile`／`digit_will_move`
+  //   嗰啲 `!isHold` 閘一齊拆），`isHold` 只留數據模型＋取證欄（`[UI] hold=`）⇒ 呢度照
+  //  同一口徑：下面數字路徑喺 HOLD 都照行，唔再有「換字」狀態。
+  // 介面唔顯示 MPH ⇒ effective_speed = car.speed 原始值，恆 km/h
+  const eff = m.speed;
+  if (gearJustSwitched) {
+    rollJumpTo(eff); // 檔位邊沿直落目標（唔准由上一筆時速滾過來）
+  } else if (Math.abs(eff - rollShown) > 6) {
+    rollJumpTo(eff); // 差 >6 直跳：24ms/步滾動會令速度表落後實速數秒
   } else {
-    // 介面唔顯示 MPH ⇒ effective_speed = car.speed 原始值，恆 km/h（L4628-4629）
-    const eff = m.speed;
-    if (wasHold || gearJustSwitched) {
-      wasHold = false;
-      rollJumpTo(eff); // L4634-4636
-    } else if (Math.abs(eff - rollShown) > 6) {
-      rollJumpTo(eff); // 差 >6 直跳（L4637-4640：24ms/步滾動會令速度表落後實速數秒）
-    } else {
-      rollUpdate(eff, now); // ±6 以內先滾（平滑區間，L4641-4642）
-    }
-    // label "%d"（L4644-4645）；字體分級（L4674-4676）、負字距（L4677-4681）、對齊（L4682）：
-    // 三位數 uni_270 + ls −10（"100" 字盒 ≈472px，2×(−10) ⇒ <466 圓內）、兩位 uni_280 + ls 0
-    const threeDigit = rollShown >= 100;
-    const font = threeDigit ? f.uni270 : f.uni280;
-    const ls = threeDigit ? -10 : 0;
-    const xOfs = threeDigit ? -12 : 0; // 三位數向左 12px 補負字距（視覺置中）
-    font.draw(ctx, `${rollShown}`, xOfs, CY - 7 - font.lineHeight / 2, {
-      color: WHITE,
-      letterSpace: ls,
+    rollUpdate(eff, now); // ±6 以內先滾（平滑區間）
+  }
+  // label "%d"；字體分級、負字距、對齊：
+  // 三位數 uni_270 + ls −10（"100" 字盒 ≈472px，2×(−10) ⇒ <466 圓內）、兩位 uni_280 + ls 0
+  const threeDigit = rollShown >= 100;
+  const font = threeDigit ? f.uni270 : f.uni280;
+  const ls = threeDigit ? -10 : 0; // 三位數向左 12px 補負字距（視覺置中）
+  const xOfs = threeDigit ? -12 : 0;
+  font.draw(ctx, `${rollShown}`, xOfs, CY - 7 - font.lineHeight / 2, {
+    color: WHITE,
+    letterSpace: ls,
+    align: "center",
+    containerW: SCREEN,
+  });
+  // §116⑤ 靜態暗灰「km/h」單位錨：字串恆定 ⇒ 同車速逐幀變化無關。
+  //  §173 後收起條件只剩「光毯上屏（s_fsd_opa≠0）」呢一條（舊 `!isHold` 閘已連分支拆走，
+  //  唔准喺呢度私自補返一份「HOLD 收起」＝第二份判據）。
+  if (fsdOpa() === 0) {
+    f.ms18.draw(ctx, "km/h", 0, CY + 112 - f.ms18.lineHeight / 2, {
+      color: "#68707c", // lv_color_make(0x68,0x70,0x7C)
       align: "center",
       containerW: SCREEN,
     });
-    // §116⑤ 靜態暗灰「km/h」單位錨（建立 L2473-2478；收放 L4685-4691）：
-    //  字串恆定 ⇒ 同車速逐幀變化無關；光毯上屏（s_fsd_opa≠0）或 HOLD 時收起。
-    if (fsdOpa() === 0) {
-      f.ms18.draw(ctx, "km/h", 0, CY + 112 - f.ms18.lineHeight / 2, {
-        color: "#68707c", // lv_color_make(0x68,0x70,0x7C)（L2475）
-        align: "center",
-        containerW: SCREEN,
-      });
-    }
   }
   // tile 快速路徑（L4694-4715）係韌體繪製優化（s_speed_img 預渲染 strip）：影像用嘅係
   //  同一組 glyph bitmap ⇒ 模擬器直接行 label 路徑（lvfont 逐位元繪字）像素等價，

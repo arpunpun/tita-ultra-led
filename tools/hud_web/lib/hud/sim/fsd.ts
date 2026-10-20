@@ -154,8 +154,7 @@ const fsdRoll = {
   resync: false, // m_resync（靜態零初始化；init() 先置 true）
   inited: false, // s_speed_roll_init（NaviUI.cpp L4392）
 };
-let sRollWasHold = false; // s_was_hold（L4375）
-let sRollGearSeenD = false; // s_last_gear_in_speed_box（L4374）只喺 D 分支寫 'D'
+let sRollGearSeenD = false; // s_last_gear_in_speed_box（只喺 D 分支寫 'D'）
 // ⇒ gear_just_switched 實際淨係「第一趟入 D」先 true（L4376-4377 照抄呢個口徑）。
 
 /** NaviRoll::update（NaviRoll.cpp L39-95）：固定步進＋固定時距，一次補足步數唔漂拍。 */
@@ -204,19 +203,16 @@ function maintainSpeedRoll(m: PanelModel, now: number): void {
     }
     const gearJustSwitched = !sRollGearSeenD; // L4376（static 只寫 'D' ⇒ 實際只第一趟 true）
     sRollGearSeenD = true; // L4377
-    if (m.isHold) {
-      sRollWasHold = true; // L4391
-      fsdRoll.resync = true; // L4392
+    // §173（用家「HOLD 介面全面取消」）：撤掉呢度嘅 HOLD 分支。根據＝固件全檔得一粒
+    //  `s_was_hold`（喺 drive 層），已連成條顯示分支刪清 ⇒ 本檔嗰條「L4391/L4392」係
+    //  **鏡像自己發明**、固件從來冇對應物嘅狀態；HOLD 現在照行數字路徑。
+    const eff = m.speed; // effective_speed = car.speed（內部恆 km/h）
+    if (gearJustSwitched) {
+      fsdRollJumpTo(eff);
+    } else if (Math.abs(eff - fsdRoll.shown) > 6) {
+      fsdRollJumpTo(eff); // 差 >6 直跳（持續加速唔使逐格滾）
     } else {
-      const eff = m.speed; // L4397 effective_speed = car.speed（內部恆 km/h）
-      if (sRollWasHold || gearJustSwitched) {
-        sRollWasHold = false; // L4397
-        fsdRollJumpTo(eff); // L4398
-      } else if (Math.abs(eff - fsdRoll.shown) > 6) {
-        fsdRollJumpTo(eff); // L4399-4402 差 >6 直跳（持續加速唔使逐格滾）
-      } else {
-        fsdRollUpdate(eff, now); // L4404 ±6 以內先滾
-      }
+      fsdRollUpdate(eff, now); // ±6 以內先滾
     }
   } else if (m.gear === "N") {
     fsdRoll.resync = true; // L4493 N 檔顯示 "N" ⇒ 返 D 直接對齊，唔從舊時速滾過嚟
@@ -533,8 +529,10 @@ export function renderFsd(ctx: CanvasRenderingContext2D, s: SimCtx): void {
     const angleMoved = Math.abs(delta) >= FSD_ANGLE_DEADBAND_DEG; // L3966
     const rateOk = now - sFsdLastUpdMs >= minUpdateMs; // L3967
     const effSpeed = m.unitIsMph ? Math.round(m.speed * 0.621371) : m.speed; // L3978（(int)roundf；正數 ⇒ Math.round 同款）
+    // §173：固件 `digit_will_move` 已冇 `!car.isHold` 嗰格（HOLD 顯示整體退場）⇒ 鏡跟手，
+    //  唔准喺呢度保留一份「HOLD 時唔讓幀」嘅第二判據。
     const digitWillMove =
-      m.gear === "D" && !m.isHold && effSpeed !== fsdRoll.shown; // L3979-3980
+      m.gear === "D" && effSpeed !== fsdRoll.shown;
     const deferFsd =
       !freshEntry && // L3981
       digitWillMove &&

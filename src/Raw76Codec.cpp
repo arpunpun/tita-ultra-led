@@ -333,7 +333,8 @@ void raw76ApplyTo(TeslaCarStatus& car, const Raw76Snapshot& s) {
     if (car.speed > 0) car.isHold = false;
 
     // —— 檔位：1P/2R/3N/4D；0=INVALID、5/6 未定義、7=SNA ⇒ 無有效檔位（落 P 介面）。
-    //    檔位純食 b12 欄位，HOLD 另有 108px 大字表達 ⇒ 唔做 isHold 覆寫。
+    //    檔位純食 b12 欄位 ⇒ 唔做 isHold 覆寫（§173 之前 HOLD 另有大字顯示分支，而家
+    //    成條顯示已退場，見 NaviUI.cpp；isHold 只留數據模型＋[UI]/[RAW76] 取證欄）。
     //    物理仲裁：行車中結構上唔可能食到 P ⇒ 車速 >0 時 P 修正為 D。——
     char g = 'P';
     switch (s.gear) {
@@ -433,7 +434,8 @@ void raw76ApplyTo(TeslaCarStatus& car, const Raw76Snapshot& s) {
     //    brakeLightStatus 係車身煞車燈，即使實體踏板未踩，只要動能回收 (Regen) 的
     //    減速 G 值達到亮燈標準，brakeLightStatus 即會變為 1。UI 應綁定 brakeLightStatus
     //    來渲染車模煞車燈（唔係 driverBrakeApply）。
-    //    Auto-HOLD 另食 vehicleHoldTelltaleOn（見上方 isHold，108px HOLD 大字）。——
+    //    Auto-HOLD 另食 vehicleHoldTelltaleOn（見上方 isHold；§173 起介面已冇 HOLD 字，
+    //    呢條欄位只作數據／取證）。——
     car.driverBrake = s.driverBrakeApply;
     car.brakePark   = (s.brakePark == 1);
     car.brakeLightOn = (s.brakeLightStatus != 0);

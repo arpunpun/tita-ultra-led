@@ -58,7 +58,10 @@ export function chargeStatusText(m: SimCtx["model"], chargingView: boolean): str
   if (m.chargeStatusCode === 5) return "CHARGE STOPPED";
   if (m.isChargingNow && m.chargeRemainMin > 0) {
     const mins = Math.floor(m.chargeRemainMin);
-    return `${Math.floor(mins / 60)}H${String(mins % 60).padStart(2, "0")}M LEFT`;
+    // §174（用家「充電顯示餘下時間 但不用寫 remaining」）：固件底帶第 2 行字串改做
+    //  `%d hr %d min`／`%d min`（唔零填充），舊 `<H>H<MM>M LEFT` 已退場 ⇒ 呢度照抄，
+    //  唔准喺網頁側另外保留一份「LEFT」口徑。
+    return mins >= 60 ? `${Math.floor(mins / 60)} hr ${mins % 60} min` : `${mins} min`;
   }
   return "";
 }
@@ -154,8 +157,11 @@ export function renderChargeView(ctx: CanvasRenderingContext2D, s: SimCtx): void
   // （§111③：kW 已併入狀態行，呢度唔再畫右側獨立標籤）
 
   // ---- 狀態字（L4462-4503＋init：ms_16 ls2 綠，TOP_MID；§139 起 y=346 喺續航行上面）----
-  // §111③：kW 併入狀態行（「x.xkW 2H50M LEFT」）；
+  // §111③：kW 併入狀態行（§174 後示例＝「x.xkW 1 hr 15 min」，舊「2H50M LEFT」已退場）；
   //   COMPLETE/STOPPED 時功率已歸零 ⇒ 唔會拼出超寬組合。
+  //   ⚠ §170 把充電版面改做三帶（頂帶時鐘＋「⚡ NNN kW」副行／中心環＋SOC／底帶續航行＋
+  //   時間行），呢個「kW 併入狀態行」嘅舊槽位未跟 §170 重排 ⇒ 屬 hud_web 鏡像 separately
+  //   欠緊嘅帳，本批只收「字串口徑」呢格，唔准當做「三帶已同步」。
   //   charging_view（L4214 charge_view_active(car)，同 render.ts chargeViewActive 同口徑）：
   //   P 檔「已連線但未插槍」時 base 恆空，唔會誤顯示狀態字。
   const specBase = chargeStatusText(m, chargingView);

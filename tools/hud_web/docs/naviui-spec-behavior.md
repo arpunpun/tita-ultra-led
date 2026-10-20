@@ -3,6 +3,12 @@
 來源：`src/NaviUI.cpp`（4759 行）、`src/NaviUI.h`、`src/NaviRoll.h/.cpp`、`src/main.cpp`、`src/TeslaSerial.h`、`src/HudFeatures.h`。
 行號以抽取當時嘅檔案為準。所有數值／色值／字串均逐字出自源碼；未搵到或已停用嘅行為會明寫「源碼冇 / 已停用」。
 
+> **本檔同步狀態（2026-10-21，§173–§175 批）**：已照 `7e57399` 固件重核 §2（三帶槽位／功率副行／
+> 剩餘時間字串 §174／上限刻記 §175 拆除／環常量改食 NVS＋§122 遮蔽口徑）同 §3.3（HOLD 顯示整體退場、
+> `km/h` 錨可見閘、`want_tile` 冇 `!isHold`）。**仍未收口**：① 檔頭「4759 行」係抽取年代嘅數，而家
+> `NaviUI.cpp` 已過 6,100 行 ⇒ 本檔引用行號一律只作導航，唔當證據（判詞以 #define／函數名為準）；
+> ② §0 z-order 仍列 `s_bg_car_img`（§2.3 已刪）；③ §2.12／§3.x 未逐條覆核 §170 之後嘅取證欄增刪。
+
 ## 0. 全域前提（必讀）
 
 - **LVGL 弧角度語義**（NaviUI.h L41-48 註明，引用 lvgl `lv_draw_arc.c`）：
@@ -75,56 +81,77 @@ P 檔背景恆純黑 ⇒ **模擬器唔准再畫車身圖**。資產 `src/lv_bg_
 243,660 B（2026-10-19 查 `firmware.map`：`.rodata.lv_bg_neon_car_map 0x3b7cc` 喺
 Discarded 區，`firmware.bin` 2,687,264 → 2,443,360）。
 
-### 2.4 時鐘（L4205-4210）
+### 2.4 三帶排版（§170 用家規格；一行一條賬）
+頂帶  時鐘 ms_48（line box 30..82）／功率副行 ms_22（84..108）；中央 hero 閃電＋SOC＋%（uni_80，191..250）；
+底帶  續航 ms_48＋「km」ms_28（332..384）／剩餘時間 ms_22（392..416）。
+槽位常數（NaviUI.h）：`CHG_Y_CLOCK 30`、`CHG_Y_POWER 84`、`CHG_Y_SOC 191`、`CHG_Y_RANGE 332`、`CHG_Y_TIME 392`。
+⚠ §111③ 舊「kW 併入狀態行」同 §139「狀態字／公里數互換」兩條账已喺 §170 拆返開：功率喺頂、時間喺底，
+舊注嘅最長組合「7.2kW CHARGE COMPLETE ~198px」唔再係任何一行嘅界。
+
+### 2.5 時鐘
 - 條件：充電盒內恆顯示。
 - 格式：`snprintf(clk_buf, 8, "%02d:%02d", car.hour, car.minute)`（**冇秒**）。
-- 字體 ms_28、白色、置中 x `(466 − w_clk)/2`、y = `CHG_Y_CLOCK = 44`。
+- 字體 **ms_48**（§170；舊 ms_28 @y=44 已退場）、白色、置中 x `(466 − w_clk)/2`、y = `CHG_Y_CLOCK = 30`。
 - 更新時機：每次 update 走 write-only-on-change（文字無變唔寫）。
 
-### 2.5 SOC 大字 + %（L3978-4008）
-- 文字：`"%d"` uni_80（+ 旁邊 ms_28 「%」label），y = `CHG_Y_SOC = 92`，同閃電圖示成組水平置中：
+### 2.6 SOC 大字 + %（中央 hero）
+- 文字：`"%d"` uni_80（+ 旁邊 ms_28 「%」label），y = `CHG_Y_SOC = 191`，同閃電圖示成組水平置中：
   `group_w = ink_right + icon_gap + (icon_w − 2*icon_pad_x)`，`start_x = (466 − group_w)/2`。
-- 顏色分級（L3999-4006）：
-  ```c
-  car.batterySoc <= 10 ? lv_color_make(255, 30, 56)
-  : (car.batterySoc <= 25 ? lv_color_make(255, 149, 0) : lv_color_white())
-  ```
-- 白↔灰脈動（僅呢個條件）：
-  ```c
-  if (actively_charging && car.batterySoc > 25 && ((now / 500) % 2 == 0))
-      soc_col = lv_color_make(0x8A, 0x93, 0xA0);   // 灰 0x8A93A0
-  ```
-  ⇒ 500 ms 一拍、白半拍→灰半拍；紅/琥珀檔唔閃。
+- 顏色：**恆白**（§110① 用家指令：取消 §106 前低電量跳色白／琥珀／紅，分級語意由環色單獨承載）；
+  全檔只喺建立時 `lv_color_white()`，更新段再冇第二個 set。
+- ⚠ 舊版呢度嘅「`<=10` 紅／`<=25` 琥珀」分級同「`now/500 % 2` ⇒ 灰 0x8A93A0 脈動」**已無源碼對應物**
+  （`0x8A93A0` 而家只出現喺 R 檔距離數字／單位兩粒 label），模擬器唔准照畫。
 
-### 2.6 閃電圖示（L3978 附近）
-64×64 `s_charge_lightning` 恆同 SOC 數字並排（`start_x + ink_right + icon_gap − icon_pad_x`, y=92）。
-源碼**冇**任何隱藏/閃爍邏輯 ⇒ 靜態常顯。
+### 2.7 閃電圖示（hero 64×64）＋頂帶功率副行（16×16）
+- **hero 閃電**：64×64 `s_charge_lightning` 擺喺 SOC 數字**前面**（§121），成組按**墨跡**置中：
+  `navi_set_pos(s_charge_lightning, x_num − icon_gap − (icon_w − icon_pad_x), CHG_Y_SOC)`
+  （`icon_w=64`、`icon_pad_x=13`＝§102 premultiplied 素材左右透明邊、`icon_gap=2`；錨錯 13 會把成幅圖壓入數字 ⇒ §121 教訓）。
+  ⚠ 有隱藏閘（§116④b）：`gun_plugged = !(chargeStatusCode == 0 && !isChargingNow)` ⇒ 未插槍時連圖帶
+  「%」成組退回「數字＋%」寬重新置中；模擬器唔准當靜態常顯。
+- **頂帶第 2 行「⚡ NNN kW」**（§170 新槽位 `s_charge_power_lbl`＋`s_charge_power_icon`）：
+  `show_kw = charging_view && chargingPowerKw > 0.05`；字串 `>= 100` ⇒ `"%.0f kW"`，否則 `"%.1f kW"`。
+  16×16 閃電墨跡 A8 逐格實量 **x=4..11／y=3..13**（alpha≥128），置中食墨跡唔食 advance：
+  `group_w = ic_ink_w(8) + ic_gap(4) + w_kw`，`ink_x = (466 − group_w)/2`，
+  icon 放 `ink_x − 4`（y = `CHG_Y_POWER + 4`）、文字放 `ink_x + 12`（y = `CHG_Y_POWER`）。
+- **顏色就係語意載體**（§170）：`chg_dc = chargingPowerKw >= HUD_DC_PROXY_KW`（預設 25）
+  ⇒ DC 冰青 `CHG_DC_RGB 0x00E5FF`／AC 霓虹綠 `CHG_AC_RGB 0x00E676`；本行＋底帶「km」食**同一粒
+  accent**，背景場（`ChargeEnergyField` 翻色閘）食 `HudFeatures.h` 嗰粒**同一個** 25，唔准兩邊各留一份。
 
-### 2.7 續航（L4193-4204）
-- 數字：`snprintf(rng_buf, 16, "%d", car.remainRangeKm)`，ms_48，y = `CHG_Y_RANGE = 382`
-  （行序歷史：§91② 346 喺狀態字上面 → §139 用家「兩行互換」346→402 → §141 用家「P 擋公里數向上 20px」402→382）。
-- 單位字：`lv_label_set_text(s_charge_km_lbl, "km")`（**小寫 "km"**，ms_28 白色），
-  `rng_x = (466 − (w_rng + km_gap(6) + 40))/2`；單位 y = `382 + montserrat_48.line_height − montserrat_28.line_height − 3`。
+### 2.8 續航（底帶第 1 行）
+- 數字：`snprintf(rng_buf, 16, "%d", car.remainRangeKm)`，ms_48 **恆白**，y = `CHG_Y_RANGE = 332`
+  （行序歷史：§91② 346 喺狀態字上面 → §139 互換 346→402 → §141 402→382 → §170 三帶 382→332）。
+- 單位字：`lv_label_set_text(s_charge_km_lbl, "km")`（**小寫 "km"**，ms_28，食 §2.7 嘅 accent 色而唔係白），
+  `rng_x = (466 − (w_rng + km_gap(6) + w_km))/2`；單位 y = `332 + montserrat_48.line_height − montserrat_28.line_height − 3`。
 - 源碼**冇** km/mile 切換：此處文字恆 "km"，唔理 `car.unitIsMph`。
 
-### 2.8 狀態字（L4179-4191，y = CHG_Y_STATUS = 346，ms_16 ls2，綠 0x00E6,0x76）
+### 2.9 剩餘時間／狀態字（底帶第 2 行；ms_22 @`CHG_Y_TIME = 392`，TOP_MID 自動置中）
 ```c
-const char* charge_lbl = "";
-if (!charging_view)                charge_lbl = "";
-else if (car.chargeComplete)       charge_lbl = "CHARGE COMPLETE";
-else if (car.chargeStatusCode == 5u) charge_lbl = "CHARGE STOPPED";
-else if (car.isChargingNow && car.chargeRemainMin > 0) {
-    snprintf(remain_buf, 16, "%dH%02dM LEFT", mins / 60, mins % 60);
+const char* time_lbl = "";
+if (charging_view) {
+    if (car.chargeComplete)             time_lbl = "CHARGE COMPLETE";
+    else if (car.chargeStatusCode == 5u) time_lbl = "CHARGE STOPPED";
+    else if (car.isChargingNow && car.chargeRemainMin > 0) {
+        const int mins = (int)car.chargeRemainMin;
+        if (mins >= 60) snprintf(time_buf, sizeof(time_buf), "%d hr %d min", mins / 60, mins % 60);
+        else            snprintf(time_buf, sizeof(time_buf), "%d min", mins);
+        time_lbl = time_buf;
+    }
 }
 ```
-- 逐字字串只有 4 種：`""`、`"CHARGE COMPLETE"`、`"CHARGE STOPPED"`、`"<H>H<MM>M LEFT"`。
-- **源碼冇 "CHARGING" 字串**（註釋 L341-347 明言：`"CHARGING" 只由 ~CHG 載體驅動`，b37 只承載 COMPLETE/STOPPED）。
+- 逐字字串只有 4 種：`""`、`"CHARGE COMPLETE"`、`"CHARGE STOPPED"`、`"<N> min"`／`"<H> hr <M> min"`。
+  **§174（用家「充電顯示餘下時間 但不用寫 remaining」）**：舊 `%dH%02dM LEFT`（§170 前）→ `%d hr %d min remaining`（§170）
+  → 本批成個 `remaining` 字尾刪走；`time_buf` 係 28 B，唔零填充。
+- 顏色（§116④a 分級照守）：COMPLETE ⇒ `CHG_AC_RGB` 綠；`chargeStatusCode == 5`（插咗槍但停止入電＝異常態）⇒ 琥珀 `#FF9500`；其餘白。
+- **源碼冇 "CHARGING" 字串**（註釋明言：`"CHARGING" 只由 ~CHG 載體驅動`，b37 只承載 COMPLETE/STOPPED）。
+- ⚠ §175（用家「充電上限刻記 刪除」）：舊「80% 嗰粒點」連 `CHG_LIMIT_RGB`、徑向列同 NVS 欄 `chg_limit`
+  一齊拆除 ⇒ 環帶構造上再冇任何上限刻記；`kCfgFields` 冇呢欄 ⇒ `[CFG]` 行亦唔再有 `chg=`（v3）。
 
-### 2.9 充電環（L4036-4177；常量 NaviUI.h L50-74）
+### 2.10 充電環（常量 NaviUI.h，四項已升做 NVS）
 
-環常量：`CHARGE_RING_W 10`、`CHARGE_RING_R_IN 222`、`CHARGE_RING_R_OUT 232`、`CHARGE_RING_ROT 270`（0% 起 12 點鐘順時針）、`CHARGE_RING_TAIL_DEG 20`、`CHARGE_RING_SWEEP_MS 3000`。
+環常量：`CHARGE_RING_W`（= `hudCfg().ring_w`，預設 **6**）、`CHARGE_RING_R_OUT`（= `ring_r_out`，§170 預設 **224**）、`CHARGE_RING_R_IN = R_OUT − W`（預設 **218**）、`CHARGE_RING_ROT 270`（0% 起 12 點鐘順時針）、`CHARGE_RING_TAIL_DEG`（= `ring_tail_deg`，預設 **40**）、`CHARGE_RING_SWEEP_MS`（預設 3000，基準 0 kW）。
+⚠ 呢四項**只喺開機套用**（LUT 喺 `NaviUI::init` 一次砌好）；§170 起環帶 218..224 同背景場外緣 `CF_R_OUT 216` 留 2 px 縫，兩份幾何唔准各自夾位。
 
-#### 2.9.1 分級色（L258-262）
+#### 2.10.1 分級色（L258-262）
 ```c
 static lv_color_t charge_ring_color(int soc_pct) {
     if (soc_pct > CHARGE_RING_SOC_GREEN_ABOVE /*50*/) return lv_color_make(0x00, 0xE6, 0x76);
@@ -134,7 +161,7 @@ static lv_color_t charge_ring_color(int soc_pct) {
 ```
 ⇒ SOC > 50 綠 (0,230,118)；21–50 橙 (255,149,10)；0–20 紅 (255,30,56)。**50 歸橙**（`>`，NaviUI.h L56-57 明文）。
 
-#### 2.9.2 模式判定（L3989-3996）
+#### 2.10.2 模式判定（L3989-3996）
 ```c
 const bool actively_charging = car.isChargingNow && !car.chargeComplete && (car.chargeStatusCode != 5u);
 const bool comet = actively_charging && s_ring_px && s_charge_ring_cv;
@@ -144,9 +171,9 @@ const uint16_t total_q4 = (uint16_t)((uint32_t)soc_ring * 4u * 360u / 100u);  //
 - `comet == true` → **彗星帶動畫**（僅真入電時；COMPLETE/STOPPED 唔動）。
 - 否則 → **靜態 SOC 弧**。
 
-#### 2.9.3 彗星帶逐像素（charge_ring_repaint L281-332）
+#### 2.10.3 彗星帶逐像素（charge_ring_repaint）
 ```c
-const uint32_t TAIL_Q4 = (uint32_t)CHARGE_RING_TAIL_DEG * 4u;   // 20°×4 = 80
+const uint32_t TAIL_Q4 = (uint32_t)CHARGE_RING_TAIL_DEG * 4u;   // 預設 40°×4 = 160
 int32_t dist = (int32_t)head_q4 - (int32_t)deg_q4;
 if (dist < 0) dist += 1440;                     // 環上取模（修 §105 bug）
 uint32_t a = 0u;
@@ -156,27 +183,31 @@ out = (a >= 255u) ? tier.full
       : (a == 0u) ? track.full
                   : lv_color_mix(tier, track, (lv_opa_t)a).full;
 ```
-- 頭位（L4077）：`head_q4 = (1440u * (now % CHARGE_RING_SWEEP_MS)) / CHARGE_RING_SWEEP_MS` ⇒ **3 s 一圈（360°/3s = 120°/s），無限循環，無 GAP**。
-- 帶長 20°：頭 = 全 tier 色；頭後 20° 內線性混向軌跡色；20° 外 = 軌跡色。
-- 軌跡色（同 `s_arc_charging` MAIN 同色）：`lv_color_make(0x0b, 0x3a, 0x27)`。
+- 頭位：**相位累積**（§111②，取代 `now % SWEEP` —— 週期一變 modulo 就跳相）：
+  `f = 1 + kW/10`（鉗 4×）、`sweep_ms = CHARGE_RING_SWEEP_MS / f`、`s_ring_phase_deg += 360·dt/sweep_ms`，
+  `dt` 鉗 250 ms；靜態→動畫時由 12 點鐘重新起掃 ⇒ 0 kW 基準 **3 s 一圈**、≥30 kW ⇒ 750 ms 封頂，無限循環、無 GAP。
+- 帶長 40°（§110④，用家「20° 太短」；而家係 NVS 欄 `ring_tail_deg`）：頭 = 全 tier 色；頭後 40° 內線性混向軌跡色；40° 外 = 軌跡色。
+- 軌跡色（§110② 同 tier 暗色版，唔再恆定暗綠）：`charge_ring_track_color()` ⇒ 綠檔 `0x0B3A27`／橙檔 `0x3A2208`／紅檔 `0x3A0D18`。
 
-#### 2.9.4 靜態模式（同一函式 else 分支）
+#### 2.10.4 靜態模式（同一函式 else 分支）
 ```c
 out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
 ```
-`arc_end_q4 = total_q4` = `soc × 4 × 360 / 100` ⇒ 0% 起 12 點鐘順時針至 SOC% 實色分級；其餘軌跡暗綠。
+`arc_end_q4 = total_q4` = `soc × 4 × 360 / 100` ⇒ 0% 起 12 點鐘順時針至 SOC% 實色分級；其餘軌跡色（§2.10.3）。
 
-#### 2.9.5 繪製/推送路徑
-- 1/4° 解析度逐像素 draw buffer（`s_ring_buf` 真相源 + `s_ring_px` LUT, r∈[222,232]）。
-- 彗星動畫幀**繞過 LVGL**：直寫 buffer + 只推本幀改變像素嘅 bbox rect（外擴 2px 安全邊，L4119-4127）。
-- 降級路徑（PSRAM 攞唔起）：`lv_arc_set_angles(s_arc_charging, 0, soc_ring*360/100)` + INDICATOR 色 = 分級色（L4170-4176）。
-- **任何外環提示弧（車門/BSM/轉向/煞車/大燈）或 AP 頂帶可見 ⇒ 退回 canvas 弄髒路徑**（提示弧永遠贏過充電環）。
+#### 2.10.5 繪製/推送路徑
+- 1/4° 解析度逐像素 draw buffer（`s_ring_buf` 真相源 + `s_ring_px` LUT，r∈(R_IN, R_OUT]，預設 218..224）。
+- 彗星動畫幀**繞過 LVGL**：直寫 buffer + 只推本幀改變像素嘅 bbox rect（外擴安全邊）。
+- 降級路徑（PSRAM 攞唔起）：`lv_arc_set_angles(s_arc_charging, 0, soc_ring*360/100)` + INDICATOR 色 = 分級色。
+- **§122 遮蔽口徑**（唔係「一票退回 canvas」）：外環帶**實色弧**（車門 6 區／BSM／轉向／大燈）逐像素遮蔽
+  ——佢哋嘅角度×徑向內環像素唔准直寫（`s_ring_occ[deg]` 記最內徑向級），提示照贏、其餘角度環繼續 60 fps；
+  只有**硬閘**（半透明煞車環／AP 頂帶盒／`s_arc_ap`）先退回 canvas 弄污路徑。
 
-### 2.10 Loading 畫面（未連過線嘅 P 檔）
+### 2.11 Loading 畫面（未連過線嘅 P 檔）
 - **外框環已刪除**（2026-10-19 用家「connecting 介面 取消綠色外框」）：舊 §106 464×464、stroke 8px、0..360 全圓（MAIN (20,30,45) 底軌＋INDICATOR 綠 0x00E676，源碼從冇逐幀改角度 ⇒ 靜態環）成組移除；只刪綠會留返暗藍底軌做「外框」，同指令相反 ⇒ 兩條一齊刪。
 - 文字：`"CONNECTING"` ms_28 白 @CENTER(0,-128)；`"WAITING FOR VEHICLE"` ms_16 (140,170,205) @CENTER(0,-100)。
 
-### 2.11 BLE 除錯面板（naviui_render_ble_debug L2664-2746；僅 HUD_DEBUG_UI，只喺 Loading 盒內）
+### 2.12 BLE 除錯面板（naviui_render_ble_debug L2664-2746；僅 HUD_DEBUG_UI，只喺 Loading 盒內）
 - 1 s 節流；面板 340×180 @CENTER(0,30)、bg (10,16,26) opa 80、border (40,60,85) 1px、r12；label ms_12 (160,220,255)。
 - 行格式（逐字）：
   - `"FW %s\n"`（firmware 字串）
@@ -211,16 +242,23 @@ out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
 - 單位：`int effective_speed = car.speed;` ⇒ **恆 km/h，冇 mph 換算**（註釋：「介面唔顯示 MPH」；`car.speed` 內部即 km/h）。
 - 字體：三位（`>= 100`）uni_270 + letter_space −10；兩位 uni_280 + ls 0。
 - 對齊：`navi_align(s_speed_label, LV_ALIGN_CENTER, three_digit ? -12 : 0, -7)`。
-- HOLD（§144① 用家「取消 HOLD H 的顯示」＝§137 整體退場）：`isHold` 一律 uni_105 `"HOLD"` @CENTER(0,−5)，**同速數有冇 0 無關**；§137 嗰條「`speed == 0` ⇒ 0 位換做 uni_280「H」」已刪（非 HOLD 嘅 0 本來就食下方數字路徑，從未受影響）。進入 HOLD 時 `s_speed_roll.resync()`；`s_kmh_label` HOLD 收起（可見閘 `!isHold` 冇改）。web sim 鏡像 `drive.ts` HOLD 分支。
-- 「km/h」小字：**源碼恆隱藏**（唔顯示；R 檔才有 km/h）。
+- **HOLD 顯示已整體退場（§173，用家「HOLD 介面全面取消」）**：成條 `if (car.isHold)` 分支連 `s_was_hold`
+  一齊刪。演變：§137「`speed == 0` ⇒ uni_280 巨型 H」→ §144①「一律 uni_105 `"HOLD"` @CENTER(0,−5)」→
+  §173 連字帶閘拆清。口徑：`isHold` 只留返**數據模型＋取證欄**（`[UI] hold=`／`[RAW76] hold=`），渲染層
+  構造上再冇消費者 ⇒ 模擬器唔准保留任何「HOLD 換字」狀態（`drive.ts` 舊 HOLD 分支＋`wasHold`、
+  `fsd.ts` 自己發明嘅 `sRollWasHold` 已同期刪走）。
+- 「km/h」小字（§116⑤）：ms_18、`lv_color_make(0x68,0x70,0x7C)`、@CENTER(0,112)、建立時先隱藏；
+  **D 檔且 `s_fsd_opa == 0` 時顯示**（光毯上屏先收起）。⚠ 舊注「源碼恆隱藏」同「HOLD 時收起」兩句已作废
+  （前者冇視 §116⑤ 寫點，後者嘅 `!isHold` 半條閘已連 HOLD 一齊退場）。
 - 滾動（NaviRoll）：
   ```c
-  if (s_was_hold || gear_just_switched)      jumpTo(effective_speed);
+  if (gear_just_switched)                   jumpTo(effective_speed);
   else if (abs(effective_speed - shown) > 6) jumpTo(effective_speed);
   else                                        update(effective_speed, now);
   ```
-  `init(200, 24, 1)`；`car.resyncEpoch` 變更亦 jumpTo；label `"%d"`。
-- tile 快速路徑（L4365-4383）：`want_tile = s_tiles_ready && !car.isHold && s_fsd_opa == 0 && shown >= 10 && shown <= 99` ⇒ 隱藏 label、顯示 strip 影像（只在 `"%d"` 文字不同時重組）；>99 或 HOLD 即釋放回 label。
+  `init(200, 24, 1)`；`car.resyncEpoch` 變更亦 jumpTo；label `"%d"`；N 檔顯示 "N" ⇒ 返 D 前先 `resync()`。
+- tile 快速路徑：`want_tile = s_tiles_ready && s_fsd_opa == 0 && shown >= 10 && shown <= 99` ⇒ 隱藏 label、
+  顯示 strip 影像（只在 `"%d"` 文字不同時重組）；>99 即釋放回 label。§173 後 `!car.isHold` 嗰格已冇。
 
 ### 3.4 R 檔（L4226-4270）
 - 車速大字同 D 檔同字體規則：`"%d"`，>=(100) uni_270 / 兩位 uni_280，ls −10/0，`navi_align(CENTER, speed>=100?-12:0, -7)`。
@@ -481,13 +519,13 @@ out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
 
 ## 7. 源碼搵唔到 / 已停用嘅行為（無得模擬，須再查）
 
-1. **Loading 環動畫**：NavIUI.h 舊註聲稱逐幀變角度，但源碼只建一次、從未改角度 ⇒ 靜態。（2026-10-19：成組環已刪除，見 §2.10。）
+1. **Loading 環動畫**：NavIUI.h 舊註聲稱逐幀變角度，但源碼只建一次、從未改角度 ⇒ 靜態。（2026-10-19：成組環已刪除，見 §2.11。）
 2. **哨兵真 trigger**：`sentryModeState` → 閃光**冇 wiring**；只可手動 `~SENT`。
 3. **倒車測距**：raw76 冇欄位；R 檔只顯示車速，無距離雷達（radarValid 恆 false）。
 4. **角距標記**：cornerRadar* 恆 false ⇒ 舊閘死碼；§115④ 已改由舵角觸發（唔再「永不顯示」）；§140 載體由「◀▶ label」換做自繪實心三角（ms22 冇呢兩粒 glyph，placeholder 空心方＝用家 R 檔相片見到的「兩個方型」）。
 5. **限速牌**：`lim = -1` 停用。
 6. **能耗條 / 驅動模式徽章**：`HUD_AUX_BADGES 0` 唔編譯。
-7. **"CHARGING" 狀態字**：源碼冇此字串（只有 COMPLETE/STOPPED/HHMM LEFT）。
+7. **"CHARGING" 狀態字**：源碼冇此字串（只有 COMPLETE/STOPPED ＋ §174 嘅 `<N> min`／`<H> hr <M> min`，見 §2.9）。
 8. **km↔mile 切換**：充電續航恆 "km"；主速恆 km/h；`unitIsMph` 只影響 FSD defer 啟發式（`eff_speed_75j`），唔影響顯示。
 9. **警告文字膠囊**、**HK 車牌/斑馬線**：源碼冇。
 10. **BMS 6 粒流水點**：註釋明文已取消（L3986）。
