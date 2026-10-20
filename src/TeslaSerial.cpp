@@ -58,8 +58,7 @@ const char* const STOCK_TX_MAC_PREFIXES[] = {
 const size_t STOCK_TX_MAC_PREFIXES_COUNT = sizeof(STOCK_TX_MAC_PREFIXES) / sizeof(STOCK_TX_MAC_PREFIXES[0]);
 
 bool isStockTransmitterHit(const char* name, const char* mac, const char* rawStr, const char* targetMac) {
-    // 1. 防禦性自身廣播過濾：排除 HUD 自己嘅廣播 ("TITA-HUD-NAVI")⇒冇咗佢 HUD 會把自己當原廠發射器。
-    //    （呢個名稱係 iPhone ANCS 導航年代叫 "NAVI"，改名要連 HudBleServer.cpp 同下面三條比對一次過改⇒過濾照留。）
+    // 1. 排除 HUD 自己嘅廣播 ("TITA-HUD-NAVI")，冇咗佢 HUD 會把自己當原廠發射器；呢名同 HudBleServer.cpp 同下面三條比對綁死，改名要一次過（過濾照留）。
     if (name && (strcasestr(name, "-HUD-NAVI") != nullptr || strcasestr(name, "HUD-NAVI") != nullptr)) return false;
     if (rawStr && (strcasestr(rawStr, "-HUD-NAVI") != nullptr || strcasestr(rawStr, "HUD-NAVI") != nullptr)) return false;
 
@@ -237,9 +236,8 @@ void TeslaSerial::diagAddScan(const char* name, const char* mac, int16_t rssi, b
     }
 
 #if FLIGHTLOG_ENABLE
-    // 流暢度：掃描明細行**只走 USB、不入 flash**——littlefs 的 commit（含偶發 4 KB sector erase）會**關閉 cache**，
-    //   而 PSRAM 繪製緩衝與 flash 上嘅 LVGL 字型共用同一個 cache⇒每次日誌寫入都把渲染與推屏同時拖慢數倍。
-    //   故體積最大嘅掃描明細（8–9 行、約 600–700 B/s）不入檔；證據不遺失：每秒 `[BLEDBG] T+...` 狀態行仍保留 `scan=N hit=N retry=..` 計數。
+    // 流暢度：掃描明細行只走 USB、不入 flash——littlefs commit（含 4 KB sector erase）會關閉 cache，而 PSRAM 繪製緩衝同 flash 上嘅 LVGL 字型共用同一個 cache⇒每次寫入拖慢渲染與推屏。
+    //   故體積最大嘅掃描明細不入檔；證據不遺失：每秒 `[BLEDBG] T+...` 狀態行仍保留 `scan=N hit=N retry=..` 計數。
     Stream& scanOut = g_FlightLogSerial.raw();
     scanOut.printf("[BLEDBG] scan#%u %s %s rssi=%d%s\n",
                    (unsigned)m_bleDiag.scanCount, e.name, e.mac, (int)rssi,
@@ -493,11 +491,9 @@ static bool teslaHandleCommandChar(uint8_t c) {
 #endif  // HUD_DEBUG_UI
 }
 
-// 調試通道路由器（USB Serial ＋ BLE 寫特徵共用）：'~' 文字命令只喺 IDLE 認前綴，其餘位元組行 0xA5 0xA5 0x5A ＋ 76-byte 信封狀態機。
-//   信封必要：二進位 raw76 幀入面可以有 '~'/'T'/'S'/'$' 任何 byte，無信封就無法同文字命令可靠分流；100ms 位元組間逾時＝半截封包唔好卡死路由器。
-//   信封係**三粒同位元組**（A5 A5 5A）逐粒核對：第三粒唔啱⇒呢粒可以再當新頭嘅第一粒（A5 A5 A5 5A 都要食到）；漏一粒 byte 就讀唔中 0x5A
-//   ⇒丟幀重新對齊，唔會將錯就錯渲染移位嘅欄位；偽同機率亦由 2 粒（1/65,536）降到 3 粒（1/16,777,216）。
-//   ⚠ 只影響 **USB／BLE 調試通道**：實車 BLE notify 直入 `ingestRaw76`，唔經呢部狀態機。工具端 `hud_simulator.py` 嘅 `ENVELOPE` 同步（3 byte）。
+// 調試通道路由器（USB Serial ＋ BLE 寫特徵共用）：'~' 文字命令只喺 IDLE 認前綴，其餘行 A5 A5 5A 三粒信封＋76-byte 狀態機。
+//   信封必要：raw76 幀可以有 '~'/'T'/'S'/'$' 任何 byte，冇信封就同文字命令分流唔可靠；第三粒唔啱⇒呢粒可再當新頭第一粒（A5 A5 A5 5A 都食到）；漏一粒就讀唔中 0x5A⇒丟幀重新對齊。
+//   ⚠ 100ms 位元組間逾時防半截封包卡死；只影響 USB／BLE 調試通道，實車 notify 直入 ingestRaw76。工具端 hud_simulator.py 嘅 ENVELOPE 一定要同步（3 byte）。
 void TeslaSerial::processStreamByte(uint8_t c) {
     if (teslaHandleCommandChar(c)) return;
 
@@ -652,8 +648,7 @@ void TeslaSerial::emitTeslaDiagLine(const char* basis, uint8_t rawGear, uint8_t 
     const uint8_t bsm_key = (uint8_t)(((s_car.blindSpotLevelLeft & 3u) << 4) |
                                       (s_car.blindSpotLevelRight & 3u));
     // §101⑤：轉向「等級」原值（raw76 indicator 0 OFF／1 暗階段／2 亮階段）都要落欄。
-    //  `Turn:` 係**閃爍相位**（indicator==2 先 1），而 HUD 方向燈改「常亮唔閃」之後
-    //  食嘅係 **level != 0** ⇒ 冇呢欄就分唔到「暗階段訊號冇到」定「到咗但渲染錯」。
+    //  `Turn:`＝閃爍相位（indicator==2 先 1）；方向燈改「常亮唔閃」後食 level != 0 ⇒冇呢欄分唔到「暗階段冇到」定「渲染錯」。
     static uint8_t s_last_turn = 0xFF;
     const uint8_t turn_key = (uint8_t)(((s_car.turnLevelLeft & 3u) << 4) |
                                        (s_car.turnLevelRight & 3u));
@@ -696,9 +691,8 @@ void TeslaSerial::update() {
     while (Serial.available()) {
         processStreamByte((uint8_t)Serial.read());
     }
-    // ② BLE 調試特徵：host task 只入 StreamBuffer，呢度排空走同一路由
-    //   §124：config mode 期間 BLE 已 deinit ⇒ 呢段同下面成條重連引擎一齊閂。
-    //   USB CDC（①）照跑 ⇒ 枱架喺 config mode 仍然可以注入 raw76 幀／`~` 指令。
+    // ② BLE 調試特徵：host task 只入 StreamBuffer，呢度排空走同一路由。
+    //   §124：config mode 期間 BLE 已 deinit⇒呢段同下面成條重連引擎一齊閂；USB CDC（①）照跑⇒枱架仍可注入 raw76 幀／`~` 指令。
     if (s_radioPaused) return;
     {
         uint8_t tmp[64];
@@ -725,11 +719,8 @@ void TeslaSerial::update() {
         connectNimBleTarget((const void*)&s_targetNimbleAddress);
     }
 
-    // ==========================================================================
-    // 單一重連引擎：native NimBLE 掃描（非阻塞；掃描窗 3 s）。
-    //   未連線時最快每 2000 ms 起一輪；自動重連（watchdog）仲要多一條
-    //   「距最後成功封包 >3 s」嘅閘，手動 ~R 直接穿透。
-    // ==========================================================================
+    // 單一重連引擎：native NimBLE 掃描（非阻塞；掃描窗 3 s）；未連線最快每 2000 ms 起一輪。
+    //   自動重連（watchdog）仲要多一條「距最後成功封包 >3 s」嘅閘，手動 ~R 直接穿透。
     if (m_bootConnectPending && !s_car.isLinked) {
         m_bootConnectPending = false;
         m_lastReconnectAttemptMs = now;
@@ -783,10 +774,8 @@ void TeslaSerial::addScanDiag(const char* name, const char* mac, int16_t rssi, b
     diagAddScan(name, mac, rssi, matched);
 }
 
-// 唯一車況鏈路。掃描：active，interval 100 ms／window 50 ms，時長 3 s；
-// 同一輪起掃最快相隔 **2 秒**（見上面重連引擎），兼顧連線成功率與渲染效能。
-// ⚠ callback 用**檔內靜態單例**（§151 連同觀察窗都要食呢一份）：舊寫法每輪起掃都
-//   `new TITAAdvertisedDeviceCallbacks()` 而 deleteCallbacks=false ⇒ 每 2 秒漏一粒。
+// 掃描 active：interval 100 ms／window 50 ms／時長 3 s，同一輪最快隔 2 秒（見上面重連引擎），兼顧連線成功率與渲染效能。
+// ⚠ callback 用檔內靜態單例 s_titaScanCallbacks（§151 連同觀察窗都要食呢份）：唔准每輪起掃 new（deleteCallbacks=false 會漏）。
 static TITAAdvertisedDeviceCallbacks s_titaScanCallbacks;
 
 void TeslaSerial::startNimBleFallbackScan() {
@@ -812,24 +801,14 @@ void TeslaSerial::startNimBleFallbackScan() {
     pScan->start(3, nullptr, false);
 }
 
-// ============================================================================
-// §151 被動觀察窗（P 檔星系雷達用）——射頻擁有權仍然只有一份
-// ----------------------------------------------------------------------------
-// 呢個函式係「雷達可唔可以食射頻」嘅**唯一答案**：所有拒絕條件喺度判，caller 唔准
-// 自己砌第二套「好似射頻閒置」嘅條件（分岔就係 §25⑦ 講嗰類缺陷）。
-//   • 一定要 `s_nimbleClientConnected`：未連線 ⇒ 重連引擎每 2 s 自己起 3 s 窗，
-//     呢度搶單例就係 §25 根因 2 嘅第二版；
-//   • 一定要 `!pScan->isScanning()`：射頻**物理上**俾人掃緊 ⇒ 硬讓（同 LED 閘第一層
-//     同一條規），唔准「插隊」；
-//   • callback 用車況鏈**自己嗰份**（s_titaScanCallbacks）⇒ 窗入面每條 result 照餵
-//     車況鏈匹配／燈帶順風車／scanCount 診斷，冇人可以餓死；
-//   • 刻意**唔做** diagSetState(BLE_SCANNING)：車況鏈狀態語義係「我哋嘅連結」，
-//     被動觀察唔係連結事件；亂 set 會令 LED 讓路閘同 UI 面板講假話。
-// 回 false 係「而家未輪到」，唔係「呢次用咗」⇒ caller（BleGalaxyRadar::radioTick）
-//   構造上唔准更新佢自己嗰份節拍（§25⑤ 反向 throttling 紅線）。
-// ============================================================================
-// ⚠ 成組包喺 HUD_BLEGALAXY：閘 0 ⇒ 呢度一句都唔編譯（照 §24「閘 0 時連 unused
-//   function 都唔留」口徑，先至量到出貨映像對 baseline 嘅真實差值）。
+// §151 被動觀察窗（P 檔星系雷達用）：射頻擁有權仍然只有一份——呢度係「雷達可唔可以食射頻」嘅唯一答案，所有拒絕條件喺度判。
+//   caller 唔准自己砌第二套「好似射頻閒置」條件（分岔就係 §25⑦ 講嗰類缺陷）。四條硬閘：
+//   • 一定要 s_nimbleClientConnected：未連線 ⇒ 重連引擎每 2 s 自己起 3 s 窗，呢度搶單例就係 §25 根因 2 第二版；
+//   • 一定要 !pScan->isScanning()：射頻物理上俾人掃緊 ⇒ 硬讓（同 LED 閘第一層同一條規），唔准「插隊」；
+//   • callback 食車況鏈自己嗰份 s_titaScanCallbacks ⇒ 窗入面每條 result 照餵車況鏈匹配／燈帶順風車／scanCount 診斷，冇人可以餓死；
+//   • 刻意唔做 diagSetState(BLE_SCANNING)：車況鏈狀態語義係「我哋嘅連結」，被動觀察唔係連結事件，亂 set 會令 LED 讓路閘同 UI 面板講假話。
+// 回 false 係「而家未輪到」唔係「呢次用咗」⇒ caller（BleGalaxyRadar::radioTick）構造上唔准更新佢自己嗰份節拍（§25⑤ 反向 throttling 紅線）。
+// ⚠ 成組包喺 HUD_BLEGALAXY：閘 0 ⇒ 呢度一句都唔編譯（照 §24「閘 0 時連 unused function 都唔留」口徑，先至量到出貨映像對 baseline 嘅真實差值）。
 #if HUD_BLEGALAXY
 bool TeslaSerial::requestObservedScanWindow(uint16_t duration_ms) {
     if (s_radioPaused) return false;                 // config mode 已 deinit 棧
@@ -865,18 +844,14 @@ void TeslaSerial::connectNimBleTarget(const void* devPtr) {
         s_titaNimbleClient->setConnectTimeout(6);
     }
 
-    // 連線前強制清殘留：subscribe 失敗／断線後如果唔 disconnect()，NimBLE 棧會
-    //   掛住舊连接（"Client busy, connected to …, id=3"）⇒ 之後每次 connect()
-    //   即刻假失敗，掃描循環永遠連唔返。
+    // 連線前強制清殘留：subscribe 失敗／断線後唔 disconnect()，NimBLE 棧會掛住舊连接 ⇒ 之後每次 connect() 即刻假失敗，掃描循環永遠連唔返。
     if (s_titaNimbleClient->isConnected()) {
         Serial.println("[TeslaBleHost] Stale connection found -> forced disconnect");
         s_titaNimbleClient->disconnect();
     }
 
-    // §優化#7 耗時取證：`connect()` 同「服務／特徵列舉＋subscribe」雨條都係**阻塞**呼叫
-    //   （前者等 GAP 應答、後者逐條等 ATT 回應），而本函式由 taskReadSerial
-    //   （Core 1／pri 5）呼叫 ⇒ 佢塞住嘅每一毫秒都係渲染任務（pri 4）俾搶走嘅時間。
-    //   呢度唔改任何語意，只係把兩段阻塞實名量低：判詞見 `[BLEBLOCK]`。
+    // 耗時取證：`connect()`（等 GAP 應答）同「服務／特徵列舉＋subscribe」（逐條等 ATT 回應）都係阻塞呼叫，而本函式由 taskReadSerial（Core 1／pri 5）呼叫
+    //   ⇒ 佢塞住嘅每一毫秒都係渲染任務（pri 4）俾搶走嘅時間；把兩段阻塞實名量低，判詞見 `[BLEBLOCK]`。
     const uint32_t t_conn0_us = micros();
     // `conn_us` 要喺 `if` **之外**宣告：失敗結尾（else 分支）都要印到呢個數，
     //   唔准只量成功路徑。
@@ -885,9 +860,7 @@ void TeslaSerial::connectNimBleTarget(const void* devPtr) {
         conn_us = micros() - t_conn0_us;
         const uint32_t t_disc0_us = micros();
         Serial.println("[TeslaBleHost] Connected! Discovering V1.70 (4fafc201...) service...");
-        // 只認 4fafc201 服務與 beb5483e 特徵（76-byte raw76 嘅正牌載體）；
-        //   掃唔到就先喺本服務搵第一條可 notify／indicate 嘅特徵，再 fallback 去
-        //   列舉所有服務兜底。
+        // 只認 4fafc201 服務與 beb5483e 特徵（76-byte raw76 正牌載體）；掃唔到先喺本服務搵第一條可 notify／indicate 特徵，再 fallback 列舉所有服務兜底。
         NimBLERemoteService* pSvc = s_titaNimbleClient->getService(NimBLEUUID(TITA_V170_SERVICE_UUID));
         NimBLERemoteCharacteristic* pChr = nullptr;
         if (pSvc) {
@@ -930,8 +903,7 @@ void TeslaSerial::connectNimBleTarget(const void* devPtr) {
                 Serial.printf("[TeslaBleHost] LINK OK! Subscribed: svc=%s chr=%s\n",
                               pSvc ? pSvc->getUUID().toString().c_str() : "(none)",
                               pChr->getUUID().toString().c_str());
-                // §優化#7 取證行：邊個任務、塞咗幾耐。連上之後本行每輪只印一次
-                //   （重連最快 2 s 一輪）⇒ 唔係刷屏源，唔使閘。
+                // 取證行：邊個任務、塞咗幾耐。連上之後本行每輪只印一次（重連最快 2 s 一輪）⇒唔係刷屏源，唔使閘。
                 Serial.printf("[BLEBLOCK] conn=%uus disc_sub=%uus task=%s core=%d\n",
                               (unsigned)conn_us,
                               (unsigned)(micros() - t_disc0_us),
@@ -950,7 +922,7 @@ void TeslaSerial::connectNimBleTarget(const void* devPtr) {
                 return;
             }
         }
-        // §優化#7 取證： subscribe 失敗 ⇒ 成段阻塞都係白食咗嘅渲染時間，照樣實名計。
+        // 取證：subscribe 失敗 ⇒ 成段阻塞都係白食咗嘅渲染時間，照樣實名計。
         Serial.printf("[BLEBLOCK] conn=%uus disc_sub=%uus (subscribe FAILED) task=%s core=%d\n",
                       (unsigned)conn_us, (unsigned)(micros() - t_disc0_us),
                       pcTaskGetName(nullptr), (int)xPortGetCoreID());

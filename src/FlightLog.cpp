@@ -39,11 +39,9 @@ constexpr size_t      LOG_MAX_BYTES = 320 * 1024;
 constexpr size_t      RING_SIZE     = 16384;          // 環形緩衝（吸收開機／掃描期的輸出暴衝）
 constexpr uint32_t    FLUSH_POLL_PERIOD = 50;        // 巡迴週期 (ms)，環空轉時用
 constexpr uint32_t    STAGE_POLL_PERIOD = 20;        // 巡迴週期 (ms)，有資料時用
-// ★ staging 的存在理由 = **降低 littlefs write() 的呼叫頻率**。
-//   每次 write() 都可能觸發頁寫入／元資料 RMW，期間 SPI0 cache 暫停、
-//   PSRAM（LVGL 的繪圖緩衝就在這裡）一起凍結 ⇒ Core 0 渲染被打斷。
-//   瓶頸係呼叫頻率而非流量 ⇒ 宁宁可一批大、也不要頻繁。
-//   環同 staging 都放大到 16 KB，讓「一次 12 KB 的大寫」期間呼叫端仍不會溢出丟日誌。
+// [紅線] staging 嘅存在理由 = 降低 littlefs write() 的**呼叫頻率**（唔係流量）：每次 write() 都可能觸發
+//   頁寫入／元資料 RMW ⇒ SPI0 cache 暫停、PSRAM（LVGL 繪圖緩衝）凍結 ⇒ Core 0 渲染被打斷。
+//   環同 staging 都 16 KB，令「一次 12 KB 大寫」期間呼叫端仍唔會溢出丟日誌。
 constexpr size_t      STAGE_SIZE    = 16384;         // RAM staging（內部 SRAM，不走 SPI0）
 constexpr size_t      STAGE_MIN_BYTES = 12 * 1024;   // staging 達此量才 write()
 constexpr uint32_t    STAGE_MAX_AGE_MS = 20000;      // staging 最舊位元組超過此齡即 write()
@@ -51,11 +49,8 @@ constexpr size_t      FLUSH_MIN_BYTES   = 16 * 1024; // 累積達此量才 flush
 constexpr uint32_t    FLUSH_MAX_AGE_MS  = 30000;     // 再舊的未落盤位元組強制 flush
 constexpr uint32_t    RETRY_PERIOD  = 10000;         // 無檔案時的恢復重試週期 (ms)
 
-// ---- 環形緩衝 ----
-// 刻意用單一生產者／單一消費者模型，不加鎖：
-//   生產者 = 任何呼叫 flightLogWrite 的任務（多個）
-//   消費者 = 背景任務（一個）
-// 多生產者下用臨界區保護寫入索引即可（ESP32 的 portENTER_CRITICAL 極輕量）。
+// ---- 環形緩衝 ---- 生產者 = 任何 flightLogWrite 呼叫端（多個），消費者 = 背景任務（一個）。
+// 多生產者只用 portENTER_CRITICAL 護寫入索引（極輕量）；唔准換成會阻塞嘅 mutex。
 portMUX_TYPE  s_mux = portMUX_INITIALIZER_UNLOCKED;
 char          s_ring[RING_SIZE];
 volatile size_t s_head = 0;      // 寫入位置（生產者）
@@ -63,11 +58,9 @@ volatile size_t s_tail = 0;      // 讀出位置（消費者）
 volatile uint32_t s_dropped = 0; // 環滿或落盤失敗時丟棄的位元組數
 
 volatile bool     s_ready = false;
-// ★ 匯出期間嘅「靜默旗標」：`flightLogDump` 由設到清其間，代理（proxy）唔好再往
-//   USB 印即時輸出（否則即時行會喺 byte 層面插進匯出內容中間，標記碎晒 ⇒ 主機端
-//   分唔清邊段係歷史日誌），鏡像環都同樣暫停（背景任務亦會睺住呢個旗標
-//   自願讓路，唔好再碰 littlefs；繼續入環只會把 `s_dropped` 灌水，
-//   令下次判讀誤以為「環永遠爆」）。
+// [紅線] 匯出期間嘅「靜默旗標」：`flightLogDump` 由設到清其間，代理唔准再往 USB 印即時行、鏡像環都暫停入環
+//   （否則即時行喺 byte 層面插進匯出中間 ⇒ 標記碎晒，主機端分唔清邊段係歷史日誌）。
+//   背景任務睺住呢旗標自願讓路；繼續入環只會把 `s_dropped` 灌水，令判讀誤以為「環永遠爆」。
 volatile bool     s_dumping = false;
 volatile uint32_t s_dumpSuppressed = 0;   // 靜默期間被放棄嘅行數（隨 header 報出）
 File              s_file;
@@ -76,8 +69,7 @@ TaskHandle_t      s_task = nullptr;
 uint32_t          s_nextRetryMs = 0; // 下次允許嘗試恢復的時間點
 
 // ---- RAM staging ----
-// ★ 只有背景任務會碰 littlefs 的寫路徑（見下方 requestFlushAndWait 註解）。
-//   staging 與之相關計數因此都放在檔案層級，讓 sync/dump 與 fallback 共用。
+// [紅線] 只有背景任務碰 littlefs 寫路徑（見 requestFlushAndWait）；呢度放檔案層級係為了俾 sync/dump/fallback 共用。
 char              s_staging[STAGE_SIZE];
 size_t            s_stage_n     = 0;
 uint32_t          s_stage_since = 0;
@@ -85,18 +77,15 @@ size_t            s_pendingFlushBytes = 0;   // 已 write()、尚未 flush() 落
 uint32_t          s_lastFlushMs = 0;
 
 // ---- littlefs 事件計數（要喺**冇 USB** 都睇到）----
-//   `[FLLOG]` 只出 USB ⇒ 實車 log（SPIFFS 匯出）入面冇呢啲行，「littlefs 寫入
-//   ↔ 幀距尖峰」嘅歸因喺真正有問題嘅場景下會失明。故這裡把同一組數字做個
-//   **窗口計數**（取走即清零），由 main.cpp 嘅 `[UI]` 行帶出 —— `[UI]` 行有鏡射入 flash，
-//   匯出就攞得到。計數本身唔印嘢、唔碰 flash，成本四次 32-bit 加數。
+//   `[FLLOG]` 只出 USB ⇒ 實車匯出冇呢啲行 ⇒ 同一組數字做個窗口計數（取走即清零），由 main.cpp 嘅
+//   `[UI]` 行帶出（`[UI]` 有鏡射入 flash）。計數本身唔印嘢唔碰 flash，成本四次 32-bit 加數。
 volatile uint32_t s_evt_wr = 0;         // write() 次數
 volatile uint32_t s_evt_fs = 0;         // flush() 次數
 volatile uint32_t s_evt_busy_ms = 0;    // 窗口內「cache 暫停」總時數
 volatile uint32_t s_evt_max_ms = 0;     // 窗口內單次最長
 
 // ---- 同步請求（單向 handshake，避免兩路徑同時寫 littlefs）----
-//   呼叫端（flightLogSync / flightLogDump）只遞增 s_flushReq 並等背景任務把
-//   s_flushDone 追上來；真正的 write()/flush() 一律由背景任務執行。
+//   呼叫端（flightLogSync / flightLogDump）只遞增 s_flushReq 再等 s_flushDone 追上；write()/flush() 一律由背景任務做。
 volatile uint32_t s_flushReq  = 0;
 volatile uint32_t s_flushDone = 0;
 
@@ -116,13 +105,9 @@ void removeIfExists(const char* path) {
     if (SPIFFS.exists(path)) SPIFFS.remove(path);
 }
 
-// ---- 內部：確保 LOG_PATH 存在 ----
-// ★ 這一支是修復的核心。`SPIFFS.open(path, FILE_APPEND)` 底層是
-//   fopen(path, "a") ⇒ O_WRONLY|O_CREAT|O_APPEND，看起來會建檔，
-//   但 Arduino 的 VFSFileImpl 在「stat 失敗 + 建立失敗」時只印
-//   `fopen(...) failed` 就放棄（vfs_api.cpp:332）。分區滿時就是這條路。
-//   先以 FILE_WRITE（"w"）明確建立，能把「建檔」與「追加」兩件事分開，
-//   失敗點也就可分辨。
+// ---- 內部：確保 LOG_PATH 存在（硬規則① 的落點）----
+// ★ `FILE_APPEND`（"a"）看起來會建檔，但 VFSFileImpl 喺「stat 失敗＋建立失敗」時只印 `fopen(...) failed`
+//   就放棄（vfs_api.cpp:332）—— 分區滿行嘅就係呢條路 ⇒ 先用 `FILE_WRITE`（"w"）明確建檔，建／加分開。
 bool ensureLogFile() {
     if (SPIFFS.exists(LOG_PATH)) return true;
     File f = SPIFFS.open(LOG_PATH, FILE_WRITE);
@@ -132,8 +117,7 @@ bool ensureLogFile() {
 }
 
 // ---- 內部：輪替 boot.log → boot.log.1 ----
-// 先刪 .1（否則 rename 會因目標存在而失敗），再改名。
-// 改名失敗時退而求其次直接刪掉舊檔 —— 日誌不是珍貴資料，開機必須繼續。
+// 先刪 .1（否則 rename 因目標存在而失敗）再改名；改名失敗就直刪舊檔 —— 開機必須繼續。
 void rotateLog() {
     if (s_file) s_file.close();
     removeIfExists(LOG_PREV_PATH);
@@ -151,21 +135,12 @@ void reclaimLogs() {
     removeIfExists(LOG_PREV_PATH);
 }
 
-// ---- 內部：開新檔（必要時先把現有檔輪替為 .1） ----
-// ★ 失敗時會先嘗試回收空間再試一次；仍失敗就回 false 並讓背景任務
-//   以 RETRY_PERIOD 週期自行恢復（見 flightLogTask）。
+// ---- 內部：開新檔（先把現有檔輪替為 .1）---- 失敗先試回收空間，仍失敗回 false 俾背景任務按 RETRY_PERIOD 自恢。
 bool openFresh();
 
 // ---- 內部：恢復用「不輪替」開啟 ----
-// ★ 為什麼恢復不能借用 openFresh()：
-//   openFresh() 的第一步就是 rotateLog()，而 rotateLog() 先刪掉 /boot.log.1
-//   再把 /boot.log 改名。如果本次開機根本未有寫入（檔案 0 B），後果係：
-//     · 上一程留低嘅 /boot.log.1 **被無條件刪走**（證據消失），
-//     · /boot.log.1 變成一個 0 B 空檔，
-//     · 每 RETRY_PERIOD（10 s）重試一次 ⇒ 每 10 s 做一輪 littlefs
-//       remove+rename+create 元資料提交。
-//   元資料震盪會食晒分區嘅可用頁 ⇒ 更頻繁 ENOSPC ⇒ 更多輪替 —— 惡性循環。
-//   所以恢復只應該「攞返一個可寫嘅 handle」，把舊證據留在原處。
+// [紅線] 恢復唔准借用 openFresh()：佢第一步就 rotateLog() ⇒ 本次開機未寫入（檔 0 B）時會無條件刪走上一程留低嘅 /boot.log.1（證據消失），
+//   而且每 RETRY_PERIOD（10 s）做一輪 remove+rename+create 元資料提交 ⇒ 食晒可用頁 ⇒ 更頻密 ENOSPC（惡性循環）。恢復只准「攞返可寫 handle」。
 bool reopenForRecovery() {
     if (!ensureLogFile()) {
         // 真的無空間建新檔時才犧牲日誌（本身已是最後手段）
@@ -179,21 +154,13 @@ bool reopenForRecovery() {
 }
 
 // 恢復連續失敗次數（只有背景任務會碰）
-// ★ 為什麼「不輪替」的恢復一定要有一個升級台階：
-//   分區被孤兒頁食到冇頁可分配時，可以出現「檔案存在但 `open()` 一直失敗」，
-//   成個 boot 都 `bytes=0`。呢種情況下 reopenForRecovery() 自己永遠走唔出，
-//   ⇒ 台階：連續 3 次先轉做「輪替後再試」（保留 .1），再 3 次先轉做
-//     「清掉兩個日誌檔」（最後手段）。每一級都有自己一行 USB 輸出，
-//     事後由 log 本身講出用咗邊一級。
+// [紅線] 「不輪替」嘅恢復一定要有升級台階：孤兒頁食到冇頁可配時會「檔存在但 open() 一直失敗」、成個 boot bytes=0，
+//   reopenForRecovery() 自己走唔出 ⇒ 連續 3 次轉「輪替後再試」（留低 .1），再 3 次轉「清兩個日誌檔」（最後手段）；每級各一行 USB 輸出做事後憑證。
 uint32_t s_recovery_fails = 0;
 
-// ---- 開機狀態：先記低，等日誌通道真的可用時補寫落 flash ----
-// ★ 困難點：`flightLogBegin()` 用嘅 `[FlightLog] …` 系用**真正嘅 HWCDC** 印
-//   （本檔唔鏡射，鏡射反而會造成自我污染），而開機首 1 秒 USB 尚未列舉完成
-//   ⇒ 實測成行被截到淨返 `[FlightLog] SPI`。更要命的是「開唔到檔」嗰次
-//   根本無 flash 日誌可寫 —— 即係最需要同行證據嗰陣，兩個通道同時失效。
-//   所以把開機取得嘅實況（used/total/失敗原因）存喺度，恢復成功嗰一刻
-//   先補落 log：咁 `~L` 匯出就一定會見到「嗰陣點解開唔到檔」。
+// ---- 開機狀態：先記低，等日誌通道可用時補寫落 flash ----
+// [紅線] 本檔唔鏡射 ⇒ `flightLogBegin()` 嘅 `[FlightLog] …` 行用真正 HWCDC 印，而開機首 1 秒 USB 未列舉完（成行會被截）；
+//   「開唔到檔」嗰次更加係兩個通道同時失效 ⇒ 故把 used/total/失敗原因存喺度，恢復成功嗰刻補落 log，`~L` 匯出先睇到「點解開唔到檔」。
 char   s_begin_status[160];
 bool   s_begin_status_logged = false;
 
@@ -211,32 +178,25 @@ void logBeginStatus() {
     flightLogPrintf("%s", s_begin_status);
 }
 
-// staging 寫入失敗時會回頭呼叫 openFresh ⇒ 用旗標擋住重入
-// （否則「輪替前先把 staging 寫進舊檔」與「寫失敗就輪替」會無限互相呼叫）。
+// staging 寫入失敗會回頭呼叫 openFresh ⇒ 旗標擋重入（否則「先倒 staging 再輪替」與「寫失敗就輪替」無限互呼叫）。
 bool s_inOpenFresh = false;
 
 // ---- 內部：把 staging 一次寫進 littlefs ----
-// ★ 流暢度嘅關鍵點：littlefs 的 write() 每呼叫一次，
-//   就可能觸發一頁 flash 程式寫入（期間 SPI0 cache 暫停、雙核凍結）。
-//   所以非 force 時要湊滿 STAGE_MIN_BYTES、或 staging 裡最舊位元組
-//   已等超過 STAGE_MAX_AGE_MS，才真的呼叫一次 write()。
+// [紅線] write() 每呼叫一次就可能觸發一頁 flash 程式寫入（期間 SPI0 cache 暫停、雙核凍結）⇒ 非 force 時要湊滿
+//   STAGE_MIN_BYTES、或 staging 最舊位元組已等超過 STAGE_MAX_AGE_MS，先真的呼叫一次 write()。
 size_t stagingFlush(bool force) {
     if (s_stage_n == 0 || !s_file) return 0;
     if (!force && s_stage_n < STAGE_MIN_BYTES &&
         (uint32_t)(millis() - s_stage_since) < STAGE_MAX_AGE_MS) return 0;
 
     size_t n = s_stage_n;
-    // ★ 儀表：呢一次 write() 期間 SPI0 cache 暫停＝**雙核凍結**，係「偶發半秒」嘅
-    //   頭號候選 ⇒ 把「每次事件＋耗時」直接印出嚟，歸因就變成
-    //   「尖峰有冇同事件對齊、密度夾唔夾」呢種可判嘅嘢。
+    // ★ 儀表：write() 期間 SPI0 cache 暫停＝雙核凍結（「偶發半秒」頭號候選）⇒ 每次事件＋耗時直接印出，用嚟對帳尖峰有冇同事件對齊。
     //   事件密度低係設計使然（門檻：STAGE_MIN_BYTES 12 KB／齡 20 s）。
-    //   ⚠ 本檔冇 `#define Serial g_FlightLogSerial` ⇒ 呢行只出 USB、**唔會入 flash**
-    //     （唔係自己加多一次 cache 停擺）；亦唔准改做 flightLogPrintf（那就係自我污染）。
+    //   [紅線] 本檔冇 `#define Serial g_FlightLogSerial` ⇒ 呢行只出 USB、**唔會入 flash**；亦唔准改做 flightLogPrintf（＝自我污染）。
     const uint32_t t_wr = micros();
     size_t w = s_file.write((const uint8_t*)s_staging, n);
     const uint32_t d_wr_ms = (uint32_t)(micros() - t_wr) / 1000u;
-    // 照樣計數（`s_dumping` 期間都計 —— cache 凍結係真發生咗，
-    //   被靜默嘅只係 USB 嗰一行，唔係事件本身）。
+    // 照樣計數（`s_dumping` 期間都計）：cache 凍結真係發生咗，被靜默嘅只係 USB 嗰一行。
     s_evt_wr++;
     s_evt_busy_ms += d_wr_ms;
     if (d_wr_ms > s_evt_max_ms) s_evt_max_ms = d_wr_ms;
@@ -247,8 +207,7 @@ size_t stagingFlush(bool force) {
         s_bytes += (uint32_t)n;
         s_pendingFlushBytes += n;
     } else {
-        // ★ 必須檢查回傳值：分區滿時 write() 會短寫或回 0，
-        //   若不檢查，s_bytes 會照樣累加而實際位元組早已丟失。
+        // [紅線] 必須檢查回傳值：分區滿時 write() 會短寫或回 0 ⇒ 唔檢查就 s_bytes 照累加、位元組早已丟失。
         s_dropped += (uint32_t)(n - w);
         if ((int32_t)(millis() - s_nextRetryMs) >= 0) {
             s_nextRetryMs = millis() + RETRY_PERIOD;
@@ -262,10 +221,9 @@ size_t stagingFlush(bool force) {
     return w;
 }
 
-// ---- 內部：真正落盤（flush() 是唯一真正觸 flash 的時刻）----
+// ---- 內部：真正落盤（flush() 先係唯一真正觸 flash 的時刻，含偶發 sector erase）----
 void fileFlushNow() {
-    // ★ flush() 先係真正觸 flash 嘅時刻（含偶發 sector erase），同 write() 一樣
-    //   會關 cache。呢度照樣只印 USB，令「事件密度＋耗時」變成可判嘅數。
+    // flush 同 write 一樣會關 cache；呢度照樣只印 USB，令「事件密度＋耗時」變可判嘅數。
     const uint32_t t_fs = micros();
     if (s_file) s_file.flush();
     const uint32_t d_fs_ms = (uint32_t)(micros() - t_fs) / 1000u;
@@ -299,39 +257,25 @@ bool openFresh() {
     return (bool)s_file;
 }
 
-// ---- 背景任務：把環裡的資料批次寫進 flash ----
-// ★★ 為什麼要有一層 RAM staging ★★
-//   差異不在「寫了多少位元組」，而在「呼叫 littlefs 的頻率」：
-//   每次 write() 都可能觸發 littlefs 的快程回寫／元資料 RMW，
-//   而**任何 flash 操作期間 SPI0 cache 暫停 → 雙核凍結**，
-//   Core 0 的 lv_timer_handler 因此從 5–7 ms 劣化成 50–250 ms。
-//   做法：環 → RAM staging（STAGE_SIZE 16 KB），湊滿 STAGE_MIN_BYTES 或最舊位元組
-//   ≥ STAGE_MAX_AGE_MS 才**一次** write()；flush 門檻再放寬到
-//   ≥ FLUSH_MIN_BYTES / ≥ FLUSH_MAX_AGE_MS。
-//   斷電最壞損失：~FLUSH_MAX_AGE_MS（目前 30 s）日誌（取證上可接受，換回渲染流暢度）。
-//
-// ★ littlefs 的寫路徑**只由本任務執行**（單寫者）。需要立即落盤的人
-//   （flightLogSync / flightLogDump）用 s_flushReq 計數器向本任務提出
-//   請求並輪詢等待，不自己動 s_file，避免兩條路徑交錯寫同一個 File。
+// ---- 背景任務：環 → RAM staging → littlefs ----
+// ★ 為什麼要有一層 staging：差異唔係「寫咗幾多位元組」而係「呼叫 littlefs 嘅頻率」——每次 write() 都可能觸發快程回寫／元資料
+//   RMW，而任何 flash 操作期間 SPI0 cache 暫停 ⇒ 雙核凍結，Core 0 嘅 lv_timer_handler 由 5–7 ms 劣化成 50–250 ms。
+//   做法：湊滿 STAGE_MIN_BYTES 或最舊位元組 ≥ STAGE_MAX_AGE_MS 先**一次** write()；flush 門檻再放寬到 ≥FLUSH_MIN_BYTES／≥FLUSH_MAX_AGE_MS。
+// [紅線] littlefs 嘅寫路徑**只由本任務執行**（單寫者）：需要立即落盤嘅人（flightLogSync / flightLogDump）用 s_flushReq 計數器提出請求
+//   並輪詢等待，唔自己動 s_file，避免兩條路徑交錯寫同一個 File。
 void flightLogTask(void*) {
     static char buf[512];
     s_stage_since = millis();
     s_lastFlushMs = millis();
 
     for (;;) {
-        // ★ 匯出期間「自願讓路」（唔好用 vTaskSuspend）：
-        //   dump 會讀 SPIFFS，而本任務可能正**拿著 littlefs 的 FS mutex** 在
-        //   write()/flush() 中途。用 vTaskSuspend 把它凍結在鎖的持有區內，
-        //   dump 的下一次 SPIFFS 呼叫就永遠等不到鎖 —— 徵狀係匯出印到
-        //   `#FLIGHTLOG bytes=…` 之後永久靜止（不是截斷，是死鎖）。
-        //   自願讓路沒有這個窗口：本任務只在完全離開檔案系統的空檔檢查旗標。
-        //   （期間 flightLogWrite 也已暫停入環，所以沒有資料要排。）
+        // ★ [紅線] 匯出期間要「自願讓路」，唔准 vTaskSuspend：本任務可能正揸住 littlefs 嘅 FS mutex 喺 write()/flush() 中途，
+        //   凍結佢喺鎖嘅持有區 ⇒ dump 下次 SPIFFS 呼叫永遠等唔到鎖（徵狀：印咗 `#FLIGHTLOG bytes=…` 之後永久靜止 —— 死鎖，唔係截斷）。
+        //   自願讓路冇呢個窗口：只在完全離開檔案系統嘅空檔檢查旗標（期間 flightLogWrite 已暫停入環，冇資料要排）。
         if (s_dumping) { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
 
-        // ★ 若目前沒有可用檔案（開機時空間不足），週期性嘗試恢復。
-        //   沒有這段，一次 ENOSPC 就會讓日誌永久失效直到下次重開機。
-        //   ★ 用 reopenForRecovery() 而**唔係** openFresh()：見該函式註解
-        //     （輪替會刪走上一程嘅 .1，而且每 10 s 製造一次無意義嘅元資料震盪）。
+        // ★ [紅線] 冇可用檔案（開機時空間不足）就要週期性嘗試恢復：冇呢段，一次 ENOSPC 會令日誌永久失效到下次重開機。
+        //   用 reopenForRecovery() 而**唔係** openFresh()（見該處紅線：輪替會刪走上一程嘅 .1，仲每 10 s 震盪一次元資料）。
         if (!s_file) {
             if ((int32_t)(millis() - s_nextRetryMs) >= 0) {
                 s_nextRetryMs = millis() + RETRY_PERIOD;
@@ -367,13 +311,9 @@ void flightLogTask(void*) {
 
         size_t drained = 0;
 
-        // 環 → staging：一次把整環排空（最多 RING_SIZE），
-        // 讓 write() 的次數只取決於 staging 的水位，不取決於巡迴次數。
-        // ★ 但 `!s_file` 時**完全唔好排空**：stagingFlush() 在 `!s_file` 時直接回 0，
-        //   倒進 staging 就永遠排唔空 ⇒ 後備環一滿就在下面把整批 `s_dropped += n` 即棄。
-        //   留喺環裡反而係最優選擇：環滿嘅策略係「丟新留舊」（見 ringPut），
-        //   所以保住嘅係**最早**嘅開機證據 —— 嗰啲先係真正要睇嘅嘢
-        //   （點解無空間、掛載結果、邊一步開始失敗）。
+        // 環 → staging：一次把整環排空（最多 RING_SIZE），令 write() 次數只決於 staging 水位、唔決於巡迴次數。
+        // ★ [紅線] 但 `!s_file` 時**完全唔准排空**：stagingFlush() 喺 `!s_file` 直接回 0 ⇒ 倒進 staging 就永遠排唔空，後備環一滿
+        //   就喺下面把整批 `s_dropped += n` 即棄。留喺環裡先係最優：環滿策略係「丟新留舊」（見 ringPut）⇒ 保住最早嘅開機證據。
         for (;;) {
             if (!s_file) break;
             size_t n = 0;
@@ -391,22 +331,16 @@ void flightLogTask(void*) {
                 memcpy(&s_staging[s_stage_n], buf, n);
                 s_stage_n += n;
             } else {
-                // 走到這裡代表檔案喺，但 force write 之後仍然放不下
-                // （短寫／剛失效）⇒ 只能棄，絕不溢出緩衝。
+                // 走到這裡＝檔喺度但 force write 之後仍然放不下（短寫／剛失效）⇒ 只能棄，絕不溢出緩衝。
                 s_dropped += (uint32_t)n;
             }
-            // ★ 送件策略維持「水位 12 KB / 齢 20 s」（stagingFlush 內部把關）。
-            //   這裡刻意**不**再加一層外層門檻——實測證明兩者等價，且門檻在
-            //   stagingFlush 內部只有一處，較不會出現兩套數字互相矛盾。
+            // 送件門檻只准存在於 stagingFlush 內部一處（水位 12 KB／齡 20 s）；唔准喺呢度再加外層門檻 ⇒ 兩套數字會互相矛盾。
             stagingFlush(false);
         }
 
-        // 有同步請求（flightLogSync / ~L 匯出）⇒ 立即把 staging 寫進
-        // littlefs 並 flush 落盤，然後才回報「done」。
-        // ★ 環空轉時**不能**順手 force write：注入負載下環大部分時刻是空的，
-        //   空轉即 force 等於每 50 ms 觸一次 littlefs write()，staging 白做
-        //   （實測：這樣仍卡在 2.35 fps，與未分批時同一個數字）。
-        //   送件只認水位（12 KB / 20 s）與明確請求。
+        // 有同步請求（flightLogSync / ~L 匯出）⇒ 先把 staging 寫進 littlefs 並 flush 落盤，然後才回報「done」。
+        // ★ [紅線] 環空轉時唔准順手 force write：空轉即 force ＝每 FLUSH_POLL_PERIOD（50 ms）觸一次 littlefs write()
+        //   ⇒ staging 白做、渲染照塌。送件只認水位（12 KB / 20 s）與明確請求。
         const bool flush_requested = (s_flushReq != s_flushDone);
         if (flush_requested) {
             stagingFlush(true);
@@ -429,15 +363,12 @@ void flightLogTask(void*) {
 
 }  // namespace
 
-// ------------------------------------------------------------------------------
-// 公開介面
-// ------------------------------------------------------------------------------
+// ---- 公開介面 ----
 
 namespace {
 
 // ---- 內部：向背景任務要一次「立即落盤」，並等它做完 ----
-// ★ 不在呼叫端直接寫 littlefs：背景任務與 AT 處理任務同核同優先權，
-//   交錯執行時兩個寫者會把同一個 File 的寫入次序搞亂。
+// [紅線] 唔准喺呼叫端直接寫 littlefs：背景任務同 AT 處理任務同核同優先權 ⇒ 交錯執行會搞亂同一個 File 的寫入次序。
 bool requestFlushAndWait(uint32_t timeout_ms) {
     if (!s_task) return false;
     const uint32_t seq      = ++s_flushReq;
@@ -458,9 +389,7 @@ void flightLogBegin() {
         return;
     }
 
-    // ---- 2. 診斷：先把檔案系統實況印出來 ----
-    // ★ 這幾行是為了讓「分區滿」這種失效下次能一眼看出，而不是只看到
-    //   一句 `fopen failed` 卻無從判斷。
+    // ---- 2. 診斷：先印檔案系統實況 ⇒ 令「分區滿」下次一眼睇到，唔係只淨返一句 fopen failed ----
     {
         size_t total = SPIFFS.totalBytes();
         size_t used  = SPIFFS.usedBytes();
@@ -540,19 +469,15 @@ void flightLogWrite(const char* text) {
     if (!s_ready || !text) return;
     if (s_dumping) { s_dumpSuppressed++; return; }   // 匯出期間暂停鏡像，見 s_dumping 註解
 
-    // 時戳：[T+ss.mmm]  用開機相對時間（裝置沒有 wall clock，且「開機後多久」
-    // 對定位問題比絕對時間更有用）。
+    // 時戳 [T+ss.mmm] 用開機相對時間：裝置冇 wall clock，而「開機後多久」對定位問題比絕對時間有用。
     char stamp[24];
     uint32_t ms = millis();
     snprintf(stamp, sizeof(stamp), "[T+%u.%03u] ",
              (unsigned)(ms / 1000), (unsigned)(ms % 1000));
     const size_t stamp_len = strlen(stamp);
 
-    // ★★ 整筆原子性：環不夠位就**整列丟棄**，絕不寫半截 ★★
-    //   逐位元組 ringPut() 會在環滿時把「時戳／內文」從中間切掉，
-    //   留下 `[T+43.4 ` 這種殘行再接下一條 —— 事後取證時根本分不清那是
-    //   「沒發生」還是「被丟掉」。
-    //   寧缺勿誤同樣適用於日誌：**缺整行**比**半行**有價值得多。
+    // ★★ [紅線] 整筆原子性：環不夠位就**整列丟棄**，絕唔准寫半截 ★★
+    //   逐位元組 ringPut() 喺環滿時會由中間切斷時戳／內文 ⇒ 事後取證分不清「冇發生」定「被丟咗」；日誌同理：缺整行比半行有價值。
     size_t text_len = strlen(text);
     size_t extra    = 0;                    // 內文每个 \n 之後要補一條時戳
     for (const char* p = text; *p; ++p) if (*p == '\n') extra += stamp_len;
@@ -590,8 +515,7 @@ void flightLogSync() {
     // 正常路徑：請背景任務把「環 → staging → littlefs → flash」一口氣推完
     if (requestFlushAndWait(400)) return;
 
-    // 保險：背景任務還沒起來（或卡住）時，由呼叫端自己走一次。
-    //   走到這裡代表 s_task==nullptr，不可能有第二個寫者 ⇒ 不會競爭。
+    // 保險：背景任務未起（s_task==nullptr）時由呼叫端自己走一次 —— 冇第二個寫者 ⇒ 唔會競爭。
     if (!s_file) return;
     static char buf[512];
     for (;;) {
@@ -619,12 +543,9 @@ bool     flightLogReady()   { return s_ready; }
 uint32_t flightLogBytes()   { return s_bytes; }
 uint32_t flightLogDropped() { return s_dropped; }
 
-// 取走並清零「這一段窗口」的 littlefs 事件計數，供 `[UI]` 行的 `fev=` 欄使用。
-// 呼叫端 = TaskDisplay（Core 0）每 2 秒一次，屬**讀取路徑**，不在渲染臨界區內。
-// ⚠ 只准喺 `[UI]` 嗰種週期性視窗用：佢係「取走即清零」，兩處呼叫會互相吞數。
-// ⚠ 計數端（Core 1）嘅 `max` 係非原子 read-modify-write，與這裡的讀清交錯時
-//   最壞情況係「一次事件嘅耗時滑落下一個窗口」。對「事件有幾密／有冇同尖峰對齊」
-//   呢種判讀無影響，故唔值得為佢加多把鎖。
+// 取走並清零「呢一段窗口」嘅 littlefs 事件計數，供 `[UI]` 行嘅 `fev=` 欄使用。
+// ⚠ [紅線] 「取走即清零」⇒ 只准有一個週期性呼叫點（TaskDisplay／Core 0 每 2 s，屬讀取路徑、唔喺渲染臨界區內）；兩處呼叫會互相吞數。
+// ⚠ 計數端（Core 1）嘅 max 係非原子 read-modify-write，同讀清交錯最壞係一次耗時滑落下一窗口 ⇒ 對「密度／有冇對齊尖峰」判讀冇影響，唔值得加鎖。
 void flightLogFlashEventsWindow(uint32_t* wr, uint32_t* fs,
                                 uint32_t* busy_ms, uint32_t* max_ms) {
     uint32_t r_wr, r_fs, r_busy, r_max;
@@ -642,35 +563,24 @@ bool     flightLogDumping() { return s_dumping; }
 
 void flightLogDump(Stream* out) {
     if (!out) return;
-    // ★ 先把 staging 與「已 write 未 flush」的尾貨推到 flash 才讀檔，
-    //   否則匯出會少掉最後一段（最壞一個 STAGE_MAX_AGE／FLUSH_MAX_AGE 窗口）。
-    // ★ 等待窗口俾滿 2 s（requestFlushAndWait）：請求只係遞增計數器，背景任務
-    //   未及處理就讀檔會攞到舊檔案。更重要係**把結果如實寫落 header**
-    //   （`flushed=0` ⇒ 下面 `#=== FILE (n B)` 只係已落盤嘅部分，
-    //   唔准解讀成「成程日誌都喺度」）。寧缺勿誤對統計行同樣適用。
+    // ★ [紅線] 先把 staging 與「已 write 未 flush」嘅尾貨推到 flash 先讀檔，否則匯出少掉最後一段（最壞一個 STAGE_MAX_AGE／FLUSH_MAX_AGE 窗口）。
+    // ★ 等待窗口俾滿 2 s（requestFlushAndWait）：請求只係遞增計數器，背景任務未及處理就讀檔會攞到舊檔案。
+    //   更要緊係把結果如實寫落 header：`flushed=0` ⇒ 下面 `#=== FILE (n B)` 只係已落盤嘅部分，唔准解讀成「成程日誌都喺度」。
     const bool flushed = requestFlushAndWait(2000);
 
-    // ★★★ 匯出期間的「靜默旗標」—— 一定要在印 BEGIN 之前立起 ★★★
-    //   困難點：本函式的 `out` 是**未鏡射**的底層 UART（呼叫端傳 raw() 進來），
-    //   但與此同時，其他任務（渲染、BLE、TeslaSerial）照常在用 `Serial`，
-    //   而 `Serial` 已被巨集換成替身 ⇒ 替身最終也是寫**同一條 HWCDC**。
-    //   於是即時日誌會以位元組為單位插進匯出內容中間 —— 實測 987 行導出
-    //   **沒有一行帶 [T+…] 時戳**（＝讀到的唔係檔案內容而係混雜嘅即時行），
-    //   且 `#FLIGHTLOG BEGIN` 的「#」會被插隊字元吃掉。
-    //   故：靜默期間 ① flightLogWrite() 不再進環（不污染檔案），
-    //             ② 替身的 USB 輸出全部吞掉（不污染匯出）。
-    //   用 RAII 保證任何 return 路徑都會解除靜默 —— 忘記解除＝裝置永久啞巴。
+    // ★★★ [紅線] 匯出期間嘅「靜默旗標」—— 一定要喺印 BEGIN 之前立起 ★★★
+    //   困難點：`out` 係**未鏡射**嘅底層 UART（呼叫端傳 raw() 進來），但其他任務（渲染／BLE／TeslaSerial）照常用 `Serial`＝已被巨集換成替身
+    //   ⇒ 最終都寫同一條 HWCDC：即時行會以位元組為單位插進匯出內容中間，連 `#FLIGHTLOG BEGIN` 嘅「#」都會被插隊字元吃掉。
+    //   故靜默期間 ① flightLogWrite() 唔再進環（唔污染檔案）② 替身嘅 USB 輸出全部吞掉（唔污染匯出）；
+    //   RAII 保證任何 return 路徑都解除靜默 —— 忘記解除＝裝置永久啞巴。
     s_dumping = true;
     s_dumpSuppressed = 0;
     struct DumpGuard { ~DumpGuard() { s_dumping = false; } } dump_guard;
 
-    // ★ 不再 vTaskSuspend 寫者任務 —— 見 flightLogTask 頂部說明：把它凍結在
-    //   littlefs 呼叫中途會讓本函式的 SPIFFS 呼叫死鎖。改成 s_dumping 讓它
-    //   自願讓路（期間也沒有新資料要排，因為 flightLogWrite 已暫停入環）。
+    // 唔准 vTaskSuspend 寫者任務（凍結喺 littlefs 中途＝本函式 SPIFFS 死鎖，見 flightLogTask 頂部紅線）；靠 s_dumping 自願讓路。
 
-    // 先印統計，讓主機端知道完整性
-    // ★ BEGIN 必須由本函式印（在 s_dumping 保護之下），不能交給呼叫端：
-    //   立旗標之前印出的標記仍可能被插隊字元吃掉「#」。
+    // 先印統計，俾主機端知道完整性。
+    // ★ [紅線] BEGIN 必須由本函式喺 s_dumping 保護之下印，唔准交俾呼叫端：立旗標之前印出嘅標記仍會被插隊字元吃掉「#」。
     out->println("#FLIGHTLOG BEGIN");
     out->printf("#FLIGHTLOG bytes=%u dropped=%u ready=%d flushed=%d\n",
                 (unsigned)s_bytes, (unsigned)s_dropped, s_ready ? 1 : 0,
@@ -684,12 +594,8 @@ void flightLogDump(Stream* out) {
         File f = SPIFFS.open(path, FILE_READ);
         if (!f) continue;
         out->printf("#=== FILE %s (%u B) ===\n", path, (unsigned)f.size());
-        // ★★ 節流是**必需**的，不是禮貌 ★★
-        //   main.cpp 把 USB CDC 設成 `setTxTimeoutMs(0)`（非阻塞、環滿即丟），
-        //   這是渲染路徑的核心防禦，但對匯出是反效果：一次性灌 256 B 進
-        //   已滿的 TX 環 ⇒ 位元組直接在裝置端消失（實測 5,299 B 的檔案只收到
-        //   ~1.4 KB，且缺的是**中段**）。故每塊寫完就 flush 並讓出 2 ms，
-        //   把速率壓到約 128 KB/s —— 640 KB 上限也只要 ~5 s，主機端逾時 180 s。
+        // ★★ [紅線] 節流係必需、唔係禮貌：main.cpp 把 USB CDC 設成 `setTxTimeoutMs(0)`（非阻塞、環滿即丟）⇒ 一次性灌 256 B 進已滿嘅 TX
+        //   環，位元組直接喺裝置端消失（缺嘅係中段）。每塊寫完就 flush ＋讓出 2 ms ⇒ 速率壓到約 128 KB/s：640 KB 上限約 5 s，主機端逾時 180 s。
         while (f.available()) {
             uint8_t chunk[256];
             size_t n = f.read(chunk, sizeof(chunk));
@@ -707,14 +613,9 @@ void flightLogDump(Stream* out) {
 }
 
 void flightLogClear() {
-    // ★ 這一支同時是「空間耗盡後的復原指令」：
-    //   清掉兩個日誌檔 ⇒ 立刻釋出空間 ⇒ 下次 openFresh() 就會成功。
-    //   staging 屬於「被清掉的內容」⇒ 一併作廢（呼叫端明確要求抹除）。
-    //
-    // ⚠ 但「清檔就能騰出空間」只對**檔案本身佔用**有效，對 littlefs 的
-    //   **孤兒頁**無效：`reclaimLogs()` 一次只能釋出日誌檔實際佔用嘅空間，
-    //   剩低嘅元資料頁刪唔甩。呢種狀態下 `~C` **唔係**解藥，得返 `~F`
-    //   （見 flightLogFormatPartition）。
+    // ★ [紅線] 呢支同時係「空間耗盡後嘅復原指令」：清掉兩個日誌檔 ⇒ 即刻釋出空間 ⇒ 下次 openFresh() 就會成功；
+    //   staging 屬「被清掉的內容」⇒ 一併作廢（呼叫端明確要求抹除）。
+    // ⚠ 「清檔就騰到空間」只對**檔案本身佔用**有效，對 littlefs **孤兒頁**無效（元資料頁刪唔甩）⇒ 嗰種狀態下 `~C` 唔係解藥，得返 `~F`。
     s_stage_n = 0;
     s_pendingFlushBytes = 0;
     reclaimLogs();
@@ -727,9 +628,8 @@ void flightLogClear() {
 }
 
 bool flightLogFormatPartition(bool execute) {
-    // 輸出走**未鏡射**嘅底層 UART：本指令通常喺「寫唔到 log」嗰陣先用，
-    // 若改用鏡射嘅 `Serial`，前兩行（尤其「format 之前嘅實況」）會因為
-    // 無檔可寫而永遠睇唔到 —— 而嗰一行正正係用家決定「值唔值得落刀」嘅依據。
+    // [紅線] 輸出必須走**未鏡射**嘅底層 UART：本指令通常喺「寫唔到 log」嗰陣先用，改用鏡射 `Serial` 就因冇檔可寫而永遠睇唔到
+    //   「format 之前嘅實況」—— 而嗰一行正正係用家決定值唔值得落刀嘅依據。
     FlightLogUnderlying& out = g_FlightLogSerial.raw();
 
     const uint32_t used_before = (uint32_t)SPIFFS.usedBytes();
@@ -743,11 +643,9 @@ bool flightLogFormatPartition(bool execute) {
     }
     out.printf("[FlightLog] ~F: SPIFFS %u/%u B used, log content only %u B\n",
                (unsigned)used_before, (unsigned)total, (unsigned)on_disk);
-    // ⚠ used 遠大過 content ⇒ 分區俾 littlefs 孤兒頁食滿，`~C` 清檔收唔返。
-    //   呢個係**唯一**睇得出孤兒頁嘅方法（littlefs 冇暴露孤兒頁數）。
+    // ⚠ used 遠大過 content ⇒ 分區俾 littlefs 孤兒頁食滿（`~C` 清檔收唔返）；呢個亦係唯一睇得出孤兒頁嘅方法（littlefs 冇暴露孤兒頁數）。
     if (!execute) {
-        // `~F`（冇參數）= 只報告、不落刀。format() 會抹走成個分區嘅日誌，
-        // 而抹完係唔可逆嘅 ⇒ 一定要用家明確送 `~F=GO` 先做。
+        // `~F`（冇參數）＝只報告唔落刀：format() 抹走成個分區嘅日誌、不可逆 ⇒ 一定要用家明確送 `~F=GO` 先做。
         out.println("[FlightLog] ~F: 只做報告，無格式化（要落刀請送 ~F=GO）");
         return false;
     }
@@ -758,10 +656,8 @@ bool flightLogFormatPartition(bool execute) {
     const bool ok = SPIFFS.format();
     s_bytes = 0;
 
-    // ★ format() 之後個 FS 仲 mount 住冇？呢度唔好假設 —— arduino-esp32 嘅
-    //   `LittleFSFS::format()` 直接call `esp_littlefs_format()`，本專案用嘅
-    //   SDK 係預編譯 lib，睇唔到佢會唔會 remount。所以用**量度**代替斷言：
-    //   即場再開一次檔，成功與否同埋 used 有冇跌落嚟，一併印俾用家。
+    // ★ format() 之後 FS 仲 mount 住冇？唔好假設：本專案嘅 SDK 係預編譯 lib，睇唔到 `LittleFSFS::format()` 會唔會 remount
+    //   ⇒ 用**量度**代替斷言：即場再開一次檔，成功與否同埋 used 有冇跌落嚟，一併印俾用家。
     const bool reopened = reopenForRecovery();
     s_ready = reopened;
     s_recovery_fails = 0;
@@ -773,17 +669,10 @@ bool flightLogFormatPartition(bool execute) {
     return ok && reopened;
 }
 
-// ------------------------------------------------------------------------------
-// FlightLogSerial::printf
-// ------------------------------------------------------------------------------
-// ★ varargs 只能被消費一次 —— 不能「先 vsnprintf 給 flash，再原樣轉發給 uart」，
-//   因為 va_list 已經被第一個 vsnprintf 走訪過。正確做法是**只格式化一次**，
-//   再分別「寫 flash」與「把已組好的字串印到 uart」。
-//
-// ★ 型別是**模板參數**：成員函式定義在 .cpp 時，模板類別的成員必須寫成
-//   `FlightLogSerialT<UnderlyingT>::printf`。這裡直接用具名別名
-//   FlightLogSerial（= FlightLogSerialT<FlightLogUnderlying>）的展開形式，
-//   同時保留模板寫法，讓任何實例化都能連結到。
+// ---- FlightLogSerial::printf ----
+// ★ [紅線] varargs 只能被消費一次（va_list 已被第一個 vsnprintf 走訪過）⇒ 只准**格式化一次**，再分別「寫 flash」與「把已組好嘅字串印到 uart」。
+// ★ 型別係**模板參數**：成員函式定義喺 .cpp 時，模板類別成員必須寫成 `FlightLogSerialT<UnderlyingT>::printf`；
+//   呢度用具名別名 FlightLogSerial（= FlightLogSerialT<FlightLogUnderlying>）嘅展開形式，同時保留模板寫法，令任何實例化都能連結。
 template <typename UnderlyingT>
 size_t FlightLogSerialT<UnderlyingT>::printf(const char* fmt, ...) {
     char buf[256];
@@ -794,8 +683,7 @@ size_t FlightLogSerialT<UnderlyingT>::printf(const char* fmt, ...) {
     if (n < 0) return 0;
 
     flightLogWrite(buf);
-    // 匯出期間要吞掉 USB 輸出，否則這條即時行會插進 dump 的位元組流中；
-    // 回傳格式化長度（「假裝寫咗」），讓呼叫端的長度判斷行為不變。
+    // 匯出期間吞掉 USB 輸出（否則呢條即時行會插進 dump 嘅位元組流）；回傳格式化長度＝「假裝寫咗」，呼叫端長度判斷行為不變。
     if (flightLogDumping()) return (size_t)n;
     return m_u.print(buf);   // 不重複格式化，直接輸出已組好的字串
 }
