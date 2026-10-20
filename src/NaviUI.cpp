@@ -5002,31 +5002,101 @@ void NaviUI::update(const TeslaCarStatus& car) {
     //   updateTelemetry 只推幾何、唔碰 buffer；有幀上屏由 flush 掛鉤 composite() 搭順風車，
     //   閒置幀先由 present() 用環直寫同款全寬 Y-band 補推（§106h 枱架實證零凹口 ⇒
     //   唔准喺呢度加第二份 cache 寫回口徑）。
-    // §149：G 來源＝raw76 總線真值 accelLongitudinal/accelLateral（÷30≈G，刻度待板 A/B）；
-    //   舵角推算路徑已刪 ⇒ car.steeringAngle 本段冇用。
+    // §149：G 來源＝raw76 總線真值 accelLongitudinal/accelLateral（÷30≈G，刻度待板 A/B）。
+    // §159（用家實車判詞②「只有向前加速有 G force 反應」）：真值優先**唔撤**，但加一條
+    //   推算兜底餵口 ⇒ raw76 橫向嗰欄構造上近零時，由「舵角＋車速」補一份同刻度嘅數。
+    //   ⚠ 仲裁（一次取大）寫死喺 CyberStarfield.cpp，呢度唔准判邊個贏／唔准自己 EMA：
+    //     EMA 喺星場入面做一次就夠，做兩次＝τ 翻倍＝又一份口徑。
+    //   ⚠ 呢度複用 GM_*／FSD_STEER_CEIL_DEG 三組常數（NaviUI.h:141-152 全部**冇** #if 保護，
+    //     §148 撤回嘅係 G 球設計唔係刻度）⇒ 同一條物理式，唔砌第二份。
+    {
+        static int      s_cs_fb_v_prev = -1;
+        static uint32_t s_cs_fb_v_seen_ms = 0;
+        static int8_t   s_cs_fb_lon = 0;
+        static uint32_t s_cs_fb_lon_ms = 0;
+        static int8_t   s_cs_fb_lat = 0;
+
+        if (car.gear != 'D') {
+            // 場未跑 ⇒ 釋放樣本＋歸零：下次入場由「冇推算值」起手，
+            //   唔准帶住上一段行程嘅陳舊 Δv（§141 登記過「跨隱藏期陳舊值」呢類陷阱）。
+            s_cs_fb_v_prev = -1;
+            s_cs_fb_v_seen_ms = 0;
+            s_cs_fb_lon = 0;
+            s_cs_fb_lon_ms = 0;
+            s_cs_fb_lat = 0;
+        } else {
+            // —— 縱向：Δv/Δt（車速欄係整數 km/h ⇒ 天生係「衝量」，過咗新鮮期當冇數）——
+            //   tic = G·30 = (Δv/3.6)/(dt/1000·9.81)·30 = Δv·849.1/dt ⇒ 整數式 Δv·849/dt
+            //   （截斷誤差 0.01% 級，屬調參級；唔准為呢 0.01% 落浮點）。
+            if ((int)car.speed != s_cs_fb_v_prev) {
+                if (s_cs_fb_v_prev >= 0 && s_cs_fb_v_seen_ms != 0) {
+                    const uint32_t dtv = (uint32_t)(now - s_cs_fb_v_seen_ms);
+                    if (dtv >= GM_MIN_DT_MS && dtv <= GM_MAX_DT_MS) {
+                        int32_t tic = ((int32_t)car.speed - s_cs_fb_v_prev) * 849 / (int32_t)dtv;
+                        if (tic > 127) tic = 127; else if (tic < -127) tic = -127;
+                        s_cs_fb_lon = (int8_t)tic;
+                        s_cs_fb_lon_ms = now;
+                    } else if (dtv > GM_MAX_DT_MS) {
+                        s_cs_fb_lon_ms = 0;      // 陳舊對（熄屏返嚟）：寧可冇數，唔造假 G
+                    }
+                }
+                s_cs_fb_v_prev = (int)car.speed;
+                s_cs_fb_v_seen_ms = now;
+            }
+            if (s_cs_fb_lon_ms != 0 &&
+                (uint32_t)(now - s_cs_fb_lon_ms) >= GM_SAMPLE_HOLD_MS) {
+                s_cs_fb_lon = 0;                 // 衝量退場：一次 Δv 唔准講成持續 G
+                s_cs_fb_lon_ms = 0;
+            }
+            // —— 橫向：v²·tanδ/L（連續量 ⇒ 每幀算，穩態過彎舵角恆定都照樣有數）——
+            //   ⚠ 唔准用「舵角有冇變化」判新唔新鮮（穩態彎＝冇變化＝會構造上誤殺）。
+            float steer = (float)car.steeringAngle;
+            if (steer > FSD_STEER_CEIL_DEG) steer = FSD_STEER_CEIL_DEG;      // 訊號衛生（紅線 3：
+            else if (steer < -FSD_STEER_CEIL_DEG) steer = -FSD_STEER_CEIL_DEG;  // 只借用，唔碰光毯幾何）
+            const float v_mps = (float)car.speed / 3.6f;
+            const float delta_front = steer / GM_STEER_RATIO;              // 前輪角（度）
+            float g_lat = (v_mps * v_mps) *
+                          tanf(delta_front * 0.01745329252f) / (GM_WHEELBASE_M * 9.81f);
+            if (g_lat > 3.0f) g_lat = 3.0f;        // 同 CS_G_CEIL_Q8（±3.0 G）同寬 ⇒ tic ≤ 90
+            else if (g_lat < -3.0f) g_lat = -3.0f;
+            //   符號口徑（餵方定義，星場唔再反）：舵角＋＝向右彎＝橫 G＋；
+            //   星場出廠 CS_LAT_SIGN=−1 ⇒ 場向左飄＝「行虛擬力方向」（用家判詞②）。
+            s_cs_fb_lat = ((int)car.speed < CS_FB_MIN_SPEED_KMH)
+                        ? 0 : (int8_t)(g_lat * 30.0f);
+        }
+        CyberStarfield::set_g_fallback(s_cs_fb_lon, s_cs_fb_lat);
+    }
     CyberStarfield::updateTelemetry((uint16_t)car.speed, (uint8_t)car.gear, now,
                                     car.accelLongitudinal, car.accelLateral);
     CyberStarfield::present(now);
 #if HUD_DEBUG_UI
-    // 1 Hz 取證：rl=/rr=（總線 raw tic）同 lvl=/lat=/lon= 一齊睇 ⇒ 刻度（÷30）啱唔啱
-    // 就以滑桿对帳；判「有冇拖累前景」照 [FRAMESTAT]。
-    // §155 加三欄成本/行為賬（用家判詞「看不見／等於冇效果」要可判，唔准靠眼）：
-    //   §158：**sf= 語義再改一次**——平行剪切場入面 sf 就係「深度 1.0 時嘅丝長 px」
-    //     （0..CS_LEN_MAX=72），唔再係 §156/§157 嗰個 0..200 繪製係數；判據跟住變：
-    //     sf 必須跟 **|rl|** 連續爬（0 tic ⇒ sf=0＝圓點），**唔准跟車速**（速度只入流速，
-    //     舊版嘅速度加性底就係「放射圖案永遠喺度」嘅真兇）。
-    //     **ext= = sf/CS_LEN_EXT_STEP(12)** ⇒ 0..6，純取證桶、唔係繪製輸入。
+    // 1 Hz 取證：rl=/rr=（總線 raw tic）同 el=/er=（仲裁**之後**嘅目標）一齊睇 ⇒
+    //   「刻度 ÷30 啱唔啱」同「呢一幀究竟係 raw76 定兜底上場」兩條數一次過對帳：
+    //   el≈rl ⇒ raw76 食住；el 同 rl 冇關 ⇒ 兜底頂上去（改 CS_FB_MIN_Q8 就睇呢兩欄）。
+    // 判「有冇拖累前景」照 [FRAMESTAT]。
+    // §155 三欄成本/行為賬（用家判詞「看不見／等於冇效果」要可判，唔准靠眼）：
+    //   §158 sf= ＝「深度 1.0 時嘅丝長 px」（0..CS_LEN_MAX=72）；§159 起佢食**合矢量** |G|
+    //     ⇒ 判據由「跟 |rl| 爬」升級做「跟 max(|rl|,|rr|) 爬」，**橫滑桿單獨推都要有數**
+    //     （呢條先係用家判詞③「20–30 km/h 轉彎冇反應」嘅收口證據欄）；0 tic ⇒ sf=0＝圓點，
+    //     **唔准跟車速**（速度只入流速，舊版嘅速度加性底就係「放射圖案永遠喺度」嘅真兇）。
+    //     ext= = sf/CS_LEN_EXT_STEP(12) ⇒ 0..6，純取證桶、唔係繪製輸入。
+    //   §159 mag=/vy= ＝|flow| 同帶號 Y 流速（行號 space：vy>0 向下掃、vy<0＝落煞向上掃）⇒
+    //     判「G 反方向有冇生效」有數睇，唔使靠眼；|vy| 恆等 mag（唔係第二份物理）。
     //   rows= 本幀推送帶高 ⇒ ×0.06 ms/行（§131 模型）就係星場嘅推送賬；
     //   px= 自上次印行以來嘅光柵嘗試粒數（即「粒/秒」）⇒ 光柵賬，讀後歸零。
     static uint32_t s_cs_log_ms = 0;
     if (s_cs_log_ms == 0 || (uint32_t)(now - s_cs_log_ms) >= 1000u) {
         s_cs_log_ms = now;
-        Serial.printf("[CS] lon=%d lat=%d lvl=%d act=%d v=%d rl=%d rr=%d sf=%d ext=%d rows=%d px=%lu\n",
+        Serial.printf("[CS] lon=%d lat=%d lvl=%d act=%d v=%d rl=%d rr=%d el=%d er=%d "
+                      "sf=%d ext=%d mag=%d vy=%d rows=%d px=%lu\n",
                       CyberStarfield::gLonQ8(), CyberStarfield::gLatQ8(),
                       CyberStarfield::level(), (int)CyberStarfield::isActive(),
                       (int)car.speed, (int)car.accelLongitudinal, (int)car.accelLateral,
+                      CyberStarfield::effLonQ8() * 15 / 128, CyberStarfield::effLatQ8() * 15 / 128,
                       CyberStarfield::streakF(),
-                      CyberStarfield::extLadder(), CyberStarfield::lastBandRows(),
+                      CyberStarfield::extLadder(),
+                      CyberStarfield::flowMagQ8() >> 8, CyberStarfield::vyQ8() >> 8,
+                      CyberStarfield::lastBandRows(),
                       (unsigned long)CyberStarfield::drainPixelStat());
     }
 #endif  // HUD_DEBUG_UI
