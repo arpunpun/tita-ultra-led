@@ -8,7 +8,7 @@
 
 #include <stddef.h>
 #include "esp_attr.h"
-#include "HudSincos.h"          // 全倉唯一一份 1024 點 Q14 弦表＋HUD_TH_PER_PX_Q16
+#include "HudSincos.h"          // 全倉唯一一份 1024 點 Q14 弦表＋HUD_TH_PER_PX_Q16＋hud_clampi
 
 // ----------------------------------------------------------------------------
 // 16 級實色 LUT（鐵律 4：查表即色，冇混合）。索引 0＝最暗、15＝最亮；DC 冰青／AC 霓虹綠。
@@ -80,10 +80,6 @@ static inline uint32_t cf_rng32(void) {
     return s_rng;
 }
 
-static inline int cf_clampi(int v, int lo, int hi) {
-    return v < lo ? lo : (v > hi ? hi : v);
-}
-
 // 環帶判定（鐵律 2：平方比較，唔開根號）：①幾何閘 90²≤r²≤216² ⇒ hero(R<88)＋SOC 環(218..224)構造上碰唔到；閱讀區保護交②黑像素閘。
 static inline bool cf_in_band(int x, int y) {
     const int dx = x - CF_C, dy = y - CF_C;
@@ -139,7 +135,7 @@ void ChargeEnergyField::updateField(int32_t power_kw_q8, int on, uint32_t now_ms
     uint32_t dt = (s_last_now_ms == 0) ? 16u : (uint32_t)(now_ms - s_last_now_ms);
     s_last_now_ms = now_ms;
     s_frame_id++;                                  // 幀號（self-erase 判「同幀唔准重擦」）
-    dt = (uint32_t)cf_clampi((int)dt, 8, 250);     // 幀距鉗位（同 §106 環／CS 口徑）
+    dt = (uint32_t)hud_clampi((int)dt, 8, 250);     // 幀距鉗位（同 §106 環／CS 口徑）
 
     if (power_kw_q8 < 0) power_kw_q8 = 0;
     if (power_kw_q8 > CF_KW_CEIL_Q8) power_kw_q8 = CF_KW_CEIL_Q8;
@@ -177,7 +173,7 @@ void ChargeEnergyField::updateField(int32_t power_kw_q8, int on, uint32_t now_ms
     // —— 三口徑分工：kw 推流速＋尾長；r 推色階；時間只推呼吸環 ——
     s_vr_q8 = CF_V_R_BASE_Q8 + (int32_t)((power_kw_q8 * CF_V_R_NUM) / CF_V_R_DEN);
     s_vt_q8 = CF_V_T_BASE_Q8 + (int32_t)((power_kw_q8 * CF_V_T_NUM) / CF_V_T_DEN);
-    s_tail_px = cf_clampi(CF_TAIL_BASE +
+    s_tail_px = hud_clampi(CF_TAIL_BASE +
                           (int)((power_kw_q8 * CF_TAIL_NUM) / CF_TAIL_DEN),
                           CF_TAIL_BASE, CF_TAIL_MAX);
     s_cells = s_tail_px / CF_TAIL_CELL_PX;
@@ -189,7 +185,7 @@ void ChargeEnergyField::updateField(int32_t power_kw_q8, int on, uint32_t now_ms
                                            / CF_HALO_PERIOD_MS);
         const int32_t s14 = (int32_t)hud_sin_q14(th_q16);        // ±16384
         s_halo_off = (s14 * CF_HALO_AMP_PX) >> 14;               // −2..+2 px
-        s_halo_li = cf_clampi(CF_HALO_LI_BASE - (int)s_halo_off, 0, CF_LEVELS - 1);
+        s_halo_li = hud_clampi(CF_HALO_LI_BASE - (int)s_halo_off, 0, CF_LEVELS - 1);
     }
 
     // —— 逐粒推進（每粒兩條乘加＋一次除法）——
@@ -236,7 +232,7 @@ static inline uint16_t cf_cell_col(const uint16_t* lut, int i, int cells, int li
     int k;
     if (i == 0) k = li + CF_HEAD_CORE_BOOST;
     else        k = li - (i * li) / (cells > 0 ? cells : 1);
-    return lut[cf_clampi(k, CF_DRAW_MIN_LI, CF_LEVELS - 1)];
+    return lut[hud_clampi(k, CF_DRAW_MIN_LI, CF_LEVELS - 1)];
 }
 
 // 向心螺旋一筆：格 k 喺「半徑 +2k px、角度 −k·dth」⇒ 尾拖喺頭外後方（逆螺旋），即「被吸落核心」嘅痕。
@@ -304,14 +300,14 @@ static void cf_paint_slice(uint16_t* buf, int y_base, int y_first, int y_last) {
         int lo = CF_SCREEN, hi = -1;
         cf_cells(buf, y_base, y_first, y_last, p.pr_q8, p.pth, p.pcells, p.pdth,
                  p.pli, p.plut ? s_lut_dc : s_lut_ac, 1, &lo, &hi);
-        if (cf_clampi(lo, 0, CF_SCREEN - 1) >= y_first &&
-            cf_clampi(hi, 0, CF_SCREEN - 1) <= y_last) p.pdrawn = 0;
+        if (hud_clampi(lo, 0, CF_SCREEN - 1) >= y_first &&
+            hud_clampi(hi, 0, CF_SCREEN - 1) <= y_last) p.pdrawn = 0;
     }
     if (s_halo_drawn && s_halo_phid != s_frame_id) {
         const uint16_t hcol = (s_halo_plut ? s_lut_dc : s_lut_ac)[s_halo_pli];
         cf_circle(buf, y_base, y_first, y_last, (int)s_halo_pr, hcol, 1, nullptr, nullptr);
-        if (cf_clampi(CF_C - s_halo_pr, 0, CF_SCREEN - 1) >= y_first &&
-            cf_clampi(CF_C + s_halo_pr, 0, CF_SCREEN - 1) <= y_last) s_halo_drawn = 0;
+        if (hud_clampi(CF_C - s_halo_pr, 0, CF_SCREEN - 1) >= y_first &&
+            hud_clampi(CF_C + s_halo_pr, 0, CF_SCREEN - 1) <= y_last) s_halo_drawn = 0;
     }
     if (!drawing) return;
 
@@ -323,7 +319,7 @@ static void cf_paint_slice(uint16_t* buf, int y_base, int y_first, int y_last) {
         if (!p.visible) continue;
         const int r_px = (int)(p.r_q8 >> 8);
         //   色階由半徑單調推（越近核心越亮）；上限食 s_level-1 再扣頭部 2×2 嘅 CF_HEAD_CORE_BOOST 預留 ⇒ 淡入頭唔會一堆核心頂死。
-        const int li = cf_clampi((CF_R_OUT - r_px) >> CF_LI_SHIFT,
+        const int li = hud_clampi((CF_R_OUT - r_px) >> CF_LI_SHIFT,
                                  0, s_level - 1 - CF_HEAD_CORE_BOOST);
         if (li < CF_DRAW_MIN_LI) continue;                 // 淡出中：呢粒已黑到唔使畫
         cf_cells(buf, y_base, y_first, y_last, p.r_q8, p.th, p.cells, p.dth,
@@ -337,7 +333,7 @@ static void cf_paint_slice(uint16_t* buf, int y_base, int y_first, int y_last) {
         if (s_halo_drawn && s_halo_phid != s_frame_id) { /* 本幀唔准畫新環 */ }
         else {
             const uint16_t hr = (int16_t)(CF_HALO_R + (int)s_halo_off);
-            const int li = cf_clampi(s_halo_li, 0, s_level - 1);
+            const int li = hud_clampi(s_halo_li, 0, s_level - 1);
             if (li >= CF_DRAW_MIN_LI) {
                 cf_circle(buf, y_base, y_first, y_last, (int)hr, lut[li], 0, nullptr, nullptr);
                 s_halo_pr = hr; s_halo_pli = (uint8_t)li; s_halo_plut = (uint8_t)s_dc;
@@ -372,8 +368,8 @@ static bool cf_active_band(int* y0o, int* y1o) {
     }
     if (y1 < y0) { s_band_rows = 0; return false; }
     // 帶高一律先鉗返落面板(0..465)先准計（present() 推嘅就係鉗後範圍）；攞原始坐標計會報出「大過塊屏」假賬。
-    const int yc0 = cf_clampi(y0, 0, CF_SCREEN - 1);
-    const int yc1 = cf_clampi(y1, 0, CF_SCREEN - 1);
+    const int yc0 = hud_clampi(y0, 0, CF_SCREEN - 1);
+    const int yc1 = hud_clampi(y1, 0, CF_SCREEN - 1);
     s_band_rows = yc1 - yc0 + 1;                    // =實際推送行數（×0.06 ms 就係推送賬）
     *y0o = yc0; *y1o = yc1;
     return true;
@@ -396,8 +392,8 @@ bool ChargeEnergyField::present(uint32_t now_ms) {
     if (!cf_active_band(&ry0, &ry1)) return false;   // 冇痕要擦亦冇粒要畫 ⇒ 唔碰面板
     if (s_last_push_ms != 0 && (uint32_t)(now_ms - s_last_push_ms) < CF_PUSH_MIN_MS)
         return false;
-    const int y0 = cf_clampi(ry0, 0, CF_SCREEN - 1);
-    const int y1 = cf_clampi(ry1, 0, CF_SCREEN - 1);
+    const int y0 = hud_clampi(ry0, 0, CF_SCREEN - 1);
+    const int y1 = hud_clampi(ry1, 0, CF_SCREEN - 1);
     uint16_t* fb = s_port->fb();
     if (fb == nullptr) return false;
     cf_paint_slice(fb, 0, y0, y1);

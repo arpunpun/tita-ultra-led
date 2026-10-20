@@ -6,6 +6,7 @@
 
 #include <stddef.h>                 // size_t（成條透視路徑刪走之後舊 <string.h> 嗰份唔再遞俾）
 #include "esp_attr.h"
+#include "HudSincos.h"              // hud_clampi（全倉一份鉗值；弦表冇人引用 ⇒ --gc-sections 照丟）
 
 // 冇透視投影（z／焦距／反推出生半徑／消失點偏移全部冇）⇒ 逐幀得移位＋一次除法，丝＝豈列＋整數剪切。
 
@@ -82,9 +83,9 @@ static inline uint32_t cs_rng32(void) {
     return s_rng;
 }
 
-static inline int cs_clampi(int v, int lo, int hi) {
-    return v < lo ? lo : (v > hi ? hi : v);
-}
+// 鉗值本體已合併去 HudSincos.h（CF／BG 同一份）；呢度只留舊名，因為 `cs_clampi((int)dt, 8, 250)`
+// 係 tools/hud_simulator_v2.py `CS_DT_CLAMP_RE` 嘅取證契約 ⇒ 呼叫點改名會令對帳靜默少兩格。
+#define cs_clampi(v, lo, hi) hud_clampi((v), (lo), (hi))
 
 // 環帶判定（鐵律 2：平方比較唔開根號）。CS_R_IN=0 ⇒ 只剩外沿閘，判據形式唔准開第二份；中央閱讀區保護交俾「黑像素先寫」閘。
 static inline bool cs_in_band(int x, int y) {

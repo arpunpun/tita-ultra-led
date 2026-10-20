@@ -138,10 +138,6 @@ static uint32_t s_pw_phid = 0;
 // ----------------------------------------------------------------------------
 // 工具（全整數、全無分支炸裂）
 // ----------------------------------------------------------------------------
-static inline int bg_clampi(int v, int lo, int hi) {
-    return v < lo ? lo : (v > hi ? hi : v);
-}
-
 // 32-bit FNV-1a over the 6 address bytes（規格書 §2）
 static inline uint32_t bg_fnv1a(const uint8_t* b) {
     uint32_t h = 2166136261u;
@@ -269,7 +265,7 @@ void BleGalaxyRadar::noteAdvertised(const BleGalaxyAdv& adv) {
     const uint8_t brand = bgClassify(adv, &active_iphone);
     const uint32_t id = bg_fnv1a(adv.mac_b);
     const uint32_t now = millis();
-    const int16_t rssi_q4_new = BG_RSSI_Q4(bg_clampi((int)adv.rssi,
+    const int16_t rssi_q4_new = BG_RSSI_Q4(hud_clampi((int)adv.rssi,
                                                      BG_RSSI_FLOOR, BG_RSSI_CEIL));
 
     portENTER_CRITICAL(&s_bg_mux);
@@ -342,7 +338,7 @@ static void bg_step_node(BleStarNode& nd, uint32_t dt, uint32_t now, int p_on) {
 
     // —— 開普勒角速度：桶由當前半徑決定（越內越快；y 軸向下 ⇒ θ 递增＝順時針）——
     int bucket = (int)((nd.r_q8 - (int32_t)BG_R_DATA_MIN * 256) / BG_BUCKET_Q8);
-    bucket = bg_clampi(bucket, 0, BG_OMEGA_BUCKETS - 1);
+    bucket = hud_clampi(bucket, 0, BG_OMEGA_BUCKETS - 1);
     nd.theta = (uint16_t)((uint32_t)nd.theta +
                           ((uint32_t)BG_OMEGA[bucket] * dt) / BG_OMEGA_DIV);
 
@@ -373,7 +369,7 @@ static void bg_step_node(BleStarNode& nd, uint32_t dt, uint32_t now, int p_on) {
     }
     if (nd.excite_until_ms != 0 && now < nd.excite_until_ms) rad += 1;   // 被掃中＝腫一格
     const uint8_t bnd = (nd.brand < BRAND_COUNT) ? nd.brand : BRAND_UNKNOWN;
-    const int cap = (int)BG_RAD_CAP[bg_clampi((int)BG_CORE_MODE[bnd], 0, 2)];
+    const int cap = (int)BG_RAD_CAP[hud_clampi((int)BG_CORE_MODE[bnd], 0, 2)];
     if (rad > cap) rad = cap;
     if (rad < BG_RAD_MIN) rad = BG_RAD_MIN;   // 下限：用家判詞「要睇到大粒」⇒ 唔准退回微光
     nd.rad = (uint8_t)rad;
@@ -387,7 +383,7 @@ static void bg_step_node(BleStarNode& nd, uint32_t dt, uint32_t now, int p_on) {
 void BleGalaxyRadar::updateFrame(uint8_t gear, uint32_t now_ms, int charging) {
     uint32_t dt = (s_last_now_ms == 0) ? 16u : (uint32_t)(now_ms - s_last_now_ms);
     s_last_now_ms = now_ms;
-    dt = (uint32_t)bg_clampi((int)dt, 8, 250);        // 幀距鉗位（同 §106 環／CS 口徑）
+    dt = (uint32_t)hud_clampi((int)dt, 8, 250);        // 幀距鉗位（同 §106 環／CS 口徑）
 
     // [紅線 §170] want-on 唯一閘：P 檔**同充電互斥**（入電即讓路）。讓路全部走既成路徑：s_gear_p=0 ⇒
     //   level→0 淡出＋self-erase 閉環 ⇒ 唔准喺呢度加第三條「清場」出口；射頻照舊（讓嘅係畫面、唔係掃描）。
@@ -509,7 +505,7 @@ static void bg_node_pixels(uint16_t* buf, int y_base, int y_first, int y_last,
             // 倒退「rad ＋ k 格弧長」⇒ 角（純整數；uint16 自然回繞，減出負角照樣啱）
             const int32_t arc = (int32_t)rad + BG_TRAIL_ARC_PX * (int32_t)k;
             const uint16_t a = (uint16_t)(theta - (uint16_t)(
-                (arc * (int32_t)k * (int32_t)BG_TH_PER_PX_Q0) / r));
+                (arc * (int32_t)k * (int32_t)HUD_TH_PER_PX_Q16) / r));
             int x, y;
             bg_polar(r_q8, a, &x, &y);
             bg_put(buf, y_base, y_first, y_last, x, y,
@@ -696,8 +692,8 @@ bool BleGalaxyRadar::present(uint32_t now_ms) {
     // 脈衝嗰 ~0.46 s 推送帶接近全高 ⇒ 用一個較疏嘅節流（唔准拖累前景幀率）
     const uint32_t min_ms = s_burst_on ? (BG_PUSH_MIN_MS + 17u) : BG_PUSH_MIN_MS;
     if (s_last_push_ms != 0 && (uint32_t)(now_ms - s_last_push_ms) < min_ms) return false;
-    const int y0 = bg_clampi(y0b, 0, BG_SCREEN - 1);
-    const int y1 = bg_clampi(y1b, 0, BG_SCREEN - 1);
+    const int y0 = hud_clampi(y0b, 0, BG_SCREEN - 1);
+    const int y1 = hud_clampi(y1b, 0, BG_SCREEN - 1);
     uint16_t* fb = s_port->fb();
     if (fb == nullptr) return false;
     bg_paint_slice(fb, 0, y0, y1, now_ms);

@@ -23,4 +23,9 @@ static inline int16_t hud_cos_q14(uint16_t th) {
 // Q16 角每弧度 = 65536/(2π) ⇒ 弧長 a px 喺半徑 r 處嘅角距 = a × 本常數 ÷ r（全整數，BG／CF 一律食呢份）。
 #define HUD_TH_PER_PX_Q16  10430u
 
+// 鉗值（全整數、無分支炸裂）：BG／CF／CS 一律食呢份，唔准各檔自砌第二條鉗。
+static inline int hud_clampi(int v, int lo, int hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
 #endif  // TITA_HUD_SINCOS_H

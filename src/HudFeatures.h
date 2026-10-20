@@ -39,6 +39,16 @@
 #define HUD_FSD_GATE_PROBE 0  // §134：光毯閘門計數取證，只喺 -probe env 開
 #endif
 
+//  HUD_DRAW_STATS  1：逐物件「渲染畫素」分析器（NaviUI.cpp 嘅 `naviui_attach_draw_stats()`／
+//                 `naviui_draw_stats_tick()` ＋ main.cpp 兩處掛鉤）。0（預設）：成組唔編譯。
+//                 消費者：src/NaviUI.{h,cpp}、src/main.cpp。
+//  [紅線] 呢粒以前完全冇宣告，靠 `#if` 對未定義巨集靜靜當 0 先恰好關咗 ⇒ 檔頭 §0 講嘅就係呢類。
+//                 而家 16 條 env 冇一條帶 `-DHUD_DRAW_STATS=1` ⇒ 分析器永遠唔進映像，
+//                 要量先臨時落 build flag，唔准當佢已被驗證過。
+#ifndef HUD_DRAW_STATS
+#define HUD_DRAW_STATS 0
+#endif
+
 #ifndef HUD_WIFI_CONFIG
 #define HUD_WIFI_CONFIG 1     // §124：熱點 config＋WiFi OTA（僅 config mode 存活）
 #endif
