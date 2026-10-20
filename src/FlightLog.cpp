@@ -5,7 +5,7 @@
 // · 背景任務綁 Core 1、優先權 1 ＝ 同 taskReadSerial 同核同級、時間切片輪替唔搶佔。
 // · staging 湊滿 12 KB 或最舊 >20 s 先 write()；flush 門檻 ≥16 KB 或最舊 ≥30 s
 //   （唯一權威來源係下方 constexpr）。瓶頸係**呼叫頻率**唔係流量 ⇒ 寧一批大、莫頻繁。
-// · 代價：斷電最壞損 ~30 s 未落盤日誌；關鍵事件用 flightLogSync() 即時落盤。
+// · 代價：斷電最壞損 ~30 s 未落盤日誌；只有 `~L` 匯出（flightLogDump）會請求即時落盤。
 //
 // ==============================================================================
 // ★★★ 容量預算（本檔最重要嘅事）★★★
@@ -85,7 +85,7 @@ volatile uint32_t s_evt_busy_ms = 0;    // 窗口內「cache 暫停」總時數
 volatile uint32_t s_evt_max_ms = 0;     // 窗口內單次最長
 
 // ---- 同步請求（單向 handshake，避免兩路徑同時寫 littlefs）----
-//   呼叫端（flightLogSync / flightLogDump）只遞增 s_flushReq 再等 s_flushDone 追上；write()/flush() 一律由背景任務做。
+//   呼叫端（flightLogDump）只遞增 s_flushReq 再等 s_flushDone 追上；write()/flush() 一律由背景任務做。
 volatile uint32_t s_flushReq  = 0;
 volatile uint32_t s_flushDone = 0;
 
@@ -261,7 +261,7 @@ bool openFresh() {
 // ★ 為什麼要有一層 staging：差異唔係「寫咗幾多位元組」而係「呼叫 littlefs 嘅頻率」——每次 write() 都可能觸發快程回寫／元資料
 //   RMW，而任何 flash 操作期間 SPI0 cache 暫停 ⇒ 雙核凍結，Core 0 嘅 lv_timer_handler 由 5–7 ms 劣化成 50–250 ms。
 //   做法：湊滿 STAGE_MIN_BYTES 或最舊位元組 ≥ STAGE_MAX_AGE_MS 先**一次** write()；flush 門檻再放寬到 ≥FLUSH_MIN_BYTES／≥FLUSH_MAX_AGE_MS。
-// [紅線] littlefs 嘅寫路徑**只由本任務執行**（單寫者）：需要立即落盤嘅人（flightLogSync / flightLogDump）用 s_flushReq 計數器提出請求
+// [紅線] littlefs 嘅寫路徑**只由本任務執行**（單寫者）：需要立即落盤嘅人（flightLogDump）用 s_flushReq 計數器提出請求
 //   並輪詢等待，唔自己動 s_file，避免兩條路徑交錯寫同一個 File。
 void flightLogTask(void*) {
     static char buf[512];
@@ -338,7 +338,7 @@ void flightLogTask(void*) {
             stagingFlush(false);
         }
 
-        // 有同步請求（flightLogSync / ~L 匯出）⇒ 先把 staging 寫進 littlefs 並 flush 落盤，然後才回報「done」。
+        // 有同步請求（~L 匯出）⇒ 先把 staging 寫進 littlefs 並 flush 落盤，然後才回報「done」。
         // ★ [紅線] 環空轉時唔准順手 force write：空轉即 force ＝每 FLUSH_POLL_PERIOD（50 ms）觸一次 littlefs write()
         //   ⇒ staging 白做、渲染照塌。送件只認水位（12 KB / 20 s）與明確請求。
         const bool flush_requested = (s_flushReq != s_flushDone);
@@ -509,39 +509,6 @@ void flightLogPrintf(const char* fmt, ...) {
     va_end(ap);
     flightLogWrite(buf);
 }
-
-void flightLogSync() {
-    if (!s_ready) return;
-    // 正常路徑：請背景任務把「環 → staging → littlefs → flash」一口氣推完
-    if (requestFlushAndWait(400)) return;
-
-    // 保險：背景任務未起（s_task==nullptr）時由呼叫端自己走一次 —— 冇第二個寫者 ⇒ 唔會競爭。
-    if (!s_file) return;
-    static char buf[512];
-    for (;;) {
-        size_t n = 0;
-        portENTER_CRITICAL(&s_mux);
-        while (s_tail != s_head && n < sizeof(buf) - 1) {
-            buf[n++] = s_ring[s_tail];
-            s_tail = (s_tail + 1) % RING_SIZE;
-        }
-        portEXIT_CRITICAL(&s_mux);
-        if (n == 0) break;
-        if (s_stage_n + n > sizeof(s_staging)) stagingFlush(true);
-        if (s_stage_n + n <= sizeof(s_staging)) {
-            memcpy(&s_staging[s_stage_n], buf, n);
-            s_stage_n += n;
-        } else {
-            s_dropped += (uint32_t)n;
-        }
-    }
-    stagingFlush(true);
-    fileFlushNow();
-}
-
-bool     flightLogReady()   { return s_ready; }
-uint32_t flightLogBytes()   { return s_bytes; }
-uint32_t flightLogDropped() { return s_dropped; }
 
 // 取走並清零「呢一段窗口」嘅 littlefs 事件計數，供 `[UI]` 行嘅 `fev=` 欄使用。
 // ⚠ [紅線] 「取走即清零」⇒ 只准有一個週期性呼叫點（TaskDisplay／Core 0 每 2 s，屬讀取路徑、唔喺渲染臨界區內）；兩處呼叫會互相吞數。

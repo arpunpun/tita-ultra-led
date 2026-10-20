@@ -42,7 +42,6 @@ bool hudPortalActive();
 const char* hudPortalSsid();
 const char* hudPortalPin();
 uint8_t     hudPortalStationCount();
-const char* hudPortalMessage();      // 一行狀態（最後一次動作結果）
 bool        hudPortalOtaRunning();
 uint32_t    hudPortalOtaWritten();
 uint32_t    hudPortalOtaTotal();

@@ -9,7 +9,7 @@
 //   背景任務批次處理。TeslaSerial::update() 喺 Core 1，而 connectTransmitter() 已係阻塞式（最壞 10 s），唔准再加負擔。
 // · 斷電取捨：批次資料先进 16 KB RAM staging，湊滿 12 KB 或最舊位元組 >20 s 先對 littlefs 呼叫一次 write()，再依「累積 ≥16 KB
 //   或最舊未落盤 ≥30 s」先 flush 真正觸 flash（門檻唯一權威來源＝FlightLog.cpp 嘅 constexpr，改嗰度要同步呢度）⇒ 突然斷電最壞損
-//   最後 ~30 秒；關鍵事件顯式 flightLogSync() 立即落盤。任何 flash 操作期間 cache 暫停會凍結雙核 ⇒ 寫入頻率要壓到最低。
+//   最後 ~30 秒；只有 `~L` 匯出（flightLogDump）請求即時落盤。任何 flash 操作期間 cache 暫停會凍結雙核 ⇒ 寫入頻率要壓到最低。
 // · 每次 write()/flush() 朝 **USB** 印一行 `[FLLOG] …t=… ms`（事件計數＋耗時，供同幀距尖峰對帳）；呢行唔經鏡射 ⇒ 唔入 flash、
 //   唔使自己製造停擺、s_dumping 期間唔印。實車冇線就睇唔到 ⇒ 同一組數字做窗口計數，由 `flightLogFlashEventsWindow()` 交俾
 //   `[UI]` 行嘅 `fev=` 欄帶出（`[UI]` 有鏡射入 flash ⇒ 事後匯出睇得到）。
@@ -28,14 +28,6 @@ void flightLogWrite(const char* text);
 
 /** 同 flightLogWrite，但接受 printf 格式。 */
 void flightLogPrintf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
-
-/** 立即把環與 staging 落盤（向背景任務發請求並等待，最壞 ~400 ms）。
- *  僅供關鍵事件／取證匯出使用，**不可**出現在渲染路徑上。 */
-void flightLogSync();
-
-bool     flightLogReady();
-uint32_t flightLogBytes();
-uint32_t flightLogDropped();   /**< 因環滿或落盤短寫而丟棄的位元組數 */
 
 /** 取走並清零「自上次呼叫以來」嘅 littlefs write()/flush() 事件計數。存在理由：`[FLLOG]` 嗰幾行只出 USB（本檔不鏡射 Serial），
  *  實車冇接線 ⇒ 「flash 寫入 ↔ 幀距尖峰」完全失明；呢組數由 main.cpp 嘅 `[UI]` 行以 `fev=<wr>/<fs>/<busy_ms>/<max_ms>` 帶出

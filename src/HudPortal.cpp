@@ -276,7 +276,6 @@ static void portalTask(void*) {
 const char* hudPortalSsid() { return s_ssid; }
 const char* hudPortalPin()  { return s_pin; }
 bool        hudPortalActive() { return s_active; }
-const char* hudPortalMessage() { return s_msg; }
 bool        hudPortalOtaRunning() { return s_ota_open; }
 uint32_t    hudPortalOtaWritten() { return s_ota_written; }
 uint32_t    hudPortalOtaTotal() { return s_ota_total; }

@@ -272,7 +272,6 @@ bool raw76Extract(const uint8_t* frame, size_t len, Raw76Snapshot& snap) {
 
 // 時區：raw76 只有 Unix 秒、無偏移欄位⇒預設 UTC+8（車喺廣東）；只影響 car.hour/minute/second（夜間政策輸入），唔影響物理量。
 static int16_t s_tz_offset_minutes = 480;
-void raw76SetTzOffsetMinutes(int16_t m) { s_tz_offset_minutes = m; }
 
 // §111① 充電功率差分狀態：raw76 冇純量充電功率欄⇒用累計充電計 kwhChargeTotal（Wh，已證）做滾動窗口差分。
 //   錨點每 ≥8 s 滾一次，EMA 半衰抑抖。

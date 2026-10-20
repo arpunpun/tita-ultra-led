@@ -81,5 +81,4 @@ bool raw76Extract(const uint8_t* frame, size_t len, Raw76Snapshot& snap);
 // 只把「已證定案」欄位套入狀態模型；未定案欄位一律唔准經本函式流入渲染。
 void raw76ApplyTo(TeslaCarStatus& car, const Raw76Snapshot& snap);
 
-// 時區偏移（分鐘）：raw76 只有 Unix 秒、無偏移欄位⇒默認 UTC+8（480）；只影響 car.hour/minute/second，唔影響物理量。
-void raw76SetTzOffsetMinutes(int16_t m);
+// 時區偏移（分鐘）：raw76 只有 Unix 秒、無偏移欄位⇒固定 UTC+8（480）；只影響 car.hour/minute/second，唔影響物理量。

@@ -22,9 +22,8 @@
 #define STOCK_TX_MAC_E4DE9F        "E4:DE:9F"
 
 // 發射器 **V1.70** 自建嘅 NimBLE GATT 通道身份（車況 raw76 幀嘅實際載體）：
-//   · 廣播裝置名 `TITA_BLE`／服務 `4fafc201-…`／特徵 `beb5483e-…`（READ|NOTIFY，單一 notify 推 76-byte 幀）
-//   · 掃描命中優先以「廣播內含 4fafc201 服務」為準。
-#define TITA_V170_NIMBLE_NAME      "TITA_BLE"
+//   · 服務 `4fafc201-…`／特徵 `beb5483e-…`（READ|NOTIFY，單一 notify 推 76-byte 幀）
+//   · 掃描命中優先以「廣播內含 4fafc201 服務」為準（名稱比對另見 STOCK_TX_NAME_*）。
 #define TITA_V170_SERVICE_UUID     "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
 #define TITA_V170_CHAR_UUID        "beb5483e-36e1-4688-b7f5-ea07361b26a8"
 
@@ -383,5 +382,4 @@ const char* bleFailNamePublic(uint8_t f);
 // [紅線] 呼叫順序：`bleDebugInvalidate()` → `teslaSetRadioPaused(true)` → `NimBLEDevice::deinit(true)` →（起 WiFi）；
 //   反序就會碰已釋放嘅 NimBLE 物件。
 void teslaSetRadioPaused(bool paused);
-bool teslaRadioPaused();
 

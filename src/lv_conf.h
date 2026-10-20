@@ -29,64 +29,41 @@
 #define LV_DITHER_ERROR_DIFFUSION 1
 
 /* ==============================================================================
- * LVGL 內部堆積配置（可切換，預設關閉）
+ * LVGL 內部堆積配置
  * ==============================================================================
  *
- * 未定義 LVGL_MEM_IN_PSRAM（預設）
- * --------------------------------
- *   使用 LVGL 內建的靜態堆積，位於內部 SRAM 的 .bss，大小 LV_MEM_SIZE。
+ * 使用 LVGL 內建的靜態堆積，位於內部 SRAM 的 .bss，大小 LV_MEM_SIZE。
  *   舊代價（160 KB 時代嘅實數）：`.bss.work_mem_int` = 196,608 B（LV_MEM_SIZE 曾
  *     設 192 KB），佔 DRAM 用量 227,178 B 嘅約 86% ⇒ 系統堆只剩 ~36 KB，
  *     §124 嘅 WiFi 熱點／OTA 成日係「差啲攞唔到内存」咁跑。
  *   §優化#5 之後：LV_MEM_SIZE = **48 KB**（.bss 49,152 B），依 16.6 KB 實測峰值
- *     有 ~2.9× 餘裕，內部分配面一次換返 ~112 KB。推导同退回方法見下面 #else 段。
+ *     有 ~2.9× 餘裕，內部分配面一次換返 ~112 KB。推导見下面嗰段。
  *
- * 定義 LVGL_MEM_IN_PSRAM（開啟）
- * ------------------------------
- *   改用自訂配置器（src/lv_mem_psram.cpp），優先從 8 MB PSRAM 取得記憶體，
- *   失敗時回退內部 SRAM。开启時 LV_MEM_SIZE 唔進 .bss（內部 SRAM 佔用降到 0）。
- *   代價：LVGL 每次配置都走 PSRAM，而 PSRAM 存取延遲高於內部 SRAM，
- *   可能影響 60 FPS 目標。
- *
- * 為何預設關閉
- * ------------
- *   這是效能與記憶體的取捨，必須由實機量測決定，不應在無硬體的情況下代為決定。
- *   啟用方式：platformio.ini 的 build_flags 取消註解 -DLVGL_MEM_IN_PSRAM=1
- *
- * 量測方式
- * --------
- *   開啟後呼叫 lv_mem_psram_report("...") 可印出 PSRAM／內部 SRAM 的使用量；
- *   並以 Serial 觀察 TaskDisplay 的實際更新率（目標 60 FPS）。
- * ============================================================================== */
-#if defined(LVGL_MEM_IN_PSRAM)
-    #define LV_MEM_CUSTOM 1
-    #define LV_MEM_CUSTOM_INCLUDE "lv_mem_psram.h"
-    #define LV_MEM_CUSTOM_ALLOC   lv_mem_psram_alloc
-    #define LV_MEM_CUSTOM_FREE    lv_mem_psram_free
-    #define LV_MEM_CUSTOM_REALLOC lv_mem_psram_realloc
-#else
-    #define LV_MEM_CUSTOM 0
-    // ============================================================================
-    // §優化#5（提議 #5）：160 KB → **48 KB**，換返 ~112 KB 內部 DRAM
-    // ----------------------------------------------------------------------------
-    // 點解 48 KB 夠：LVGL 內建堆係 `static LV_ATTRIBUTE_LARGE_RAM_ARRAY MEM_UNIT
-    //   work_mem_int[LV_MEM_SIZE/sizeof(MEM_UNIT)]`（`lv_mem.c:95`）⇒ 呢度每減 1 KB
-    //   就係 `.dram0.bss` 實實在在減 1 KB，唔係「暫時借嚟」嘅數字。
-    //   枱架實測峰值（本檔 §107 段登記嘅 `[MEM]` 行）：`max_used≈16.6 KB / 160 KB`
-    //   ＝整段 UI（60+ 靜態物件＋label 文案＋canvas/qrcode 索引緩衝）嘅歷史最高水位。
-    //   48 KB ⇒ 對該峰值約 **2.9× 餘裕**。
-    //   ⚠ 呢個餘裕唔係淨數：§優化#8 嘅 `lv_anim_t`（每支一次 `lv_mem_alloc`）同
-    //     `transform_zoom` 嗰塊「物件面積」temp layer（48×44×2 B ≈ 4.2 KB／拍，
-    //     `lv_obj_style.c:882`→`lv_refr.c:1020`）都係喺同一個堆入面配置 ⇒ 計入峰值先至
-    //     係公平口徑；而 §107b 禁咗 ERR_DIFF（佢先係動態 error buffer 嘅大戶）。
-    //   ⚠ 舊註嘅「NimBLE client 食 ~5 KB DRAM」講嘅係**系統堆**，唔係 LVGL 靜態堆：
-    //     LVGL 呢度縮細係直接還俾系統堆，所以 #5 同時把 §124（WiFi 熱點／OTA）同
-    //     BLE 嘅內部 RAM 天花板抬高，唔係搶返嚟。
-    // 邊界條件：`lv_mem_monitor()` 每 2 秒印 `used/max_used/frag/big` 同 `!!` 告警
-    //   （src/main.cpp 嘅 `[MEM]`／`[MEM!]` 行）；閾值一響即代表 48 KB 唔夠，
-    //   退回 160 KB 只係改返呢一行。分配失敗本身唔再係靜默：見下面 LV_ASSERT_HANDLER。
-    #define LV_MEM_SIZE (48U * 1024U)
-#endif
+ * ⚠ 曾有過一條「改用 PSRAM 自訂配置器（LV_MEM_CUSTOM）」嘅備援路（`-DLVGL_MEM_IN_PSRAM`），
+ *   全 16 條 env 冇一條開過 ⇒ 已連同 `src/lv_mem_psram.*` 一齊拆走，唔留指向唔存在嘅
+ *   標頭嘅假路標。要再考慮呢條路請重新落地配置器，唔好指望返啲舊註解。
+ * ============================================================================
+ * §優化#5（提議 #5）：160 KB → **48 KB**，換返 ~112 KB 內部 DRAM
+ * ----------------------------------------------------------------------------
+ * 點解 48 KB 夠：LVGL 內建堆係 `static LV_ATTRIBUTE_LARGE_RAM_ARRAY MEM_UNIT
+ *   work_mem_int[LV_MEM_SIZE/sizeof(MEM_UNIT)]`（`lv_mem.c:95`）⇒ 呢度每減 1 KB
+ *   就係 `.dram0.bss` 實實在在減 1 KB，唔係「暫時借嚟」嘅數字。
+ *   枱架實測峰值（本檔 §107 段登記嘅 `[MEM]` 行）：`max_used≈16.6 KB / 160 KB`
+ *   ＝整段 UI（60+ 靜態物件＋label 文案＋canvas/qrcode 索引緩衝）嘅歷史最高水位。
+ *   48 KB ⇒ 對該峰值約 **2.9× 餘裕**。
+ *   ⚠ 呢個餘裕唔係淨數：§優化#8 嘅 `lv_anim_t`（每支一次 `lv_mem_alloc`）同
+ *     `transform_zoom` 嗰塊「物件面積」temp layer（48×44×2 B ≈ 4.2 KB／拍，
+ *     `lv_obj_style.c:882`→`lv_refr.c:1020`）都係喺同一個堆入面配置 ⇒ 計入峰值先至
+ *     係公平口徑；而 §107b 禁咗 ERR_DIFF（佢先係動態 error buffer 嘅大戶）。
+ *   ⚠ 舊註嘅「NimBLE client 食 ~5 KB DRAM」講嘅係**系統堆**，唔係 LVGL 靜態堆：
+ *     LVGL 呢度縮細係直接還俾系統堆，所以 #5 同時把 §124（WiFi 熱點／OTA）同
+ *     BLE 嘅內部 RAM 天花板抬高，唔係搶返嚟。
+ * 邊界條件：`lv_mem_monitor()` 每 2 秒印 `used/max_used/frag/big` 同 `!!` 告警
+ *   （src/main.cpp 嘅 `[MEM]`／`[MEM!]` 行）；閾值一響即代表 48 KB 唔夠，
+ *   退回 160 KB 只係改返呢一行。分配失敗本身唔再係靜默：見下面 LV_ASSERT_HANDLER。
+ */
+#define LV_MEM_CUSTOM 0
+#define LV_MEM_SIZE (48U * 1024U)
 
 // ============================================================================
 // §優化#5 配套：LVGL 分配失敗必須**響**，唔准靜默
@@ -131,7 +108,7 @@
 #define LV_FONT_MONT_108 1
 
 /* Universal Sans Display（NaviUI 大數字）：
- * 297 車速主級／P 檔電量；270 車速現行主級；226 縮級；166 三位數車速／充電電量／R 檔測距；
+ * 297 車速主級／P 檔電量；270 車速現行主級；226 縮級；
  * 105 HOLD 與充電數值；80 充電版面時鐘（後兩支由各自 .c 的 #ifndef 預設啟用）。
  * ① size 唔係同 nominal 對齊，而係「墨跡等高」對應 Montserrat 300/229/168/108
  *    （同 nominal 下 Universal Sans 高約 2%，line box 220 > P 檔 214px 數字帶會溢出）。
@@ -144,7 +121,6 @@
  *          （行內唔補 pad），改完腳本一定要帶 --verify 重跑。*/
 #define LV_FONT_UNI_297 1
 #define LV_FONT_UNI_226 1
-#define LV_FONT_UNI_166 1
 #define LV_FONT_UNI_105 1
 
 /* 大型 fmt_txt 解碼路徑：超大字級（位圖陣／advance 編碼超出 normal fmt_txt 上限）
@@ -181,8 +157,8 @@
 // 充電漸變環改用 canvas 直寫像素（12 段弧逐 tick 全 bbox raster 會卡屏）
 #define LV_USE_CANVAS 1
 /* §124 config mode 圓屏 WiFi 二維碼：lv_qrcode（內建 qrcodegen，Version 中纠错）。
- *   畫布 buffer 用 LV_IMG_CF_INDEXED_1BIT ＝ size²/8 ⇒ 200² 只要 5 KB，而且
- *   LV_MEM_CUSTOM 指向 PSRAM（lv_mem_psram.h）⇒ 唔食內部 SRAM。
+ *   畫布 buffer 用 LV_IMG_CF_INDEXED_1BIT ＝ size²/8 ⇒ 200² 只要 5 KB，呢 5 KB 係食
+ *   LVGL 內建嗰 48 KB 內部 SRAM 堆（`LV_MEM_CUSTOM 0`）⇒ 要計入 `[MEM]` 嘅 max_used。
  *   ⚠ 佢嘅 constructor 讀**檔內 global** `size_param`（create 時赋值）⇒ 尺寸一定
  *     喺 lv_qrcode_create() 參數度改，唔好指望之後 set_size。 */
 #define LV_USE_QRCODE 1

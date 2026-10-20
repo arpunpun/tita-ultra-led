@@ -157,8 +157,6 @@ void bleDebugNotify(const char* text) {
     s_notify->notify();
 }
 
-bool bleDebugSubscribed() { return s_subscribed != 0; }
-
 // §優化#7 非阻塞出口（渲染任務專用；口徑見 BleDebug.h 同上面出口任務註解）
 void bleDebugNotifyAsync(const char* text) {
 #if !HUD_DEBUG_UI
@@ -185,14 +183,6 @@ void bleDebugNotifyAsync(const char* text) {
             Serial.printf("[BLEDBG] notify queue full, dropped=%u\n", (unsigned)d);
         }
     }
-#endif
-}
-
-uint32_t bleDebugNotifyDrops() {
-#if !HUD_DEBUG_UI
-    return 0;
-#else
-    return s_tx_dropped;
 #endif
 }
 

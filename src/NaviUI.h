@@ -155,15 +155,11 @@ bool naviui_ring_composite(uint16_t* buf);
 // §107 區間版：buf 係「行距 466、起點 (0, y_first)」切片（mf 局部刷新 rounder 已把髒區鎖成全寬）；
 //   只複寫 [y_first, y_last] 內嘅環像素 ⇒ 環內容唔會俾冇環嘅背景抹走。
 bool naviui_ring_composite_rows(uint16_t* buf, int y_first, int y_last);
-// §106c A/B 探針（`~RG=0/1`）：關 60Hz rect 直寫、環改由整屏 composite 更新 ⇒ 目測區分
-//   「rect 推送同面板掃描赛跑」定「帶嘅像素內容本身錯」。临时，定案後連同下面幾支一齊刪。
-void hudRingPushSetEnabled(bool on);
 // §106f 掃描線閘（`~SL=0/1`）：ON⇒rect 推送前等 CO5300 0x45 掃描行离开 rect Y 區先開寫窗（封頂 34 ms 強推）。
 void hudRingScanGateSetEnabled(bool on);
 // §106f 幀格式掃描（`~SLF=<hdrcmd hex>,<addrmode 0..3>,<dummy bits>`）：即時改 0x45 讀幀組合並 rearm，免逐組合重燒。
 void hudRingScanGateSetFraming(uint8_t cmd, uint8_t addrmode, uint8_t dummy, uint8_t dcs);
 // §106g 全幀漸進（`~RG=2`）：rect push 改推整屏一筆（行-major、WRMC 自增，同 LVGL 整屏 flush 同路）。
-void hudRingPushSetFullframe(bool on);
 // [紅線 §106h] 推送模式總入口（`~RG=0..3`）：0 off／1 bbox／2 全幀漸進／3 全寬 Y-band；
 //   Y-band 模式 X 一定鎖 0..465、只准裁變動 Y 區 ⇒ 內存段直接推、免 staging（預算 5–7 ms/幀）。
 void hudRingPushSetMode(uint8_t m);

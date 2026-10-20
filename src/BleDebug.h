@@ -30,12 +30,6 @@ void bleDebugNotify(const char* text);
  *  行為：HUD_DEBUG_UI=0（出廠）⇒ 空函式零開銷；未訂閱唔發出；截斷同 bleDebugNotify（>244 B）；調試流幀永遠允許丟（判據「冇行」唔係「錯行」）。 */
 void bleDebugNotifyAsync(const char* text);
 
-/** Async 通道嘅丟棄計數（Queue 滿）＋任務有冇起咗。供诊断行取證。 */
-uint32_t bleDebugNotifyDrops();
-
-/** 目前是否有客戶端訂閱通知特徵。 */
-bool bleDebugSubscribed();
-
 /** §124 config mode 獨佔閂：NimBLEDevice::deinit() 之前必 Call — deinit 會 delete 成個 GATT server（含 s_notify），
  *  之後任何 bleDebugNotify() 都係用已釋放物件 ⇒ 隨機當機；本函式清返 nullptr 令 notify／read 自動唔做。
  *  ⚠ 順序：bleDebugInvalidate() → NimBLEDevice::deinit(true)。 */

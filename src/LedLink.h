@@ -173,8 +173,6 @@ bool ledLinkPlayEffect(uint8_t effectId, uint8_t zoneOverride = 0xFF,
                        const uint8_t* rgbOverride = nullptr,
                        uint16_t timingOverride = 0xFFFF);
 bool ledLinkStopAll();
-uint32_t ledLinkTxCount();
-uint32_t ledLinkTxDropped();
 
 /** 搭車機掃描嘅順風車：由 TeslaSerial 每次 scan result 呼叫，唔使燈帶自己抢射頻。
  *  命中（名稱前綴／FFFF 服務）⇒ 記低目標，狀態機下一拍直行「直連」分支。 */

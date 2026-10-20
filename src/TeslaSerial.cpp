@@ -29,7 +29,6 @@ TeslaSerial g_TeslaSerial;
 //   [紅線] volatile：寫入者可以係 taskReadSerial 以外嘅任務（portal task 重啟前／TaskDisplay 進入點），讀取者係 taskReadSerial。
 static volatile bool s_radioPaused = false;
 void teslaSetRadioPaused(bool paused) { s_radioPaused = paused; }
-bool teslaRadioPaused() { return s_radioPaused; }
 
 static TeslaCarStatus s_car;
 

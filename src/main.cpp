@@ -223,14 +223,13 @@ static QueueHandle_t s_telemetryQueue = nullptr;
 // §97 渲染節拍自適應（P 檔／熄屏降頻）＋喚醒出幀次序
 //   成本模型：`full_refresh=1` ⇒ 任何一次失效就係一筆整屏 434 KB QSPI 推送 ⇒ 省電槓桿係「邊一幀值得推」，閒置時壓頻率。
 //   分檔（事件欄位照舊經 `telemEventKey()` 直通，降頻只影響連續數值）：行車 16/50 ms——流暢度紅線唔准动；P 檔靜止 50/400；
-//   P 檔充電 33/150（充電環有流水動畫，压太盡就變卡）；熄屏 100/1000——只留偵測喚醒所需心跳。
+//   P 檔充電 16/150（tick 食 HUD_TICK_DRIVE_MS；充電環有流水動畫，apply 压太盡就變卡）；熄屏 100/1000——只留偵測喚醒所需心跳。
 // [紅線] 喚醒次序：面板由熄轉亮時**先推一幀新內容上 GRAM、後落 0x29**，否則用家會先見到瞓前嗰幀殘影（熄屏期間 update() 係停咗）。
 //   逾時上限（HUD_WAKE_FRAME_MAX_MS）係安全網：寧可見到一幀舊內容，都唔准出現「叫唔醒嘅黑屏」。
 #define HUD_TICK_DRIVE_MS        16u
 #define HUD_APPLY_DRIVE_MS  hudCfgTelemApplyMinMs()  // §124：食 NVS `telem_ms`（預設 50）
 #define HUD_TICK_P_IDLE_MS       50u
 #define HUD_APPLY_P_IDLE_MS     400u
-#define HUD_TICK_P_CHARGE_MS     33u
 #define HUD_APPLY_P_CHARGE_MS   150u
 #define HUD_TICK_PANEL_OFF_MS   100u
 #define HUD_APPLY_PANEL_OFF_MS 1000u
@@ -385,12 +384,6 @@ void hudRingPushSetMode(uint8_t m) {
     if (m > RG_YBAND) m = RG_YBAND;
     s_rg_mode = m;
     Serial.printf("[RG] 推送模式 = %u：%s\n", (unsigned)m, names[m]);
-}
-void hudRingPushSetEnabled(bool on) {
-    hudRingPushSetMode(on ? (s_rg_mode == RG_OFF ? RG_FULLFRAME : s_rg_mode) : RG_OFF);
-}
-void hudRingPushSetFullframe(bool on) {
-    hudRingPushSetMode(on ? RG_FULLFRAME : RG_BBOX);
 }
 // §106c rect 單筆 staging：將 rect 歸併成一筆推（內部 RAM，行內連續）。
 static uint16_t s_rg_scratch[9216];   // 18 KB：夠最壞 136×135，實測最大 ~8.7k px

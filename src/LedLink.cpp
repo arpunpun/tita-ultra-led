@@ -386,8 +386,6 @@ bool ledLinkStopAll() {
     return n && ledLinkSend(buf, n);
 }
 
-uint32_t ledLinkTxCount()    { return s_txCount; }
-uint32_t ledLinkTxDropped()  { return s_txDropped; }
 bool     ledLinkIsReady()    { return s_state == LED_READY && s_writeChr != nullptr; }
 
 // ---- 掃描資源禮讓（兩層閘；冇上限＝枱架無車時燈帶結構性永不發起掃描，見 LED_SCAN_YIELD_MAX_MS）

@@ -6,9 +6,6 @@
 #define CO5300_TFTWIDTH 466
 #define CO5300_TFTHEIGHT 466
 
-#define CO5300_RST_DELAY 120
-#define CO5300_SLPOUT_DELAY 120
-
 class Tita_CO5300 : public Arduino_TFT {
 public:
     Tita_CO5300(Arduino_DataBus *bus, int8_t rst = -1, uint8_t r = 0, bool ips = false,
