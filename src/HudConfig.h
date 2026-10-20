@@ -47,11 +47,15 @@ struct HudConfig {
     uint16_t fsd_deadband_cdeg;  // 舵角噪音閘，0.1°/tic
     // 充電環幾何＋動態
     uint16_t ring_w;             // 環寬（LUT cls 欄 4 bit＋遮蔽表 7 槽 ⇒ 上限 7）
-    uint16_t ring_r_out;         // 墨跡外緣（232 = 屏半徑，唔准超出）
+    uint16_t ring_r_out;         // 墨跡外緣（上限 232＝屏半徑，唔准超出；§170 預設 224
+                                 //   ⇒ 環落 218..224，同充電背景場外緣閘 216 留 2 px 縫）
     uint16_t ring_tail_deg;      // 彗星帶長度（度）
     uint16_t ring_sweep_ms;      // 0 kW 基準週期
     uint16_t soc_green_above;    // SOC 分級：> 呢值＝綠
     uint16_t soc_red_above;      // SOC 分級：<= 呢值＝紅（必須 < green）
+    uint16_t charge_limit_pct;   // 充電上限刻記（§170 用家規格；0＝唔畫）。⚠ 總線冇呢欄
+                                 //   讀取源（2026-10-19 grep 實證）⇒ 呢度係**用家設定**，
+                                 //   唔係車讀數：唔准假扮佢係 bus truth，亦唔准拿 SOC 反推。
     // LED 燈帶
     uint16_t led_enabled;        // 0=唔 Drive（效果請求亦唔发包）
     // 進入 config mode 嘅觸發源

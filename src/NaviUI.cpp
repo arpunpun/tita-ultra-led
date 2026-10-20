@@ -151,6 +151,9 @@ static inline void navi_label_set_text(lv_obj_t* obj, const char* text)
 #if HUD_BLEGALAXY
 #include "BleGalaxyRadar.h"   // §151 P 檔背景星系雷達（tick 掛喺 CS 段之後，同一路徑）
 #endif
+#if HUD_CHARGE_FIELD
+#include "ChargeEnergyField.h" // §170 充電背景向心場（tick 掛喺 BG 段之後；前景三層排版同檔）
+#endif
 
 NaviUI g_NaviUI;
 uint32_t g_navi_fullinv[NAVI_FULLINV_N] = {};
@@ -210,16 +213,18 @@ static lv_obj_t* s_p_loading_box = nullptr;
 static lv_obj_t* s_p_loading_lbl = nullptr;
 static lv_obj_t* s_p_loading_sub = nullptr;
 
-// P 檔統一版面（P／P 充電共用）：SOC 進度環＋電量%＋時鐘＋續航＋狀態
+// P 檔統一版面（P／P 充電共用）§170 三層：頂帶時鐘＋功率副行｜中央 SOC｜底帶續航＋剩餘時間
 static lv_obj_t* s_p_charging_box = nullptr;
 static lv_obj_t* s_arc_charging = nullptr;
 static lv_obj_t* s_charge_val_label = nullptr;
 static lv_obj_t* s_charge_lightning = nullptr;  // 閃電圖標（64x64 RGB565+A8，§102 實量墨跡 x=13..50）
 static lv_obj_t* s_charge_pct_label = nullptr;  // §121「%」細字（montserrat_28，數字右；恆跟成組置中）
-static lv_obj_t* s_charge_spec_label = nullptr;
+static lv_obj_t* s_charge_power_lbl = nullptr;  // §170 頂帶第 2 行：功率副行「NNN kW」（ms_22，食 accent 色＝AC/DC 標記）
+static lv_obj_t* s_charge_power_icon = nullptr; // §170 副行前嘅 16×16 閃電（墨跡 x=4..12）
+static lv_obj_t* s_charge_time_lbl = nullptr;   // §170 底帶第 2 行：「24 min remaining」／COMPLETE／STOPPED
 static lv_obj_t* s_charge_range_lbl = nullptr;
-static lv_obj_t* s_charge_km_lbl = nullptr;    // 「KM」細字（montserrat_28）
-static lv_obj_t* s_charge_clock_lbl = nullptr;   // 時鐘「HH:MM」單段（montserrat_28；§91② 曾用 uni_80）
+static lv_obj_t* s_charge_km_lbl = nullptr;    // 「KM」細字（montserrat_28，§170 起食 accent 色）
+static lv_obj_t* s_charge_clock_lbl = nullptr;   // 時鐘「HH:MM」單段（§170 改 ms_48；§91② 曾用 uni_80）
 static int       s_charge_ring_soc = -1;   // 進度環快取（-1 = 未寫過；只准喺變更時寫）
 // §106 彗星帶：head_q4 = 頭位（1/4°，循環 0..1439 = 360°×4）；
 //   s_charge_ring_anim = 而家係咪彗星模式（false = 靜態 SOC 實弧）。
@@ -329,6 +334,15 @@ static void charge_ring_repaint(int soc_pct, bool comet, uint16_t head_q4,
     const lv_color_t tier = charge_ring_color(soc_pct);
     const lv_color_t track = charge_ring_track_color(soc_pct);   // §110② 跟 tier 嘅暗軌跡
     const uint32_t TAIL_Q4 = (uint32_t)CHARGE_RING_TAIL_DEG * 4u;   // 40°×4 = 160
+    // §170 充電上限刻記：環帶（218..224）上**一整條徑向列**食刻記色 ⇒ 唔使第二份幾何
+    //   （LUT 本來就按度分欄，逐格比 deg 就係嗰條線）。0／>100＝唔畫。
+    //   閾值喺 NVS（`chg_limit`，預設 80）：總線冇「充電上限」讀取源 ⇒ 呢粒係**用家設定**
+    //   而唔係車嘅真相，唔准拿 SOC 反推、亦唔准喺呢度再寫一個 80。
+    //   ⚠ hudCfg() 只准喺呼叫前讀一次：本迴圈 8,000+ 格，逐格讀就係逐格間接唔落 NVS 鏡像。
+    const uint16_t chg_limit_pct = hudCfg().charge_limit_pct;
+    const int tick_deg = (chg_limit_pct > 0u && chg_limit_pct <= 100u)
+                             ? (int)((uint32_t)chg_limit_pct * 360u / 100u) : -1;
+    const uint16_t tick_col = lv_color_hex(CHG_LIMIT_RGB).full;
     int x0 = 466, y0 = 466, x1 = -1, y1 = -1;
 #if HUD_DEBUG_UI   // §106 臨時探針：改變像素數＋首 6 個樣本座標（commit 前刪）
     uint32_t n_ch = 0;
@@ -352,6 +366,8 @@ static void charge_ring_repaint(int soc_pct, bool comet, uint16_t head_q4,
         } else {
             out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
         }
+        // 刻記壓過彗星／進度色：佢講緊「而家充到邊個目標」，掃頭经过都唔准食咗佢。
+        if (tick_deg >= 0 && (int)deg == tick_deg) out = tick_col;
         s_ring_buf[idx] = out;
         // §122：實色弧遮蔽緊呢粒像素 ⇒ s_ring_buf 照寫（canvas 降級路徑要全環真相），
         //   但 fb 鏡像＋bbox 一律唔准郁，否則直寫推送會扯走車門／BSM 提示。
@@ -3249,12 +3265,13 @@ void NaviUI::init() {
     // 外環 = **SOC 進度環**：MAIN 係暗底滿環（100% 嘅軌跡），INDICATOR 由亮綠按
     //   實際 SOC 掃角度。
     //   §106：canvas 模式（正常）呢弧**全體 HIDDEN**，軌跡＋彗星全部由 LUT 自繪
-    //   （外緣 r=232 全入屏）；466 框時佢 MAIN 外緣繪喺 y=−1 被面板邊裁走，
-    //   就係用家見到嘅「頂部 1px 黑線」。降級模式（冇 PSRAM buffer）先放行，
-    //   尺寸收 464 ⇒ 中心 (233,233)、外緣 232，同樣唔出屏。
+    //   （外緣＝R_OUT，§170 預設 224 ⇒ 全入屏）；466 框時佢 MAIN 外緣繪喺 y=−1 被面板邊裁走，
+    //   就係用家見到嘅「頂部 1px 黑線」。降級模式（冇 PSRAM buffer）先放行。
+    //   §170 尺寸改食 `CHARGE_RING_R_OUT`（舊寫法固定 464 ⇒ 外緣恆 232）：NVS 而家講
+    //   「環喺 218..224」，降級路徑都要食同一個數，唔准留低第二份幾何真相。
     //   ⚠ lv_arc 改角度 = 全螢幕重繪，故角度**只在 SOC 變更時寫**。
     s_arc_charging = lv_arc_create(s_p_charging_box);
-    lv_obj_set_size(s_arc_charging, 464, 464);
+    lv_obj_set_size(s_arc_charging, 2 * CHARGE_RING_R_OUT, 2 * CHARGE_RING_R_OUT);
     // 起點 = 12 點鐘。LVGL 8 角度映射：0°=3 點、90°=6 點（螢幕 y 向下 ⇒ 值递增係
     //   順時針）⇒ 12 點鐘係 **270°**；寫 90° 會把 0% 推到正下方。
     lv_arc_set_rotation(s_arc_charging, CHARGE_RING_ROT);
@@ -3364,39 +3381,54 @@ void NaviUI::init() {
     lv_obj_set_style_text_color(s_charge_pct_label, lv_color_white(), 0);
     lv_label_set_text(s_charge_pct_label, "%");
 
-    // 狀態字：§139 用家「公里數同餘下充電時間兩行互換」⇒ NaviUI.h 兩個槽位值對調
-    //   （CHG_Y_STATUS 346／CHG_Y_RANGE 382，後者 §141 再上移 20），本行喺上面、48px 續航行喺下面。文字只准來自
-    //   `charge_label_75h` 已證取值＋剩餘時間 ⇒ COMPLETE／STOPPED／「0H31M LEFT」；
-    //   "CHARGING" 要 `~CHG` 載體有實證先會出。
-    //   幾何：ms_16 墨跡 ~346..366 喺上面寬帶，最長字串 "CHARGE COMPLETE"
-    //   （ms_16＋letter_space 2）≈195 寬綽有餘（舊 402 位先至要計 r≈213）。
-    s_charge_spec_label = lv_label_create(s_p_charging_box);
-    lv_obj_set_style_text_font(s_charge_spec_label, &lv_font_montserrat_16, 0);
-    lv_obj_set_style_text_letter_space(s_charge_spec_label, 2, 0);
-    lv_obj_set_style_text_color(s_charge_spec_label, lv_color_make(0x00, 0xE6, 0x76), 0);
-    lv_label_set_text(s_charge_spec_label, "");
-    lv_obj_align(s_charge_spec_label, LV_ALIGN_TOP_MID, 0, CHG_Y_STATUS);  // §139：值已對調（346）
+    // §170 頂帶第 2 行「功率副行」：`⚡ NNN kW`（ms_22＋16px 閃電）。
+    //   顏色就係語意載體：DC（≥ HUD_DC_PROXY_KW）冰青 #00E5FF／AC 霓虹綠 #00E676——
+    //   同背景場食**同一粒閾值**（HudFeatures.h），唔准兩邊各留一份 25。
+    //   舊 s_charge_spec_label（ms_16＋letter_space 2，kW 併狀態行）已分解：狀態字改做
+    //   底帶第 2 行（s_charge_time_lbl）、kW 升到本行 ⇒ 兩條賬一條載體，唔准再併。
+    //   ⚠ 置中要人手計：呢行有「圖＋字」成組，TOP_MID 只會置中文字、閃電會甩出成組。
+    s_charge_power_lbl = lv_label_create(s_p_charging_box);
+    lv_obj_set_style_text_font(s_charge_power_lbl, &lv_font_montserrat_22, 0);
+    lv_obj_set_style_text_color(s_charge_power_lbl, lv_color_hex(CHG_AC_RGB), 0);
+    lv_label_set_text(s_charge_power_lbl, "");
 
-    // 時鐘：單段 montserrat_28「HH:MM」（Montserrat 有 ':' 字形，唔需要分段＋圓點）。
-    //   擺頂帶，水平置中喺更新段按實際文字寬度計。
+    // 副行前嘅閃電（16×16）。§102 同 64 版同一素材：墨跡唔鋪滿格，錨定位必食墨跡緣。
+    s_charge_power_icon = lv_img_create(s_p_charging_box);
+    lv_img_set_src(s_charge_power_icon, &lv_icon_lightning_16);
+    lv_obj_set_size(s_charge_power_icon, 16, 16);
+    lv_obj_add_flag(s_charge_power_icon, LV_OBJ_FLAG_HIDDEN);
+
+    // 底帶第 2 行：剩餘時間／COMPLETE／STOPPED（ms_22，TOP_MID 自動置中）。
+    //   文字只准來自 `charge_label_75h` 已證取值＋剩餘時間 ⇒ COMPLETE／STOPPED／
+    //   「24 min remaining」；"CHARGING" 要 `~CHG` 載體有實證先會出。
+    //   幾何：line box 392..416，最長「1 hr 15 min remaining」≈205 寬 ⇒ 極值角
+    //   r=√(103²+183²)=209 <233 ✓（呢條界先至係本行唔准用 ms_28 嘅理由）。
+    s_charge_time_lbl = lv_label_create(s_p_charging_box);
+    lv_obj_set_style_text_font(s_charge_time_lbl, &lv_font_montserrat_22, 0);
+    lv_obj_set_style_text_color(s_charge_time_lbl, lv_color_white(), 0);
+    lv_label_set_text(s_charge_time_lbl, "");
+    lv_obj_align(s_charge_time_lbl, LV_ALIGN_TOP_MID, 0, CHG_Y_TIME);
+
+    // 時鐘：單段「HH:MM」改 **ms_48**（§170 規格頂帶 32..82 就係為呢個尺寸留嘅位）。
+    //   水平置中喺更新段按實際文字寬度計；y 用 TOP_MID 偏移恆 30 ⇒ 只郁 x。
     s_charge_clock_lbl = lv_label_create(s_p_charging_box);
-    lv_obj_set_style_text_font(s_charge_clock_lbl, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_font(s_charge_clock_lbl, &lv_font_montserrat_48, 0);
     lv_obj_set_style_text_color(s_charge_clock_lbl, lv_color_white(), 0);
     lv_label_set_text(s_charge_clock_lbl, "");
 
-    // 續航里程：48px，擺 CHG_Y_RANGE；水平置中同样喺更新段按實際文字寬度計
-    //   （呢度 set_pos 只係初始近似值），只喺變更時寫。
+    // 續航里程：48px，擺 CHG_Y_RANGE（§170 底帶第 1 行 332..384）；水平置中同样喺
+    //   更新段按實際文字寬度計（呢度 set_pos 只係初始近似值），只喺變更時寫。
     s_charge_range_lbl = lv_label_create(s_p_charging_box);
     lv_obj_set_style_text_font(s_charge_range_lbl, &lv_font_montserrat_48, 0);
     lv_obj_set_style_text_color(s_charge_range_lbl, lv_color_white(), 0);
     lv_label_set_text(s_charge_range_lbl, "");
     lv_obj_set_pos(s_charge_range_lbl, 140, CHG_Y_RANGE);
 
+    // 「km」細字：§170 規格要佢食主題 accent（青／綠），数字恆白 ⇒ 分級只喺呢一粒。
     s_charge_km_lbl = lv_label_create(s_p_charging_box);
     lv_obj_set_style_text_font(s_charge_km_lbl, &lv_font_montserrat_28, 0);
-    lv_obj_set_style_text_color(s_charge_km_lbl, lv_color_white(), 0);
+    lv_obj_set_style_text_color(s_charge_km_lbl, lv_color_hex(CHG_AC_RGB), 0);
     lv_label_set_text(s_charge_km_lbl, "km");
-    // §111③：充電功率唔再設右側獨立標籤（s_charge_power_lbl 已撤），改併狀態行。
 
     // （6 粒流水點已刪除 ⇒ 充電動態全部由 canvas 漸變環承擔）
 
@@ -5006,7 +5038,9 @@ void NaviUI::update(const TeslaCarStatus& car) {
     //   搭順風車，閒置幀先由 present() 用環直寫同款全寬 Y-band 補推（§106g 紅線）。
     //   ⚠ 射頻窗唔喺呢度：起掃屬 taskReadSerial（同 ledLinkTick 同支任務），渲染任務
     //     構造上碰唔到 NimBLEScan 單例。
-    BleGalaxyRadar::updateFrame((uint8_t)car.gear, now);
+    //   §170 充電仲裁（用家拍板「入電即讓路」）：`charging` 同下方能量場食**同一個
+    //     charge_view_active** ⇒ 兩邊唔會分化（場上緊、雷達未讓路＝兩條向心／同心場同屏）。
+    BleGalaxyRadar::updateFrame((uint8_t)car.gear, now, charge_view_active(car) ? 1 : 0);
     BleGalaxyRadar::present(now);
 #if HUD_DEBUG_UI
     // 1 Hz 取證：判「有冇餵到料」食 ing=/win=/refuse=，判「有冇拖累前景」照 [FRAMESTAT]，
@@ -5033,6 +5067,48 @@ void NaviUI::update(const TeslaCarStatus& car) {
     }
 #endif  // HUD_DEBUG_UI
 #endif  // HUD_BLEGALAXY
+
+#if HUD_CHARGE_FIELD
+    // §170 充電版面背景「能量向心匯聚粒子流」tick（本檔唯一呼叫點，唔准出現第二處）：
+    //   updateField 只推幾何＋簿記、唔碰 buffer；有幀上屏由 main.cpp flush 三掛鉤
+    //   composite() 搭順風車，閒置幀先由 present() 用環直寫同款全寬 Y-band 補推
+    //   （§106g 紅線：X 恆 0..465，只准 Y 收窄）。
+    //   ⚠ `on` 係**版面語意**，由本檔判斷、唔准落去場度入面猜檔位／猜功率：
+    //     P 檔＋有充電語意（charge_view_active）先要場。退場（拔槍／換檔）⇒ on=0，
+    //     本段**照樣每幀呼叫**，先至行得到 level→0 淡出＋self-erase 收口（呢度就係
+    //     「退出充電版面 residue=0」嘅載體；呼叫點一收進 P 分支，退場嗰幀就冇人擦）。
+    //   ⚠ kw 由總線 float 一次轉 Q8 ⇒ 場嘅逐幀路徑零浮點（鐵律 1）。
+    {
+        const int cf_on = (car.gear == 'P' && charge_view_active(car)) ? 1 : 0;
+        const int32_t cf_kw_q8 = (int32_t)(car.chargingPowerKw * 256.0f);
+        ChargeEnergyField::updateField(cf_kw_q8, cf_on, now);
+        ChargeEnergyField::present(now);
+#if HUD_DEBUG_UI
+        // 1 Hz 取證：vr=/vt=/tail= 全部食 **Q8／px 原值**，唔准喺呢度 ÷256 印小數
+        //   （印出來就係第二次取捨，對唔返 host 嗰份鏡像）。判據：
+        //   · kw 升 ⇒ vr、vt、tail 三樣一齊爬，tail 鉗 10..28；
+        //   · dc 必须喺 HUD_DC_PROXY_KW（=前景副行同一粒）翻轉，唔准有第二條色路；
+        //   · rows= ×0.06 ms（§131）＝本場推送賬，host 實測帶 183..189 行 ⇒ 板上
+        //     超過 220 行就係几何漂咗（先查重生帶 195..214 加尾跡有冇越過 216 閘）；
+        //   · pend=（未結清憑證嘅粒數）退場必返 0：`lvl=0` 而 `pend>0` 就係「簿記自以為
+        //     清淨、盤上仲有渣」——host 案底①正正係呢個形態（成圈殘影 1,994 格而簿記話 0）；
+        //   · 場有冇拖累前景照 [FRAMESTAT] render p50，唔准靠目測。
+        static uint32_t s_cf_log_ms = 0;
+        if (s_cf_log_ms == 0 || (uint32_t)(now - s_cf_log_ms) >= 1000u) {
+            s_cf_log_ms = now;
+            Serial.printf("[CF] kw=%d lvl=%d act=%d dc=%d vr=%d vt=%d tail=%d halo=%d rows=%d pend=%d px=%lu\n",
+                          (int)(cf_kw_q8 >> 8), ChargeEnergyField::level(),
+                          ChargeEnergyField::isActive() ? 1 : 0,
+                          ChargeEnergyField::isDc() ? 1 : 0,
+                          ChargeEnergyField::vrQ8(), ChargeEnergyField::vtQ8(),
+                          ChargeEnergyField::tailPx(), ChargeEnergyField::haloR(),
+                          ChargeEnergyField::lastBandRows(),
+                          ChargeEnergyField::pendingDrawn(),
+                          (unsigned long)ChargeEnergyField::drainPixelStat());
+        }
+#endif  // HUD_DEBUG_UI
+    }
+#endif  // HUD_CHARGE_FIELD
 
 
     // 此處冇任何文字膠囊：安全警示／AP 狀態全部用視覺承載 ——
@@ -5629,70 +5705,108 @@ void NaviUI::update(const TeslaCarStatus& car) {
                 }
             }
 
-            // ---- 狀態字：只喺充電語意下有意義（：P 檔未充電呢行恆空）----
-            // §111③ 用家指令：充電功率并入呢行（「x.xkW 2H50M LEFT」，綠 ms16 置中），
-            //   即「續航數字上面」（§139 兩行互換後口徑）。⚠ COMPLETE/STOPPED 時功率已由 §111① 歸零 ⇒ 唔會
-            //   拼出「7.2kW CHARGE COMPLETE」撐爆底帶可用寬 221（最長組合 ~198px）。
-            const char* charge_base_lbl = "";
-            if (!charging_view)                  charge_base_lbl = "";
-            else if (car.chargeComplete)         charge_base_lbl = "CHARGE COMPLETE";
-            else if (car.chargeStatusCode == 5u) charge_base_lbl = "CHARGE STOPPED";
-            else if (car.isChargingNow && car.chargeRemainMin > 0) {
-                static char remain_buf[16];
-                const int mins = (int)car.chargeRemainMin;
-                snprintf(remain_buf, sizeof(remain_buf), "%dH%02dM LEFT", mins / 60, mins % 60);
-                charge_base_lbl = remain_buf;
-            }
-            static char charge_lbl_buf[40];
-            const char* charge_lbl = charge_base_lbl;
-            if (car.chargingPowerKw > 0.05f) {
-                char kw_part[12];
-                if (car.chargingPowerKw >= 100.0f)
-                    snprintf(kw_part, sizeof(kw_part), "%.0fkW", (double)car.chargingPowerKw);
-                else
-                    snprintf(kw_part, sizeof(kw_part), "%.1fkW", (double)car.chargingPowerKw);
-                if (charge_base_lbl[0] != '\0')
-                    snprintf(charge_lbl_buf, sizeof(charge_lbl_buf), "%s %s",
-                             kw_part, charge_base_lbl);
-                else
-                    snprintf(charge_lbl_buf, sizeof(charge_lbl_buf), "%s", kw_part);
-                charge_lbl = charge_lbl_buf;
-            }
-            navi_label_set_text(s_charge_spec_label, charge_lbl);
-            // §116④a 用家指令：`CHARGE STOPPED`（插咗槍但停止入電＝異常態）改琥珀
-            //   #FF9500，同「進行中／完成」嘅綠 #00E676 分級；寫入經讀回比較閘門
-            //   ⇒ 狀態唔變零寫入（本 label 喺 466 寬 TOP_MID 行，寫一次＝一條全寬帶）。
+            // ================= §170 三層排版：一行一條賬 =================
+            //   頂帶  時鐘（ms_48）／功率副行（ms_22＋閃電，accent 色＝AC／DC 標記）
+            //   中央  hero 閃電＋SOC＋%（上面嗰段）
+            //   底帶  續航 ms_48＋「km」（accent 色）／剩餘時間 ms_22
+            // 舊 §111③ 把 kW 併入狀態行、§139 再同公里數互換，兩條账挤喺同一行 ⇒ 本檔
+            //   改回「功率喺頂、時間喺底」：每格只講一件事，先至唔使為咗「7.2kW CHARGE
+            //   COMPLETE」呢類拼接而預留寬（舊注：最長組合 ~198px 撐爆底帶）。
+            const bool chg_dc = (car.chargingPowerKw >= (float)HUD_DC_PROXY_KW);
+            const lv_color_t chg_accent = chg_dc ? lv_color_hex(CHG_DC_RGB)
+                                                 : lv_color_hex(CHG_AC_RGB);
+
+            // ---- 頂帶第 2 行：功率副行「⚡ NNN kW」----
+            //   只有真係入電先有意義：COMPLETE／STOPPED 時功率已由 §111① 歸零 ⇒ 本行連
+            //   閃電一齊收（唔會留一粒「0.0 kW」喺時鐘下面）。
+            //   ⚠ 成組置中必食**墨跡**：16×16 閃電嘅 A8 通道逐格掃出實量墨跡 x=4..11／
+            //     y=3..13（alpha≥128），唔係抄 64 版 13..50 嘅比例 ⇒ 錨錯就係 §121 教訓。
             {
-                const lv_color_t want =
-                    (charging_view && car.chargeStatusCode == 5u)
-                        ? lv_color_make(0xFF, 0x95, 0x00)
-                        : lv_color_make(0x00, 0xE6, 0x76);
-                if (lv_color_to32(lv_obj_get_style_text_color(s_charge_spec_label, 0))
-                    != lv_color_to32(want))
-                    lv_obj_set_style_text_color(s_charge_spec_label, want, 0);
+                char kw_buf[14];
+                kw_buf[0] = '\0';
+                const bool show_kw = charging_view && car.chargingPowerKw > 0.05f;
+                if (show_kw) {
+                    if (car.chargingPowerKw >= 100.0f)
+                        snprintf(kw_buf, sizeof(kw_buf), "%.0f kW", (double)car.chargingPowerKw);
+                    else
+                        snprintf(kw_buf, sizeof(kw_buf), "%.1f kW", (double)car.chargingPowerKw);
+                }
+                navi_label_set_text(s_charge_power_lbl, kw_buf);
+                if (lv_obj_has_flag(s_charge_power_icon, LV_OBJ_FLAG_HIDDEN) == show_kw) {
+                    if (show_kw) navi_show(s_charge_power_icon);
+                    else lv_obj_add_flag(s_charge_power_icon, LV_OBJ_FLAG_HIDDEN);
+                }
+                if (show_kw) {
+                    const lv_coord_t w_kw = lv_txt_get_width(kw_buf, (uint32_t)strlen(kw_buf),
+                                                             &lv_font_montserrat_22, 0,
+                                                             LV_TEXT_FLAG_NONE);
+                    const lv_coord_t ic_pad_l = 4, ic_ink_w = 8, ic_gap = 4;
+                    const lv_coord_t group_w = ic_ink_w + ic_gap + w_kw;
+                    const lv_coord_t ink_x = (466 - group_w) / 2;   // 成組墨跡左緣
+                    navi_set_pos(s_charge_power_icon, ink_x - ic_pad_l, CHG_Y_POWER + 4);
+                    navi_set_pos(s_charge_power_lbl, ink_x + ic_ink_w + ic_gap, CHG_Y_POWER);
+                }
+                if (lv_color_to32(lv_obj_get_style_text_color(s_charge_power_lbl, 0))
+                    != lv_color_to32(chg_accent))
+                    lv_obj_set_style_text_color(s_charge_power_lbl, chg_accent, 0);
             }
 
-            // ---- 底帶：續航數字 48px 置中＋「KM」細字在旁 ----
+            // ---- 底帶第 2 行：剩餘時間／COMPLETE／STOPPED ----
+            //   §116④a 琥珀分級照守（插咗槍但停止入電＝異常態，要同「進行中」分開）；
+            //   寫入一律經讀回比較閘門 ⇒ 狀態唔變零寫入。
+            {
+                const char* time_lbl = "";
+                static char time_buf[28];
+                if (charging_view) {
+                    if (car.chargeComplete)         time_lbl = "CHARGE COMPLETE";
+                    else if (car.chargeStatusCode == 5u) time_lbl = "CHARGE STOPPED";
+                    else if (car.isChargingNow && car.chargeRemainMin > 0) {
+                        const int mins = (int)car.chargeRemainMin;
+                        if (mins >= 60)
+                            snprintf(time_buf, sizeof(time_buf), "%d hr %d min remaining",
+                                     mins / 60, mins % 60);
+                        else
+                            snprintf(time_buf, sizeof(time_buf), "%d min remaining", mins);
+                        time_lbl = time_buf;
+                    }
+                }
+                navi_label_set_text(s_charge_time_lbl, time_lbl);
+                lv_color_t want = lv_color_white();
+                if (charging_view && car.chargeComplete)         want = lv_color_hex(CHG_AC_RGB);
+                else if (charging_view && car.chargeStatusCode == 5u)
+                    want = lv_color_make(0xFF, 0x95, 0x00);
+                if (lv_color_to32(lv_obj_get_style_text_color(s_charge_time_lbl, 0))
+                    != lv_color_to32(want))
+                    lv_obj_set_style_text_color(s_charge_time_lbl, want, 0);
+            }
+
+            // ---- 底帶第 1 行：續航數字 48px 白＋「km」食 accent ----
             {
                 char rng_buf[16];
                 snprintf(rng_buf, sizeof(rng_buf), "%d", car.remainRangeKm);
                 navi_label_set_text(s_charge_range_lbl, rng_buf);
+                const char* km_txt = lv_label_get_text(s_charge_km_lbl);
                 lv_coord_t w_rng = lv_txt_get_width(rng_buf, strlen(rng_buf),
                                                     &lv_font_montserrat_48, 0,
                                                     LV_TEXT_FLAG_NONE);
+                lv_coord_t w_km = lv_txt_get_width(km_txt, strlen(km_txt),
+                                                   &lv_font_montserrat_28, 0,
+                                                   LV_TEXT_FLAG_NONE);
                 const lv_coord_t km_gap = 6;
-                lv_coord_t rng_x = (466 - (w_rng + km_gap + 40)) / 2;  // 40 ≈ "KM" width
+                lv_coord_t rng_x = (466 - (w_rng + km_gap + w_km)) / 2;
                 navi_set_pos(s_charge_range_lbl, rng_x, CHG_Y_RANGE);
                 navi_set_pos(s_charge_km_lbl, rng_x + w_rng + km_gap,
                              CHG_Y_RANGE + lv_font_montserrat_48.line_height
                                           - lv_font_montserrat_28.line_height - 3);
-                // §111③：kW 已併入狀態行（§139 起喺續航行上面），呢度唔再畫右側標籤。
-                // 時鐘改單段「HH:MM」montserrat_28（縮細），幾何置中。
+                if (lv_color_to32(lv_obj_get_style_text_color(s_charge_km_lbl, 0))
+                    != lv_color_to32(chg_accent))
+                    lv_obj_set_style_text_color(s_charge_km_lbl, chg_accent, 0);
+                // 時鐘：§170 規格頂帶 32..82 ⇒ 改 ms_48，幾何置中。
                 char clk_buf[8];
                 snprintf(clk_buf, sizeof(clk_buf), "%02d:%02d", car.hour, car.minute);
                 navi_label_set_text(s_charge_clock_lbl, clk_buf);
                 lv_coord_t w_clk = lv_txt_get_width(clk_buf, strlen(clk_buf),
-                                                    &lv_font_montserrat_28, 0,
+                                                    &lv_font_montserrat_48, 0,
                                                     LV_TEXT_FLAG_NONE);
                 navi_set_pos(s_charge_clock_lbl, (466 - w_clk) / 2, CHG_Y_CLOCK);
             }

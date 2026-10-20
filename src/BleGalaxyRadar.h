@@ -249,7 +249,12 @@ public:
                             uint8_t own_car_link, uint8_t own_led);
 
     // —— Core 1（渲染任務）：每幀一次，只推幾何，唔碰 framebuffer ——
-    static void updateFrame(uint8_t gear, uint32_t now_ms);
+    //   §170 `charging`＝「而家係咪充電版面」（呼叫端嘅語意，本檔唔猜總線）：非零 ⇒
+    //     want-on 落 0，雷達用既成 level→0 淡出＋self-erase 收場（用家 2026-10-19 拍板
+    //     「入電即讓路」，因充電版面有自己嘅向心能量場）。
+    //   ⚠ 讓嘅係**畫面**，唔係射頻：radioTick 照舊喺 P 檔起觀察窗 ⇒ 拔槍返返嚟嗰陣
+    //     星圖即有資料，唔使由零重新掃（改射頻閘要另外計車況鏈讓路賬，唔係呢度順手改）。
+    static void updateFrame(uint8_t gear, uint32_t now_ms, int charging);
 
     // —— 射頻窗：必須喺 taskReadSerial（同 ledLinkTick 同一支任務）呼叫 ——
     //   ⚠ 唔准喺渲染任務叫：起掃雖然非阻塞，但同車況鏈同一把鎖同一份單例。

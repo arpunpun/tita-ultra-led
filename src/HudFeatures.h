@@ -162,4 +162,43 @@
 #define HUD_BLEGALAXY 0
 #endif
 
+//
+//  HUD_CHARGE_FIELD（充電狀態全屏「能量向心匯聚粒子流」；定點、零 LVGL 物件、零 malloc）
+//      0（預設）：成組唔編譯 ⇒ 出貨映像零 footprint（照 §S3／§146 口徑：閘 0 時連
+//                 unused function 都唔留，先至量到「同 baseline 逐位相同」）。
+//      1        ：充電版面背景上屏——40 粒向心螺旋場（r 212→90）、Q8 半徑＋Q16 角全程
+//                 整數、RGB565 16 級**雙色表**（DC 冰青 0x0125→0x4FFF／AC 霓虹綠
+//                 0x0161→0x27F0）、核心呼吸能量環（r 93±2 中點圓）、
+//                 90²≤r²≤216² 幾何環帶閘＋黑像素先寫閘＋§152 self-erase 閉環。
+//      ⚠ **AC／DC 無總線載體**：raw76 冇「充電電流類型」欄（§25⑦ 形態），本模組用
+//        **功率 ≥ 25 kW 作 DC 代理**（src/ChargeEnergyField.h CF_DC_KW_Q8）。呢條係
+//        文書假設、唔係實證 ⇒ 11 kW 三線慢充照綠表、21 kW 單相照綠表（唔好當「AC 上限 11」）。
+//      ⚠ 未上枱架、未計入成本：場鋪滿 90..216 環帶 ⇒ present() 帶聯集行數可接近
+//        433 行（§131 模型 0.06 ms/行 ⇒ ~26 ms）；開閘前必須先量 [FRAMESTAT] render
+//        p50／[FLUSH_STAT]，落刀次序 CF_PUSH_MIN_MS 降頻 → CF_MAX_PARTICLES 減粒 →
+//        CF_TAIL_MAX 減尾。池 40×28 B＝1,120 B DRAM＋弦表 2 KB（共用，見 HudSincos）。
+//      ⚠ **P 檔仲裁**：HUD_BLEGALAXY 同開時，雷達 want-on 改食 `(gear=='P' && !充電中)`
+//        ⇒ 入電即讓路（用家 2026-10-19 拍板），雷達用自己既成 level→0 淡出＋self-erase 收场。
+//      ⚠ 前置（構造性，唔係作風）：P 檔背景車身圖已喺 2026-10-19 刪除 ⇒ 環帶底係真 0x0000，
+//        黑像素閘先至有嘢可寫（§153 嗰场 `--black-point 8` 教訓同一條根）。
+//      消費者見 src/ChargeEnergyField.*；枱架 env ＝ `-charge`（platformio.ini）。
+//
+#ifndef HUD_CHARGE_FIELD
+#define HUD_CHARGE_FIELD 0
+#endif
+
+//
+//  HUD_DC_PROXY_KW（AC／DC 代理線：**一個數字、兩個消費者**）
+//      raw76 冇「充電電流類型」欄 ⇒ 全倉只能用功率作代理。呢粒係唯一真相：
+//        · src/ChargeEnergyField.h `CF_DC_KW_Q8` ＝ 背景場揀冰青／霓虹綠色表；
+//        · src/NaviUI.cpp 前景功率副行＋「km」＋SOC 環刻記嘅**顏色標記**。
+//      ⚠ 唔准喺任何一邊另寫 25／30／11——兩份閾值就會喺 21 kW 慢充嗰類功率上分化，
+//        睇落「場係青、字係綠」（§25⑦ 形態嘅第二份真相）。
+//      ⚠ 呢條係文書假設、唔係實證：實車 AC 若上到 >25 kW（11 kW 三線係常態），
+//        判詞要照上枱架嘅 [CF] kw= 同充電樁實數改呢一粒，唔准改渲染層。
+//
+#ifndef HUD_DC_PROXY_KW
+#define HUD_DC_PROXY_KW 25
+#endif
+
 #endif  // TITA_HUD_FEATURES_H

@@ -10,7 +10,9 @@ static const char kCfgNvsNs[]  = "hudcfg";
 static const char kCfgNvsVer[] = "ver";
 // 欄位清單一改（加／刪／改語義）就升呢個數：版本唔夾 ⇒ 全部回預設，
 // 唔准「舊 NVS 嘅 6 讀成新語義嘅 6」咁靜默錯配。
-static const uint16_t kCfgVersion = 1;
+//   v1→v2（§170）：加 chg_limit ＋ ring_r 預設 232→224——舊枱架 NVS 有 232 會蓋新預設，
+//   升版先至保证「充電環真係落喺 218..224」係板上而家嘅事實，唔係我講嘅。
+static const uint16_t kCfgVersion = 2;
 
 static HudConfig s_cfg;   // 目前生效配置（開機套用，行中唯讀）
 
@@ -38,11 +40,19 @@ const CfgField kCfgFields[] = {
     {"fsd_max",       "光毯退避封頂",      "毫秒",  200, 5000,  1200, CFG_KIND_INT, offsetof(HudConfig, fsd_max_update_ms), nullptr},
     {"fsd_dead",      "舵角噪音閘",        "0.1°",    0, 1000,    15, CFG_KIND_INT, offsetof(HudConfig, fsd_deadband_cdeg), nullptr},
     {"ring_w",        "充電環寬",          "像素",    2,   7,     6, CFG_KIND_INT, offsetof(HudConfig, ring_w),            nullptr},
-    {"ring_r",        "充電環外緣半徑",    "像素",  200, 232,   232, CFG_KIND_INT, offsetof(HudConfig, ring_r_out),        nullptr},
+    // §170：預設 232→224——充電背景場（ChargeEnergyField）外緣閘 216，SOC 環要落返喺
+    //   218..224 先至同「向心場／前景數字」三者有得分；232 係舊預設（屏半徑），max 照留
+    //   232 俾枱架同 D/R/N 警告弧（呢啲唔食 ring_r）對照。⚠ 舊 NVS 已經存入 232 嘅板
+    //   ⇒ kCfgVersion 升呢會整表回預設，需 `bash tools/bench_reset.sh` 一次先見新几何。
+    {"ring_r",        "充電環外緣半徑",    "像素",  200, 232,   224, CFG_KIND_INT, offsetof(HudConfig, ring_r_out),        nullptr},
     {"ring_tail",     "彗星帶長度",        "度",      5, 180,    40, CFG_KIND_INT, offsetof(HudConfig, ring_tail_deg),     nullptr},
     {"ring_sweep",    "彗星掃一圈基準",    "毫秒",  500, 20000,  3000, CFG_KIND_INT, offsetof(HudConfig, ring_sweep_ms),   nullptr},
     {"soc_green",     "綠電量門檻",        "%",       2, 100,    50, CFG_KIND_INT, offsetof(HudConfig, soc_green_above),   nullptr},
     {"soc_red",       "紅電量門檻",        "%",       0,  99,    20, CFG_KIND_INT, offsetof(HudConfig, soc_red_above),     nullptr},
+    // 充電上限刻記（用家規格 80%）。⚠ 呢度係**用家設定**，唔係車嘅讀數：raw76／vdfGet
+    //   全部冇 charge limit 欄（2026-10-19 grep 實證）⇒ 唔准拿 SOC 或提示音反推填呢格。
+    //   0＝唔畫刻記（車主用「充電到滿」策略時嘅正當狀態，唔係關功能）。
+    {"chg_limit",     "充電上限刻記",      "%",       0, 100,    80, CFG_KIND_INT, offsetof(HudConfig, charge_limit_pct),  nullptr},
     {"led_on",        "LED 燈帶效果",      "",        0,   1,     1, CFG_KIND_BOOL, offsetof(HudConfig, led_enabled),      nullptr},
     {"trig_src",      "Config 觸發來源",   "",        0,   3,     0, CFG_KIND_ENUM, offsetof(HudConfig, trig_source),      kTrigSourceOpts},
     {"trig_code",     "觸發匹配碼",        "",        0, 255,   255, CFG_KIND_INT, offsetof(HudConfig, trig_code),         nullptr},
@@ -158,7 +168,7 @@ bool hudConfigSave() {
 void hudConfigLog(const char* tag) {
     Serial.printf("[CFG] src=%s br=%u/%u/%u night=%u..%u off=%u/%u/%u/%u "
                   "telem=%u fsd=%u..%u dead=%u ring=%u r=%u tail=%u sweep=%u "
-                  "soc=%u/%u led=%u trig=%u/%u/%us\n",
+                  "soc=%u/%u chg=%u led=%u trig=%u/%u/%us\n",
                   tag ? tag : "?",
                   s_cfg.bright_day, s_cfg.bright_night, s_cfg.bright_day_boost,
                   s_cfg.night_start_hour, s_cfg.night_end_hour,
@@ -168,6 +178,7 @@ void hudConfigLog(const char* tag) {
                   s_cfg.fsd_max_update_ms, s_cfg.fsd_deadband_cdeg,
                   s_cfg.ring_w, s_cfg.ring_r_out, s_cfg.ring_tail_deg,
                   s_cfg.ring_sweep_ms, s_cfg.soc_green_above, s_cfg.soc_red_above,
+                  s_cfg.charge_limit_pct,
                   s_cfg.led_enabled, s_cfg.trig_source, s_cfg.trig_code,
                   s_cfg.trig_hold_s);
 }

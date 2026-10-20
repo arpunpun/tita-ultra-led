@@ -46,6 +46,7 @@
 #include "NaviUI.h"
 #include "CyberStarfield.h"   // HUD_CYBERSTAR 粒子流模組（flag 0 時係空頭，零 footprint）
 #include "BleGalaxyRadar.h"   // §151 HUD_BLEGALAXY P 檔星系雷達（flag 0 時零 footprint）
+#include "ChargeEnergyField.h" // §170 HUD_CHARGE_FIELD 充電向心能量場（flag 0 時零 footprint）
 #include "BleDebug.h"
 #include <Preferences.h>
 #include <esp_heap_caps.h>
@@ -1081,6 +1082,14 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
                     BleGalaxyRadar::composite(&s_panelShadow[(uint32_t)bb.y1 * SCREEN_WIDTH],
                                               bb.y1, bb.y2);
 #endif
+#if HUD_CHARGE_FIELD
+                    // §170：充電能量場照抄同一對參數（行距 466、只複寫 [y1,y2]）。
+                    //   ⚠ 次序一定係**環複寫 → 場複寫 → 寫回**：場嘅黑像素先寫閘要读到
+                    //   已經喺 buffer 入面嘅環／前景像素，排喺寫回之後就變咗「擦 PSRAM、
+                    //   閘食 cache 舊值」，同一格可以兩邊都畫（§106c 教訓嘅另一面）。
+                    ChargeEnergyField::composite(&s_panelShadow[(uint32_t)bb.y1 * SCREEN_WIDTH],
+                                                 bb.y1, bb.y2);
+#endif
                     Cache_WriteBack_Addr((uint32_t)&s_panelShadow[(uint32_t)bb.y1 * SCREEN_WIDTH],
                                          (uint32_t)(bb.y2 - bb.y1 + 1) * SCREEN_WIDTH * sizeof(uint16_t));
                 } else {
@@ -1111,6 +1120,10 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
 #if HUD_BLEGALAXY
             // §151：同上——行距 466 切片，只覆寫 [y1,y2]，唔碰 x（§106g 全寬紅線）。
             BleGalaxyRadar::composite((uint16_t *)&color_p->full, area->y1, area->y2);
+#endif
+#if HUD_CHARGE_FIELD
+            // §170：同上——切片口徑；之後①段「抄檔＋寫回」自然帶埋場像素入陰影。
+            ChargeEnergyField::composite((uint16_t *)&color_p->full, area->y1, area->y2);
 #endif
         }
         // §131 量測手：以下「抄檔＋DCache 寫回＋is_last 推送」分段計時（只累加唔印，
@@ -1189,6 +1202,10 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
 #if HUD_BLEGALAXY
             // §151：整屏幀路徑——複寫必須喺 Cache_WriteBack_Addr 之前，否则推上去係舊內容。
             BleGalaxyRadar::composite((uint16_t *)&color_p->full, 0, SCREEN_HEIGHT - 1);
+#endif
+#if HUD_CHARGE_FIELD
+            // §170：整屏幀路徑——同上（複寫喺寫回之前，場像素同幀上屏）。
+            ChargeEnergyField::composite((uint16_t *)&color_p->full, 0, SCREEN_HEIGHT - 1);
 #endif
             Cache_WriteBack_Addr((uint32_t)&color_p->full,
                                  (uint32_t)SCREEN_WIDTH * SCREEN_HEIGHT * sizeof(uint16_t));
@@ -3445,6 +3462,16 @@ void setup() {
         BleGalaxyRadar::init();
         BleGalaxyRadar::attach(&s_bg_port);
         Serial.println("[BG] BleGalaxyRadar attached (port=ring direct, P-gear only, radio read-only)");
+#endif
+#if HUD_CHARGE_FIELD
+        // §170：充電能量場復用同一對 fb/push（唔另開第二條推送路）；前置條件同環直寫
+        //   一模一樣——冇「面板所見」完整座標系就唔接。DRAM 池 1,120 B＋兩張 LUT 64 B
+        //   （弦表 2 KB 係同 BG 共用嘅 HudSincos，唔算本模組新增帳）。
+        static ChargeEnergyField::Port s_cf_port = { hudRingFb, hudRingPushRect };
+        ChargeEnergyField::init();
+        ChargeEnergyField::attach(&s_cf_port);
+        Serial.printf("[CF] ChargeEnergyField attached (port=ring direct, P+charging only, pool=%dB)\n",
+                      ChargeEnergyField::poolBytes());
 #endif
     }
 #if HUD_DRAW_STATS
