@@ -71,6 +71,10 @@ except ImportError:
     sys.exit("需要 pyserial：pip3 install --user pyserial")
 
 FRAME_BYTES = 76
+# 注入節奏上下限：Spinbox 嘅 `from_/to` 同 `poll_stat()` 嘅 clamp 共用呢兩粒，
+#   唔准各寫一份（打字入 3000 唔過 Spinbox 驗證 ⇒ 舊寫法只有 `max(1.0, rate)` 下限，
+#   真係會以 3 kHz 餵 USB-CDC：背壓一起，讀線程同 Tk 主線程一齊執輸，取證面先變耳聾）。
+INJECT_HZ_MIN, INJECT_HZ_MAX = 1.0, 20.0
 # 信封 = A5 A5 5A，跟住先係 76-byte raw76 payload（第三粒 0x5A 係同位 byte，
 #   對應韌體 processStreamByte() state 2 嘅 check）。
 ENVELOPE = bytes([0xA5, 0xA5, 0x5A])
@@ -188,6 +192,10 @@ LOG_TAGS = load_log_tags(SRC_DIR)
 #   計數面同下拉面食兩份寬度規則就係「清單有、計數冇」或者反過嚟，自己同自己打嘅判詞
 #   ——§158 收兩字 tag 嗰輪踩過一次，正則一齊改先至係嗰輪嘅收口口徑。
 TAG_IN_LINE_RE = re.compile(r'\[([A-Z][A-Za-z0-9_]{1,15})\]')
+# 取證 tag 計數嘅上限＋溢出桶：上限係為住 buffer 唔會因為板吐陌生字而無制限膨漲，
+#   但「計唔到」絕對唔准讀做「板冇講」⇒ 逾上限嘅新 tag 一律併入呢條具名桶。
+TAG_COUNT_CAP = 96
+TAG_OVERFLOW_KEY = "其他(逾上限匯總)"
 # 崩潰標記：呢啲行一出现就唔係「睇唔見到」而係「要即刻知」⇒ console 標紅＋計數
 LOG_CRASH_RE = re.compile(
     r'Guru Meditation|abort\(\)|panic|Stack canary|__assert_func|Invalid image block|'
@@ -869,7 +877,11 @@ DEFAULTS = {
     "tcControlLightState": 0, "tcControlDistance": 255,
     "doorStatusFL": 0, "doorStatusFR": 0, "doorStatusRL": 0, "doorStatusRR": 0,
     "doorStatusFrunk": 0, "doorStatusTrunk": 0,
+    # 安全帶 5 格（`[RAW76] belt=%02X`，bit 序見 `BELT_BITS`）：舊 DEFAULTS 只有前兩粒
+    #   ⇒ 後三格連「送 0」嘅登記都冇，面板永远送 belt=00。全部 0 baseline 意味
+    #   「全部扣好帶」，唔係「冇數據」呢格 raw76 表達唔到，判詞要留意。
     "driverUnbuckled": 0, "passengerUnbuckled": 0,
+    "rearLeftUnbuckled": 0, "rearCenterUnbuckled": 0, "rearRightUnbuckled": 0,
     "battVoltage": 0, "smoothBattCurrent": 0,
     "uiRange": 380, "uSOE": 95, "speedTestResult": 0,
     "isHeatingBattery": 0, "chargeStatus": 0, "chargeHoursRemaining": 0,
@@ -1062,6 +1074,38 @@ def load_field_extraction():
 
 FIELD_EXTRACTED = load_field_extraction()
 
+# ============================================================================
+# 安全帶 5 格（raw76 bit264-268）⇒ 固件 `snap.seatbeltBits` → `[RAW76] belt=%02X`（§126④）
+# ----------------------------------------------------------------------------
+# bit 序**由固件源文派生**，唔准喺呢度抄一份「bit0 係駕駛」：規則同 `load_fields()`
+# 食 RAW76_FIELDS 一樣——固件改次序（或改名）就自動跟，跟唔到（解唔出 5 格）就喺
+# selfcheck 見紅。之前呢 5 格喺枱架**構造上永遠送 00**：DEFAULTS 只有前兩粒、
+# 而嗰兩粒連控件都冇 ⇒ `belt=` 嗰欄任何時候都讀 0，用家根本測唔到「有人扣帶／
+# 未扣」呢條喚醒判詞嘅輸入面（§126④ 明言要實車證實語義，枱架先要送得出數）。
+# ============================================================================
+BELT_LABELS = {  # 欄名 → 面板短標籤（按欄名配，唔按 bit 序 ⇒ 固件轉序都唔會配錯字）
+    "driverUnbuckled": "駕駛",
+    "passengerUnbuckled": "副駕",
+    "rearLeftUnbuckled": "後左",
+    "rearCenterUnbuckled": "後中",
+    "rearRightUnbuckled": "後右",
+}
+
+
+def load_seatbelt_bits():
+    """回 [(欄名, bit 序)]，由 `snap.seatbeltBits = ...` 嗰段砌 bitmask 嘅式子抽出。
+    解唔到 ⇒ 回空清單，由 selfcheck 嗰邊見紅（唔准默默當「冇呢欄」）。"""
+    txt = (SRC_DIR / "Raw76Codec.cpp").read_text(encoding="utf-8", errors="replace")
+    m = re.search(r"snap\.seatbeltBits\s*=\s*([^;]+);", txt, re.S)
+    if not m:
+        return []
+    return [(n, int(s or 0)) for n, s in
+            re.findall(r"F_(\w+)\)\s*\)?\s*(?:<<\s*(\d+))?", m.group(1))]
+
+
+BELT_BITS = load_seatbelt_bits()
+BELT_FIELD_BY_BIT = {b: n for n, b in BELT_BITS}
+
 def fw_view(raw: dict, temp_mux: bool = False) -> dict:
     """raw: 由幀解碼出嘅欄值（signed 欄已符號擴展）。回 name -> (顯示值, 備註)。"""
     v = {}
@@ -1128,7 +1172,9 @@ def fw_view(raw: dict, temp_mux: bool = False) -> dict:
     v["vehicleHoldTelltaleOn"] = (str(hold),
                                   "⚠ 車速>0 ⇒ 固件強制 isHold=false（codec「—— HOLD」段）"
                                   if hold and speed_km > 0
-                                  else "isHold ⇒ 板畫 uni_105「HOLD」大字（§144① 已取消 §137 嘅「H」，速 0 都係同一個字）")
+                                  else "§173：HOLD 顯示已整體退場 ⇒ `isHold` 只留數據模型＋取證欄"
+                                       "（`[UI] hold=`／`[RAW76] hold=`），渲染層構造上冇消費者"
+                                       "｜⚠ 唔准再按「板有冇畫 HOLD 大字」判好壞（舊判詞已隨 §173 作廢）")
     # 限速／超速（codec「—— 限速牌＋超速」段）
     fl = raw.get("fusedSpeedLimit", 0)
     v["fusedSpeedLimit"] = (f"{min(fl * LIMIT_TIC_KMH, LIMIT_CLAMP_KMH)} km/h" if fl else "0",
@@ -1210,6 +1256,7 @@ def fw_view(raw: dict, temp_mux: bool = False) -> dict:
 # ============================================================================
 FWV_CODEC = "Raw76Codec.cpp"
 FWV_TESLA = "TeslaSerial.cpp"
+FWV_NAVIUI = "NaviUI.cpp"
 
 # (標籤, 源檔, 正則, [(鏡像常數名, 捕獲序號)…], 必須命中幀數)
 #   捕獲清單空＝只校「呢條式喺度」（守門／仲裁類，冇數字可對）。
@@ -1275,6 +1322,12 @@ FWV_ANCHORS = (
 FWV_FORBIDDEN = (
     ("诊断唔准寫返 car.gear", FWV_TESLA, r"s_car\.gear\s*=\s*resolved_gear"),
     ("檔位段唔准加 isHold 覆寫", FWV_CODEC, r"if \(g == 'P'[^\n]*isHold[^\n]*\) g = 'D';"),
+    # §173（用家「HOLD 介面全面取消」）：渲染層已無 `isHold` 消費者（NaviUI.cpp 嗰段
+    #   註解寫明「唔准為咗睇到 HOLD 而翻食呢粒旗」）。本檔 `fw_view()` 嘅 HOLD 判詞
+    #   照呢條口徑改寫過 ⇒ 萬一日後有人加返「HOLD」字面字落渲染，呢度見紅、
+    #   逼住兩邊（固件同取證面判詞）一齊改口徑，唔准再出現「面板話會畫、板冇畫」
+    #   呢類用家誤報回歸（本次审查捉到嘅正正係呢條舊判詞）。
+    ("HOLD 大字唔准返喺渲染層（§173 退場）", FWV_NAVIUI, r'"HOLD"'),
 )
 
 # 逐幀輪替嘅 mux 落點（工具同固件兩邊都係「每幀一輪」，次序錯一格就係錯輪嘅讀數）
@@ -1299,7 +1352,7 @@ def fw_view_mirror_vs_firmware():
     bad = []
     try:
         src = {name: (SRC_DIR / name).read_text(encoding="utf-8", errors="replace")
-               for name in (FWV_CODEC, FWV_TESLA)}
+               for name in (FWV_CODEC, FWV_TESLA, FWV_NAVIUI)}
     except OSError as e:
         return 0, [("讀唔到固件源文", "-", repr(e))]
 
@@ -1512,8 +1565,12 @@ class Sender(threading.Thread):
             self.log_crash += 1
         for m in TAG_IN_LINE_RE.finditer(text):
             t = m.group(1)
-            if t in self.log_tags or len(self.log_tags) < 96:
+            if t in self.log_tags or len(self.log_tags) < TAG_COUNT_CAP:
                 self.log_tags[t] = self.log_tags.get(t, 0) + 1
+            else:
+                # 逾上限嘅新 tag 併入具名桶：舊寫法直接唔計 ⇒ 「[新tag] 一次都冇上線」
+                # 喺判詞面同「板構造上冇講過呢行」冇分別（呢檔檔頭反複警告嗰類誤讀）。
+                self.log_tags[TAG_OVERFLOW_KEY] = self.log_tags.get(TAG_OVERFLOW_KEY, 0) + 1
         overflow = len(self.log_lines) - self.log_max_lines
         if overflow > 0:
             del self.log_lines[:overflow]
@@ -1623,6 +1680,8 @@ class App:
         self.probe = LedLinkProbe()
         self._ltx_seen = 0        # 已餵入 probe 嘅絕對序號水位（log_total 口徑）
         self._ltx = None          # 進行中嘅序列（None＝未跑／已跑完／已停）
+        # 刷新鏈出錯留痕（見 `_arm`）：異常食咗但一定要睇到，唔准靜默
+        self.poll_err = None
 
         top = ttk.Frame(root); top.pack(fill="x", padx=8, pady=6)
         ttk.Label(top, text="串口:").pack(side="left")
@@ -1634,7 +1693,8 @@ class App:
         self.conn_btn.pack(side="left", padx=6)
         ttk.Label(top, text="Hz:").pack(side="left")
         self.rate_var = tk.DoubleVar(value=10.0)
-        ttk.Spinbox(top, from_=1, to=20, textvariable=self.rate_var, width=4).pack(side="left")
+        ttk.Spinbox(top, from_=INJECT_HZ_MIN, to=INJECT_HZ_MAX,
+                    textvariable=self.rate_var, width=4).pack(side="left")
         self.ts_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(top, text="自動時間戳", variable=self.ts_var).pack(side="left", padx=8)
         self.stat_lbl = ttk.Label(top, text="未連接")
@@ -2256,6 +2316,28 @@ class App:
             self.sender.led_base = self.sender.led_total   # 清空 ⇒ 序號起點推平（照 _log_clear）
             self._led_seen = self.sender.led_total
 
+    def _arm(self, ms, fn, label):
+        """Tk 輪詢鏈唯一嘅「排下一拍」入口（`_led_log_poll`／`_ltx_poll`／
+        `_cfg_log_poll`／`_log_poll`／`poll_stat` 全部食呢條）。
+
+        ⚠ 存在的理由：舊寫法將 `root.after(...)` 排喺每個 poll 函數**最後一句**、
+        前面冇任何保護 ⇒ 任何一次拋錯就係成條鏈永久靜默，而面板顶欄照寫「注入中」。
+        實證路徑：`_log_status()` 直接 `sorted(sender.log_tags.items())`，而
+        `log_tags` 由**讀線程**逐行 append（`_push_log`）⇒
+        `RuntimeError: dictionary changed size during iteration`，取證 console 同
+        tag 計數當場耳聾（形態同 §168「餓死雷達但面板照睇落正常」、本檔
+        `_read_loop` 無痕退出嗰兩條係同一類，判詞面最難取證嗰類）。
+        口徑：食住異常、喺 stat 行見紅留痕、**照排下一拍**。
+        只有呢度例外——異常發生喺 `fn()` 入面 ⇒ `fn` 自己嗰句 re-arm 執行唔到 ⇒
+        呢度補排，所以每一拍永遠恰好一次排程（唔會雙排）。"""
+        def step():
+            try:
+                fn()
+            except Exception as e:
+                self.poll_err = f"{label}: {e!r}"
+                self.root.after(ms, step)
+        self.root.after(ms, step)
+
     def _led_log_poll(self):
         """定期刷新 [LED] log 同狀態標籤。增量式：只喺有新增行時碰 Text widget
         （舊版每 500 ms 無條件 delete+重插 50 行，空轉都食 Tk 開銷）。"""
@@ -2301,7 +2383,7 @@ class App:
                 self.led_status_lbl.configure(text="暫無 [LED] log", foreground="#888")
         else:
             self.led_status_lbl.configure(text="未連接串口", foreground="#888")
-        self.root.after(500, self._led_log_poll)
+        self._arm(500, self._led_log_poll, "_led_log_poll")
 
     # ---------------- §26 燈帶連線測試 ----------------
     def build_led_test_tab(self, tab):
@@ -2657,7 +2739,7 @@ class App:
                           f"gap={sp['gap_ms']}ms yield={sp['yield_ms']}ms"))
         if self._ltx:
             self._ltx_tick()
-        self.root.after(250, self._ltx_poll)
+        self._arm(250, self._ltx_poll, "_ltx_poll")
 
     def toggle_conn(self):
         if self.sender:
@@ -2950,13 +3032,24 @@ class App:
         if code == 255:
             # 255＝「該欄任一非零值」（固件口徑）⇒ 模擬就送 1，除非 1 超出欄寬
             code = 1
-        bit, width, _s = FIELDS[key]
+        bit, width, _s = FIELDS.get(key, (None, None, None))
         del bit
+        if width is None:
+            # 位表改咗名而 TRIG_SOURCES 未跟 ⇒ 舊寫度呢度 KeyError，長按掣無效兼且
+            # Cause 只喺 terminal 有 traceback（面板睇落「按住咗但冇反應」）。
+            # selfcheck 嗰邊有「TRIG_SOURCES ⊂ 位表」閘做定案，呢度只係唔派生第二個 surprises。
+            return None
         hi = (1 << width) - 1
         return key, min(code, hi), hi
 
     def _cfg_hold_press(self, _event=None):
-        key, value, hi = self._cfg_trig_spec()
+        spec_trig = self._cfg_trig_spec()
+        if spec_trig is None:
+            self.cfg_hold_lbl.configure(
+                text="來源欄名唔喺 raw76 位表 ⇒ 位表已改名、本工具未跟，唔送到（見 selfcheck [trig] 閘）",
+                foreground="#c00")
+            return
+        key, value, hi = spec_trig
         spec = self.vars.get(key)
         if spec is None:
             self.cfg_hold_lbl.configure(text=f"來源 {key} 控件未登記 ⇒ 唔送到")
@@ -3040,7 +3133,7 @@ class App:
                 self.cfg_status_lbl.configure(text="未連接串口", foreground="#888")
             except tk.TclError:
                 return
-            self.root.after(500, self._cfg_log_poll)
+            self._arm(500, self._cfg_log_poll, "_cfg_log_poll")
             return
         lines = s.cfg_lines
         total = s.cfg_total
@@ -3082,7 +3175,7 @@ class App:
                     text=f"差 {len(diffs)} 項: " + " / ".join(diffs[:5]), foreground="#c00")
             else:
                 self.cfg_status_lbl.configure(text="板 == 本地（配置已對帳）", foreground="#0a0")
-        self.root.after(500, self._cfg_log_poll)
+        self._arm(500, self._cfg_log_poll, "_cfg_log_poll")
 
     # ==================================================================
     # 串口取證 console
@@ -3246,7 +3339,11 @@ class App:
                   f"｜tx_frames={s.tx_frames}"
                   + (f"｜⚠ 讀線程已退出: {s.reader_error}" if s.reader_error else "")),
             foreground="#c00" if (s.log_crash or s.reader_error) else "#333")
-        hits = sorted(s.log_tags.items(), key=lambda kv: -kv[1])[:12]
+        # ⚠ 必須攞快照：`log_tags` 由讀線程逐行 append（`_push_log`），而本函數喺 Tk
+        #   主線程迭代 ⇒ 直接 `sorted(s.log_tags.items())` 會撞中
+        #   「dictionary changed size during iteration」。呢度係舊寫法唯一一條
+        #   「構造上必然間唔中炸」嘅路徑，炸完就係 `_arm` 檔頭寫嗰個形態。
+        hits = sorted(dict(s.log_tags).items(), key=lambda kv: -kv[1])[:12]
         self.log_tagcount_lbl.configure(
             text="tag 計數：" + ("  ".join(f"[{t}]={c}" for t, c in hits) if hits else "（而家冇 [TAG] 行）"))
 
@@ -3288,7 +3385,7 @@ class App:
                     #    呢度唔准再用快照 total 回退水位 ⇒ 又係重複畫）
                     self._log_redraw()
             self._log_status()
-        self.root.after(250, self._log_poll)
+        self._arm(250, self._log_poll, "_log_poll")
 
     # ==================================================================
     # raw76 幀解碼對帳（「我送咗乜」對「板讀到乜」）
@@ -3476,18 +3573,25 @@ class App:
         # Spinbox 俾人打字入咗唔係數嘅嘢 ⇒ TclError 會殺死成條 after 鏈（GUI 永久
         # 停喺「注入中」）；食咗佢，沿用上一個有效 Hz。
         try:
-            s.rate = self.rate_var.get()
+            hz = self.rate_var.get()
+            if not (INJECT_HZ_MIN <= hz <= INJECT_HZ_MAX):
+                # 打緊字嘅中途（例如得「3」）照佢行；只有明顯越界先鉗返，並寫回面板
+                # ⇒ 用家见到嘅數字就係板上收到嘅節奏（唔准面板寫 3000、實際另外鉗）。
+                hz = min(max(hz, INJECT_HZ_MIN), INJECT_HZ_MAX)
+                self.rate_var.set(hz)
+            s.rate = hz
             s.auto_ts = self.ts_var.get()
             s.sim_charge_kw = self.sim_kw_var.get()   # §111 模擬充電功率（kW）
         except (tk.TclError, ValueError):
             pass
         if s.error:
             self.stat_lbl.configure(text=f"注入中止：{s.error}（串口已釋放）")
-            self.root.after(500, lambda: self.poll_stat(s))
+            self._arm(500, lambda: self.poll_stat(s), "poll_stat")
             return
         self.stat_lbl.configure(
-            text=f"注入中，frames={n}（TPMS 當前輪={TPMS_WHEELS[n % 4]}）")
-        self.root.after(500, lambda: self.poll_stat(s))
+            text=f"注入中，frames={n}（TPMS 當前輪={TPMS_WHEELS[n % 4]}）"
+                 + (f"｜⚠ 刷新鏈出過錯：{self.poll_err}" if self.poll_err else ""))
+        self._arm(500, lambda: self.poll_stat(s), "poll_stat")
 
     # ---------------- preset ----------------
     def preset(self, name):
