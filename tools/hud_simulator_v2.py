@@ -898,7 +898,7 @@ class AgGPMirror:
 # ============================================================================
 def _ticks(g):
     """G → raw8 刻度（÷30≈G 反推）；鉗入 int8 欄位物理範圍。"""
-    return clampi(int(round(g * 30.0)), -128, 127)
+    return clampi(int(round(g * FB_G_TIC)), -128, 127)
 
 
 def _sc_pitch_up(p):
@@ -1219,7 +1219,8 @@ class AppV2(v1.App):
         self.conn_btn.pack(side="left", padx=8)
         ttk.Label(top, text="Hz").pack(side="left")
         self.rate_var = tk.DoubleVar(value=10.0)
-        ttk.Spinbox(top, from_=1, to=20, textvariable=self.rate_var, width=4).pack(side="left")
+        ttk.Spinbox(top, from_=v1.INJECT_HZ_MIN, to=v1.INJECT_HZ_MAX,
+                    textvariable=self.rate_var, width=4).pack(side="left")
         self.ts_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(top, text="自動時間戳", variable=self.ts_var).pack(side="left", padx=8)
         self.stat_lbl = ttk.Label(top, text="未連接", foreground=self.C_SUB)
@@ -1349,7 +1350,8 @@ class AppV2(v1.App):
         self.slider(gf, "SOC %", "uSOE", 0, 127)
 
         gf = self._group(left, "方向盤（舵角欄 0.1°/tic，±360=物理限位）")
-        steer_f = self.slider(gf, "舵角 °", "steeringAngle", -360, 360, offset=8192)
+        steer_f = self.slider(gf, "舵角 °", "steeringAngle", -360, 360,
+                              offset=v1.STEER_CENTER_RAW)
         bf = ttk.Frame(steer_f); bf.pack(side="left", padx=4)
         ttk.Button(bf, text="−10°", width=5,
                    command=lambda: self.step("steeringAngle", -10)).pack(side="left")

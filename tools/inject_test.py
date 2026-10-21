@@ -24,7 +24,7 @@ ser.reset_input_buffer()
 
 vals = dict(hs.DEFAULTS)
 vals.update(gear=4, uiSpeed=88, uSOE=66, uiRange=666,
-            steeringAngle=8192 + 900, driverBrakeApply=1,
+            steeringAngle=hs.STEER_CENTER_RAW + 900, driverBrakeApply=1,
             vehicleHoldTelltaleOn=0, distanceUnits=0)
 frame = hs.pack_frame(vals)
 print("SENT b0-23:", frame[:24].hex().upper())

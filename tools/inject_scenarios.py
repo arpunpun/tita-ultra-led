@@ -44,7 +44,8 @@ def base(**over):
 # ============================================================================
 def steer(deg):
     """角度（度，正=右）→ raw76 `steeringAngle` 欄值（0.1°/tic、中心 8192）。"""
-    return 8192 + int(round(float(deg) * 10.0))
+    return hs.STEER_CENTER_RAW + int(
+        round(float(deg) * hs.FIELD_GAIN["steeringAngle"]))
 
 
 def sweep_state(sec=12, gear=4, speed=8):
@@ -632,10 +633,12 @@ def _s149_g_steps_seq(hold=2.5):
         gname = "PRND"[gear - 1]
         print(f"[g149] {label}: gear={gname} v={spd} rl={lon:+4d} rr={lat:+4d}  "
               f"預期 lon={_ag_expect_q8(lon)}(固件鉗±768) lat={_ag_expect_q8(lat)}")
-        st = base(gear=gear, uiSpeed=spd, steeringAngle=8192,
+        st = base(gear=gear, uiSpeed=spd, steeringAngle=hs.STEER_CENTER_RAW,
                   accelLongitudinal=lon, accelLateral=lat)
-        # 淡出要 2 s（AG_LEVELS 16 ÷ AG_FADE_STEP_PER_S 8）⇒ 退場檔多畀 2 秒先攞到 lvl=0
-        t_end = time.monotonic() + hold + (2.0 if gear == 1 else 0.0)
+        # 淡出時長現讀常數（同 ⑤ 嗰邊 `fade_ms` 同一條式）：固件郁咗 AG_LEVELS／
+        #   AG_FADE_STEP_PER_S 而呢度抄死 2.0 ⇒ 退場檔唔夠時長，lvl≠0 會被讀成固件淡出 bug。
+        t_end = time.monotonic() + hold + (
+            hv.AG_LEVELS / hv.AG_FADE_STEP_PER_S if gear == 1 else 0.0)
         while time.monotonic() < t_end:
             yield st
 
@@ -721,7 +724,7 @@ def _s172_gyro_demo_seq():
           "⇒ 呢段判「慢加速有冇讀到」，唔判流速")
     while time.monotonic() - t0 < 14.0:
         spd = int(60 * (time.monotonic() - t0) / 14.0)
-        yield base(gear=4, uiSpeed=min(60, spd), steeringAngle=8192,
+        yield base(gear=4, uiSpeed=min(60, spd), steeringAngle=hs.STEER_CENTER_RAW,
                    accelLongitudinal=4, accelLateral=0)
     # ③ 城市 tip-in（紅綠燈一踩）：rl=+17＝0.57 G ⇒ 過 AG_G2_AMBER_Q16 翻琥珀、pitch 抬頭
     #    ⇒ 「右腳有反應」嘅主判詞段（呢档同時食「色幾時翻」＋「抬得夠唔夠」兩條賬）
@@ -749,7 +752,7 @@ def _s172_gyro_demo_seq():
     yield from step(3.0, 40, lon=127, label="⑧ 超量程 rl=+127（照鉗位極值）")
     # ⑨ 退 P ⇒ self-erase（判词＝面板全黑：`lvl=0 rows=0 px=0`）
     print("[gyro] ⑨ exit -> P (self-erase)：預期 lvl→0 rows=0 px=0")
-    st = base(gear=1, uiSpeed=0, steeringAngle=8192)
+    st = base(gear=1, uiSpeed=0, steeringAngle=hs.STEER_CENTER_RAW)
     t_end = time.monotonic() + 4.0
     while time.monotonic() < t_end:
         yield st
@@ -807,7 +810,7 @@ def _gear_sweep_seq(hold=6.0):
         while time.monotonic() < t_end:
             idx = i % 2
             yield base(gear=gear, uiSpeed=0, vehicleHoldTelltaleOn=0,
-                       steeringAngle=8192, tempIdx=idx,
+                       steeringAngle=hs.STEER_CENTER_RAW, tempIdx=idx,
                        temperature=(TEMP_IN_RAW if idx == 0 else TEMP_OUT_RAW))
             i += 1
     print("[sweep] 完：格 ②（CONNECTING 冇綠框）唔喺呢度判 ⇒ "
@@ -876,7 +879,7 @@ def _s179_p_chain_seq():
     m4 = _ag_expect(4)
 
     def hold(sec, **over):
-        st = base(vehicleHoldTelltaleOn=0, steeringAngle=8192,
+        st = base(vehicleHoldTelltaleOn=0, steeringAngle=hs.STEER_CENTER_RAW,
                   uSOE=95, uiRange=380, **over)
         t_end = time.monotonic() + sec
         while time.monotonic() < t_end:
@@ -1124,7 +1127,7 @@ def _s168_radar_demo_seq():
     print("[bg168]   預期：plots=0、pend=0、push/prows **凍住**（最後一筆包含待擦場像素）"
           "⇒ 面板冇一圈青痕、冇缺角圓盤；接手嘅係 D 檔姿態環（要 -gyro 映像）")
     for _ in range(int(10 * TICK)):
-        yield base(gear=4, uiSpeed=8, steeringAngle=8192)
+        yield base(gear=4, uiSpeed=8, steeringAngle=hs.STEER_CENTER_RAW)
 
     # ④ 對照格：P 檔但**連住車** ⇒ 雷達構造上食唔到料，場照轉
     print("[bg168] ④ 切返 P（繼續注入 ⇒ link 常駐，射頻俾連線 scan 佔實）")
@@ -1132,7 +1135,7 @@ def _s168_radar_demo_seq():
           f"判詞要同 ① 對住睇）；掃描場照轉：plots≈{field1 * 2}（擦＋畫兩遍）、"
           f"rows≈341-396、push/s≈20 ⇒ 呢格答「場每幀幾多成本、同粒子有冇関係」")
     for _ in range(int(12 * TICK)):
-        yield base(gear=1, uiSpeed=0, steeringAngle=8192)
+        yield base(gear=1, uiSpeed=0, steeringAngle=hs.STEER_CENTER_RAW)
 
     # ⑤ 放返開：順風車重新餵到 ⇒ 證 ④ 嗰格空嘅係料唔係碼
     yield phase(18, "⑤ 停注入（返順風車，粒子返嚟）",
@@ -1144,7 +1147,7 @@ def _s168_radar_demo_seq():
     print("[bg168] ⑥ 收尾：再切 D 檔清場（self-erase 第二證）")
     print("[bg168]   預期：同 ③——plots=0、push 凍住；面板得返 D 檔版面")
     for _ in range(int(8 * TICK)):
-        yield base(gear=4, uiSpeed=8, steeringAngle=8192)
+        yield base(gear=4, uiSpeed=8, steeringAngle=hs.STEER_CENTER_RAW)
     r45 = _bg_r_at_dbm(c, -45)
     r65 = _bg_r_at_dbm(c, -65)
     print(f"[bg168] 完：未收口兩條要用家答——(a) 近場帶要把手機貼到板先至見到 "
@@ -2135,8 +2138,9 @@ def selfcheck():
     #   光毯彎度喺螢幕上睇唔到。
     for deg in (0, 36, 120, 240, 360, -36, -360):
         raw = steer(deg)
-        got = int(raw) - 8192
-        dec = (got + 5) // 10 if got >= 0 else -((-got + 5) // 10)   # 同 codec 舵角段 `(raw−8192)` 後 `/10.0f`＋lroundf（行號會漂移，用算式做錨）
+        gain = hs.FIELD_GAIN["steeringAngle"]
+        got = int(raw) - hs.STEER_CENTER_RAW
+        dec = (got + gain // 2) // gain if got >= 0 else -((-got + gain // 2) // gain)   # 同 codec 舵角段 `(raw−8192)` 後 `/10.0f`＋lroundf（行號會漂移，用算式做錨）
         if dec != deg:
             failures.append(f"steer({deg}) ⇒ raw {raw} ⇒ 解碼 {dec}°（唔一致）")
         if not (0 <= raw < (1 << hs.FIELDS["steeringAngle"][1])):

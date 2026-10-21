@@ -101,6 +101,8 @@ FIELDS = load_fields(VDF_SRC)
 # collect() pack 時先乘返增益再加 offset ⇒ 1° = 10 tic。
 # ============================================================================
 FIELD_GAIN = {"steeringAngle": 10}
+# 定義要喺 DEFAULTS 之前（DEFAULTS 食佢）；值由 `fw_view_mirror_vs_firmware()`「舵角中心值」錨點核實。
+STEER_CENTER_RAW = 8192
 
 def pack_frame(values: dict) -> bytes:
     """values: name -> int（有號欄自動二補數截位）。"""
@@ -862,7 +864,7 @@ DEFAULTS = {
     "gear": 1, "pedalMap": 0, "trackModeState": 0, "hornSwitchPressed": 0,
     "sentryModeState": 0, "simpleLockStatus": 0,
     "vehicleHeading": 0,
-    "uiSpeed": 0, "steeringAngle": 8192,
+    "uiSpeed": 0, "steeringAngle": STEER_CENTER_RAW,
     "accelPedalPos": 0, "driverBrakeApply": 0, "brakePark": 0,
     "vehicleHoldTelltaleOn": 0, "tpmsTellTale": 0,
     "tractionControlMode": 0,
@@ -1010,7 +1012,6 @@ MPH_TO_KM = 1609344  # 固件整數算式：round(raw × 1.609344) = (raw×16093
 SPEED_SNA_MAX = 510            # uiSpeed >510 ⇒ 固件唔更新 car.speed（保留舊值）
 RANGE_SNA_RAW = 1023           # uiRange 0／1023 ⇒ 當無資料
 SOC_MIN, SOC_MAX = 1, 100      # uSOE 收數閘（唯一權威格，唔准由 range 反推）
-STEER_CENTER_RAW = 8192        # 舵角中心：raw − 8192，0.1°/tic
 TPMS_RAW_EXCLUSIVE = 200       # 固件只收 raw < 200（面板上限照 TPMS_RAW_MAX=199）
 TPMS_MAX_LOCATION = 3          # 2-bit location：0..3 先落 car.tpms[]
 TEMP_WRITE_CEILING_C = 127.0   # §140b⑥ 表示閘：°C > 127 ⇒ 唔寫、保留舊值
@@ -1600,7 +1601,10 @@ class Sender(threading.Thread):
             self.state[field] = int(a + (b - a) * max(p, 0.0))
 
     def run(self):
-        period = lambda: 1.0 / max(1.0, self.rate)
+        # 上下限喺呢度一次過鉗死（檔頭 `INJECT_HZ_MIN/MAX` 嗰條契約）：GUI 嘅 `poll_stat`
+        #   雖然已經鉗過，但 `s.rate` 係公開字段，任何脚本直接擺 3000 入去就會以 3 kHz 餵
+        #   USB-CDC ⇒ 背壓一起，讀線程同 Tk 主線程一齊執輸，取證面先變耳聾。
+        period = lambda: 1.0 / min(INJECT_HZ_MAX, max(INJECT_HZ_MIN, self.rate))
         next_t = time.monotonic()
         last_t = next_t      # 上一幀起手時刻 ⇒ 實際幀距（唔係名義 1/rate）
         # ⚠ 寫入失敗（拔線/驅動炸）唔可以穿線程：舊版 exception 直接杀死 run()，
@@ -1769,7 +1773,7 @@ class App:
         self.slider(drive, "車速 km/h", "uiSpeed", 0, 255)
         # 4. ±360 唔係 bug：lock-to-lock 實測 ±356，slider 上限即協議物理限位
         steer_f = self.slider(drive, "舵角 °（協議上限=方向盤物理限位 -360/＋360）",
-                              "steeringAngle", -360, 360, offset=8192)
+                              "steeringAngle", -360, 360, offset=STEER_CENTER_RAW)
         bf = ttk.Frame(steer_f); bf.pack(side="left", padx=4)
         ttk.Button(bf, text="−10°", width=5,
                    command=lambda: self.step("steeringAngle", -10)).pack(side="left")
@@ -3648,12 +3652,12 @@ class App:
             base.update(gear=4, uiSpeed=52, fusedSpeedLimit=10, uSOE=88, uiRange=350)
         elif name == "reverse":
             # 舵角欄位係 0.1°/tic ⇒ −1200 tic = −120°；倒車示範要見到彎。
-            base.update(gear=2, uiSpeed=6, steeringAngle=8192 - 1200)
+            base.update(gear=2, uiSpeed=6, steeringAngle=STEER_CENTER_RAW - 1200)
         elif name == "night_brake":
             base.update(gear=4, uiSpeed=30, lightingState=4, highBeamStatus=0,
                         driverBrakeApply=1, brakeLightStatus=1)
         elif name == "zero":
-            base.update(gear=1, uiSpeed=0, steeringAngle=8192, accelPedalPos=0,
+            base.update(gear=1, uiSpeed=0, steeringAngle=STEER_CENTER_RAW, accelPedalPos=0,
                         driverBrakeApply=0, brakeLightStatus=0,
                         lightingState=0, highBeamStatus=0, frontFogStatus=0,
                         rearFogStatus=0, indicatorLeft=0, indicatorRight=0,
