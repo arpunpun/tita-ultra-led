@@ -814,6 +814,149 @@ def _gear_sweep_seq(hold=6.0):
           "`bash tools/bench_reset.sh` 重開一次用家目視")
 
 
+# ============================================================================
+# §179 P 檔鏈路演示（泊車 ⇄ 行車：亮屏基線 → 車機熄 → 喚醒 → 掇 D → 退 P → 斷流 → 重連）
+#   起念係用家 2026-10-21 嗰問「P 切 D 要等大約 25 秒，係咪卡住」。§172c 一次性探針已經
+#   喺板上量過一次（`[SWITCH] P>D first=28 bg=1 ag=1830`、D 邊沿後 1.34 s 嘅 `[UI] gear=D`）
+#   ⇒ 面板本身唔慢，慢要慢喺鏈路。本條把探針變成**可重放劇本**：逐格講清「呢一格嘅數
+#   喺邊條取證行」，25 s 先可以分段歸因（熄屏政策／喚醒安全網／交棒淡入／鏈路積壓），
+#   而唔係用眼睇一句「慢咗」。
+#   ⚠ 全部時限**現讀固件**（`_p_policy_consts()`）⇒ 本檔唔准抄「5 秒／8 秒／180 秒」。
+#   ⚠ 唔使 -gyro 都跑到 ⑤／⑥ 以外嘅全部判詞；只有 ⑤ 嘅 `ag=` 同 `[AG]` 欄要
+#     `HUD_AERO_GYRO=1`——default env 構造上印 `-1`，而 `-1`＝「本次唔適用」唔係「未收齊」
+#     （`0` 先係 3 s 窗口收唔齊，讀法見 `src/main.cpp` `[SWITCH]` 嗰段欄位語義）。
+#   ⚠ 同 §169 `gear_sweep` 嘅分工：嗰條判「邊檔改咗邊粒版面」，本條判「隔幾多毫秒」。
+#   ⚠ `vehicleHoldTelltaleOn` 全程 0：固件仲裁有 `OVR-HOLD`（`hold_prev` ⇒ P 改 D），
+#     唔釘死就 ①／③／⑥ 三格嘅「P」全部失效（§169 已踩過 OVR-SPEED 同一坑）。
+#   ⚠ 判詞寫法紀律：`[UI]` 行喺 `src/main.cpp` 係 **snprintf 入 ui_line**（唔係
+#     `Serial.printf`），selfcheck 閘 ⑪ 嗰份「固件欄名池」抽唔到 gear=／linked=／park=
+#     ⇒ 本劇本一律寫做「`[UI]` 行 gear=P」而唔准入返引號組（`[UI] linked=0` 係假紅）。
+#     唔准為咗過閘去放寬 V1 嗰份共用正則：佢同時係 `[cfg] compared` 嘅抽取器，
+#     放寬就係一次改晒全倉取證帳。
+# ============================================================================
+_MAIN_CPP = Path(__file__).resolve().parent.parent / "src" / "main.cpp"
+_HUD_CFG_CPP = Path(__file__).resolve().parent.parent / "src" / "HudConfig.cpp"
+# kCfgFields 行入面嘅 key → 呢條鏈食邊粒時限（預設值先係判詞基準）
+_P_CFG_KEYS = (("off_idle", "link_idle_off_s"), ("off_nopkt", "no_pkt_force_off_s"),
+               ("off_frozen", "data_frozen_off_s"), ("off_egress", "egress_off_s"),
+               ("telem_ms", "telem_apply_min_ms"))
+
+
+def _p_policy_consts():
+    """現讀 P 檔鏈路嘅政策時限：`src/main.cpp` 三粒 `#define` ＋
+    `src/HudConfig.cpp` 五條 `kCfgFields` 預設（min／max／def 三個位置數食 **def**）。
+    ⚠ 缺欄即抛 KeyError：正則一失效就係判詞變錯數，唔准靜靜食預設。"""
+    main_txt = _MAIN_CPP.read_text(encoding="utf-8", errors="replace")
+    out = {}
+    for k in ("HUD_FAREWELL_MS", "HUD_WAKE_FRAME_MAX_MS", "HUD_FREEZE_MS"):
+        m = re.search(rf"^#define\s+{k}\s+(\d+)u?\b", main_txt, re.M)
+        if not m:
+            raise KeyError(f"{k} 喺 {_MAIN_CPP.name} 搵唔到（改名／搬檔 ⇒ 本劇本判詞作廢）")
+        out[k] = int(m.group(1))
+    cfg_txt = _HUD_CFG_CPP.read_text(encoding="utf-8", errors="replace")
+    for key, field in _P_CFG_KEYS:
+        m = re.search(r'\{\s*"' + re.escape(key) + r'"\s*,\s*"[^"]*"\s*,\s*"[^"]*"\s*,'
+                      r'\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,', cfg_txt)
+        if not m:
+            raise KeyError(f"{key} 喺 {_HUD_CFG_CPP.name} 讀唔到預設（欄位序改過 ⇒ 判詞冇基準）")
+        out[field] = int(m.group(3))
+    return out
+
+
+def _s179_p_chain_seq():
+    """§179 P 檔鏈路八格行程（判詞＝板上取證行＋用家目視，串口行唔係目測替代品）。"""
+    c = _p_policy_consts()
+    fade_ms = 1000 * hv.AG_LEVELS // hv.AG_FADE_STEP_PER_S   # 淡入＝淡出，同一組常數
+    # 熄屏段要長過告別圖，否則構造上睇唔到「落熄屏指令」嗰一行
+    off_s = max(8.0, c["HUD_FAREWELL_MS"] / 1000.0 + 4.0)
+    d_s = max(9.0, fade_ms / 1000.0 + 4.0)          # 俾足淡入＋穩態取樣
+    exit_s = max(4.0, fade_ms / 1000.0 + 2.0)       # 淡出跑完先攞到 lvl=0
+    # 斷流段：長過「斷流熄屏」先夠證 is_active fall，短過「無封包熄屏」先夠證唔准熄
+    dead_s = int(min(max(c["link_idle_off_s"] + 4, 12), max(c["no_pkt_force_off_s"] - 5, 12)))
+    m4 = _ag_expect(4)
+
+    def hold(sec, **over):
+        st = base(vehicleHoldTelltaleOn=0, steeringAngle=8192,
+                  uSOE=95, uiRange=380, **over)
+        t_end = time.monotonic() + sec
+        while time.monotonic() < t_end:
+            yield st
+
+    print(f"[p179] 政策基準（現讀固件）：告別圖={c['HUD_FAREWELL_MS']}ms "
+          f"喚醒安全網={c['HUD_WAKE_FRAME_MAX_MS']}ms 渲染逾時閘={c['HUD_FREEZE_MS']}ms｜"
+          f"斷流熄屏={c['link_idle_off_s']}s 無封包熄屏={c['no_pkt_force_off_s']}s "
+          f"指紋凍結={c['data_frozen_off_s']}s 落車={c['egress_off_s']}s "
+          f"套用節流={c['telem_apply_min_ms']}ms｜AG 淡入設計值={fade_ms}ms")
+
+    # ① P 亮屏基線
+    print("[p179] ① P 亮屏基線：預期 `[UI]` 行 gear=P、linked=1＋`[AG] lvl=0 act=0 rows=0 px=0`"
+          "（want_on 只喺 D ⇒ 環構造上唔得上屏）｜徽章 P 唔畫（§169 格 ④）"
+          "⚠ `[UI]` 行嗰格 park= 係 autoParkFlag，唔係「而家係咪 P 檔」，"
+          "唔准攞佢當檔位證據")
+    yield from hold(6.0, gear=1, uiSpeed=0, displayOn=1)
+
+    # ② OVR-SPEED 防呆格（P＋車速>0）
+    print("[p179] ② P＋車速>0 防呆：送 gear=1 v=8 ⇒ 板上要見 `[Tesla] ... Gear: D | "
+          "Basis: OVR-SPEED`（`TeslaSerial::ingestRaw76` 檔位段）。呢格係**排除項**："
+          "仲裁喺解碼那一刻改口，構造上冇任何倒數 ⇒ 「25 秒先見 D」唔可能慢喺呢度；"
+          "①見 P 而呢格唔見 D ⇒ 位表或仲裁改過，後面全部判詞作廢")
+    yield from hold(4.0, gear=1, uiSpeed=8, displayOn=1)
+
+    # ③ 車機熄（raw76 bit64=0）⇒ 告別圖 ⇒ 落熄屏指令
+    print(f"[p179] ③ 車機熄（displayOn=0，P＋速 0，封包照 fresh）{off_s:.0f}s："
+          f"呢段必須長過告別圖 {c['HUD_FAREWELL_MS']}ms，否則構造上睇唔到熄屏行｜"
+          "預期 `[FAREWELL] 告別圖上路：<ms> ms 後落熄屏指令` 跟住"
+          "`[DISP] OFF bright=0 ... why=raw76_off`｜其間 `[UI]` 照印但 `flush=`／`frames=`"
+          "唔准遞增（§97 熄屏期間停推屏）⇒ flush 喺呢段爬＝熄屏政策冇生效，唔係渲染壞")
+    yield from hold(off_s, gear=1, uiSpeed=0, displayOn=0)
+
+    # ④ 車機亮返 ⇒ 喚醒鏈（等首幀放行）
+    print(f"[p179] ④ 車機亮返（displayOn=1）：預期 `[DISP] ON bright=... why= wake=<ms>`，"
+          f"`wake=` 上限={c['HUD_WAKE_FRAME_MAX_MS']}ms；尾綴 `t`＝等唔到首幀食咗安全網"
+          "（寧見舊幀唔見黑屏）⇒ 見到 `t` 先係渲染鏈案，唔好再改政策秒數"
+          "｜檔位冇變 ⇒ 呢段唔准出 `[SWITCH]` 行"
+          "⚠ GRAM 留返瞓前幀 ⇒ `wake=` 細唔等於「即刻見新內容」，判據要連 `[UI]` 行嗰格 gear= 一齊睺")
+    yield from hold(5.0, gear=1, uiSpeed=0, displayOn=1)
+
+    # ⑤ P→D 交棒（呢格先係用家嗰 25 秒嘅正面格）
+    print(f"[p179] ⑤ P→D 交棒 {d_s:.0f}s：預期 `[SWITCH] P>D first=<ms> bg=<ms> ag=<ms>`，"
+          f"`ag=` 設計值={fade_ms}ms（AG_LEVELS={hv.AG_LEVELS}÷AG_FADE_STEP_PER_S="
+          f"{hv.AG_FADE_STEP_PER_S}）⇒ 交棒 delay 嘅第三條載體喺呢格；§172c 板上實數 "
+          "first=28／ag=1830（同格對住，唔准直接引用做基準）"
+          f"｜姿態環現算 el={hv.ag_tic_disp(m4.eff_lon_q8):+d} tic "
+          f"pitch={m4.pitch_px:+d}px bank={hv.ag_bank_disp_q16(m4.bank_q16)}"
+          "｜同一刻 `[Tesla] ... Gear: D | Basis: CAN-D` 要喺 1 Hz 取證窗內出現："
+          f"面板已亮但 `[UI]` 行 gear= 遲过呢個數 ⇒ 慢喺鏈路；有 `[FREEZE] idle=` 行 ⇒ "
+          "慢喺調度（iter 超閘），兩者判詞唔同，唔准混做「卡住」")
+    yield from hold(d_s, gear=4, uiSpeed=40, displayOn=1, accelLongitudinal=4,
+                    accelLateral=0)
+
+    # ⑥ D→P 退場
+    print("[p179] ⑥ D→P 退場：預期 `[SWITCH] D>P first=<ms> bg=-1 ag=-1`（上一檔唔係 P ⇒ "
+          "冇雷達退場賬；返 P ⇒ 冇入場賬）｜`[AG] lvl→0 rows=0 px=0`＝self-erase，"
+          "盘上留渣係缺陷（§152）｜呢格要俾足淡出時間，見 lvl 卡喺中間唔係慢，係取样太早")
+    yield from hold(exit_s, gear=1, uiSpeed=0, displayOn=1)
+
+    # ⑦ 斷流防呆格（一幀都唔送）
+    print(f"[p179] ⑦ 斷流 {dead_s}s（`_hold`＝一幀都唔注入）：`[UI]` 行 linked=0、"
+          f"`[DISP] frozen=` 會逐秒爬；預期**面板照亮**——`!is_active` 之後仲要"
+          f"`long_dead`（無封包 {c['no_pkt_force_off_s']}s）先有資格熄屏，"
+          f"{c['link_idle_off_s']}s 斷流構造上熄唔到（呢條就係「行車中永不熄屏」紅線）。"
+          "呢段見到 `[DISP] OFF ... why=ev1_link` ＝防呆失效；"
+          "成段冇 OFF 行先係正確，25 s 黑屏唔可以歸因喺呢度")
+    # ⑥ 已經把板留在 P＋速 0 ⇒ 呢度直接静默，唔使再補一幀（補就係第二份真相）
+    yield {"_hold": dead_s * 10}
+
+    # ⑧ 重連行車（最像實車「上車掇 D」嗰一下）
+    print("[p179] ⑧ 重連行車：封包一返嚟 ⇒ `[UI]` 行 linked=1＋`[SWITCH] P>D first=`。"
+          "呢格先係 25 秒最像嘅形狀：**鏈路返到**先至有數落狀態模型，面板無辜。"
+          "量法＝第一行帶 `Gear: D` 嘅 `[Tesla]` 對住邊沿嘅 host 時間差 ⇒ "
+          "差幾耐就係鏈路積壓幾耐（唔准改口做「渲染慢」）")
+    yield from hold(6.0, gear=4, uiSpeed=30, displayOn=1)
+
+    print("[p179] 完：八格逐格有取證行；用家嗰 25 秒要邊格嘅數先判得到喺邊一層 ⇒ "
+          "`LOOP=2 python3 tools/inject_scenarios.py p_gear_demo` 再對 host 時間戳")
+
 
 # ============================================================================
 # §168 星系雷達演示（圓粒三帶＋呼吸＋掃描扇＋脈衝）：本條劇本嘅主角係「**唔注入**」
@@ -1281,6 +1424,11 @@ SCENARIOS = {
     "lights_probe":    lambda: _lights_probe_seq(),
     # ---- 檔位/字級
     "gear_P":          lambda: iter([base(gear=1, uiSpeed=0)] * 200),
+    # ---- §179 P 檔鏈路八格（亮屏基線→車機熄→喚醒→掇 D→退 P→斷流→重連）：
+    #   判「P 切 D 要等幾耐」呢類賬要用**毫秒邊沿**逐格歸因，唔係版面有冇改；
+    #   政策時限全部現讀固件（`_p_policy_consts()`），時限漂移由判詞行自己講。
+    #   ⚠ `ag=`／`[AG]` 兩格要 -gyro；default env 印 -1＝唔適用，唔係未收齊。
+    "p_gear_demo":     lambda: _s179_p_chain_seq(),
     "gear_P_charge":   lambda: iter([base(gear=1, uiSpeed=0, chargeStatus=2,
                                           uSOE=62, smoothBattCurrent=-300,
                                           chargeHoursRemaining=95)] * 200),
@@ -1846,11 +1994,14 @@ AG172_LINE_KEYS = ("lon", "lat", "lvl", "act", "rl", "rr", "el", "er", "bank",
 #   一行之內可以同時講 [CF] 同 [BG] 兩條取證行，逐行攞聯集就會把 `p=` 當 [CF] 欄
 #   ⇒ 假紅（寫閘時喺呢三份判詞文本量過：逐行聯集 15 條假紅、逐組 0 條）。
 #   組外嘅散文欄（`on=0` 嗰類講語意、唔係板上欄名）一律放過。
-_EVID_DEMO_SCENARIOS = ("charge_field_demo", "radar_demo", "gyro_demo")
+_EVID_DEMO_SCENARIOS = ("charge_field_demo", "radar_demo", "gyro_demo", "p_gear_demo")
 # 每條 demo 嘅判詞食邊幾粒取證 tag（main() 收口簿記食：冇上線＝判詞冇板數）
+#   ⚠ §179 `p_gear_demo` 刻意唔列 AG：呢條八格喺 default env 都要跑得到，而 `ag=` 喺
+#     冇 HUD_AERO_GYRO 嗰邊構造上係 -1（唔適用）——列低必假紅。
 DEMO_EVID_TAGS = {"charge_field_demo": ("CF", "BG"),
                   "radar_demo": ("BG",),
-                  "gyro_demo": ("AG",)}
+                  "gyro_demo": ("AG",),
+                  "p_gear_demo": ("UI", "DISP", "SWITCH")}
 _EVID_SRC_DIR = Path(__file__).resolve().parent.parent / "src"
 _EVID_BACKTICK_RE = re.compile(r"`([^`]*)`")
 _EVID_TAG_HEAD_RE = re.compile(r"^\s*\[([A-Za-z][A-Za-z0-9_]{1,15})\]")
@@ -1906,7 +2057,7 @@ def _evidence_keys_gate():
         if missing:
             errs.append(f"{label} 判詞食嘅欄固件唔吐 {missing} ⇒ 用家要搵嘅數構造上睇唔到"
                         f"（固件而家得 {sorted(got)}）")
-    # ② 判詞文本面：跑一次三條 demo 抽**實際印出俾用家睇嘅字**，唔准另抄一份判詞清單當真相。
+    # ② 判詞文本面：跑一次全部 demo 劇本抽**實際印出俾用家睇嘅字**，唔准另抄一份判詞清單當真相。
     #   ⚠ 本閘自己換假時鐘（唔係靠 selfcheck 嗰邊已經換）：否則單獨 call 呢格會食成場
     #   104 s 牆鐘，而劇本「跑完與否」同判詞冇關係——照 `_AccelClock` 檔頭口徑。
     import io
@@ -2041,7 +2192,7 @@ def selfcheck():
     cf_errs = _cf_demo_gate()
     if cf_errs:
         failures.append(("充電場劇本口徑", cf_errs))
-    # ⑪ 取證行欄名閘：三條 demo 嘅判詞直接唸板上欄名（`tail=`／`px=`／`prows=`），呢啲名
+    # ⑪ 取證行欄名閘：demo 劇本嘅判詞直接唸板上欄名（`tail=`／`px=`／`prows=`），呢啲名
     #   全部手抄自固件 printf——`ChargeEnergyField.cpp:467` 嘅註就列低過兩粒 `[CF]` 從來唔吐
     #   嘅欄（`n=`／`drawn=`）⇒ 漂移係現案。呢條閘双向校：required 清單逐粒要喺固件搵到，
     #   而**實際印出嚟俾用家睇**嗰啲 `[TAG] k=` 組亦逐粒要喺固件有（抽取格數有下限，
@@ -2161,7 +2312,7 @@ def main():
     rx_tesla = 0
     rx_last_tesla = ""
     rx_saw_gear = False
-    # §168／§170／§172 三條 demo 嘅判詞食 [CF]／[BG]／[AG] 行，而舊簿記只 tally [Tesla] ⇒
+    # §168／§170／§172／§179 demo 嘅判詞食 [CF]／[BG]／[AG]／[DISP] 行，而舊簿記只 tally [Tesla] ⇒
     #   「板一行取證都冇吐」（映像冇粒旗／取證面耳聾）同「跑完咗」喺收口一模一样。
     #   呢度落三粒數：邊粒 tag 有上線、各行幾多、最後一行實數（唔留全行＝照上面
     #   「無上限累積」嗰條口徑；板上 tag 40+，池住 32 粒已經食晒取證面嗰啲）。

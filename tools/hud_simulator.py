@@ -10,7 +10,7 @@ HUD 離車調試介面 — 唔使落車，喺桌面直接模擬 76-byte raw76 �
   byte）；`inject_scenarios.py --selfcheck` 會點名呢條契約有冇漂移。
 
 本工具按 Raw76Codec.cpp 嘅 RAW76_FIELDS 位表（LSB-first）即時砌幀，
-10Hz 推送 ⇒ 檔位/車速/舵角/燈/煞車/充電/車門/亮度/胎壓/AP 全部可調，目視驗證 UI 渲染。
+10Hz 推送 ⇒ 檔位/車速/舵角/燈/煞車/充電/車門/安全帶/亮度/胎壓/AP 全部可調，目視驗證 UI 渲染。
 
 可調欄位（對上位表）：
   * 車機光暗：displayBrightness（位表 7 bit ⇒ 上限 127，非 255）＋ displayOn／
@@ -1175,6 +1175,13 @@ def fw_view(raw: dict, temp_mux: bool = False) -> dict:
                                   else "§173：HOLD 顯示已整體退場 ⇒ `isHold` 只留數據模型＋取證欄"
                                        "（`[UI] hold=`／`[RAW76] hold=`），渲染層構造上冇消費者"
                                        "｜⚠ 唔准再按「板有冇畫 HOLD 大字」判好壞（舊判詞已隨 §173 作廢）")
+    # 安全帶（codec `snap.seatbeltBits` 段 → `[RAW76] belt=%02X`，§126④）
+    #   bit 序由 `BELT_BITS`（讀固件源文）講，呢度只寫判詞：1＝未扣、只准取證。
+    for belt_name, belt_bit in BELT_BITS:
+        bv = raw.get(belt_name, 0)
+        v[belt_name] = (str(bv),
+                        f"安全帶 bit{belt_bit}（1＝未扣）⇒ 佢對 `[RAW76] belt=` 嘅貢獻 = {1 << belt_bit}"
+                        "（全 5 格位或）｜⚠ 語義未經實車證實 ⇒ 只准取證、唔准入任何決策（§126④）")
     # 限速／超速（codec「—— 限速牌＋超速」段）
     fl = raw.get("fusedSpeedLimit", 0)
     v["fusedSpeedLimit"] = (f"{min(fl * LIMIT_TIC_KMH, LIMIT_CLAMP_KMH)} km/h" if fl else "0",
@@ -1813,6 +1820,24 @@ class App:
                         ("RL", "doorStatusRL"), ("RR", "doorStatusRR"),
                         ("前箱", "doorStatusFrunk"), ("尾箱", "doorStatusTrunk")]:
             self.check(df, nm, key, inline=True)
+
+        # 安全帶（§126④ `[RAW76] belt=%02X`）：控件清單由 `BELT_BITS`（讀固件源文）派生
+        #   ⇒ 固件轉序／改名就自動跟，解唔到就喺呢度寫明「送唔到數」，唔准默默無控件。
+        bf = ttk.Frame(lights); bf.pack(anchor="w", pady=4)
+        if BELT_BITS:
+            ttk.Label(bf, text="安全帶 unbuckled").pack(side="left")
+            for name, bit in BELT_BITS:
+                self.check(bf, f"{BELT_LABELS.get(name, name)}(bit{bit})",
+                           name, inline=True)
+            ttk.Label(lights, foreground="#555", text=(
+                "口徑：1＝未扣（unbuckled）；打勾順序即 `[RAW76] belt=` 嘅 bitmask 位"
+                "（例：扣「駕駛＋後中」⇒ 板讀 belt=09）。⚠ 語義未經實車證實（空位 vs "
+                "坐住未扣能否分嘅係呢格）⇒ 只准取證、唔准入任何決策（固件 §126④ 同一條紅線）。"
+            )).pack(anchor="w")
+        else:
+            ttk.Label(bf, foreground="#c00", text=(
+                "⚠ 解唔到 `snap.seatbeltBits` ⇒ 安全帶 5 格送唔到數（固件源文改咗形態，"
+                "本檔要跟著改；selfcheck [belt] 閘會見紅）")).pack(anchor="w")
 
         # ================================================== 胎壓 TPMS
         ttk.Label(tpmsf, foreground="#555", justify="left", text=(
@@ -3478,7 +3503,16 @@ class App:
             notes, tag, dead = [], "", False
             if w is None:
                 want_s = "—"
-                notes.append("⚠ 位表有呢欄、DEFAULTS／面板冇對應控件 ⇒ 永遠送 0")
+                # ⚠ 判詞要講「呢一幀冇帶呢欄」而唔係「面板冇控件」：本 tab 嘅 `want` 係
+                #   `collect()`（＝DEFAULTS ∪ self.vars）嘅輸出，所以「冇 DEFAULTS 登記」
+                #   同「冇控件」兩格會合併成一句假話——swcLeftButton／swcleftScroll／
+                #   swcRightButton／swcRightScroll 四格係配置頁 `spin()` 現登記嘅控件
+                #   （`_cfg_hold_press()` 就食佢哋模擬長按），照舊文案會喺取證面被讀做
+                #   「送唔到數」，而板上 HudPortal.cpp 實實在在食緊其中三格。
+                #   口徑同 §179「唔准把取證欄講錯當板上冇發生」：寫實嗰半句（呢幀係 0），
+                #   後果交返俾真正嘅判據（codec 有冇提取 ⇒ 下面嗰條先係可證嘅死欄）。
+                notes.append("⚠ 呢一幀冇帶呢欄（唔喺 DEFAULTS、亦未由面板控件登記）⇒ 板上食到 0"
+                             "｜⚠ 只代表「當前呢一幀」，唔准讀做「面板構造上送唔到」")
                 dead = True
             else:
                 want_s = str(w)
@@ -3875,6 +3909,45 @@ def _ltx_selfcheck() -> int:
     print(f"[fwv] fw_view == 固件换算／守門: {'OK' if ok_fwv else 'MISMATCH'} "
           f"compared={n_fwv} {fwv_bad[:4]}")
     if not ok_fwv:
+        bad += 1
+    # 0e2) 安全帶 5 格：派生 bit 序、DEFAULTS 登記、codec 提取、`[RAW76] belt=` 取證欄
+    #      四邊要同存同在。呢條閘存在嘅理由係舊形態「位表有 5 格／DEFAULTS 得 2 格／
+    #      面板 0 格控件」本檔任何一條既有閘都捉唔到（`[fwv]` 只核换算常量、
+    #      `check_raw76_alignment.py` 只核 DEFAULTS ⊂ 位表）⇒ 枱架靜默送 belt=00，
+    #      用家以為自己測過 §126④ 嗰格。
+    try:
+        tesla_txt = (SRC_DIR / "TeslaSerial.cpp").read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        tesla_txt = ""
+    belt_bad = [] if len(BELT_BITS) == 5 else [
+        f"snap.seatbeltBits 解出 {len(BELT_BITS)} 格（預期 5）"]
+    belt_bad += [f"{n} 唔喺位表" for n, _b in BELT_BITS if n not in FIELDS]
+    belt_bad += [f"{n} 冇 DEFAULTS 登記" for n, _b in BELT_BITS if n not in DEFAULTS]
+    belt_bad += [f"{n} codec 冇 vdfGet" for n, _b in BELT_BITS if n not in FIELD_EXTRACTED]
+    if [b for _n, b in BELT_BITS] != list(range(len(BELT_BITS))):
+        belt_bad.append("bit 序唔係 0..n-1 遞增 ⇒ 面板標籤同派生式要一齊改口徑")
+    if "belt=%02X" not in tesla_txt:
+        belt_bad.append("[RAW76] 行冇 belt= 欄")
+    ok_belt = not belt_bad
+    print(f"[belt] 安全帶 5 格注入面 == 固件: {'OK' if ok_belt else 'MISMATCH'} "
+          f"bits={[b for _n, b in BELT_BITS]} {belt_bad[:4]}")
+    if not ok_belt:
+        bad += 1
+    # 0e3) 長按觸發模擬嘅來源清單 ⇄ 固件：欄名要喺位表（改名 ⇒ `_cfg_trig_spec()`
+    #      舊寫法會 KeyError，長按掣無效兼cause 只喺 terminal 有 traceback），
+    #      數目＋次序要對得起 `kTrigSourceOpts`（下拉由 CFG_FIELDS 派生，兩邊錯一格
+    #      就係「面板揀右滾輪、板上按住嘅係左控制鍵」）。
+    trig_bad = [f"{n} 唔喺位表" for n, _lbl in TRIG_SOURCES if n not in FIELDS]
+    trig_opts = (CFG_FIELDS.get("trig_src") or {}).get("opts")
+    if trig_opts is None:
+        trig_bad.append("CFG_FIELDS 解唔到 trig_src 下拉")
+    elif len(trig_opts) != len(TRIG_SOURCES):
+        trig_bad.append(f"固件 {len(trig_opts)} 格／工具 {len(TRIG_SOURCES)} 格")
+    ok_trig = not trig_bad
+    print(f"[trig] 觸發來源清單 == 固件: {'OK' if ok_trig else 'MISMATCH'} "
+          f"sources={len(TRIG_SOURCES)} {trig_bad[:4]}")
+    if not ok_trig:
         bad += 1
     # 0f) 面板判詞文案入面嗰組**固件節拍常數** ⇄ src/LedLink.cpp（照 0／0b／0e 口徑）：
     #     ④／⑤ 兩步嘅 tmo_v／note 文案同 case E 個名一向人手抄住「170 ms」「12 s」「3 次」。

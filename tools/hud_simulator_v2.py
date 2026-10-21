@@ -1031,6 +1031,21 @@ SCENARIOS += [
         (1.0, {"gear": "P", "uiSpeed": 0}),
         (2.0, {"doorStatusFL": True}),
     ])),
+    # ---- §179 P 檔鏈路（熄屏・喚醒・交棒）：判詞八格＋全部時限**現讀固件**喺
+    #   `tools/inject_scenarios.py` 嘅 `p_gear_demo`（`_p_policy_consts()`）。呢條只係同一份
+    #   欄位序列嘅手免版，唔准喺本檔再抄一份「5 秒／8 秒／180 秒」當第二份真相。
+    #   ⚠ 熄屏段 9 s 係結構要求（要長過告別圖先見得到 `[DISP] OFF`），唔係板上判詞；
+    #     退場段由 `AG_LEVELS`／`AG_FADE_STEP_PER_S` 推，改淡入淡出常數唔使改呢度。
+    #   ⚠ 板上「P 切 D 要等幾耐」要分段歸因（政策／喚醒安全網／交棒淡入／鏈路積壓），
+    #     GUI 呢條只能證「欄位序列有冇推到」，毫秒賬一律睺串口 ⇒ 判詞請跑 `p_gear_demo`。
+    ("泊車|P 熄屏→喚醒→交棒 D", 23.0, phases([
+        (4.0, {"gear": "P", "uiSpeed": 0, "displayOn": 1, "accelLongitudinal": 0}),
+        (9.0, {"displayOn": 0}),        # raw76 bit64=0 ⇒ 告別圖 ⇒ 落熄屏指令
+        (4.0, {"displayOn": 1}),        # 喚醒：板上量 `[DISP] ON bright=... wake=`
+        (3.0, {"gear": "D", "uiSpeed": 40, "accelLongitudinal": _ticks(0.13)}),
+        (1.0 + 1000.0 * AG_LEVELS / AG_FADE_STEP_PER_S,   # 淡出跑完先攞到 lvl=0
+         {"gear": "P", "uiSpeed": 0, "accelLongitudinal": 0}),
+    ])),
     # ---- ②充電全流程（$sim_kw 特鑰入 sim_kw_var ⇒ poll_stat 每 500 ms 交 Sender）----
     ("充電|全流程", 24.0, phases([
         (1.0, {"gear": "P", "uiSpeed": 0, "chargeStatus": 0, "$sim_kw": 0.0}),
