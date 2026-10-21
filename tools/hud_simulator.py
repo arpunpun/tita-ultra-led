@@ -3910,6 +3910,25 @@ def _ltx_selfcheck() -> int:
           f"compared={n_fwv} {fwv_bad[:4]}")
     if not ok_fwv:
         bad += 1
+    # 0e1) 通用「死欄」匯總行（0e2 教訓嘅一般化，唔係 belt 專用閘）：codec 有提取、
+    #      DEFAULTS 冇登記 ⇒ 頭幀必然 0；能不能送非零只取決於本檔有冇其他地方識呢格
+    #      （控件／劇本參數／觸發清單）。只食 FIELDS／FIELD_EXTRACTED／DEFAULTS 三份
+    #      現狀 ＋ 本檔源文一讀，唔准抄欄名清單（抄一份就係第二份真相）。呢條嘅價值：
+    #      固件往後新增一格 vdfGet 而工具未跟，喺每次 selfcheck 都要露名，唔准靜默
+    #      送 0（belt 舊形態「位表 5 格／DEFAULTS 得 2／控件 0」就係咁瞓咗成個 §126④）。
+    #      ⚠ `unreachable` 刻意唔判死：嗰四格（tpmsTypeAuto／exteriorColor／
+    #      vdcTelltaleOn／tcTelltaleOn）嘅語義未實車證實、控件未拍板 ⇒ 先確保取證可見，
+    #      唔准為咗「行數變靚」默默登記 DEFAULTS（冇控件嘅登記正正係假安心來源）。
+    dead_nd = sorted(n for n in FIELD_EXTRACTED if n in FIELDS and n not in DEFAULTS)
+    self_src = Path(__file__).resolve().read_text(encoding="utf-8", errors="replace")
+    dead_known = [n for n in dead_nd if f'"{n}"' in self_src]
+    dead_unreach = [n for n in dead_nd if f'"{n}"' not in self_src]
+    ok_fields = len(FIELD_EXTRACTED) >= 50   # 正則空轉 ⇒ 匯總行會變「全部通過」假象
+    print(f"[fields] 死欄匯總（codec 提取／DEFAULTS 冇登記）: "
+          f"{'OK' if ok_fields else 'MISMATCH'} extracted={len(FIELD_EXTRACTED)} "
+          f"本檔已識={dead_known} 構造上送唔到={dead_unreach}")
+    if not ok_fields:
+        bad += 1
     # 0e2) 安全帶 5 格：派生 bit 序、DEFAULTS 登記、codec 提取、`[RAW76] belt=` 取證欄
     #      四邊要同存同在。呢條閘存在嘅理由係舊形態「位表有 5 格／DEFAULTS 得 2 格／
     #      面板 0 格控件」本檔任何一條既有閘都捉唔到（`[fwv]` 只核换算常量、
