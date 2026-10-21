@@ -37,7 +37,6 @@
 // ① 外盤偏心後嘅包絡：外層視差最細（PAR0），位移上限就係嵌套閘嗰粒
 #define ENV_R (AG_WELL_R_OUT + ((AG_WELL_PAR0_Q8 * AG_WELL_SHIFT_CAP_PX) >> 8) + 2)
 #define ENV_R2 (ENV_R * ENV_R)                 // 全部平方比較，唔開根號
-#define PEAK_FLOOR_FULL 120000                 // 全幀路：五塊盤鋪满 ⇒ π·224² ≈ 157k，取 120k
 #define PEAK_FLOOR_WINDOW 3000                 // 細 slice 路：見下方「同幀 fresh 閘」帳
 #define BAND_FLOOR_FULL 5                      // 全幀路：核心＋四條環帶全部要有墨
 #define COLORS_PER_FRAME 10                    // ③ 單幀色數上限
@@ -119,6 +118,24 @@ static void paint_foreground(void) {
 
 static long g_fg_expect_n = 0;
 static uint32_t g_fg_expect_h = 0;
+
+// ⑨ 全幀路亮格上限：**由本檔自己嘅前景 mask 現算**，唔准抄死常數。
+//   ⚠ 舊寫法 `PEAK_FLOOR_FULL = 120000` 係從 π·224²≈157k 拍落嚟，但 `paint_foreground()`
+//     四條 bar 正正切過成個圓盤（算得 41,573 格）⇒ 物理封頂 116,012（靜態圓心；偏心到盡
+//     亦只 116,027）。基線過到閘係因為盤上有 5,055 格 stranded ink 俾 ink_stats 計做亮格
+//     （121,067），即嗰條下限**只有靠留殘影先至過**——清走殘影就必然紅。
+//   改成現算唔係放寬閘值：判詞同面板真相用同一份 mask，下限只可以「到頂」唔可以「超過到頂」。
+//   `ignore_fg=true` 俾同一個圓盤**冇前景**時嘅格數，即係呢條上限嘅理論天花板（用嚟核
+//     「扣咗前景」呢一步真係扣緊）；唔准拿 224²＝50,176 嗰類**方形**面積做比較——半徑平方
+//     唔係面積，嗰條比較構造上永远紅（第一版就係抄錯呢度）。
+static long full_ink_ceiling(bool ignore_fg) {
+    const int r2out = AG_WELL_R_OUT * AG_WELL_R_OUT;
+    long n = 0;
+    for (int y = 0; y < AG_SCREEN; y++)
+        for (int x = 0; x < AG_SCREEN; x++)
+            if (r2(x, y) <= r2out && (ignore_fg || !g_fg[idx(x, y)])) n++;
+    return n;
+}
 static inline uint32_t fg_mix(uint32_t h, uint32_t v) { h ^= v; return (h * 16777619u) ^ (h >> 15); }
 static void fg_measure(void) {
     g_fg_expect_n = 0; g_fg_expect_h = 2166136261u;
@@ -510,7 +527,11 @@ int main(void) {
         const Probe g0 = probe_g(0, 0, 90, 33);
         const bool no_fb_same = (base.p.vx == g0.vx && base.p.vy == g0.vy &&
                                  base.p.fam == g0.fam);
-        const ProbeFb rawWins = probe_fb(15, 0, 45, 45, 'D', 90, 33);   // raw 15 贏 fb 45
+        //   ⚠ 呢度 fb_lat 必鬚係 0：本條只問「縱向 raw 贏唔贏到 fb」。餵 fb_lat=45 時橫向
+        //     構造上一定由兜底上位（raw_lat=0 < AG_FB_MIN_Q8），而 S 係 gMag 嘅**徑向**增益
+        //     ⇒ gMag 变大 ⇒ 同一條律必然把 vy 壓细（實測 32 vs 48）。嗰個 32 係**出題唔純**，
+        //     唔係仲裁錯；用家裁決＝修輸入，唔准動 gMag 公式。
+        const ProbeFb rawWins = probe_fb(15, 0, 45, 0, 'D', 90, 33);    // raw 15 贏 fb 45（純縱向）
         const ProbeFb rawOnly = probe_fb(15, 0, 0, 0, 'D', 90, 33);
         const bool raw_priority = (rawWins.p.vy == rawOnly.p.vy && rawWins.el == rawOnly.el);
         const ProbeFb fbLon = probe_fb(0, 0, 45, 0, 'D', 90, 33);       // 縱向耳背 ⇒ 兜底上位
@@ -564,26 +585,35 @@ int main(void) {
             { "建場中途硬切",   0, 0,   8, 0 },
         };
         const int np = (int)(sizeof paths / sizeof paths[0]);
+        //   上限用现算：mask 每條路都係同一份 ⇒ 喺跑路之前扮一次前景攞帳（run_scenario 自己
+        //   會 memset＋重畫，呢次唔會漏落任何一條路嘅面板）。
+        paint_foreground();
+        const long ceiling_full = full_ink_ceiling(false);
+        const long disc_cells = full_ink_ceiling(true);
+        memset(g_fg, 0, sizeof g_fg);
         long worst_residue = 0;
         int worst_pending = 0, nfull = 0;
         for (int i = 0; i < np; i++) {
             const Outcome o = run_scenario(paths[i].mode, paths[i].step, paths[i].in_peak,
                                            paths[i].exit_mode);
             const bool full = (paths[i].mode == 0 || paths[i].mode == 1);
-            const long floor = full ? PEAK_FLOOR_FULL : PEAK_FLOOR_WINDOW;
+            const long floor = full ? ceiling_full : PEAK_FLOOR_WINDOW;
             const int bfloor = full ? BAND_FLOOR_FULL : 1;
             if (o.residue > worst_residue) worst_residue = o.residue;
             if (o.pending > worst_pending) worst_pending = o.pending;
             if (o.peak >= floor && o.peak_bkt >= bfloor) nfull++;
-            printf("     [%s] residue=%ld pending=%d peak=%ld px 環帶=%d/5 hash=%08x\n",
-                   paths[i].name, o.residue, o.pending, o.peak, o.peak_bkt, (unsigned)o.hash);
+            printf("     [%s] residue=%ld pending=%d peak=%ld/%ld px 環帶=%d/5 hash=%08x\n",
+                   paths[i].name, o.residue, o.pending, o.peak, floor, o.peak_bkt,
+                   (unsigned)o.hash);
             if (o.residue > 0) dump_residue(o.residue);
         }
         snprintf(b, sizeof b, "六條路 residue=%ld pending=%d（都要 0）｜亮格達標 %d/6 條"
-                              "（全幀下限 %d＋環帶 %d、window 路下限 %d）",
-                 worst_residue, worst_pending, nfull, PEAK_FLOOR_FULL, BAND_FLOOR_FULL,
-                 PEAK_FLOOR_WINDOW);
-        check(worst_residue == 0 && worst_pending == 0 && nfull == np, "⑤⑨ 收斂＋有嘢畫", b);
+                              "（全幀下限＝mask 現算 %ld／圓盤理論天花板 %ld＋環帶 %d、"
+                              "window 路下限 %d）",
+                 worst_residue, worst_pending, nfull, ceiling_full, disc_cells,
+                 BAND_FLOOR_FULL, PEAK_FLOOR_WINDOW);
+        check(worst_residue == 0 && worst_pending == 0 && nfull == np && ceiling_full > 0
+              && ceiling_full < disc_cells, "⑤⑨ 收斂＋有嘢畫", b);
     }
 
     // —— ⑧ 確定性：同一劇本跑兩次，逐幀哈希必相同（s_fade_acc 放函數內 static 就會露馅）——
