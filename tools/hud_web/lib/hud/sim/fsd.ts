@@ -8,7 +8,7 @@ import type { PanelModel } from "../raw76/apply";
 import type { SimCtx } from "./viewctx";
 
 // ======================== 常量（照抄 src/NaviUI.cpp，行號喺右邊） ========================
-const FSD_SAMPLES = 12; // §130 L646 #define FSD_SAMPLES 20→12（⚠ 枱架：quad 成本綁面積唔綁段數，9–10 ms 冇落；12 屬行為口徑）
+const FSD_SAMPLES = 24; // §130 20→12；§182（用家直令消除斜邊鋸齒／彎道折角）12→24。⚠ 呢度係**幾何**彈藥唔係性能彈藥（quad 成本綁面積唔綁段數）；判詞：邊界折角 = halfW·Δθ，Δθ=K/N ⇒ 55°/12=4.58° 時外緣甩 80·sin4.58°≈6.4 px，24 段收到 3.2 px。鏡像端用 SVG path fill（原生 AA），所以**睇唔到固件嗰 1 px 階梯** ⇒ 呢格只保证幾何位置同步，抗鋸齒判詞必須落實車。
 // —— 觸發閘（L3831-3832）——
 const FSD_GEAR_SPEED_GATE_KMH = 25; // L3831-3832 D 檔 ≤25 km/h 先顯示（R 檔常駐）
 const FSD_SHOW_DEADBAND_DEG = 5; // §122 修訂：顯示閘返 ±5°（±3 實車「好卡＋古怪」⇒ 用家重申原意）
@@ -50,7 +50,7 @@ const FSD_STEER_CEIL_DEG = 360.0; // L1499-1500 幾何 clamp ＋ L4582-4583 目�
 const FSD_MAX_HEADING_DEG = 55.0; // L1510 260° 處嘅彎度（§138：唔再係「滿舵最大彎」，360° 實際 76.2°）
 const FSD_PI = 3.14159265; // L1290 源碼字面量（唔用 Math.PI，照抄）
 const FSD_K_STRAIGHT_EPS = 0.001; // L1297 |K|<0.001 當直行
-const FSD_ARROW_MIN_IDX = 3; // 圓幕回溯最遠到 idx=3（§153 照舊口徑）
+const FSD_ARROW_MIN_IDX = FSD_SAMPLES / 4; // §182 常量歸一：呢格語義係「最遠回溯到弧長 25%」（舊寫死 3 ＝ 12 樣嘅 25%），唔係「第 3 格」⇒ 12→24 樣自動變 6，段數再加密都唔會滑到近端起點
 const FSD_ARROW_ULEN_EPS = 0.5; // 兩點重合 ⇒ 退回行車軸向
 const FSD_ARROW_TIP_INSET = 6.0; // §153 頂點沿切線內縮（舊 14px＝「唔貼邊」根源之一；圓端帽向外延伸 ~3px）
 const FSD_ARROW_SUBSTEPS = 8; // §153 每格中心線細分 8 子格連續回溯（舊整格 idx ⇒ ~38.8px 格級跳動）
@@ -90,12 +90,15 @@ const CROSS_D = [
   "rgb(0,144,255)", // L1156 (0x00,0x90,0xFF)
   "rgb(0,102,204)", // L1157 (0x00,0x66,0xCC)
 ];
-// §130 標尺索引改自適應公式（等渲染端 idx=k·(SAMPLES−1)/4 口徑）：
-//   idx = 3 + k·(FSD_SAMPLES−1−3)/4 ⇒ 12 樣下 D={3,5,7,9,11}／R 倒轉。
+// §130 標尺索引改自適應公式（等渲染端口徑）：idx = FIRST + k·(LAST−FIRST)/4，R 倒轉。
 //   舊硬編碼 {3,7,11,15,18} 係 FSD_SAMPLES=20 逐個手挑嘅位，12 下 15/18 出界。
-const FSD_X_IDX_LAST = FSD_SAMPLES - 1; // 11
+// §182 常量歸一：FIRST 嘅語義係「弧長 25%」唔係「第 3 格」⇒ 改食 FSD_SAMPLES/4。
+//   24 樣下 D={6,10,14,18,23}——物理位置同舊 12 樣 {3,5,7,9,11} 逐格對齊（t 相同），
+//   段數加密唔准順手把標尺推向車尾（嗰度係屏緣切點／圓幕削邊區）。
+const FSD_X_IDX_FIRST = FSD_SAMPLES / 4; // §182（舊寫死 3）
+const FSD_X_IDX_LAST = FSD_SAMPLES - 1; // 23
 const CROSS_IDX_D = Array.from({ length: 5 }, (_, k) =>
-  3 + Math.floor((k * (FSD_X_IDX_LAST - 3)) / 4),
+  FSD_X_IDX_FIRST + Math.floor((k * (FSD_X_IDX_LAST - FSD_X_IDX_FIRST)) / 4),
 );
 const CROSS_IDX_R = [...CROSS_IDX_D].reverse(); // R 檔倒轉（段序 i=0 恆近端）
 

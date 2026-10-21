@@ -14,7 +14,7 @@
 ⚠ 呢個**唔係 golden test**：公式係由 `src/NaviUI.cpp` 嘅 `updateFsdGeometry()`
   手工抄過嚟（同步點：`xCenter/yBottom/yTop/height/halfW/maxHeadingRad/曲率分母 260（§132）＋
   舵角範圍 360（§138）/
-  FSD_SAMPLES 12（§130）`、箭嘴 `back=42 spread=30 tip 內縮 6 ＋ 每格 8 子格連續回溯（§153）`、餘裕 3 px（§129））。
+  FSD_SAMPLES 24（§182，舊 §130＝12）`、箭嘴 `back=42 spread=30 tip 內縮 6 ＋ 每格 8 子格連續回溯（§153）＋ 搜索下限 SAMPLES//4（§182）`、餘裕 `FSD_BB_PAD`＝5 px（§182＝§129 嘅 3 ＋ 邊線羽化 taps 2）。
   改其中一处一定要改另一处，否则呢個預測器就會講大話——所以每行都標咺嚟自邊度。
   真正嘅判詞永远係固件印嘅 `bb=`／`bbw=`，唔係呢度。
 
@@ -42,8 +42,8 @@ MAX_HEADING_RAD = math.radians(55.0)  # 40→55
 #   逐档單調），360 處彎度 76.2°（maxHeading 55° 嘅語義改做「260° 處彎度」）。
 ANGLE_DENOM_DEG = 260.0             # NaviUI.cpp `FSD_PRACTICAL_LOCK_DEG`（§132 斜率；行號會漂移，用 #define 名做錨）
 STEER_CEIL_DEG = 360.0              # NaviUI.cpp `FSD_STEER_CEIL_DEG`（§138 clamp）
-SAMPLES = 12                        # §130（舊 20）
-PAD = 3                             # §129（舊 6）：8×8 dither＋圓端帽喺 3 px 內閉合
+SAMPLES = 24                        # §182（舊 12；§130 舊 20）——段數屬幾何彈藥：邊界折角 = halfW·Δθ
+PAD = 5                             # §182（= §129 嘅 3 ＋ 邊線羽化 taps 2）：改呢格一定要同改固件 `FSD_BB_PAD`
 ARROW_TIP_IN = 6.0                  # §153（舊 14）：圓端帽向外延伸 ~3px，真顶点近乎黐錨點
 ARROW_BACK = 42.0
 ARROW_SPREAD = 30.0
@@ -87,7 +87,8 @@ def geometry_bbox(angle_deg: float, is_r: bool):
     #   回溯量一格（~38.8px）一格跳，正正係用家報「箭頭跟角度跳動」嘅根源。
     arrow_ok = False
     SUB = 8
-    for idx in range(SAMPLES, 2, -1):
+    ARROW_MIN_IDX = SAMPLES // 4          # §182 常量歸一：語義＝弧長 25%（舊寫死 3 ＝ 12 樣嘅 25%）
+    for idx in range(SAMPLES, ARROW_MIN_IDX - 1, -1):
         ux = pts_c[idx][0] - pts_c[idx - 1][0]
         uy = pts_c[idx][1] - pts_c[idx - 1][1]
         ulen = math.hypot(ux, uy)
@@ -97,7 +98,7 @@ def geometry_bbox(angle_deg: float, is_r: bool):
         uy /= ulen
         vx, vy = -uy, ux
         for st in range(SUB):
-            if idx == 3 and st > 0:
+            if idx == ARROW_MIN_IDX and st > 0:
                 break
             f = st / float(SUB)
             ancx = pts_c[idx][0] + (pts_c[idx - 1][0] - pts_c[idx][0]) * f

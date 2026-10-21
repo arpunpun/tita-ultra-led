@@ -801,12 +801,18 @@ static void heading_update_position(lv_obj_t* obj, uint16_t heading)
 
 // FSD 3D 立體引導軌跡系統 (半透明梯形光毯 + 兩側霓虹光軌 + 5道橫向距離標尺)
 // §130（用家直令）：20→12——清場 A/B 證明瓶頸係全寬 push（~145 ms）唔係 blit。
-//   ⚠ 枱架收數（2026-10-13 兩輪）：quad 9–10 ms **冇落**——`fsd_cv_poly_wo` 成本
+//   ⚠ 枱架收數（2026-10-13 兩輪）：quad 9–10 ms **冇落**——底帶直寫光柵
+//   （`fsd_cv_poly_wo`，§182 改名 `fsd_cv_band_q8`）成本
 //   綁總 fill 面積唔綁段數（12 段每段 bbox 變大，總像素不變）；12 保留屬行為／
 //   視覺口徑（每段 1/12 弧長，55° 滿舵段距 ~4.6°，過渡仍連貫），唔好再當性能彈藥。
 //   依賴核查：邊線/標尺/opa 渐变全部食 (FSD_SAMPLES-1) 比例式自適應；標尺硬編碼
-//   索引已改公式（見 cross_idx）；箭嘴回溯由 idx=FSD_SAMPLES 倒走 ⇒ 自動跟 12。
-#define FSD_SAMPLES 12
+//   索引已改公式（見 cross_idx）；箭嘴回溯由 idx=FSD_SAMPLES 倒走 ⇒ 自動跟。
+// §182（用家直令「消除斜邊鋸齒」）：12→24。呢度係**幾何**彈藥，唔係性能彈藥——
+//   同一格上面嗰句仍然成立（成本綁面積唔綁段數）。判詞：邊界折角 = halfW·Δθ，
+//   Δθ = K/N ⇒ 滿舵 55°/12 = 4.58° 时外緣頂點处甩 80·sin4.58° ≈ 6.4 px（肉眼即
+//   「多邊形折角」），24 段收到 3.2 px。真成本喺邊線呼叫次數（`fsd_cv_line_q8` 24→48
+//   條、每條自帶 sqrtf＋浮點除）＋每段重建羽化 LUT，唔喺底帶。
+#define FSD_SAMPLES 24
 
 // §132 方案 A：實用滿舵角——而家**只做曲線分母（斜率）**，唔再兼做 clamp（§138 拆開）。
 //  ⚠ 插值目標空間同幾何空間必須同寬 ⇒ 呼叫端照 `FSD_STEER_CEIL_DEG` clamp 先比較／插值
@@ -821,6 +827,15 @@ static void heading_update_position(lv_obj_t* obj, uint16_t heading)
 static lv_point_t s_fsd_pts_c[FSD_SAMPLES + 1];
 static lv_point_t s_fsd_pts_l[FSD_SAMPLES + 1];
 static lv_point_t s_fsd_pts_r[FSD_SAMPLES + 1];
+// §182 亞像素邊界：Q8（1/256 px）左右帶緣。整數 `s_fsd_pts_l/r[]` **照留照填**
+//  （標尺端點、箭嘴錨點、`s_fsd_geom_bb` 全部食佢哋，口徑一字冇改），掃描線另外
+//  食呢份 Q8 ⇒ 頂點唔使先 snap 落整格再算交會（舊口徑有兩次量化：頂點一次、跨欄
+//  一次，斜邊就係咁執到 1 px 階梯）。成本：(FSD_SAMPLES+1)×2×8 B = 400 B .bss。
+static int32_t s_fsd_edge_q8[2][FSD_SAMPLES + 1][2];   // [0]=左 [1]=右，[i][0]=x_q8 [i][1]=y_q8
+// §182：光毯幾何外接矩形餘裕（`s_fsd_geom_bb` 外扩量，見 `updateFsdGeometry` 末段）。
+//  3（§129 口徑）＋ 2（邊線羽化 taps）＝ 5。呢個數同時係「局部清零／弄污面積」嘅上限，
+//  所以唔准隨意加寬；改佢一定要同改 `tools/fsd_bbox_sim.py` 嘅 PAD。
+static const int16_t FSD_BB_PAD = 5;
 static lv_point_t s_fsd_cross_pts[5][2];
 // 尾部箭嘴錨點（一層加大 V 形）。
 //  [0]=頂、[1]/[2]=兩翼（單層加大翼長＋張角）。
@@ -842,7 +857,7 @@ static bool s_fsd_geom_dirty = false;
 static uint32_t s_fsd_last_upd_ms = 0;
 // 上一幀已失效的光毯條帶（新舊取聯集，否則舊條帶會留殘影）
 static lv_area_t s_fsd_dirty_prev = {0, 0, -1, -1};
-// §99-B 取數：本幀光毯幾何外接矩形（含 6 px 餘裕、已 clamp 落面板；x2<x1 ＝ 尚未算過）。
+// §99-B 取數：本幀光毯幾何外接矩形（含 `FSD_BB_PAD` px 餘裕、已 clamp 落面板；x2<x1 ＝ 尚未算過）。
 //   用家喺邊度決定「canvas 由 466×466 收到幾多」——呢度係唯一口徑來源，唔准另起爐灶。
 static lv_area_t s_fsd_geom_bb = {0, 0, -1, -1};
 #if HUD_DEBUG_UI
@@ -1548,7 +1563,8 @@ static void fsd_carpet_draw_cb(lv_event_t * e) {
     //   唔齊 ⇒ `mp_next` 寫出 `point_cnt` 份嘅 mem_buf 之外 ⇒ 函數指標被寫爆 ⇒
     //   Core 0 `Guru Meditation (InstrFetchProhibited)`）。光毯帶係彎的 ⇒ 天生非凸
     //   ⇒ 只有「每段一個凸梯形」先可以用呢條 API。
-    //   已知未修嘅外觀偏差：相鄰兩段共用邊嘅 1 px 抗鋸齒被混合兩次 ⇒ 每 ~23 px
+    //   已知未修嘅外觀偏差：相鄰兩段共用邊嘅 1 px 抗鋸齒被混合兩次 ⇒ 每 ~19 px
+    //   （§182：466/FSD_SAMPLES，舊 12 樣時 ~39、20 樣 ~23）
     //   一條較亮橫縫（模擬器 `visual.fsd_path` 用單條 path fill，canvas/SVG 支援非凸，
     //   所以呢條縫只喺實機睇到）。要消縫唔准改做單邊多邊形，要改就做「段與段之間
     //   預留內縮」之類仍然凸嘅畫法，再目視覆核。
@@ -1807,17 +1823,27 @@ static void updateFsdGeometry(float steeringAngleDeg, bool isR) {
         s_fsd_pts_l[i].y = (lv_coord_t)roundf(cy + halfW * ny);
         s_fsd_pts_r[i].x = (lv_coord_t)roundf(cx - halfW * nx);
         s_fsd_pts_r[i].y = (lv_coord_t)roundf(cy - halfW * ny);
+        // §182：同一對浮點數，另外存一份未 snap 嘅 Q8 俾掃描線用（lroundf 只喺呢度
+        //   行一次，之後成條光柵化迴圈全部整數運算）。
+        s_fsd_edge_q8[0][i][0] = (int32_t)lroundf((cx + halfW * nx) * 256.0f);
+        s_fsd_edge_q8[0][i][1] = (int32_t)lroundf((cy + halfW * ny) * 256.0f);
+        s_fsd_edge_q8[1][i][0] = (int32_t)lroundf((cx - halfW * nx) * 256.0f);
+        s_fsd_edge_q8[1][i][1] = (int32_t)lroundf((cy - halfW * ny) * 256.0f);
     }
 
     // 5 道橫向距離標尺
     // §130：舊硬編碼 {3,7,11,15,18}／反序係喺 FSD_SAMPLES=20 逐個手挑嘅位，
-    //   12 樣下 15/18 直接出界。改食同渲染端（fsd_cv_line 嗰度）一致嘅比例式
-    //   idx = 3 + k·(FSD_SAMPLES−1−3)/4 ⇒ D：{3,5,7,9,11}／R 倒轉。
+    //   12 樣下 15/18 直接出界。改食同渲染端（標尺繪製嗰度）一致嘅比例式
+    //   idx = FIRST + k·(FSD_SAMPLES−1−FIRST)/4 ⇒ D：{3,5,7,9,11}／R 倒轉。
     //   起點留 3（唔用 0/1）：近端頭兩格喺屏緣切點／圓幕削邊區，標尺擺落去會似斷咗。
-    const int FSD_X_IDX_LAST = FSD_SAMPLES - 1;              // 11
+    // §182 常量歸一：呢個「起點」嘅語義係**弧長 25%**（3/12），唔係「第 3 格」⇒ 改食
+    //   `FSD_SAMPLES / 4`。24 樣下自動變 6 ⇒ 五道標尺嘅物理位置同舊口徑逐格對齊，
+    //   段數加密唔准順手把標尺推向車尾（嗰度係屏緣切點）。
+    const int FSD_X_IDX_FIRST = FSD_SAMPLES / 4;             // §182：舊寫死 3 ＝ 12 樣嘅 25%
+    const int FSD_X_IDX_LAST  = FSD_SAMPLES - 1;             // 23
     int cross_idx_d[5], cross_idx_r[5];
     for (int k = 0; k < 5; k++) {
-        const int idx = 3 + k * (FSD_X_IDX_LAST - 3) / 4;
+        const int idx = FSD_X_IDX_FIRST + k * (FSD_X_IDX_LAST - FSD_X_IDX_FIRST) / 4;
         cross_idx_d[k] = idx;
         cross_idx_r[4 - k] = idx;                            // R 檔倒轉（段序 i=0 恆近端）
     }
@@ -1834,8 +1860,9 @@ static void updateFsdGeometry(float steeringAngleDeg, bool isR) {
     //  成格成格噉彈前後（格級跳動），唔係邊緣貼貼噉郁。修法：每格中心線細分
     //  FSD_ARROW_SUBSTEPS 份線性插值（~4.9px/子格）取第一個三點全返入圈嘅位置
     //  ⇒ 回溯量變成舵角嘅連續函數。u 仍取錨點所在格嘅弦向（相鄰格夾角只係
-    //  cos(Kt) 之差，子格內唔會視覺察覺）。搜索下限照舊口徑 c[3]（格級護欄：
-    //  怪幾何下箭嘴唔會滑到近端起點）。
+    //  cos(Kt) 之差，子格內唔會視覺察覺）。搜索下限＝弧長 25%（§182：改食
+    //  `FSD_SAMPLES/4`，舊口徑寫死 c[3] 正係 12 樣嘅 25%）——格級護欄：
+    //  怪幾何下箭嘴唔會滑到近端起點。
     //  圓幕削邊門檻 r ≤ **226** 唔郁（面板 233 − 7px＝線寬 6 之半／圓帽／AA）——
     //  呢條先係「畫到嘅每一粒像素都真係喺屏上」嘅真正防線，亦係本批保留嘅
     //  "少量 padding" 嘅主體；頂點內縮 14 → **6** px：線寬 6 圓端帽本身就向外延伸
@@ -1845,7 +1872,9 @@ static void updateFsdGeometry(float steeringAngleDeg, bool isR) {
     //  且本函數只喺幾何重算（舵角變化）時行，唔入逐幀迴圈 ⇒ 可忽略。
     s_fsd_arrow_valid = false;
     const int   FSD_ARROW_SUBSTEPS = 8;
-    const int   FSD_ARROW_MIN_IDX  = 3;                  // 同舊口徑：最遠回溯到 c[3]
+    // §182：呢格護欄嘅本嚟語義係「最遠回溯到弧長 25%」（舊口徑寫死 3 ＝ FSD_SAMPLES/4
+    //   @12 樣），唔係「第 3 格」。改食公式 ⇒ 24 樣下自動變 6，段數再變都唔會滑到近端。
+    const int   FSD_ARROW_MIN_IDX  = FSD_SAMPLES / 4;   // 同舊口徑同弧長位置（t=0.25）
     const float FSD_ARROW_R2       = 226.0f * 226.0f;    // 平方比較（逐粒頂點唔准 sqrt）
     for (int idx = FSD_SAMPLES; idx >= FSD_ARROW_MIN_IDX && !s_fsd_arrow_valid; idx--) {
         float ux = (float)s_fsd_pts_c[idx].x - (float)s_fsd_pts_c[idx - 1].x;
@@ -1859,7 +1888,7 @@ static void updateFsdGeometry(float steeringAngleDeg, bool isR) {
         ux /= ulen; uy /= ulen;                  // u = 行車方向（由近端指向外）
         const float vx = -uy, vy = ux;           // v = 橫向
         for (int st = 0; st < FSD_ARROW_SUBSTEPS; st++) {
-            if (idx == FSD_ARROW_MIN_IDX && st > 0) break;   // 下限格只取 c[3] 本身
+            if (idx == FSD_ARROW_MIN_IDX && st > 0) break;   // 下限格只取呢格錨點本身
             const float f = (float)st / (float)FSD_ARROW_SUBSTEPS;
             const float ancx = (float)s_fsd_pts_c[idx].x
                              + ((float)s_fsd_pts_c[idx - 1].x - (float)s_fsd_pts_c[idx].x) * f;
@@ -1897,11 +1926,16 @@ static void updateFsdGeometry(float steeringAngleDeg, bool isR) {
     //   PSRAM 寫入本身就係 10+ ms 級），下一步收細 canvas／同充電環共用 buffer 要知
     //   收到邊個尺寸。**唔准靠估**（「halfW=80 所以好窄」呢類直觉冇計過滿舵彎曲後嘅
     //   遠端橫移，實測 K=55° 時遠端 cx≈439 已經贴住右邊）。
-    // 口徑：所有會被 raster 嘅頂點（左右邊界 21×2 ＋ 箭嘴 3）外接矩形，外扩 3 px，
-    //   再 clamp 落面板。成立原因：被畫嘅每一組圖元都係凸四邊形（梯形／由線寬生成嘅
-    //   窄帶），而凸多邊形嘅外接矩形＝其頂點外接矩形 ⇒ 唔會漏畫素。
-    //   3 px 餘裕 = 最寬圖元（箭嘴 6）之半 ＋ 端頭延長（§129 由 6 收窄：8×8 dither
-    //   同圓端帽喺 3 px 內閉合；blit 面積 bbpx 係成幀瓶頸，每省 6 px 邊直接省 blit）。
+    // 口徑：所有會被 raster 嘅頂點（左右邊界 (FSD_SAMPLES+1)×2 ＋ 箭嘴 3）外接矩形，
+    //   外扩 `FSD_BB_PAD` px，再 clamp 落面板。成立原因：被畫嘅每一組圖元都係凸四邊形
+    //   （梯形／由線寬生成嘅窄帶），而凸多邊形嘅外接矩形＝其頂點外接矩形 ⇒ 唔會漏畫素。
+    //   §129 曾由 6 收到 3：8×8 dither 同圓端帽喺 3 px 內閉合；blit 面積 bbpx 係成幀瓶頸。
+    //   §182 由 3 放到 **5**：邊線羽化（`fsd_cv_poly_q8` 嘅 feather taps）會喺中心規則
+    //   之外多跨 2 px 實色帶 ⇒ 呢 2 px **必須**落進 clear／invalidate 區，否則局部清零
+    //   覆蓋唔到佢哋，就係 §140b「清咗書記、冇清画布」嗰類殘影（同時係底帶直寫快路
+    //   `fsd_cv_band_q8` 結構前提②「像素覆蓋 ⊂ 頂點矩形 ⊂ clear 區」嘅唯一新增量）。
+    //   帳：標尺寬 2／箭嘴寬 6 之半＝3 照閉合；邊線寬 3 之半 1.5 ＋ 端頭 1 ＋ 羽化 2 ＝ 4.5
+    //   ⇒ 5 恰夠，冇多餘面積。
     //   標尺（寬 2/1）嘅端點本嚟就係 s_fsd_pts_l/r 嘅取樣點 ⇒ 已被左右邊覆蓋。
     // 只算變更時一次（每次幾何重算 1 趟迴圈，~24 個點），逐幀成本可忽略。
     {
@@ -1923,7 +1957,8 @@ static void updateFsdGeometry(float steeringAngleDeg, bool isR) {
 #undef FSD_BB_ACC
         // clamp 到面板：出界嘅部分根本唔會顯示，唔准佢撐大 canvas 尺寸。
         //   y=466（D 檔近端中心喺屏外一格）就係典型——必須收成 465。
-        bx1 -= 3; by1 -= 3; bx2 += 3; by2 += 3;   // §129：6→3
+        bx1 -= FSD_BB_PAD; by1 -= FSD_BB_PAD;
+        bx2 += FSD_BB_PAD; by2 += FSD_BB_PAD;   // §129 6→3；§182 3→5（羽化 taps）
         if (bx1 < 0)   bx1 = 0;
         if (by1 < 0)   by1 = 0;
         if (bx2 > 465) bx2 = 465;
@@ -2072,37 +2107,113 @@ static inline void fsd_cv_px(int x, int y, uint8_t r, uint8_t g, uint8_t b, uint
     s_fsd_paint_px++;
 }
 
-// 凸四邊形 scanline 填充（頂點像素中心 y+0.5 取交會；半開區間防重覆行）。
-//   光毯梯形、邊線窄帶、標尺、箭嘴全部以凸四邊形表達 ⇒ 唔碰 lv_draw_sw_polygon
-//   非凸崩潰路徑（呢度根本冇用 LVGL 圖元，純手寫）。
-static void fsd_cv_poly(const lv_point_t pts[4], lv_color_t col, uint16_t a) {
-    if (a == 0) return;
-    int16_t ymin = pts[0].y, ymax = pts[0].y;
-    for (int k = 1; k < 4; k++) {
-        if (pts[k].y < ymin) ymin = pts[k].y;
-        if (pts[k].y > ymax) ymax = pts[k].y;
+// §182 羽化帶专属 LUT：同 `fsd_dither_lut` 一樣出 64 個相位嘅 RGB565，但兩處唔同：
+//   ① 傳入嘅 r/g/b 已係**預乘**（premultiply 落純黑）後嘅 8-bit 色；
+//   ② 最暗一格都唔准量化成 `0x0000`——佢係直寫模組「黑像素先寫閘」嘅契約線：
+//      `AeroGyro.cpp:136`／`BleGalaxyRadar.cpp:521`／`ChargeEnergyField.cpp:243` 全部
+//      係 `if (*px == 0) *px = col;`，而複寫次序（`main.cpp:1071-1094`）係 LVGL 先
+//      複寫、直寫模組後落筆 ⇒ 只要羽化某一格喺 draw buffer 變返 0x0000，光毯斜邊
+//      就會俾底層粒子啃走一格。故全零時把**最強通道**嘅 LSB 抬返 1。
+static inline void fsd_feather_lut(uint8_t r, uint8_t g, uint8_t b, uint16_t lut[64]) {
+    for (int i = 0; i < 64; i++) {
+        const int8_t f = kDither8x8[i];
+        uint32_t r5 = (uint32_t)(dither_clamp8((int)r + f) >> 3);
+        uint32_t g6 = (uint32_t)(dither_clamp8((int)g + f) >> 2);
+        uint32_t b5 = (uint32_t)(dither_clamp8((int)b + f) >> 3);
+        if ((r5 | g6 | b5) == 0u) {
+            if (r >= g && r >= b) r5 = 1u;
+            else if (g >= b)      g6 = 1u;
+            else                  b5 = 1u;
+        }
+        lut[i] = (uint16_t)((r5 << 11) | (g6 << 5) | b5);
     }
-    if (ymax < ymin) return;
+}
+
+// 實色落 buffer（唔讀 dst、唔 mix、alpha 恆 255）。羽化帶专用。
+static inline void fsd_cv_px_solid(int x, int y, const uint16_t lut[64]) {
+    if (x < 0 || x > 465 || y < 0 || y > 465) return;
+    uint8_t* p = s_fsd_cbuf + ((size_t)y * 466u + (size_t)x) * 3u;
+    const uint16_t c = lut[(((unsigned)y & 7u) << 3) | ((unsigned)x & 7u)];
+    p[0] = (uint8_t)(c & 0xFFu);
+    p[1] = (uint8_t)(c >> 8);
+    p[2] = 255u;
+    s_fsd_paint_px++;
+}
+
+// §182 Q8 掃描線核心：凸四邊形頂點改用 1/256 px（`fsd_qquad_t`），交會全程整數。
+//   舊 `fsd_cv_poly` 有**兩層**量化：頂點喺 `updateFsdGeometry` 已 roundf 落整格，
+//   跨欄再 ceil/floor 一次 ⇒ 斜邊 1 px 階梯。而家頂點留返亞像素，跨欄規則一字冇改
+//   （像素中心 y+0.5 半開），所以底帶／標尺／箭嘴揀到嘅像素集合同舊口徑一致，
+//   唯一新增量係「有羽化 LUT」嗰兩條邊線會喺跨欄之外多落 2 px 實色漸退。
+typedef int32_t fsd_qquad_t[4][2];   // [e][0]=x_q8 [e][1]=y_q8
+
+// 本行（像素中心 yc = y+0.5）同凸四邊形嘅覆蓋區間；無交 ⇒ 返 false。
+//   溢出帳：(yc−py) ≤ |qy−py| ≤ 466·256 ⇒ «8 後 ≤ 3.06e7，int32 夠；
+//   (qx−px) ≤ 466·256 同 t_q8 ≤ 256 ⇒ 乘積 ≤ 3.06e7，int32 夠。兩處都唔使 int64。
+static inline bool fsd_cv_span(const fsd_qquad_t q, int y, int32_t* xa_out, int32_t* xb_out) {
+    const int32_t yc = ((int32_t)y << 8) + 128;
+    int32_t xa = (int32_t)0x60000000, xb = -(int32_t)0x60000000;
+    for (int e = 0; e < 4; e++) {
+        const int e2 = (e + 1) & 3;
+        const int32_t py = q[e][1], qy = q[e2][1];
+        if ((py < yc && qy >= yc) || (qy < yc && py >= yc)) {
+            const int32_t t_q8 = (yc - py) * 256 / (qy - py);          // ∈ [0, 256)
+            const int32_t x = q[e][0] + (q[e2][0] - q[e][0]) * t_q8 / 256;
+            if (x < xa) xa = x;
+            if (x > xb) xb = x;
+        }
+    }
+    if (xa > xb) return false;
+    *xa_out = xa;
+    *xb_out = xb;
+    return true;
+}
+
+// 行範圍：由頂點 y 外接推（寬容一格都得，交會測試自己會返 false）。
+static inline void fsd_cv_rows(const fsd_qquad_t q, int* y0_out, int* y1_out) {
+    int32_t ymin = q[0][1], ymax = q[0][1];
+    for (int k = 1; k < 4; k++) {
+        if (q[k][1] < ymin) ymin = q[k][1];
+        if (q[k][1] > ymax) ymax = q[k][1];
+    }
+    int y0 = (int)((ymin - 128 + 255) >> 8);
+    int y1 = (int)((ymax - 128) >> 8);
+    if (y0 < 0)   y0 = 0;
+    if (y1 > 465) y1 = 465;
+    *y0_out = y0;
+    *y1_out = y1;
+}
+
+// 凸四邊形 scanline fill（Q8 頂點；像素中心規則 ⇒ 內部跨欄同舊 `fsd_cv_poly` 逐格相同）。
+//   f60/f25 非空 ⇒ 喺左右跨欄之外補 2 px「主色 → 60% → 25% → 黑」預乘實色羽化帶。
+//   pen ＝幾何邊界越過「跨欄最外一格嘅像素中心」幾多（Q8，∈ [0,256)）：
+//     pen ≥ 2/3 ⇒ tap1 = 60%、tap2 = 25%；pen ≥ 1/3 ⇒ tap1 = 25%；否則唔落筆。
+//   ⇒ 帶體寬度跟亞像素位置連續變化，唔係固定厚度嘅假邊框。
+static void fsd_cv_poly_q8(const fsd_qquad_t q, lv_color_t col, uint16_t a,
+                           const uint16_t* f60, const uint16_t* f25) {
+    if (a == 0) return;
+    int y0, y1;
+    fsd_cv_rows(q, &y0, &y1);
+    if (y1 < y0) return;
     const uint8_t r8 = (uint8_t)((col.ch.red * 255u + 15u) / 31u);
     const uint8_t g8 = (uint8_t)((col.ch.green * 255u + 31u) / 63u);
     const uint8_t b8 = (uint8_t)((col.ch.blue * 255u + 15u) / 31u);
-    for (int y = ymin; y <= ymax; y++) {
-        const float yc = (float)y + 0.5f;
-        float xa = 1e9f, xb = -1e9f;
-        for (int e = 0; e < 4; e++) {
-            const lv_point_t& p = pts[e];
-            const lv_point_t& q = pts[(e + 1) & 3];
-            if ((p.y < yc && q.y >= yc) || (q.y < yc && p.y >= yc)) {
-                const float t = (yc - (float)p.y) / ((float)q.y - (float)p.y);
-                const float x = (float)p.x + t * ((float)q.x - (float)p.x);
-                if (x < xa) xa = x;
-                if (x > xb) xb = x;
-            }
-        }
-        if (xa > xb) continue;
-        const int x0 = (int)ceilf(xa - 0.5f);
-        const int x1 = (int)floorf(xb - 0.5f);
-        for (int x = x0; x <= x1; x++) fsd_cv_px(x, y, r8, g8, b8, a);
+    for (int y = y0; y <= y1; y++) {
+        int32_t xa, xb;
+        if (!fsd_cv_span(q, y, &xa, &xb)) continue;
+        int xs = (int)((xa + 127) >> 8);          // ceil(xa_px − 0.5)
+        int xe = (int)((xb - 128) >> 8);          // floor(xb_px − 0.5)
+        if (xe < xs) continue;
+        const int xw0 = (xs < 0) ? 0 : xs;
+        const int xw1 = (xe > 465) ? 465 : xe;
+        for (int x = xw0; x <= xw1; x++) fsd_cv_px(x, y, r8, g8, b8, a);
+        if (f60 == nullptr) continue;             // 唔准喺呢度開第三份羽化規則
+        const int32_t penL = xa - (((int32_t)(xs - 1) << 8) + 128);
+        const int32_t penR = (((int32_t)(xe + 1) << 8) + 128) - xb;
+        if (penL >= 171) { fsd_cv_px_solid(xs - 1, y, f60); fsd_cv_px_solid(xs - 2, y, f25); }
+        else if (penL >= 86) { fsd_cv_px_solid(xs - 1, y, f25); }
+        if (penR >= 171) { fsd_cv_px_solid(xe + 1, y, f60); fsd_cv_px_solid(xe + 2, y, f25); }
+        else if (penR >= 86) { fsd_cv_px_solid(xe + 1, y, f25); }
     }
 }
 
@@ -2114,32 +2225,19 @@ static void fsd_cv_poly(const lv_point_t pts[4], lv_color_t col, uint16_t a) {
 //   ③ 底帶係第一層圖元，同層段與段共邊用半開區間唔重疊。
 //   ⇒ 前提任何一條被改（例如 clear 區收細、底帶改疊喺其他層上面），呢條快路必須廢。
 //   內層只剩查表＋連續位址寫，一行寫完先累加一次 clip 計數。
-static void fsd_cv_poly_wo(const lv_point_t pts[4], const uint16_t lut[64], uint8_t a) {
+// §182：頂點改食 Q8（`fsd_cv_span` 同一條交會式），跨欄規則照舊像素中心 ⇒ 像素集合同
+//   舊口徑一致。前提② 而家**明確依賴 `FSD_BB_PAD`**：Q8 頂點未 snap，行／列範圍可以比
+//   整數頂點多跨 1 px，餘裕 5 px 照包住（收細 PAD 之前先重新證呢條）。
+static void fsd_cv_band_q8(const fsd_qquad_t q, const uint16_t lut[64], uint8_t a) {
     if (a == 0) return;
-    int16_t ymin = pts[0].y, ymax = pts[0].y;
-    for (int k = 1; k < 4; k++) {
-        if (pts[k].y < ymin) ymin = pts[k].y;
-        if (pts[k].y > ymax) ymax = pts[k].y;
-    }
-    if (ymin < 0)   ymin = 0;
-    if (ymax > 465) ymax = 465;
-    if (ymax < ymin) return;
-    for (int y = ymin; y <= ymax; y++) {
-        const float yc = (float)y + 0.5f;
-        float xa = 1e9f, xb = -1e9f;
-        for (int e = 0; e < 4; e++) {
-            const lv_point_t& p = pts[e];
-            const lv_point_t& q = pts[(e + 1) & 3];
-            if ((p.y < yc && q.y >= yc) || (q.y < yc && p.y >= yc)) {
-                const float t = (yc - (float)p.y) / ((float)q.y - (float)p.y);
-                const float x = (float)p.x + t * ((float)q.x - (float)p.x);
-                if (x < xa) xa = x;
-                if (x > xb) xb = x;
-            }
-        }
-        if (xa > xb) continue;
-        int x0 = (int)ceilf(xa - 0.5f);
-        int x1 = (int)floorf(xb - 0.5f);
+    int y0, y1;
+    fsd_cv_rows(q, &y0, &y1);
+    if (y1 < y0) return;
+    for (int y = y0; y <= y1; y++) {
+        int32_t xa, xb;
+        if (!fsd_cv_span(q, y, &xa, &xb)) continue;
+        int x0 = (int)((xa + 127) >> 8);          // ceil(xa_px − 0.5)
+        int x1 = (int)((xb - 128) >> 8);          // floor(xb_px − 0.5)
         if (x0 < 0)   x0 = 0;
         if (x1 > 465) x1 = 465;
         if (x1 < x0) continue;
@@ -2156,30 +2254,41 @@ static void fsd_cv_poly_wo(const lv_point_t pts[4], const uint16_t lut[64], uint
     }
 }
 
+// 整數點 → Q8（標尺／箭嘴呢類「口徑唔准郁」嘅圖元照舊用整數頂點，唔使新增亞像素來源）。
+static inline void fsd_q8_of(const lv_point_t* p, int32_t out[2]) {
+    out[0] = (int32_t)p->x << 8;
+    out[1] = (int32_t)p->y << 8;
+}
+
 // 寬度 w 嘅「線」⇒ 垂直偏移組成嘅窄四邊形；端頭各沿方向延長 1 px 近似圓帽。
-static void fsd_cv_line(const lv_point_t* p0, const lv_point_t* p1, int w,
-                        lv_color_t col, uint16_t a) {
+//   §182：四隻角唔再 `lroundf` 落整格（舊口徑呢度係第三層量化），改留 Q8；
+//   f60/f25 非空 ⇒ 兩側補 2 px 預乘實色羽化帶（只俾兩條霓虹邊線用，見呼叫端）。
+static void fsd_cv_line_q8(const int32_t p0[2], const int32_t p1[2], int w,
+                           lv_color_t col, uint16_t a,
+                           const uint16_t* f60, const uint16_t* f25) {
     if (a == 0) return;
-    float dx = (float)(p1->x - p0->x), dy = (float)(p1->y - p0->y);
+    const float x0 = (float)p0[0] / 256.0f, y0 = (float)p0[1] / 256.0f;
+    const float x1 = (float)p1[0] / 256.0f, y1 = (float)p1[1] / 256.0f;
+    float dx = x1 - x0, dy = y1 - y0;
     const float len = sqrtf(dx * dx + dy * dy);
     if (len < 0.5f) return;
     const float ux = dx / len, uy = dy / len;
-    dx = p1->x + ux - p0->x + uy * 0.5f;      // 延長後嘅方向向量（含 0.5 半像素補償）
-    dy = p1->y + uy - p0->y - ux * 0.5f;
-    const float vx = -dy, vy = dx;            // 延長線嘅垂直向量（未歸一）
+    dx = x1 + ux - x0 + uy * 0.5f;          // 延長後嘅方向向量（含 0.5 半像素補償）
+    dy = y1 + uy - y0 - ux * 0.5f;
+    const float vx = -dy, vy = dx;          // 延長線嘅垂直向量（未歸一）
     const float vlen = sqrtf(vx * vx + vy * vy);
     if (vlen < 0.01f) return;
     const float hw = (float)w * 0.5f;
     const float ox = vx / vlen * hw, oy = vy / vlen * hw;
-    const lv_point_t sx = { (lv_coord_t)(p0->x - ux), (lv_coord_t)(p0->y - uy) };
-    const lv_point_t ex = { (lv_coord_t)(p1->x + ux), (lv_coord_t)(p1->y + uy) };
-    const lv_point_t quad[4] = {
-        { (lv_coord_t)lroundf((float)sx.x + ox), (lv_coord_t)lroundf((float)sx.y + oy) },
-        { (lv_coord_t)lroundf((float)ex.x + ox), (lv_coord_t)lroundf((float)ex.y + oy) },
-        { (lv_coord_t)lroundf((float)ex.x - ox), (lv_coord_t)lroundf((float)ex.y - oy) },
-        { (lv_coord_t)lroundf((float)sx.x - ox), (lv_coord_t)lroundf((float)sx.y - oy) },
+    const float sx = x0 - ux, sy = y0 - uy;   // 端頭延長 1 px（同舊口徑）
+    const float ex = x1 + ux, ey = y1 + uy;
+    fsd_qquad_t quad = {
+        { (int32_t)lroundf((sx + ox) * 256.0f), (int32_t)lroundf((sy + oy) * 256.0f) },
+        { (int32_t)lroundf((ex + ox) * 256.0f), (int32_t)lroundf((ey + oy) * 256.0f) },
+        { (int32_t)lroundf((ex - ox) * 256.0f), (int32_t)lroundf((ey - oy) * 256.0f) },
+        { (int32_t)lroundf((sx - ox) * 256.0f), (int32_t)lroundf((sy - oy) * 256.0f) },
     };
-    fsd_cv_poly(quad, col, a);
+    fsd_cv_poly_q8(quad, col, a, f60, f25);
 }
 
 // 成幀重畫：順序／參數完全對齊 fsd_carpet_draw_cb（底帶→邊線→標尺→箭嘴；
@@ -2230,10 +2339,17 @@ static void fsd_canvas_render(void) {
     uint16_t carpet_lut[64];
     fsd_dither_lut((uint8_t)carpet_r8, (uint8_t)carpet_g8, (uint8_t)carpet_b8, carpet_lut);
 
-    for (int i = 0; i < FSD_SAMPLES; i++) {           // 1. 底帶：FSD_SAMPLES 個逐段凸梯形（§130＝12）
-        const lv_point_t quad[4] = { s_fsd_pts_l[i], s_fsd_pts_r[i],
-                                     s_fsd_pts_r[i + 1], s_fsd_pts_l[i + 1] };
-        fsd_cv_poly_wo(quad, carpet_lut,
+    for (int i = 0; i < FSD_SAMPLES; i++) {           // 1. 底帶：FSD_SAMPLES 個逐段凸梯形（§182＝24）
+        // §182：底帶食 Q8 邊界（唔使再先 snap 落整格），跨欄規則同一條 ⇒ 像素集合同
+        //   舊口徑一致；羽化只加喺第 2 組（霓虹邊線），因為底帶 opa 只得 80/110，
+        //   佢嘅 1 px 階梯本身睇唔見，而且永远畀 3 px 邊線蓋住。
+        fsd_qquad_t quad = {
+            { s_fsd_edge_q8[0][i][0],      s_fsd_edge_q8[0][i][1] },
+            { s_fsd_edge_q8[1][i][0],      s_fsd_edge_q8[1][i][1] },
+            { s_fsd_edge_q8[1][i + 1][0],  s_fsd_edge_q8[1][i + 1][1] },
+            { s_fsd_edge_q8[0][i + 1][0],  s_fsd_edge_q8[0][i + 1][1] },
+        };
+        fsd_cv_band_q8(quad, carpet_lut,
                        (uint8_t)scale_opa(seg_opa(opa_near, opa_far, i)));
     }
 #if HUD_DEBUG_UI
@@ -2244,10 +2360,29 @@ static void fsd_canvas_render(void) {
                                            : lv_color_make(0x00, 0xFF, 0xFF);
     const lv_opa_t edge_near = 235;
     const lv_opa_t edge_far = (lv_opa_t)((uint32_t)edge_near * FSD_FAR_PCT / 100u);
+    // §182 兩側霓虹邊線：Q8 頂點＋面積覆蓋率 ⇒ 斜邊由「主色 → 60% → 25% → 黑」
+    //   連續收邊。羽化帶用**預乘實色**（a=255 落 buffer，見 `fsd_feather_lut`），
+    //   唔靠 LVGL 逐像素 RMW ⇒ ①斜邊冇 1 px 階梯 ②`*px != 0x0000` ⇒ 直寫模組
+    //   （AeroGyro／GalaxyRadar／ChargeField）嘅黑像素先寫閘自動喺光毯邊界讓路。
+    //   每段重建一對 LUT（2×64 格）因為 a 逐段遞淡——呢度係本次主要新增成本，
+    //   實數要睇 `[FSD86] edge=`（估算 +0.2~0.5 ms／次光柵化，未量）。
+    const uint8_t edge_r8 = (uint8_t)((edge_col.ch.red * 255u + 15u) / 31u);
+    const uint8_t edge_g8 = (uint8_t)((edge_col.ch.green * 255u + 31u) / 63u);
+    const uint8_t edge_b8 = (uint8_t)((edge_col.ch.blue * 255u + 15u) / 31u);
+    uint16_t fe60[64], fe25[64];
     for (int i = 0; i < FSD_SAMPLES; i++) {           // 2. 兩側霓虹邊線（寬 3）
         const uint16_t a = scale_opa(seg_opa(edge_near, edge_far, i));
-        fsd_cv_line(&s_fsd_pts_l[i], &s_fsd_pts_l[i + 1], 3, edge_col, a);
-        fsd_cv_line(&s_fsd_pts_r[i], &s_fsd_pts_r[i + 1], 3, edge_col, a);
+        const uint8_t pr = (uint8_t)((uint32_t)edge_r8 * a / 255u);   // 預乘落純黑
+        const uint8_t pg = (uint8_t)((uint32_t)edge_g8 * a / 255u);
+        const uint8_t pb = (uint8_t)((uint32_t)edge_b8 * a / 255u);
+        fsd_feather_lut((uint8_t)((uint32_t)pr * 60u / 100u),
+                        (uint8_t)((uint32_t)pg * 60u / 100u),
+                        (uint8_t)((uint32_t)pb * 60u / 100u), fe60);
+        fsd_feather_lut((uint8_t)((uint32_t)pr * 25u / 100u),
+                        (uint8_t)((uint32_t)pg * 25u / 100u),
+                        (uint8_t)((uint32_t)pb * 25u / 100u), fe25);
+        fsd_cv_line_q8(s_fsd_edge_q8[0][i], s_fsd_edge_q8[0][i + 1], 3, edge_col, a, fe60, fe25);
+        fsd_cv_line_q8(s_fsd_edge_q8[1][i], s_fsd_edge_q8[1][i + 1], 3, edge_col, a, fe60, fe25);
     }
 #if HUD_DEBUG_UI
     t86_b = micros() - t86_t0;
@@ -2264,8 +2399,14 @@ static void fsd_canvas_render(void) {
         const int w = (k < 3) ? 2 : 1;
         const uint16_t a = scale_opa(seg_opa(240, (lv_opa_t)((uint32_t)240 * FSD_FAR_PCT / 100u),
                                              k * (FSD_SAMPLES - 1) / 4));
-        fsd_cv_line(&s_fsd_cross_pts[k][0], &s_fsd_cross_pts[k][1], w,
-                    s_fsd_is_r ? r_colors[k] : d_colors[k], a);
+        // §182：標尺照用整數頂點（`fsd_q8_of` 只換形、唔換口徑）＋ f60/f25=nullptr
+        //   ⇒ 羽化只屬兩條霓虹邊線呢一对視覺主體；標尺／箭嘴像素集合同舊口徑逐格相同，
+        //   留返一條「圖元口徑冇郁」嘅對帳線（用家實車 A/B 先分得清邊格係羽化造成）。
+        int32_t p0[2], p1[2];
+        fsd_q8_of(&s_fsd_cross_pts[k][0], p0);
+        fsd_q8_of(&s_fsd_cross_pts[k][1], p1);
+        fsd_cv_line_q8(p0, p1, w,
+                       s_fsd_is_r ? r_colors[k] : d_colors[k], a, nullptr, nullptr);
     }
 #if HUD_DEBUG_UI
     t86_rul = micros() - t86_t0;
@@ -2275,8 +2416,12 @@ static void fsd_canvas_render(void) {
         const lv_color_t arr_col = s_fsd_is_r ? lv_color_make(255, 92, 84)
                                               : lv_color_make(0x7F, 0xE8, 0xFF);
         const uint16_t a = scale_opa((lv_opa_t)200);
-        fsd_cv_line(&s_fsd_arrow[1], &s_fsd_arrow[0], 6, arr_col, a);
-        fsd_cv_line(&s_fsd_arrow[2], &s_fsd_arrow[0], 6, arr_col, a);
+        int32_t tip[2], w1[2], w2[2];
+        fsd_q8_of(&s_fsd_arrow[0], tip);
+        fsd_q8_of(&s_fsd_arrow[1], w1);
+        fsd_q8_of(&s_fsd_arrow[2], w2);
+        fsd_cv_line_q8(w1, tip, 6, arr_col, a, nullptr, nullptr);
+        fsd_cv_line_q8(w2, tip, 6, arr_col, a, nullptr, nullptr);
     }
 #if HUD_DEBUG_UI
     const uint32_t t86_all = micros() - t86_t0;
@@ -2291,7 +2436,10 @@ static void fsd_canvas_render(void) {
 //  注意：canvas 內部清零（fsd_canvas_render）照舊要清「prev ∪ curr」兩條帶，
 //  否則舊條變留殘影——拆嘅只係交俾 LVGL 嘅提交面積，唔係清零面積。
 //  （lv_obj_invalidate_area 不會像 lv_obj_invalidate 那樣自動加 ext_draw_size，
-//  餘裕已喺 updateFsdGeometry 內含 3 px，呢度唔使再加。）
+//  餘裕已喺 updateFsdGeometry 內含 FSD_BB_PAD（§182＝5）px，呢度唔使再加。）
+//  ⚠ 呢句係羽化帶嘅命門：taps 畫到嘅 2 px 一定要喺提交區之內，否則 LVGL 唔會 blit
+//  佢哋（睇落＝邊線收邊唔齊），而 canvas 裡嘅舊 taps 又唔會被局部清零（＝§140b 形態嘅
+//  殘影）。收細 FSD_BB_PAD 之前先重新證呢兩條。
 static void navi_invalidate_fsd_carpet(void)
 {
     if (s_fsd_carpet == nullptr) return;
@@ -2302,7 +2450,7 @@ static void navi_invalidate_fsd_carpet(void)
 
     // §108 Step 1：縮小掃描區——用實際幾何 bbox 取代全屏高度（0..465）
     // 點解：光毯只佔屏幕下半部（典型 y=200..465），全屏失效會令 LVGL 掃描成個 466×466
-    //   髒矩形，即使大部分區域冇變更。用 s_fsd_geom_bb（已計好實際繪圖區域＋3 px 餘裕）
+    //   髒矩形，即使大部分區域冇變更。用 s_fsd_geom_bb（已計好實際繪圖區域＋FSD_BB_PAD 餘裕）
     //   可以將失效範圍收窄到真正需要更新嘅部分。
     if (s_fsd_geom_bb.x2 < s_fsd_geom_bb.x1) return;   // 幾何尚未算過
 
