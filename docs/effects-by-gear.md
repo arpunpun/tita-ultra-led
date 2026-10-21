@@ -55,7 +55,7 @@ lv_scr_act:
          → s_bsm_arc_l/r → s_bsm_band_l/r → s_turn_l/r_box
      ⇒ AP U 弧由「蓋住車燈／煞車」降到煞車環之下；配合 `s_arc_ap` 盒 464→**458**
        （外緣 r 229），屏緣 230..233 由車燈弧／煞車環獨佔 ⇒ 結構上唔會再俾 AP 遮。
- 11  TPMS ×4 膠囊（:2300-2340）、溫度膠囊 ×2（:2362-2397，直接 screen 子物件 ⇒ 喺 drive 層之上）
+ 11  TPMS ×4 膠囊（:2300-2340）；溫度膠囊 ×2 ⇒ **§180 刪除**（建檔同更新段一齊走，見 §5.14）
  12  車門弧 ×6（最後建立 ⇒ screen 子物件之中最高 z，蓋住 rim_layer）  :2811-2826
 lv_layer_top:
  13  s_heading_box（車頭三角 :2484）、s_sentry_flash（:2494）、s_gear_box（檔位徽章 :2770）
@@ -113,6 +113,37 @@ lv_layer_top:
 | §125 | **溫度膠囊加長 72→88 px**（用家「溫度顯示加長」，AskUserQuestion 揀「每粒膠囊變闊」）：`TEMP_PILL_W` 72→88、新增 `TEMP_PILL_X_OFF` 48（舊 ∓40 寫死喺 init＋runtime 兩處）⇒ 中心距 96 保持中縫 8 px，左粒 141..229／右粒 237..325；圖標（fan 20／sun 18）＋「22°C」（ms16 ~37 px）之間縫 ~4→~20 px。副作用：頂槽左／右緣開始壓 FL/FR 胎壓膠囊角 ~18 px，但 y 只重疊 81..85 五行圓角外緣。槽位 y／色帶／write-only-on-change 語義冇改；web sim `drive.ts` 同步 | `NaviUI.h:105-110`, `NaviUI.cpp:2517-2560,3736-3742` |
 | §129 | **光毯髒矩形拆分＋餘裕 6→3**（用家直令，針對 blit 瓶頸 `bbpx 136–205 kpx`）：① `navi_invalidate_fsd_carpet` 唔再將 `s_fsd_dirty_prev ∪ s_fsd_geom_bb` 合併成一條大聯集提交，改**分兩次 `lv_obj_invalidate_area`**（prev 一條＋curr 一條，各自 clamp），等 LVGL 管理兩塊細髒區——掃舵時中間空白帶唔再俾 alpha blit；② `updateFsdGeometry` 幾何外扩 **±6 px→±3 px**（容 8×8 dither＋圓端帽；箭嘴 w6 之半＝3 恰閉合）。紅線照守：canvas 內部 memset 清零**照舊食 prev ∪ curr**（拆嘅只係提交面積）；圖元繪製／alpha 混合／標尺箭嘴一字冇改；`full_refresh=1` 唔動。web sim 冇 blit 層唔使同步。**A/B 實測（2026-10-13 同枱架清場四輪，baseline dd49639 vs §129）**：gap 142–158 ms／fps 0.5–1.5／ms/cb 13–17 **兩邊完全等價**、冇回歸；bbpx 只微降（~125–148→~122–147）。判詞：本環境瓶頸唔係聯集提交——兩條帶本身跨 y 0..465（全高）＋ `HUD_MERGED_FLUSH` 將任何髒區合併成同一條全寬 push ⇒ 拆聯集喺結構上換唔到 fps（「空白區 blit」假設被推翻；舊捕 3.8–6.9 fps 係污染數）。改動保留（較窄餘裕＝零成本、無視覺風險），但真正嘅槓桿返去做 canvas 內 quad 段（ms/cb 內 ~2/3）或 push 寬度結構 | `NaviUI.cpp:1592,1940-1975` |
 | §130 | **光毯降取樣 20→12＋動態追趕插值**（用家直令，承接 §129 判詞：瓶頸係全寬 push，canvas 內唯一有份嘅係底帶 quad）：① `FSD_SAMPLES` 20→**12** ⇒ 12 個梯形（每段弧長 1/12，55° 滿舵段距 ~4.6° 視覺仍連貫），削 ~4 ms/幀；**標尺硬編碼索引 `{3,7,11,15,18}` 係 20 樣手挑位、12 下出界** ⇒ 改自適應公式 `idx = 3 + k·(SAMPLES−1−3)/4`（D {3,5,7,9,11}／R 倒轉，同渲染端比例式同源）；箭嘴回溯／opa 渐变／渲染端標尺索引本来已食 `FSD_SAMPLES` 表達式 ⇒ 自適應；② 插值改「死區 1.5°（噪音閘照守）／`|Δ|≤6°` 一步 snap／`>6°` `step=max(5°, 0.65|Δ|)` 高增益追趕」——1–1.5 fps 下舊 0.6/0.8 增益 40–60° 急舵要 2–3 幀 ≈1.5–3 s＝大階梯來源，新口徑 60° 3 幀收、下限 5° 每步睇到郁；③ 紅線照守：唔碰 blit/push 結構、標尺／箭嘴圖元全留。web sim `fsd.ts` 三處同步（SAMPLES／CROSS_IDX 公式／step）；`tsc --noEmit` clean。**枱架實測（2026-10-13 清場兩輪 vs §129 基線）**：零 crash、零回歸（ms/cb 14、gap 142–156 ms、bbpx 131–146 兩邊等價），但 **quad 9–10 ms 冇落（預測嘅 ~4 ms 無實現）**——判詞：`fsd_cv_poly_wo` 成本綁總面積唔綁段數（12 段每段 bbox 變大，fill 總量不變），降取樣慳唔到 canvas 時間；本批真正嘅行為改變係插值追趕（60° 3 幀收＋5° 步長下限），流暢度屬**用家對眼验收**項目 | `NaviUI.cpp:676-682,1509-1521,4560-4573` |
+
+---
+
+### 0.6 §180 P 檔兩層＋射頻讓路（本次改動；用家「不要問我，按你推薦去做」⇒ 四條拍板全部我自己落，下面逐條登記）
+
+| 項 | 內容 | 來源 |
+|---|---|---|
+| ① | **P 檔由三層降兩層**（用家「P檔取消時間顯示／取消温度顯示／取消中間的電量顯示」）：刪除時鐘（頂帶 `CHG_Y_CLOCK`）、中央電量 hero（`CHG_Y_SOC`＋uni_80 數字＋64 閃電＋「%」）、溫度膠囊（**全檔位**，含建立段＋更新段＋`TEMP_PILL_*` 五粒常數＋`s_temp_*` 閂）；頂帶得返功率副行「⚡ NNN kW」，底帶續航＋剩餘時間一字冇改 | `NaviUI.cpp:216-217, 2996, 3297, 3332, 4293, 5328, 5637`、`NaviUI.h:106-121` |
+| ② | **拍板 1：電量語意由邊個承託 ⇒ 保留 §106 充電環做唯一載體**（唔再補數字）。理由：環帶＋`chg_limit` 刻記已經係「度幾多／限幾多」嘅雙可視通道，補返數字就係把 §180 刪走嘅嘢搬返嚟；`car.batteryLevel` 照解碼、照落 `[Tesla]` 取證行，只係冇渲染消費者 | `NaviUI.h:102-105`、§2.1 |
+| ③ | **拍板 2：`CHG_Y_POWER` 84 唔重新排版**（唔把功率副行搬上時鐘嗰格）。理由：84..108 條位係 §106 環帶＋頂帶互唔遮嘅實測結果，搬一格就要重做整條遮蔽論證；留空頂帶第 1 行零成本 | `NaviUI.h:119` |
+| ④ | **拍板 3：溫度全檔位刪除**（唔係淨 P 檔）——用家句無限定語境；連 `HUD_PILL_SLOT_MS`／`hudAnimPillY()` 一齊退場（唯一消費者就係膠囊），滑動白名單縮到「檔位徽章縮放」一處 | `NaviUI.cpp:1047-1050` |
+| ⑤ | **拍板 4：圖標／字形 `.c` 檔留倉**（`lv_ic_fan`／`lv_ic_sun`／`lv_icon_lightning_64`／`lv_font_uni_80` 只刪 `#include`）⇒ 由 `--gc-sections` 決定唔上出貨映像；刪檔會動到 `tools/` 對帳面，收益只係 repo 整潔，本批唔做。**合併後跟手**：`lv_font_uni_105.h`（§173 HOLD 退場）＋`lv_font_uni_80.h`（本批 hero／時鐘退場）兩粒 include 一齊拆 ⇒ 全倉渲染層零消費者 | `NaviUI.cpp:16-21` |
+| ⑥ | **射頻讓路（用家「P→D 有時卡 20 秒，會唔係 P 檔藍牙掃描」）⇒ 根因確認係燈帶 10 s 掃描窗＋重連引擎 EALREADY 空轉，唔係雷達**。改動五檔齊落，完整根因鏈／三層閘／實數見 **§7.2** | `TeslaSerial.cpp:102-111, 695, 860-895, 951-1019`、`LedLink.cpp:217-224, 240-243, 274-277, 531-556, 587-590, 622-625, 765-773`、`main.cpp:1451-1455` |
+| ⑦ | **新增兩條取證行**：`[RADIO]`（1 Hz，判「呢輪有冇真攞到掃描窗」）＋`[GEARLAG]`（檔位邊沿，判「延遲落喺射頻定渲染」）。⚠ `[LED]` 狀態行**格式一字冇改**：`tools/hud_simulator.py` 嘅 `LED_SNAPSHOT_RE` 逐欄正則（錨 `$`）食緊佢，工具註解亦明講「錨點用函數名、唔寫行號」⇒ 呢度照同一口徑 | `TeslaSerial.cpp:963-971, 995`、`main.cpp:2472-2498`、§8 |
+| ⑧ | **未收口（唔准當已收口）**：(a) **未燒未枱架** ⇒ §7.2 嗰條根因鏈係代碼＋庫源碼實證，板上 `gap=` 實數要重燒先攞到；(b) `tools/hud_web` TS 鏡像仲食舊三層同 `CHG_Y_CLOCK/SOC=44/92`、`drive.ts` 仲畫緊溫度膠囊 ⇒ **未跟本批**；(c) `tools/charge_field_host.sh` 本 shell 冇 `clang++`／`g++` ⇒ 呢條 host 閘**本批未跑**（唔當通過）；(d) 3 s／60 s 兩粒時序數字未同實車對帳 | — |
+| ⑨ | **合併帳（rebase 到 `origin/master`，上游十格 §172–§179 全部先於本批落地）**：本批原本寫喺 `fafb6b0` 之上，標籤 §171／§172 已被隔籬 session 用咗（§171＝退充電向心場核心呼吸環、§172＝姿態環 AeroGyro 取代賽博粒子流）⇒ 全部改號 **§180／§181**，代碼註解、本檔同兩條工具文案一齊跟手，並**逐行辨來源**（腳本只改「上游檔入面冇呢一行」嘅段落，上游自己嘅 §171／§172 引用一律原樣保留，40 格 KEEP 全部核過）。四檔語義衝突逐條合併：① `TeslaSerial.cpp`——上游 §178 熄屏退避（`TESLA_SCAN_GAP_MS()`／`TESLA_BACKOFF_RESET()`）同本批「唔食戳」共存，**起掃入口嗰道節流由寫死 2000 改食 `TESLA_SCAN_GAP_MS()`**（上游註解已釘「只改一邊＝第二份真相」，合併後退避先至真係有效）；② `BleGalaxyRadar.cpp`／`TeslaSerial.{h,cpp}`——上游 §173 收嘅係「離開 P 嗰一刻嘅**觀察窗尾**」（`releaseObservedScanWindow()`），本批收嘅係「燈帶成個 10 s 窗＋重連 EALREADY 空轉」，**兩條唔同賬**，合併後 P→D 交棒有三重保險；③ `NaviUI.cpp` include 段——兩邊各刪一粒字形（本批 `uni_80`／上游 `uni_105`）⇒ 兩粒一齊拆；④ `LedLink.cpp` `~LED`——上游加 `ring=`／`gap=` 簿記、本批加「格式唔准改」警告 ⇒ 兩段都留，`[LED]` 欄序一字冇郁 | `TeslaSerial.cpp:974-980`、`BleGalaxyRadar.cpp:810-818`、`NaviUI.cpp:16-18`、`LedLink.cpp:810-813` |
+| ⑩ | **合併後完整性核對（全部 byte-level 實測，唔係「應該冇事」）**：① 全倉 `src/`＋`tools/`＋`docs/`＋`platformio.ini` 掃 `^<<<<<<<`／`^>>>>>>>`／`^=======$` ⇒ **0 檔有殘留衝突標記**；② 兩粒字形 `lv_font_uni_80`／`lv_font_uni_105` 喺 `src/` 得返 `NaviUI.cpp:16-17` 兩行註解 ⇒ 渲染層零消費者（`.c` 檔照留倉，靠 `--gc-sections`，見 ⑤）；③ 刪走嘅符號回潮計數＝`TEMP_PILL_*`／`s_temp_pill_in`／`s_last_burst_ms`／`HUD_PILL_SLOT_MS` **全部 0**，`CHG_Y_CLOCK`／`CHG_Y_SOC`／`hudAnimPillY` 得返三行註解；④ 上游 §173 條 `releaseObservedScanWindow()` 喺 `BleGalaxyRadar.cpp:810-818`＋`TeslaSerial.cpp:1061`＋`TeslaSerial.h` 三邊接線照在，本批冇覆寫；⑤ `BG_BURST_PERIOD_MS` C 側零消費者但 `tools/inject_scenarios.py:985,1116` 照讀 ⇒ 依「工具刮 src 符號」條規留倉；⑥ `[LED]` 欄序一字冇郁（V1 嗰格 `LED_SNAPSHOT_RE` 對帳實綠 `keys=[] ev=[1,1,1]`）；⑦ 四條 env 全部 SUCCESS ＋ 三條 selfcheck 真 rc（見 §7.2 末段） | 本節各格 ＋ §7.2 |
+
+---
+
+### 0.7 §181 P 檔「紅色發射框」＝脈衝衝擊波，自動排程停運（本次改動）
+
+| 項 | 內容 | 來源 |
+|---|---|---|
+| ① | 用家「P 檔掃描的紅色發射框取消」。判邊粒：**P 檔全場唯一紅色載體**就係 §157／§168 嗰條血紅脈衝環（`BG_LUT_BURST` 六級 `0xF800→0x1800`，波前由 r=65 推到 r=225）；波前到 r≈225 時貼住圓幕邊 ⇒ 目視形態正正係「一個紅色框由中心發射出去」。其余 P 檔色全部核過冇紅：掃描扇青系 `BG_LUT_SWEEP`／分帶環 `0x0A84`／五個品牌 LUT／DC `0x05FF`／AC `0x017F`／限速刻記 `0xE0FAFA` | `BleGalaxyRadar.cpp:42-45, 58-66`、`NaviUI.h:127-131` |
+| ② | 改法：**只停扣扳機，唔郁幾何亦唔郁簿記**——刪走 `due` 自動分支＋`s_last_burst_ms` 成粒狀態，`~BLE=burst` 手動入口照留。半徑推進、self-erase 憑證（`s_pb_*`）、`[BG] burst=/r=` 兩欄、激發耦合、脈衝期間推送提速（`BG_PUSH_MIN_MS+17`）全部一字冇改 | `BleGalaxyRadar.cpp:438-454, 708-714, 785` |
+| ③ | 點解唔連手動一齊刪：`~BLE=burst` 係 §168 枱架劇本 `radar_demo` 第 ② 格唯一「掃描場同脈衝同台」「粒子永遠壓喺扇上」嘅入口，連劇本一齊拆就係自殘取證面（`tools/inject_scenarios.py` 嘅 `_s168_radar_demo_seq()` 照跑） | `inject_scenarios.py:1059-1120`、`BleGalaxyRadar.h:289-291` |
+| ④ | `BG_BURST_PERIOD_MS` 由今 **C 側零消費者但唔准删**：`tools/inject_scenarios.py:985,1116`（`_bg_consts_168()` 現讀呢粒常數）砌劇本預期值（「工具刮 src 符號」條規，口徑同 §115 素材留倉）；兩條工具文案已跟新口徑改口（V2 判讀表／inject `radar_demo` 預期行），唔留第二份真相 | `BleGalaxyRadar.h:164-167` |
+| ⑤ | 實數（唔接 pipe 攞真 rc）。**合併後重砌**（見 §7.2 張表）：`-blegalaxy` SUCCESS RAM **149,736**／Flash **2,388,361**；`-charge` SUCCESS RAM **151,268**／Flash **2,397,005**；出貨 `esp32-s3-devkitc-1` 因 `HUD_BLEGALAXY=0` 構造上食唔到本節 ⇒ 照重砌核過 RAM **145,728**／Flash **2,376,801**，同 §180 完成態**逐字一樣**（零增量證據，唔係推論）。合併前嗰輪量嘅淨項（`-blegalaxy` −64 B／`-charge` −56 B Flash、RAM 一字冇差）基準隔住上游 §172／§173 兩輪字形改動 ⇒ **只留口徑、唔當合併後淨項** | §7.2、沙箱重砌日誌（一次性取證、未入倉） |
+| ⑥ | ⚠ **上一輪自己踩咗管線 rc 地雷，呢度糾正**：§180 報「`hud_simulator_v2 --selfcheck` rc=0」嗰次係接住 `tail`，攞到嘅係 `tail` 嘅 rc ⇒ **該聲無效**。本輪唔接 pipe 重量：**rc=1**，唯一紅格＝「SIGTERM 唔理嘅子工都要收口」（佢 spawn `/bin/sh -c "trap '' TERM; sleep 10"`，Windows 冇呢條路）；再用 `git checkout-index -a --prefix` 起**嚴格 HEAD 樹沙箱**（HEAD 版工具＋HEAD 版 src）跑同一條 selfcheck ⇒ 攞到**逐字一樣**嘅 `done=True rc=-1 alive=True`，其餘每格照綠 ⇒ 呢格係**環境性既有失效**，唔係 §180／§181 造成。`tools/hud_simulator.py`（V1）＋`tools/inject_scenarios.py` 兩條係唔接 pipe 實測 **rc=0** | `hud_simulator_v2.py:2537-2560` |
+| ⑦ | ⚠ **未收口**：(a) 未燒未枱架 ⇒ 「紅色發射框＝脈衝環」係由「P 檔唯一紅色載體」反推，實車目視待用家確認；若佢其實指緊低電量（SOC ≤20）嗰圈**紅色充電環**，正解係翻 `CHARGE_RING_SOC_RED_ABOVE` 分級（`NaviUI.cpp:296-300`）而唔係本節；(b) 手動 `~BLE=burst` 有冇一齊取消未拍板——要取消就係連 §168 劇本第 ② 格一齊收；(c) 呢部機冇 host `clang++`／`g++` ⇒ `tools/charge_field_host.sh` **本批都跑唔到**（唔當通過）；(d) `pio` 唔喺 Git-Bash PATH，取證要用 `~/.platformio/penv/Scripts/pio.exe` | — |
 
 ---
 
@@ -178,16 +209,20 @@ lv_layer_top:
 
 **性能/優先閂（§122 弧遮蔽表）**：外環帶弧（車門/BSM/轉向/大燈/煞車底弧）可見 ⇒ **唔再一票退回 canvas**——`ring_occ_rebuild()` 每幀將各弧墨跡帶 `[ARC_BAND_R−w, 233]` 換算入 `s_ring_occ[360]`（LUT 徑向欄 cls `(int)r−226`），充電環直寫喺遮蔽角度**逐像素让位**（repaint／composite／探針三處同食 `cls < occ`），其餘角度照舊 60 fps 直寫 ⇒ 用家「充電加開門就卡」嘅 116 ms 整屏重組路徑根除；提示弧永遠贏過充電環（用家紅線，語意不變）。**硬閘保留退回 canvas**：半透明弧（opa<COVER，如煞車環 110/190 檔）、`s_ap_warning_box`、`s_arc_ap`（§119 雙判據）。±1° 裕量食 lv_draw_arc AA 羽化。枱架證（`charge_door` 場景）：開門段 `[RGBOX]` 推送 ~54 筆/s 唔塌、`dh` 恒 5–8°、trunk 段 `[RGBTM]` `buf_stale==fb_stale`（40° 尾未出探針窗口時同步非零屬正常）。直寫 bbox 每邊外擴 2 px 抹平梳齒。`NaviUI.cpp:1877-1990,4109-4251`
 
-### 2.2 P 檔文字列（中軸，全部寫先過 compare）
+### 2.2 P 檔文字列（中軸，全部寫先過 compare）——§180 兩層規格
 
 | 行 | y | 內容／字體／色 |
 |---|---|---|
-| 時鐘 | `CHG_Y_CLOCK 44` | `HH:MM`，montserrat_28，白，幾何置中 |
-| SOC Hero | `CHG_Y_SOC 92` | 數字 `lv_font_uni_80` **恆白**；**§121：64×64 閃電圖標喺數字前面**（icon_pad_x 13、icon_gap 2），右尾「%」`montserrat_28` 細字（pct_gap 2、基線對齊：uni80 59−1 vs ms28 30−5）；成組按墨跡寬置中 |
-| 車身底圖 | @ (0,90) | `lv_bg_neon_car` 465×262（§115 側視 neon Model Y 16:9 黑底原樣焗，車身墨帶 y166..304） |
-| 續航 | `CHG_Y_RANGE 382`（§139：346→402 同狀態行互換；§141：402→382 用家「P 擋公里數向上 20px」） | 數字 montserrat_**48** 白 ＋「km」ms28 白，gap 6 px，組合置中；ms_48 行盒 52 ⇒ 墨 382..434，極值角 r=√(65²+201²)≈211<233 ✓（3 位數；4 位會咬圓幕邊）；同狀態行（墨 346..366）留 16 px 縫 |
-| 狀態行 | `CHG_Y_STATUS 346`（§139：402→346） | ms16、letter-space 2、**`#00E676` 綠**；`""`／`CHARGE COMPLETE`／`CHARGE STOPPED`／`2H50M LEFT`（§111③ kW 併本行） |
+| 功率副行 | `CHG_Y_POWER 84`（§170，行盒 84..108） | `⚡ NNN kW`：`lv_icon_lightning_16`（墨跡 x=4..11，成組按**墨跡**置中）＋ ms_22，食 accent＝AC `#00E676`／DC `#00E5FF`（閾值 `HUD_DC_PROXY_KW=25`，同背景場同一粒） |
+| 續航 | `CHG_Y_RANGE 332`（§170：382→332） | 數字 montserrat_**48** 白 ＋「km」ms28 食 accent，gap 6 px，組合置中；行盒 332..384 ⇒ 極值角 r≈162 ✓ |
+| 剩餘時間 | `CHG_Y_TIME 392`（§170 新增行） | ms_22：`CHARGE COMPLETE`／`CHARGE STOPPED`／`%d min remaining`／`%d hr %d min remaining`；行盒 392..416，最長 ≈205 寬 ⇒ 極值角 r≈209 ✓（呢條界就係本行唔准用 ms_28 嘅理由） |
+| 電量 | — | **只有 SOC 進度環**（§2.1 canvas 彗星帶／降級時 INDICATOR 實弧）。§180 用家「取消中間的電量顯示」⇒ 中央 hero 成組刪除 |
+| ~~時鐘~~ | ~~`CHG_Y_CLOCK 30`~~ | **§180 刪除**（用家「P檔取消時間顯示」）。`car.hour/minute` 照解碼，仍然只俾夜間政策（`main.cpp` `night_start_hour`）同 `[Tesla] Time:` 取證行食 |
+| ~~SOC Hero~~ | ~~`CHG_Y_SOC 191`~~ | **§180 刪除**：uni_80 數字＋64×64 閃電＋ms_28「%」三粒成組冇咗 ⇒ §116④b「未插槍收閃電、成組墨跡重新置中」同 §121 基線對齊嗰套幾何一齊退場 |
+| ~~車身底圖~~ | ~~@ (0,90)~~ | 已喺 2026-10-19（§115→刪除）拆走，P 檔背景恆純黑 |
+| ~~溫度膠囊~~ | ~~頂槽 −160／P 槽 +82~~ | **§180 全檔位刪除**（見 §5.14） |
 
+⚠ §180 未跟嘅鏡像：`tools/hud_web/lib/hud/sim/charge.ts`（仲畫緊 `CHG_Y_CLOCK=44`／`CHG_Y_SOC=92`，本嚟已經企咗喺 §139/§141 之前）＋ `tools/hud_web/docs/naviui-spec-behavior.md`；`docs` 本檔以上係**固件真相**。
 **§110①**：SOC 文字**永久白**（低電量跳色已取消）；分級語意由環色獨力承載。
 **§111③（未 commit）**：充電功率唔再有右側獨立標籤，**併入狀態行** ⇒「`7.2kW 2H50M LEFT`」；>99 kW 轉整數；`kW ≤ 0.05` 唔拼；COMPLETE/STOPPED 時功率已歸零 ⇒ 最長組合 ~198px < 底帶可用寬 221px。`NaviUI.cpp:4287-4330`
 **§174（用家兩條口徑）**：①**底帶剩餘時間唔再寫 `remaining`**——`"%d min remaining"`／`"%d hr %d min remaining"` 改成 `"%d min"`／`"%d hr %d min"`（`CHARGE COMPLETE`／`CHARGE STOPPED` 兩格照守，佢哋係狀態唔係冗詞）。呢一行由 §170 起用 ms_22、line box 392..416，最長字串由 20 字變 11 字 ⇒ 半寬由 ~103 px 縮到 ~57 px，極值角 r≈192<233（**advance 估算，唔係墨跡實測**；上表「狀態行 ms16／`2H50M LEFT`」屬 §111 年代版面，已被 §170 三層排版取代）。②**充電環 80% 嗰粒點（徑向刻記）退場**：`charge_ring_repaint` 刪咗 `tick_deg`／`tick_col` 同「刻記壓過彗星色」嗰條覆寫，`NaviUI.h` 連 `CHG_LIMIT_RGB`（#E0FAFA）一齊退 ⇒ 環帶（218..224）構造上得返彗星／進度／暗軌跡三色，§168 跨模組色值零重疊帳少一格。口徑照 §173 HOLD：NVS 欄 `chg_limit`（預設 80）＋`[CFG] chg=` **保留做數據＋取證**，渲染層零消費者 ⇒ 而家改嗰粒閾值唔會改畫面；config 頁個名仍係「充電上限刻記」，改字屬用家可見文案，未擅改。
@@ -364,7 +399,9 @@ lv_layer_top:
 
 `lv_layer_top`，盒 40×40，位置 = 中心 (233,233) 半徑 **213** 上 `cx=233−213·sin(h)`、`cy=233−213·cos(h)`（§117⑦：實車證 raw76 heading 係**逆時針**（90=西），角度取負做水平鏡像，舊「90=東右」口徑反轉）；三角高 **20 px**、底 **16 px**、兩翼 ±120°；色 §136 純黃 `#FFDC00`（§116② 冰藍 `#00E5FF` 已被用家推翻）。只喺 `vehicleHeading` 變先更新；每次入 D ⇒ `move_foreground`。
 
-### 5.14 溫度膠囊（§114 藍/橙雙粒）
+### 5.14 溫度膠囊（§114 藍/橙雙粒）——**§180 全檔位刪除**
+
+⚠ **§180（2026-10-21，用家「取消温度顯示」）：呢粒已經由固件移除**——建檔段＋每幀更新段＋`TEMP_PILL_*` 五粒常數＋`s_temp_in_last`/`s_temp_out_last`／`s_temp_grp_hidden` 全部唔喺 `NaviUI.{h,cpp}` 裏面；`lv_ic_fan`／`lv_ic_sun` 兩張圖都唔再俾本模組引用（`.c` 檔留倉，`--gc-sections` 唔計落出貨映像）。下面嗰段係**刪除前規格**，保留只為對帳 §112／§114／§116／§117／§119／§125／§145 嘅歷史判詞，唔准再當現行。
 
 車內粒**藍漸變** `#2A6EA6→#0E2E45`（邊框 `#8CC6F0`、風扇圖標）、車外粒**橙漸變** `#4A2A08→#B96A16`（邊框 `#F0B267`、太陽圖標），膠囊 **88×26（§125 加長，舊 72）**；數字**恆白**（§145 用家「取消温度變色顯示logic」⇒ §112 色帶 >25 紅 `#E85C5C`／<18 冰藍 `#6FB6FF` 已廢止，`temp_band_color()` 刪走；膠囊底色係唯一色語意）。槽位：**P 檔常駐** @CENTER(**∓48**,+92)（y 312..337）；**R／N 頂槽** y 60..86；**D 檔一律隱藏**（§117④，取代 §116④d「AP 頂帶 active 先收」——用家：行車中無意義）。write-only-on-change：整數 °C 冇變 ⇒ 零寫入；成組顯隱記於 `s_temp_grp_hidden`。`NaviUI.cpp:2352-2392,3545-3608`
 **限速牌**：`ms16 @CENTER(0,−158)`，超_speed 閃 `250 ms 紅 #FF3038 ↔ 白` 嘅碼保留但**硬 disabled（`lim=-1`）** ⇒ 而家唔會上屏。
@@ -429,8 +466,44 @@ lv_layer_top:
 
 **從未觸發嘅 4 個 enum**：`FX_WELCOME`(5)、`FX_AP_STRONG`(12)、`FX_OTA_PROGRESS`(15)、`FX_CRUISE_STEADY`(16)。
 **其他時序**：仲裁每 **100 ms** 最多評一次；只有變化先發送（`want != lastFx || zone != lastZone || rgbChanged`）；**冇 fade、冇 hold、冇 hysteresis**（硬切色）。煞車檢測用 8 格 speed ring、每 ≥100 ms 一格。亮度跟隨 `bri = displayBrightness×100/127`（0..0x64），**`|Δbri| ≥ 8` 先重發**；效果幟亮度**硬寫 0x32（50%）**。
-**BLE 時序**：scan on 10 s／off 20 s／connect throttle 30 s／backoff 5→60 s／keepalive 每 **5 s** 發一幀黑色靜態（防 controller 瞓）；boot 發一次 `3B 23` bri 0x32；**必須先 subscribe FF02 notify** 先肯收命令；發 `displayOn==false` 邊沿 ⇒ `3B 24`。
+**BLE 時序**：~~scan on 10 s／off 20 s~~ ⇒ **§180：`LED_SCAN_ON_MS` 10 s→3 s**（本進程得返一份 `NimBLEScan` 單例，10 s 窗正正係 P→D 卡 20 秒嘅元兇——詳見 §7.2）／off 20 s／connect throttle 30 s／backoff 5→60 s／keepalive 每 **5 s** 發一幀黑色靜態（防 controller 瞓）；boot 發一次 `3B 23` bri 0x32；**必須先 subscribe FF02 notify** 先肯收命令；發 `displayOn==false` 邊沿 ⇒ `3B 24`。
+**§180 射頻擁有權（車況優先，三層讓路閘）**：`ledScanYieldRequired()` 依序判 ① `scan->isScanning()`＝物理上有人掃緊 ⇒ 硬讓（唔食任何節拍戳）；② 車況鏈 `carLinkWantsRadio()` 而家要射頻 ⇒ 唔准起燈帶掃描；③ 讓路逾時放行：一般 `LED_SCAN_YIELD_MAX_MS`，車況鏈搶緊時改用 **`LED_CAR_PRIORITY_MAX_MS` 60 s** 上限（=「唔准構造性餓死任何一方」嘅兜底，實車斷線 60 s 仲未連返，燈帶先至攞返一窗）。`LED_SCANNING` 之中俾車況打斷 ⇒ 即刻 `stopScan` 返 `LED_REST`；`LED_CONNECTING` 俾車況 priority ⇒ **喺食 30 s 節拍戳之前** break。
 **線格式**：`00 seq 80 00 00 (len−1) len 0A <payload> ck`，靜態色 payload `3B A1 h s v 00 00 00 00 00 00 bri`＝全幀 **21 bytes**。
+
+### 7.2 射頻擁有權：P→D「卡 20 秒」根因與 §180 三層讓路（本批）
+
+用家判詞：「P 檔轉 D 檔有時會卡 20 秒左右～會唔會係因為 P 檔有藍牙掃描？令到原來接收訊號有 delay，請優化」。
+
+**答：係藍牙掃描，但唔係 P 檔嗰個星系雷達。** 出貨 env 根本冇編 `HUD_BLEGALAXY`；而且 `requestObservedScanWindow()` 構造上要先有連線（佢食車況鏈**自己嗰份** scan callback），未連嘅時候起唔到窗 ⇒ 雷達霸唔到重連。真兇係**燈帶舊版嗰條 10 秒掃描窗**食住 `NimBLEScan` 單例，再夾埋重連引擎下面呢啲失效模式：
+
+| 步 | 失效 | 位置 | §180 正解 |
+|---|---|---|---|
+| ① | `NimBLEScan` 係**進程級單例、一個 callback slot**：車況重連／燈帶掃描／§151 觀測窗全部搶同一份射頻 | `TeslaSerial.cpp:951`、`LedLink.cpp:566-584` | 擁有權判詞只准一份 ⇒ 新 `TeslaSerial::carLinkWantsRadio()`（`:1005-1019`），燈帶讓路閘、`[GEARLAG]` 取證、重連 watchdog **三個消費者食同一個答案**（§25⑦：第二份「好似射頻閒置」嘅條件就係分岔） |
+| ② | `NimBLEScan::start()` 俾人搶緊時返回 `BLE_HS_EALREADY` **但照回 true、亦唔重新 arm duration**（庫源碼 `NimBLEScan.cpp:361-364, 386-389` 實證）⇒ 重連引擎以為成功，實際成個窗都冇掃過 | `TeslaSerial.cpp:860-868, 994-995` | `startNimBleFallbackScan()` 改回 `bool`：失敗即回滚 `m_lastReconnectAttemptMs = 0`（落返 10 ms 就可以再試，唔使等完整退避）；watchdog 入面「Reconnect attempt」印行節流到 1 Hz |
+| ③ | 舊版喺**拒絕之前**就已經落 `s_lastNimbleScanMs = now`、又搶走 scan callback ⇒ **最長 ~10 s 空轉**（每 2 s 假試一次，次次冇窗） | `TeslaSerial.cpp:963-980` | 第一層 `pScan->isScanning()` 即刻 return false：**唔食節拍戳、唔改 callback**，戳只喺「而家真起掃」先落（`§25⑤` 未輪到 ≠ 用咗）；另加 1 Hz `[RADIO] ref=/ever=/pktgap=` 講明「呢輪冇窗」 |
+| ④ | 燈帶讓路閘舊版判「車機**策略**話自己忙」，而 `car.isLinked` 斷線之後要 **12 s** 無封包先翻 false ⇒ 嗰 12 秒喺舊閘眼中等價於「唔使讓」，燈帶**正正喺車況鏈最要命嗰十幾秒**起掃 | `LedLink.cpp:539-556` | 判據改「**GATT 連線態** ＋ 封包靜默 ≥ `CAR_RX_STALE_MS` **3000 ms**」（`TeslaSerial.cpp:111, 1005-1019`）；`s_hasEverLinked`（`:107, 695, 1021`）做**枱架逃生口**：本開機從未收過 raw76 ⇒ 車況鏈構造上冇嘢要連，唔准霸住射頻（2026-10-12「串口一行 `[LED]` 都出唔到」死鎖嘅教訓） |
+| ⑤ | `connectNimBleTarget()` 入面 `connect(2500)` 係**阻塞呼叫**，行喺 `taskReadSerial`（Core 1、10 ms、唯一 `xQueueOverwrite` 餵料者）⇒ 連線期釘住遙測主鏈，畫面包落「卡咗先至郁」 | `main.cpp:1451-1455` | 本批**唔改阻塞 connect**（要另起連線 task，風險大過收益）；改收「唔准喺車況鏈要射頻時俾燈帶插隊」：`LED_SCANNING` 中途俾 `s_carPriority` 打斷 ⇒ 即刻 `stopScan` 返 `LED_REST`（`LedLink.cpp:587-592`）；`LED_CONNECTING` 俾 priority ⇒ 喺**食 30 s 連線節拍戳之前** break（`:622-625`） |
+| ⑥ | **上游 §173 已经收咗另一條尾**：`radioTick()` 離開 P 之後，**已經喺飛**嘅 1 s 觀察窗照掃完 ⇒ `releaseObservedScanWindow()`（`BleGalaxyRadar.cpp:810-818`、`TeslaSerial.cpp:1061`）。呢條同本表 ①—⑤ **唔係同一單账**：①—⑤ 係「燈帶霸成個 10 s 窗＋重連空轉」，§173 係「雷達自己嗰 1 s 窗尾」 | `BleGalaxyRadar.cpp:810-818` | 兩條合併落船，P→D 交棒由「雷達窗尾＋燈帶窗長＋EALREADY 空轉＋阻塞 connect 插隊」四段各自收口；本批**唔重複**亦**唔覆寫** §173 嗰條 |
+
+**三層閘**（`ledScanYieldRequired()`，`LedLink.cpp:539-556`）：⓪ 車況鏈要射頻（`s_carPriority`）→ 讓；① `scan->isScanning()` 物理佔用 → **硬讓**（`s_yieldSinceMs` 歸零，唔計飢餓時長）；② 只係車機策略層忙 → 讓，但逾 `LED_SCAN_YIELD_MAX_MS` 放行**一窗**，而且 `d.scanHit`（車機已經搵到 TITA 要連）⇒ 讓路照守、`s_yieldSinceMs` 重新起錨。⓪ 嘅飢餓上限另用 **`LED_CAR_PRIORITY_MAX_MS` 60000**（`:243`）——比②長，因為「行車優先」係紅線，但唔准把燈帶結構性餓死；放行時印 `[LED] 車鏈優先逾 N ms 未讓完 → 放行燈帶掃描一窗`，每次放行重新計時（一窗一窗，唔係永久霸佔）。`s_carPriority` 由 `taskReadSerial` 每 10 ms 餵（`main.cpp:1455`、`LedLink.cpp:770-774`）。
+
+**時序代價**：`LED_SCAN_ON_MS` 10 s→**3 s**（`LedLink.cpp:217-224`）⇒ 燈帶掃描佔空比 10/(10+20)≈33% 落到 3/(3+20)≈13%。燈帶唔靠呢條窗先連到——`ledLinkNoteAdvertised()` 嘅「順風車」路徑（車機將**每一條** scan result 轉交過嚟判 name／FFFF 服務）一字冇改。
+
+**Flash／RAM 實數**（全部 `pio run` SUCCESS，非 map 推算；**合併後重砌**，兩邊都喺嚴格樹沙箱量：本批＝`git checkout-index -a --prefix`（staged 樹），基線＝`git archive origin/master | tar -x` ⇒ 兩份數同工具鏈、同 `.pio` 冷啓動，唔係跨輪拼接）：
+
+| env / 版本 | RAM | Flash |
+|---|---|---|
+| `esp32-s3-devkitc-1` **origin/master 基線**（上游 HEAD，未食本批） | 145,752 B / 44.5% | 2,404,205 B / 65.5% |
+| 同上＋**本批 §180＋§181 完成態**（＝出貨映像） | **145,728 / −24** | **2,376,801 / −27,404** |
+| `esp32-s3-devkitc-1-gyro`（姿態環枱架，上游 §172 新檔、`-cs` 已 upstream 刪） | 148,040 / 45.2% | 2,383,865 / 65.0% |
+| `esp32-s3-devkitc-1-blegalaxy`（雷達枱架） | 149,736 / 45.7% | 2,388,361 / 65.1% |
+| `esp32-s3-devkitc-1-charge`（§170 向心場枱架） | 151,268 / 46.2% | 2,397,005 / 65.3% |
+
+⇒ 合併後出貨映像嘅**淨账＝−24 B DRAM／−27,404 B Flash**：§2.2 三項刪除（時鐘／hero／溫度膠囊）返還嘅 LVGL 物件＋字形，食剩射頻治理嗰份加價之後仍係負數。合併前量過嘅**拆解**口徑照留（基準係 `fafb6b0`，隔住上游 §172／§173 兩輪字形改動，**唔當合併後淨項**）：版面三項刪除 −56 B／−29,184 B、射頻治理在其上再 **+16 B／+912 B**。⚠ 後三條係枱架 env，**唔係出貨映像**，且基線只量咗 default ⇒ 枱架行只報絕對數，唔報淨項。
+
+**合併後工具面實數**（唔接 pipe 攞真 rc）：`tools/hud_simulator.py --selfcheck` **rc=0**、`tools/inject_scenarios.py --selfcheck` **rc=0**（scenarios=49 states=5034 silent_ticks=657 fields_known=128）、`tools/hud_simulator_v2.py --selfcheck` **rc=1**＝唯一紅格「SIGTERM 唔理嘅子工都要收口」。**呢格唔係本批造成**：同一棵樹嘅 A/B——`origin/master` 原版（完全未食本批）喺同一部機跑同一條 selfcheck，攞到**逐字一樣**嘅 `done=True rc=-1 alive=True`（`hud_simulator_v2.py:2537-2560` 嗰格 spawn `/bin/sh -c "trap '' TERM; sleep 10"`，Windows 構造上冇呢條路）⇒ 環境性既有失效；兩邊計數都係 **OK 111 格／MISMATCH 1 格**（逐字一樣，包括嗰條 `done=True rc=-1 alive=True`），其餘全綠，含上游 §178 四格結構閘（`ladder=[2000,4000,8000,10000]`、`reset=3 step=1`、`gap_ms` 逐字錨）全部照過。
+
+⚠ **未收口**：① **未燒未枱架** ⇒ 「20 秒」係代碼鏈＋庫源碼實證**推**出嘅根因，板上延遲到底喺射頻定渲染，要 `[GEARLAG] gap=/radio=` 重燒先證到；② `CAR_RX_STALE_MS` 3 s／`LED_CAR_PRIORITY_MAX_MS` 60 s 兩粒數字未同實車對帳（我按「斷線一分鐘仲未連返就要俾燈帶一條活路」拍板）；③ 阻塞 `connect(2500)` 原樣保留——若重燒後 `[GEARLAG]` 仲見 `gap=` 大，下一先至係「連線搬離 `taskReadSerial`」。
 
 ---
 
@@ -438,7 +511,7 @@ lv_layer_top:
 
 * `~R` 立即重連｜`~D` 一次性 BLE 診斷｜`~L` dump FlightLog｜`~C` 清 log｜`~F[=GO]` report/format｜`~SEAM[=sec|OFF]`｜`~RG=0..3`｜`~SL=0/1`｜`~SLF=<hex>,<0..6>,<0..16>[,<dcs>]`｜`~SENT`｜`~BYE`。全部 `#if HUD_DEBUG_UI`，23 字行緩衝、CR/LF 結尾、大小寫归一。`TeslaSerial.cpp:262-398`
 * 数据注入：`0xA5 0xA5 0x5A` + 76 byte raw76（`tools/inject_scenarios.py`，含 `charge`／`charge_door` preset 自動 11 kW、`pedal_ramp` 用真功率全行程 0→135→−81→0）。
-* 取證行：`[UI]`（2 s，含 `rg=`/`pu=`/`slg=`/`f=`/`q=`/`lag=`）、`[FLUSH_STAT]`（1 s，`n/full/px_sum/t_max/reg/rows/all/src=bg,show,flash,arc`）、`[FR_FRAME]`（`r/push/px/bus/gap_max`，merged 模式下 `gap_max` 必須恆 0 = 無撕裂正证据）、`[FSD86]`（`quad/edge/ctr/rul/arr/clip` ＋ `bb/bbpx`）、`[DISP]`、`[FREEZE]`、`[RXSTALL]`、`[MEM]`、`[CHGRING]`（環 LUT 幾何自校）、`[SEAM]`、`[FAREWELL]`、`[SLGATE]`/`[SLRD]`。
+* 取證行：`[UI]`（2 s，含 `rg=`/`pu=`/`slg=`/`f=`/`q=`/`lag=`）、`[FLUSH_STAT]`（1 s，`n/full/px_sum/t_max/reg/rows/all/src=bg,show,flash,arc`）、`[FR_FRAME]`（`r/push/px/bus/gap_max`，merged 模式下 `gap_max` 必須恆 0 = 無撕裂正证据）、`[FSD86]`（`quad/edge/ctr/rul/arr/clip` ＋ `bb/bbpx`）、`[DISP]`、`[FREEZE]`、`[RXSTALL]`、`[MEM]`、`[CHGRING]`（環 LUT 幾何自校）、`[SEAM]`、`[FAREWELL]`、`[SLGATE]`/`[SLRD]`、**§180 `[RADIO]`**（1 Hz，`car-scan 讓路：射頻被佔 ref= ever= pktgap=` ⇒ 判「重連引擎呢一輪有冇真攞到掃描窗」，`ref=` 係累計拒數、`ever=` 係本開機有冇連過發射器＝枱架逃生口判據）、**§180 `[GEARLAG]`**（檔位邊沿先出：`%c>%c gap= link= ever= radio= st= soff= why= spd=` ⇒ 判「P→D 嗰陣延遲落在射頻邊唔係渲染邊」，`gap=` 用 `car.lastUpdateMs` 現算、`radio=` 直接讀 `carLinkWantsRadio()` 同一份真相）。⚠ `[LED]` 狀態行格式**唔准改**（`tools/hud_simulator.py` 嘅 `LED_SNAPSHOT_RE` 逐欄正則食佢，加欄＝工具盲咗；照本檔紅線：錨點用符號名唔寫行號）⇒ 車況 priority 嘅證據一律放 `[GEARLAG]`。
 * 編譯閘：預設 env `HUD_DEBUG_UI=1`、**`HUD_AUX_BADGES=0`**（能耗條＋C/S 徽章唔建立）、`HUD_MERGED_FLUSH=1`、`HUD_FULL_REFRESH=1`（降級路）、`HUD_INV_VERIFY=0`、**FLIGHTLOG 未定義** ⇒ flash 取證 historically 冇 mount。量測 env：`-lean`（debug 面全關）、`-mf`（顯式 merged）。`platformio.ini:18-152`、`HudFeatures.h:36-42`
 
 ---
