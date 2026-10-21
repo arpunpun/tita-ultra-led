@@ -375,7 +375,10 @@ def _led_arb_seq():
     逐格目視燈帶**實際生效嗰粒**（判據表見 LedLink.cpp 仲裁段 `consider()`，
     p=100−特權值，愈細愈贏：AEB85 > 硬煞80 > BSM強55 > BSM warning50 > 門48 >
     轉向45 > 雙閃42 > AP36/35/30 > 充電30）。串口旁證：`[LED] notify: power=on
-    hsv=…`（有連燈帶先有呢行）。末檔留 3 s 全清 ⇒ 燈帶返回 idle。
+    raw=.. .. .. nled=…`（有連燈帶先有呢行）。⚠ 三色係 raw 三元組唔係 hsv：三元組
+    **順序未收口**，固件已將成欄改名 `raw=`（LedLink.cpp ledNotifyCallback）⇒ 唔准
+    照舊 grep `hsv=`，會將「report-on-change 冇變所以冇行」誤判做「notify 冇實作」。
+    末檔留 3 s 全清 ⇒ 燈帶返回 idle。
     ⚠ 上面呢批特權值唔係人眼抄手：`tools/hud_simulator.py` 嘅 `LED_ARB_PRIV`＋
       `LED_ARB_ORDER` 喺 `--selfcheck` 逐格對帳 `LedLink.cpp` 仲裁段（含 `p < best.prio`
       並列「先考慮者勝」一條）⇒ 固件郁咗一粒，selfcheck 即報，判詞唔會靜靜過時。
@@ -578,18 +581,20 @@ def _s138_tail_seq(hold=4.0):
 
 
 # ============================================================================
-# §149 G-Force 台階（CyberStarfield 唯一合法消費者；要 `pio run -e …-cs` 嘅映像先測到）
-#   口徑照 `src/CyberStarfield.h:125`：raw76 `accelLongitudinal/accelLateral` 係 int8 tic，
-#   固件 Q8 = raw·128/15 ⇒ **raw 30 ≡ 1.00 G（lon=256）**、`CS_G_CEIL_Q8 768` ≡ raw ±90（±3 G）。
-#   ⇒ 每檔嘅預期 `[CS]` 數字（判詞靠數字唔靠眼）：
+# §149 G-Force 台階（AeroGyro 唯一合法消費者；要 `pio run -e …-gyro` 嘅映像先測到）
+#   口徑照 `src/AeroGyro.h` 檔頭：raw76 `accelLongitudinal/accelLateral` 係 int8 tic，
+#   固件 Q8 = raw·128/15 ⇒ **raw 30 ≡ 1.00 G（lon=256）**、`AG_G_CEIL_Q8 768` ≡ raw ±90（±3 G）。
+#   ⇒ 每檔嘅預期 `[AG]` 數字（判詞靠數字唔靠眼）：
 #     raw=0→lon=0｜+15→128｜+30→256｜+60→512｜+90→768｜+127→**768（鉗位，唔准 1083）**
-#     −30→−256（另外觸發 `CS_BRAKE_HOLD_MS 500` 紅/琥珀保持窗）｜−127→−768
-#     橫向同式：lat=raw·128/15。
+#     −30→−256（呢格同時推色表到「綠（回收）」family）｜−127→−768
+#     橫向同式：lat=raw·128/15；兩粒 G 一律食**顯示鉗 ±384（±1.5 G）**先至落姿態。
 #   ⚠ 前提全部係「構造上唔會錯」嘅閘，漏一條就係假「冇反應」：
-#     · 檔位必須 **D**（`CyberStarfield.cpp:157 want_on = (gear=='D')`；P/N/R ⇒ level 归零、
-#       `:180` 直接 return，兩粒 G slider 乜都唔會發生）；
-#     · 入場要 ~2 s 淡入（`CS_FADE_STEP_PER_S 8`／`CS_LEVELS 16`）⇒ hold 2.5 s 先攞到穩態；
-#     · default env 冇 `-DHUD_CYBERSTAR=1` ⇒ 粒場根本唔喺映像入面（度砌都唔會郁）。
+#     · 檔位必須 **D**（`AeroGyro::updateTelemetry` 嘅 `want_on = (gear=='D')`；P/N/R ⇒ level 歸零、
+#       早返，兩粒 G slider 乜都唔會發生）；
+#     · 入場要 ~2 s 淡入（`AG_FADE_STEP_PER_S 8`／`AG_LEVELS 16`）⇒ hold 2.5 s 先攞到穩態；
+#     · default env 冇 `-DHUD_AERO_GYRO=1` ⇒ 粒環根本唔喺映像入面（度砌都唔會郁）；
+#     · **車速構造上唔係輸入**（規格書 `drawMode7AeroGyro()` 冇食 speed ⇒ 呢度嘅 `uiSpeed`
+#       只係為咗隔住光毯/其他版面，唔准當成一條賬；V2 selfcheck 閘 7a 釘住鏡像簽名）。
 #   尾檔 deliberately 落 P：測 §152 self-erase（`act=0` 之後面板唔准留殘影）。
 #   ⚠ 尾檔 gear P **一定要連車速歸零**：固件仲裁「P＋車速>0 ⇒ 修正做 D」
 #     （`TeslaSerial::ingestRaw76` 檔位段 `OVR-SPEED` 分支；行號會漂移，用分支名做錨，
@@ -597,13 +602,13 @@ def _s138_tail_seq(hold=4.0):
 #     本次第一次跑就中咗呢個坑：送 P＋40 km/h ⇒ 板仍然當 D，`lvl` 釘住 16 唔退場，
 #     睇落似「self-erase 壞咗」，其實係場景構造錯。
 # ============================================================================
-def _cs_expect_q8(raw):
-    """固件 Q8 預期值：raw·128/15 後照 CS_G_CEIL_Q8 鉗位（本檔檔頭口徑：+127 tic ⇒
-    768，唔准印 1083）。⚠ 常數唔喺呢度抄第三份手：全部食 hud_simulator_v2 嗰份鏡像
-    （CS_ACCEL_NUM_Q8／CS_ACCEL_DEN／CS_G_CEIL_Q8），鏡像⇄固件由 selfcheck 閘 ⑧
-    `cs_mirror_vs_firmware()` 逐格對帳；cdiv 保 C 向零截斷（int 除同佢一致）。"""
-    return hv.clampi(hv.cdiv(int(raw) * hv.CS_ACCEL_NUM_Q8, hv.CS_ACCEL_DEN),
-                     -hv.CS_G_CEIL_Q8, hv.CS_G_CEIL_Q8)
+def _ag_expect_q8(raw):
+    """固件 Q8 預期值：raw·128/15 後照 AG_G_CEIL_Q8 鉗位（+127 tic ⇒ 768，唔准印 1083）。
+    ⚠ 常數唔喺呢度抄第三份手：全部食 hud_simulator_v2 嗰份鏡像
+    （AG_ACCEL_NUM_Q8／AG_ACCEL_DEN／AG_G_CEIL_Q8），鏡像⇄固件由 selfcheck 閘 ⑧
+    `ag_mirror_vs_firmware()` 逐格對帳；cdiv 保 C 向零截斷（int 除同佢一致）。"""
+    return hv.clampi(hv.cdiv(int(raw) * hv.AG_ACCEL_NUM_Q8, hv.AG_ACCEL_DEN),
+                     -hv.AG_G_CEIL_Q8, hv.AG_G_CEIL_Q8)
 
 
 def _s149_g_steps_seq(hold=2.5):
@@ -626,116 +631,120 @@ def _s149_g_steps_seq(hold=2.5):
     for label, gear, spd, lon, lat in steps:
         gname = "PRND"[gear - 1]
         print(f"[g149] {label}: gear={gname} v={spd} rl={lon:+4d} rr={lat:+4d}  "
-              f"預期 lon={_cs_expect_q8(lon)}(固件鉗±768) lat={_cs_expect_q8(lat)}")
+              f"預期 lon={_ag_expect_q8(lon)}(固件鉗±768) lat={_ag_expect_q8(lat)}")
         st = base(gear=gear, uiSpeed=spd, steeringAngle=8192,
                   accelLongitudinal=lon, accelLateral=lat)
-        # 淡出要 2 s（CS_LEVELS 16 ÷ CS_FADE_STEP_PER_S 8）⇒ 退場檔多畀 2 秒先攞到 lvl=0
+        # 淡出要 2 s（AG_LEVELS 16 ÷ AG_FADE_STEP_PER_S 8）⇒ 退場檔多畀 2 秒先攞到 lvl=0
         t_end = time.monotonic() + hold + (2.0 if gear == 1 else 0.0)
         while time.monotonic() < t_end:
             yield st
 
 
-def _cs_expect_158(spd, lon=0, lat=0, frames=60, dt=100):
-    """§158／§159 目測判詞嘅**預期值**：直接跑 tools/hud_simulator_v2.py 嘅 `CsGPMirror`
+def _ag_expect(lon=0, lat=0, frames=120, dt=100, fb_lon=0, fb_lat=0):
+    """§172 目測判詞嘅**預期值**：直接跑 tools/hud_simulator_v2.py 嘅 `AgGPMirror`
     （鏡像 ⇄ 固件常數由 selfcheck 閘 ⑧ 逐格對帳），呢度唔准再抄一份數字進文案。
-    回 (sf px, ext 桶, |vy| px/s, shear px/px, hot, vy px/s 帶號)；sf 係「深度 1.0 時嘅
-    丝長 px」，逐粒再乘 dq（0.5..2.5×）⇒ 面板睇落嘅長短係一個散布，唔係呢個單值。
-    ⚠ §159 加咗 `vy`（帶號）：判詞②「粒子行 G 嘅反方向」唔係目測『郁緊』答到嘅嘢——
-      落煞必須讀到 **vy<0＝向上掃**，舊版得 flow 一條大小，構造上分唔開「慢落嚟」定「反轉」。"""
-    m = hv.CsGPMirror()
-    m.level = hv.CS_LEVELS          # 跳過 2 s 淡入窗（本函數只答「穩定態」形態）
+    回鏡像實例（`pitch_px / bank_q16 / fam / level` 全部現算）；`level` 直接推到滿級
+    跳過 2 s 淡入窗 ⇒ 本函數只答「穩定態」形態，淡入本身由 ① 格嘅實時行程去判。"""
+    m = hv.AgGPMirror()
+    m.level = hv.AG_LEVELS            # 跳過淡入窗（同上面口徑）
     for _ in range(frames):
-        m.update(spd, "D", lon, lat, dt)
-    return (m.len_px, m.len_px // hv.CS_LEN_EXT_STEP, round(m.flow, 1),
-            round(m.shear_q8 / 256.0, 3), m.hot, round(m.vy, 1))
+        m.update("D", lon, lat, dt, fb_lon=fb_lon, fb_lat=fb_lat)
+    return m
 
 
-def _s158_starfield_demo_seq():
-    """§158 平行剪切場**目測演示**（只枱架，判詞＝用家對屏講嘢；串口行只係旁證）。
-    同 `g_force_steps` 嘅分別：嗰條係**訊號對帳台階**（逐檔验 lon=/lat=/sf= 數值），
+def _s172_gyro_demo_seq():
+    """§172 姿態環**目測演示**（只枱架，判詞＝用家對屏講嘢；串口行只係旁證）。
+    同 `g_force_steps` 嘅分別：嗰條係**訊號對帳台階**（逐檔验 lon=/lat= 數值），
     本條係**視覺行程**，逐格答一條「呢次改動到底分唔分得開」嘅賬。
 
-    ⚠ 必須 -cs 映像（default env 冇 HUD_CYBERSTAR ⇒ 粒場唔編譯）。
+    ⚠ 必須 -gyro 映像（default env 冇 HUD_AERO_GYRO ⇒ 粒環唔編譯）。
+    ⚠ §159 訊號來源（真值優先＋推算兜底）：每格 `rl/rr` 係**總線真值**，`er=` 先係落屏嗰格
+      ⇒ ⑤b 格故意 `rr=0` 但舵角＋車速有數，答「raw76 耳背嘅時候環郁唔郁」呢條板上判詞
+      （用家原話③「20–30 km/h 轉彎完全冇反應」嘅修法就喺餵方，唔喺環入面）。
+    ⚠ 跨格邊界會有一下 pitch 衝擊而**預期值唔計**：車速由 A 檔改到 B 檔嗰一幀，固件算到
+      Δv 衝量（fb_lon），400 ms 後歸零（GM_SAMPLE_HOLD_MS）⇒ 呢個係設計唔係 bug，
+      判詞只喺**穩定態**對帳（每格末段先攞數）。
     ⚠ 除 ①／②（v≤15 有光毯）外，全程 speed > 15 ⇒ `show_fsd` 閘門閉，屏上只剩
-      星場，先至分得到「丝長／流速」係咪真係郁。
+      姿態環＋中軸版面，先至分得到「邊粒推翻滾、邊粒推平移」。
 
-    §159 四條口徑分工（呢段先係本演示嘅判詞骨架，舊 §157 文案已連徑向模型一齊作廢）：
-      · 車速 ＋ |縱 G| → **流速大小** |vy|（§172 起 100→406 px/s 嗰條照守，加敏之後加多一截）；
-      · 縱 G **符號**  → **流速方向**（加速＝向下掃、落煞／回收＝成場**向上**掃＝用家判詞②
-        「粒子應該係 G force 嘅反方向移動」；旧版只識「拖慢」，方向構造上永遠向同一邊）；
-      · 合矢量 |G|     → **丝長** sf px（0 G ⇒ 圓點，唔准有速度加性底）。⚠ §159 起食嘅唔再
-        係 |縱 G| 而係 max+min/4 ⇒ **純橫向都有丝**（判詞③「20–30 km/h 轉彎冇反應」就收喺度）；
-      · 橫 G           → **剪切**（一粒 shear 食兩件事：丝條斜度 ＋ 成場 X 橫漂，同源唔准分開調）。
-    ⇒ 舊版「一張放射圖案跟住消失點平移」嘅根源就係呢三條被速度混埋一齊；
-      演示入面每一格只郁一條，用家先至答到「郁嘅係邊樣」。
-    預期值一律由 `_cs_expect_158()` 現算現印（`[cs158]` 行），唔准喺文案抄死。
+    §172 三口徑分工（HTML 規格書 `drawMode7AeroGyro()` 就係呢三條，冇第四條）：
+      · 橫 G → **只推成盤翻滾** bank（Q16 環形角，±1.5 G 顯示鉗）；
+      · 縱 G → **只推梯級平移** pitch px（奇函數，正負對稱）；
+      · |G|² → **只推 family 翻色**（青→琥珀→紅；縱 G 夠負先轉「綠（回收）」）；
+      · 車速構造上唔係輸入（旧星場條 flow 賬已連粒子池一齊刪走）。
+    ⇒ 每一格只郁一條，用家先至答到「郁嘅係邊樣」；兩條互相串就等于規格書行錯。
+    預期值一律由 `_ag_expect()` 現算現印（`[gyro]` 行），唔准喺文案抄死；
+    板上落筆色一律現讀 `src/AeroGyro.cpp` 嘅四張具名 LUT（`hv.ag_frame_colors`）。
 
     ⚠ 未收口（要枱架目測，唔准當已證，三條全部有掣、唔准靠改幾何答）：
-      · **色**：CS_HOT_MIN_Q8=16（§159 由 32 落低）⇒ 0.0625 G（≈+2 tic）就成場轉紅，而家
-        食嘅係**合矢量** ⇒ 純橫向都會計數。②／③／⑦b 三格就係呢檔——
-        用家覺得「城市慢加速都紅晒」 ⇒ 只准郁 CS_HOT_MIN_Q8（抬返上 ≈0.3 G）或
-        CS_HOT_ON_POS_G=0（退回 §148「只有回收先紅」），唔准順手改丝長；
-      · **流速刻度／方向**：CS_FLOW_K_Q8／CS_FLOW_G_SHIFT／CS_ACCEL_LON_SIGN ⇒ 判「快啲夠唔夠」
-        同「落煞係咪真係向上」，②／⑥ 兩格係主判詞格；⚠ raw76 縱向符號（CS_ACCEL_LON_SIGN）
-        未同實車對過 ⇒ 板上一旦見到「油門向下、煞車都向下」就係呢粒符號錯，唔准改物理式；
-      · **剪切符號／斜率**：CS_LAT_SIGN（§159 出廠 −1）／CS_TILT_K（90→140）⇒ ⑦／⑦b 判
-        「往邊邊倒、倒得夠唔夠、橫漂有冇跟手」，符號改唔到串口 ⇒ 一定要重燒先答得到。
+      · **翻滾符號**：`AG_LAT_SIGN` ⇒ ⑤ 段判「彎道向左定向右倒」，符號改唔到串口 ⇒
+        一定要重燒先答得到；
+      · **工作點斜率**：`AG_ROLL_K_Q16`／`AG_PITCH_PX_PER_G`／`AG_DISP_CEIL_Q8` ⇒
+        ⑥／⑧ 段判「±1.5 G 鉗位頂得太早定太晚、翻得夠唔夠」；
+      · **圓盤裁剪 vs HTML 整格跳過**：梯級出圈時固件唔畫，規格書係整段 skip ⇒
+        枱架目視大角度翻滾時梯級有冇缺角。
     """
-    def step(sec, spd, lon=0, lat=0, label=""):
-        sf, ext, flow, shear, hot, vy = _cs_expect_158(spd, lon, lat)
-        print(f"[cs158] {label}: gear=D v={spd} rl={lon:+4d} rr={lat:+4d}  "
-              f"預期 lon={_cs_expect_q8(lon)}(固件鉗±768) lat={_cs_expect_q8(lat)}  "
-              f"sf={sf}px ext={ext} |vy|={flow}px/s vy={vy:+.1f}px/s"
-              f"({'↓向下' if vy >= 0 else '↑向上＝G 反方向'}) shear={shear:+.3f}px/px "
-              f"色={'熱(紅雨)' if hot else '青'}")
-        st = base(gear=4, uiSpeed=spd, steeringAngle=8192,
+    def step(sec, spd, lon=0, lat=0, steer_deg=0.0, label=""):
+        # §159 穩定態兜底：本檔每格**車速恆定** ⇒ 縱向冇 Δv 樣本（fb_lon 構造上 0）；
+        #   橫向係連續量，由「車速＋舵角」現算（同固件 NaviUI 段一條式，唔准喺呢度抄 tic）。
+        fb_st = hv.ag_fallback_state()
+        fb_lon, fb_lat = hv.ag_fallback_tics(fb_st, spd, "D", steer_deg, 1000)
+        m = _ag_expect(lon, lat, fb_lon=fb_lon, fb_lat=fb_lat)
+        cols = hv.ag_frame_colors(hv.AG_LEVELS, m.fam)
+        col = f" 落筆色=粗0x{cols[0]:04X}" if cols else " 落筆色=（讀唔到固件色表）"
+        print(f"[gyro] {label}: gear=D v={spd}舵={steer_deg:+.0f}° rl={lon:+4d} rr={lat:+4d}  "
+              f"兜底 fb_lat={fb_lat:+3d} tic  "
+              f"預期 el={m.eff_lon_q8 * 15 // 128:+3d} er={m.eff_lat_q8 * 15 // 128:+3d} tic"
+              f"(固件鉗±768q8)  "
+              f"pitch={m.pitch_px:+d}px bank={m.bank_deg_signed:+.1f}°(q16={m.bank_q16}) "
+              f"fam={m.fam}（{m.fam_name}）幼刻度={'有' if m.minor_on else '冇'}"
+              f"{col}｜[AG] rows 恆 ≥{m.band_rows_floor}")
+        st = base(gear=4, uiSpeed=spd, steeringAngle=steer(steer_deg),
                   accelLongitudinal=lon, accelLateral=lat)
         t_end = time.monotonic() + sec
         while time.monotonic() < t_end:
             yield st
 
-    # ① 淡入＋極慢爬行（v=8、G=0）⇒ 全場**圓點**慢慢向下飄（sf=0）
-    #    呢格係「0 G 唔准拉丝」嘅基線：旧 §157 喺呢度已經拉丝 22 px，正正係用家
-    #    「固定放射圖案」判詞嘅第一塊證據。§159 加敏之後呢條基線**冇動**：
-    #    兩欄 G 全 0 ⇒ 合矢量照舊 0 ⇒ 圓點場（判據：呢格永遠唔准食熱表）。
-    yield from step(4.0, 8, label="① 淡入 圓點基線 v=8 rl=0")
-    # ② 城市 0→60 緩速（14 s，rl=+4 全程）：用家 2026-10-19 判詞「城市中 0–60 都會
-    #    緩速～想見到更好嘅效果」嗰個工況本體。§159 嘅答案照唔係「丝越長」——
-    #    sf 恆 7 px（+4 tic 食低段 CS_LEN_K1 60），**郁嘅係流速**（106.6→228.8 px/s，
-    #    由車速爬＋|G| 恒正加成）；判詞＝用家睇到「越跑越快」而唔係「越拉越長」。
+    # ① 淡入＋零 G（v=8）：盤水平、青表、幼刻度構造上未出（level<AG_MINOR_MIN_LEVEL）。
+    #    呢格係「G=0 唔准憑空翻檔」嘅基線，判詞＝環有冇慢慢浮出、有冇一上来就紅。
+    yield from step(4.0, 8, label="① 淡入 水平基線 v=8 rl=0 rr=0")
+    # ② 城市 0→60 緩速（14 s，rl=+4 全程 ≈0.13 G）：用家 2026-10-19 判詞「城市中 0–60
+    #    都會緩速～想見到更好嘅效果」嗰個工況本體。§172 嘅答案唔再係流速／丝長——
+    #    pitch 恆 +4 px、色唔准翻檔 ⇒ 判詞＝「細 G 有冇可見嘅抬頭」，車速構造上唔入環。
     t0 = time.monotonic()
-    sf4, _e4, f_lo, _s4, hot4, _v4 = _cs_expect_158(0, 4)
-    _sf4b, _e4b, f_hi, _s4b, _h4b, _v4b = _cs_expect_158(60, 4)
-    print(f"[cs158] ② city 0→60 in 14 s (rl=+4 tic ≈0.13G)：sf 恆 {sf4} px"
-          f"（+4 tic 食低段 CS_LEN_K1）｜flow {f_lo}→{f_hi} px/s 只由車速爬"
-          f"{'｜色=熱' if hot4 else ''} ⇒ 呢段判「有冇越跑越快」，唔判丝長")
+    m4 = _ag_expect(4)
+    print(f"[gyro] ② city 0→60 in 14 s (rl=+4 tic ≈0.13G)：pitch 恆 {m4.pitch_px:+d} px"
+          f"（+4 tic 食 AG_PITCH_PX_PER_G，唔食車速）｜fam={m4.fam}（{m4.fam_name}）"
+          "⇒ 呢段判「慢加速有冇讀到」，唔判流速")
     while time.monotonic() - t0 < 14.0:
         spd = int(60 * (time.monotonic() - t0) / 14.0)
         yield base(gear=4, uiSpeed=min(60, spd), steeringAngle=8192,
                    accelLongitudinal=4, accelLateral=0)
-    # ③ 城市 tip-in（紅綠燈一踩）：rl=+8＝0.27 G ⇒ sf 由 7 跳到 15 px（轉折點 CS_LEN_KNEE
-    #    附近，低段斜率食到），呢档先係「右腳有反應」嘅主判詞段
-    yield from step(4.0, 30, lon=8, label="③ 城市 tip-in v=30 rl=+8")
-    # ④ 實車加速真值（Raw76Codec 一日樣本 ≈+25 tic＝0.83 G）⇒ sf 21 px
-    yield from step(5.0, 40, lon=25, label="④ 實車全油門 tic +25")
-    # ⑤ 用家參考圖嗰一檔：160 km/h @ +1.35 G（rl=+41）⇒ sf 27 px（近粒 67 px）
-    #    ＋ flow 682 px/s ＋ 熱表 ⇒ 「紅雨」；呢格就係 §158 嘅目標圖本身
-    yield from step(5.0, 160, lon=41, label="⑤ 參考圖档 v=160 rl=+41(1.35G)")
-    # ⑥ 實車回收真值（≈−19 tic）⇒ sf 食合矢量 = 19 px、色熱、**成場向上掃**（vy<0）
-    #    ⇒ 呢格先係 §159 判詞② 嘅主判詞格：同 ⑤「又長又快向下」相比，呢度「又長又**反**向」；
-    #    ⚠ 如果板上睇落 ⑥ 仍然向下掃 ⇒ 唔係物理錯，係 raw76 縱向符號（CS_ACCEL_LON_SIGN）
-    #      未對過 ⇒ 郁呢一粒，唔准改式。
-    yield from step(5.0, 40, lon=-19, label="⑥ 實車回收 tic -19（判詞②）")
-    # ⑦ 橫向真值（+17 tic）連縱向（+25）：斜度 −0.309 px/px＝17.1°、sf 22 px（合矢量）
-    #    ⚠ 必須同正 rl 一齊送（sf=0 時全場圓點，剪切構造上睇唔到）
-    yield from step(5.0, 40, lon=25, lat=17, label="⑦ 彎道剪切 v=40 rl=+25 rr=+17")
-    # ⑦b 用家判詞③ 正檔：**25 km/h 淨橫向**（rl=0、rr=+4 tic ≈0.13 G，即日常轉彎嘅量級）。
-    #     §158 喺呢度 sf=0（丝長食唔到橫向）＋門檻 0.125 G 先至「完全睇唔到任何效果」；
-    #     §159 三條槓桿一齊落：sf 7 px（合矢量）＋ shear −18/256（斜度＋橫漂）＋ 熱表。
-    #     ⇒ 呢格冇任何縱向輸入，屏上有冇嘢郁就係判詞③ 嘅答案，唔准用 ⑦ 代答（⑦ 有 rl）。
-    yield from step(5.0, 25, lat=4, label="⑦b 城市彎道 v=25 rl=0 rr=+4(0.13G)（判詞③）")
-    # ⑧ 退 P ⇒ self-erase（判词＝面板全黑：`lvl=0 rows=0 px=0`）
-    print("[cs158] ⑧ exit -> P (self-erase)：預期 lvl→0 rows=0 px=0")
+    # ③ 城市 tip-in（紅綠燈一踩）：rl=+17＝0.57 G ⇒ 過 AG_G2_AMBER_Q16 翻琥珀、pitch 抬頭
+    #    ⇒ 「右腳有反應」嘅主判詞段（呢档同時食「色幾時翻」＋「抬得夠唔夠」兩條賬）
+    yield from step(4.0, 30, lon=17, label="③ 城市 tip-in v=30 rl=+17(0.57G)")
+    # ④ 實車加速真值（Raw76Codec 一日樣本 ≈+25 tic＝0.83 G）⇒ pitch 更大、已入紅表
+    yield from step(5.0, 40, lon=25, label="④ 實車全油門 tic +25(0.83G)")
+    # ⑤ 彎道：橫 G **只**經翻滾落屏（rl=0 ⇒ pitch 構造上恆 0）。呢格先係 AG_LAT_SIGN
+    #    嘅判詞格，符號改咗一定要重燒先答到
+    yield from step(6.0, 40, lat=17, label="⑤ 彎道橫滚 v=40 rr=+17(0.57G) rl=0")
+    # ⑤b §159 兜底格：**總線 rr=0（耳背）**＋舵角滿＋v=40 ⇒ 橫向由「舵角＋車速」頂上。
+    #     呢格先係用家判詞③「20–30 km/h 轉彎完全冇反應」嘅收口證據欄：`er=` 有數、
+    #     `bank=` 要頂到 ±1.5 G 顯示極；`er=0` 就係餵方接錯線（唔係環畫錯）。
+    yield from step(6.0, 40, steer_deg=360.0,
+                    label="⑤b 兜底上位 v=40 rr=0 舵=+360")
+    # ⑥ 用家參考圖嗰一档：160 km/h @ +1.35 G（rl=+41）⇒ pitch 未頂鉗、色＝紅
+    yield from step(5.0, 160, lon=41, label="⑥ 參考圖档 v=160 rl=+41(1.35G)")
+    # ⑦ 實車回收真值（≈−19 tic）⇒ 回收閘排喺琥珀**之前**：g² 已過琥珀閘都係綠
+    #    ＋ pitch 向下 ⇒ 「綠＋低頭」同 ⑥「紅＋抬頭」分得開
+    yield from step(5.0, 40, lon=-19, label="⑦ 實車回收 tic -19")
+    # ⑧ 生鉗對帳：raw +90 與 +127 都要落喺**同一組極值**（顯示鉗 ±1.5 G ⇒ 同一 pitch）
+    m90, m127 = _ag_expect(90), _ag_expect(127)
+    print(f"[gyro] ⑧ 生鉗對帳 rl=+90 vs +127：pitch {m90.pitch_px:+d} == {m127.pitch_px:+d}"
+          "（顯示鉗 ±1.5 G ⇒ 超量程唔准再抬）｜横 G 同式見 [AG] lat=")
+    yield from step(3.0, 40, lon=127, label="⑧ 超量程 rl=+127（照鉗位極值）")
+    # ⑨ 退 P ⇒ self-erase（判词＝面板全黑：`lvl=0 rows=0 px=0`）
+    print("[gyro] ⑨ exit -> P (self-erase)：預期 lvl→0 rows=0 px=0")
     st = base(gear=1, uiSpeed=0, steeringAngle=8192)
     t_end = time.monotonic() + 4.0
     while time.monotonic() < t_end:
@@ -811,8 +820,8 @@ def _gear_sweep_seq(hold=6.0):
 #     ⇒ 粒子格一律 `{"_hold": N}`（一幀都唔送，等車況鏈自己重連掃描餵料）；
 #        只有**檔位切換格**先至真係注入（要板食到 D／P 先改到檔）。
 #   ⚠ 必須 -blegalaxy／-bgalaxy-rdiag 映像（`HUD_BLEGALAXY=1`，否則成粒場唔編譯）；
-#     ③／⑥ 兩格要 -cs（`HUD_CYBERSTAR=1`）先分得到「P 檔場清咗、D 檔星場接手」。
-#   預期值一律由 `_bg_consts_168()` 喺**固件頭**現讀現算（同 `_cs_expect_q8` 食鏡像
+#     ③／⑥ 兩格要 -gyro（`HUD_AERO_GYRO=1`）先分得到「P 檔場清咗、D 檔姿態環接手」。
+#   預期值一律由 `_bg_consts_168()` 喺**固件頭**現讀現算（同 `_ag_expect_q8` 食鏡像
 #     一樣口徑），文案零抄死數字；常數漂移由 selfcheck 閘 ⑨ 點名。
 #   取證旁證：`~BLE` dump 嘅 `tier=近/中/外`＝分帶實數（判據同 bg_step_node 食同一對
 #     `BG_TIER_*`）、`plots`＝本幀落筆嘗試（擦＋畫兩遍）、`rows`＝推送帶行數（成本大頭）、
@@ -908,6 +917,16 @@ def _s168_radar_demo_seq():
     disc_n, disc_m, disc_f = (_bg_disc_px(c[k])
                               for k in ("BG_RAD_NEAR", "BG_RAD_MID", "BG_RAD_FAR"))
     field1 = _bg_field_px(c)
+    # §170 want-on 第二格條件（現讀固件，唔准抄 1..5）：呢條劇本有兩格係 `{"_hold": N}`
+    #   ＝**一幀都唔送** ⇒ 板上 `chargeStatus` 係上一條劇本/面板留低嘅值，讀做「P 檔就應該有場」
+    #   會將「入電即讓路」誤診做「渲染壞咗」（§168 嗰輪講過同一個形態）。
+    try:
+        bg_gear, bg_block, bg_safe = hv.bg_want_on_from_firmware()
+        want_on = (f"want-on 兩格條件（§170 現讀固件）：檔位 {bg_gear} ＋ chargeStatus 唔准喺 "
+                   f"{sorted(bg_block)}（安全值得 {sorted(bg_safe)}）")
+    except Exception as e:
+        bg_block, bg_safe = set(), set()
+        want_on = f"⚠ §170 want-on 條件讀唔到固件（{type(e).__name__}: {e}）⇒ 唔准當「P 檔就活躍」"
 
     def phase(sec, label, verdict):
         print(f"[bg168] {label}（{sec:.0f} s｜掃描 {sec * 1000.0 / c['BG_SWEEP_PERIOD_MS']:.1f} 轉"
@@ -926,7 +945,8 @@ def _s168_radar_demo_seq():
           f"拖尾 {c['BG_TRAIL_N']} 格 × 弧長 {c['BG_TRAIL_ARC_PX']} px"
           f"（由圓盤外沿 r px 起手）；節點上限 {c['BG_MAX_NODES']} 粒、"
           f"場環帶 r∈[{c['BG_R_IN'] + 1}, {c['BG_R_OUT'] - 1}]（幕 {c['BG_SCREEN']} px、"
-          f"中心 {c['BG_SCREEN'] // 2}）；場每幀單邊落筆 ≈{field1}（擦＋畫＝{field1 * 2}）")
+          f"中心 {c['BG_SCREEN'] // 2}）；場每幀單邊落筆 ≈{field1}（擦＋畫＝{field1 * 2}）；"
+          f"{want_on}")
 
     # ① 主角格：P 檔＋**唔注入** ⇒ 順風車食料，睇圓粒三帶＋呼吸＋掃描扇同台
     yield phase(22, "① P 檔 ambient（唔注入，雷達靠車況鏈重連掃描餵料）",
@@ -934,7 +954,11 @@ def _s168_radar_demo_seq():
                 f"掃描扇前緣最亮、背後 {c['BG_SWEEP_LEVELS']} 級遞暗；"
                 f"逐粒大細喺 ±1 px 呼吸（相位＝幀時基＋節點 id 哈希 ⇒ 成屏唔准同步閃）；"
                 f"串口旁證（上一輪實測）：plots≈8.5k、rows≈390、push/s≈20、"
-                f"render p50≈40 ms")
+                f"render p50≈40 ms；"
+                f"⚠ 前置：呢格一幀都唔送 ⇒ 板上充電欄食住上一格留低嘅值，"
+                f"`p=0`／`alive=0` 首先疑 §170「入電即讓路」"
+                f"（chargeStatus 喺 {sorted(bg_block)}）而非渲染壞；要清就用 "
+                f"V2 雷達 tab 嗰粒「P 檔預設」（已連 chargeStatus 一齊清返 0）")
 
     # ② 脈衝插隊 ×2（同場同台：證掃描線唔會啃走粒子、粒子永遠壓喺扇上）
     yield {"_cmd": "~BLE", "_hold": 2}
@@ -951,7 +975,7 @@ def _s168_radar_demo_seq():
     # ③ 退 P：self-erase 主判詞格（要真注入，板先至食到 D 檔）
     print("[bg168] ③ 切 D 檔（注入 raw76 gear=D）")
     print("[bg168]   預期：plots=0、pend=0、push/prows **凍住**（最後一筆包含待擦場像素）"
-          "⇒ 面板冇一圈青痕、冇缺角圓盤；接手嘅係 D 檔星場（要 -cs 映像）")
+          "⇒ 面板冇一圈青痕、冇缺角圓盤；接手嘅係 D 檔姿態環（要 -gyro 映像）")
     for _ in range(int(10 * TICK)):
         yield base(gear=4, uiSpeed=8, steeringAngle=8192)
 
@@ -982,6 +1006,219 @@ def _s168_radar_demo_seq():
           f"vs 參考圖 −45/−65 dBm（換算 {r45}/{r65} px）未拍板；收緊 ⇒ 枱架多數粒跌返外圍帶")
 
 
+# ============================================================================
+# §170 充電「能量向心匯聚場」（ChargeEnergyField）＋雷達讓路交替劇本
+# ----------------------------------------------------------------------------
+# 點解要有呢條：§170 嗰批嘅判詞**全部**係「檔位／充電態交替」形態判（platformio.ini
+#   [env:esp32-s3-devkitc-1-charge] 把 -gyro／-blegalaxy／-charge-field 三粒旗刻意同開，
+#   講明「拆開燒就量唔到讓路＋退場」），而本檔兩條舊充電劇本各食一半——`charge_restyle`
+#   睇文字排版、`charge_power` 睇 kW 差分路徑，兩條都**從未**喺同一趟跑里面接住
+#   「入電 ⇒ 雷達讓路（[BG] p=0）」＋「拔槍 ⇒ 場 self-erase（[CF] pend=0）」呢組連環。
+#   固件側又係「未燒未枱架」⇒ 呢條劇本就係下一步取證嘅入口，唔係多一條報告。
+#
+# ⚠ 口徑紀律（照 §168 嗰兩條同一份）：
+#   · 場物理（vr／vt／tail 條斜率）嘅鏡像係 `tools/charge_field_host.cpp`——佢食**真碼**
+#     翻譯單元，本檔構造上唔准開第四份 ⇒ 呢度只印「邊個推邊個」嘅關係同**鉗位界限**，
+#     一律唔報「板應該吐嘅 vr=幾多」呢類抄死數。
+#   · 「邊格 chargeStatus 算充電中／會令雷達讓路」委托 V2 嗰份
+#     `bg_want_on_from_firmware()`（現讀 NaviUI.cpp＋BleGalaxyRadar.cpp＋Raw76Codec.cpp），
+#     唔喺呢度重寫 1..5（同一條式抄手變三份就白做）。
+#   · 幾何／時間常數全部現讀 `src/ChargeEnergyField.h` ＋ `HudFeatures.h`，改常數唔使改本檔。
+# ============================================================================
+_CF170_H = Path(__file__).resolve().parent.parent / "src" / "ChargeEnergyField.h"
+_HUD_FEATURES_H = Path(__file__).resolve().parent.parent / "src" / "HudFeatures.h"
+
+# 只食**字面**嗰啲：CF_R_IN2／CF_R_OUT2 係 (r*r)、CF_DC_KW_Q8 係 (HUD_DC_PROXY_KW*256)、
+# CF_TAIL_DEN 呢類分母本檔唔鏡像 ⇒ 正則食唔到亦**唔准**抄死，要斜率去 host 嗰份真碼。
+_CF170_CONST_NAMES = (
+    "CF_SCREEN", "CF_C", "CF_R_IN", "CF_R_OUT",
+    "CF_R_SPAWN_MIN", "CF_R_SPAWN_MAX", "CF_MAX_PARTICLES",
+    "CF_V_R_BASE_Q8", "CF_V_T_BASE_Q8",
+    "CF_TAIL_BASE", "CF_TAIL_MAX",
+    "CF_LEVELS", "CF_FADE_STEP_PER_S",
+    # §171：核心呼吸環（CF_HALO_R/AMP/PERIOD/LI_BASE）連 `halo=` 欄一齊刪走 ⇒ 呢度唔准留名，
+    #   留低就係「判詞唸緊板上冇嘅欄」呢條閘自己踩自己立檔要防嘅坑。
+    "CF_PUSH_MIN_MS",
+)
+
+
+def _cf_consts_170():
+    """由固件頭 `src/ChargeEnergyField.h` 讀 §170 常數（`#define CF_x 12`／`(12u)` 都食）。
+    缺欄 ⇒ 抛 KeyError 畀 selfcheck 閘 ⑩ 點名：正則失效同「判詞變錯數」係同一件事。"""
+    txt = _CF170_H.read_text(encoding="utf-8", errors="replace")
+    out = {}
+    for k in _CF170_CONST_NAMES:
+        m = re.search(rf"^#define\s+{k}\s+\(?\s*(-?\d+)u?\s*\)?", txt, re.M)
+        if not m:
+            raise KeyError(f"{k} 喺 {_CF170_H.name} 搵唔到（常數改名／刪欄 ⇒ 本檔判詞作廢）")
+        out[k] = int(m.group(1))
+    return out
+
+
+def _hud_dc_proxy_kw():
+    """AC／DC 代理線（`HudFeatures.h` 嘅 `HUD_DC_PROXY_KW`）。§170 口徑：一個數字、兩個
+    消費者（前景「⚡ NNN kW」副行色＋場嘅翻表閘）⇒ 工具側照樣只准讀一次，唔准抄 25。"""
+    txt = _HUD_FEATURES_H.read_text(encoding="utf-8", errors="replace")
+    m = re.search(r"^#define\s+HUD_DC_PROXY_KW\s+\(?\s*(\d+)", txt, re.M)
+    if not m:
+        raise KeyError(f"HUD_DC_PROXY_KW 喺 {_HUD_FEATURES_H.name} 搵唔到 ⇒ 翻色判詞冇基準")
+    return int(m.group(1))
+
+
+# (格名, 秒, chargeStatus, uSOE, 設定点 kW)——kw=0 ⇒ counter 凍結（唔再爬）
+# ⚠ uSOE 一律 <100：`chargeComplete = (chargeStatus>=2 && uSOE>=100)` 會把
+#   `chargingPowerKw` **強制歸零**＋拆錨（Raw76Codec.cpp §111 段）⇒ uSOE 一旦 100，
+#   ②③④ 三格嘅 kW／dc／tail 判詞構造上全部量唔到，仲會睇落同「差分路徑壞咗」一樣。
+# ⚠ ⑤ 用 chargeStatus=5：固件嗰邊 `chargeStatusCode==5 ⇒ kw 即刻 0 並拆錨`，而
+#   `charge_view_active` 照樣係真（1..5 域）⇒ 呢格先係「kw=0 但場未退」嘅乾淨證據。
+#   用「凍結 counter」唔得：EMA α=0.5 每 8 s 先半衰一次，由 250 kW 落到 25 kW 以下要
+#   ~4 個窗口（32 s），劇本會為咗一格判詞多食 20 s 牆鐘。
+CF170_PHASES = (
+    ("① 未插槍（場構造上唔准上屏）",               8.0, 0, 45,   0.0),
+    ("② 入電 12 kW（低功率都要係活場）",            24.0, 2, 45,  12.0),
+    ("③ 60 kW（跨 AC／DC 代理線 ⇒ 翻色）",          24.0, 2, 46,  60.0),
+    ("④ 250 kW（尾長封頂＋推送賬上限）",            24.0, 2, 47, 250.0),
+    ("⑤ chargeStatus=5 停（kw 即刻歸零、場未退）",  14.0, 5, 47,   0.0),
+    ("⑥ 拔槍（退場 self-erase 收口）",             10.0, 0, 47,   0.0),
+)
+
+# 劇本自己嘅簿記：每吐一格就記 (格序, 設定点 kW, chargeStatus, 實際落線嘅 kwhChargeTotal)。
+#   閘 ⑩ 靠佢校「kw>0 格嘅 counter 必須嚴升／kw=0 格必須凍住」——呢條先係 §111 最贵嘅案底
+#   （ramp 冇郁 ⇒ 板差分永遠讀 0，判詞變賭；反之上幀照爬 ⇒ 「counter 凍結」嗰格嘅判詞係假）。
+#   口徑同 TPMS_CFG：只喺**迭代時**寫入，每次起新劇本重新起錨。
+CF170_TRACE = []
+# 邊一格送過 `~BLE` dump（格序列表）。`p=` 係 want-on 位而你**只喺 dump 行有** ⇒
+#   閘 ⑩ 靠呢份簿記校「判詞寫咗 `p=` 嘅格要咪自己有 dump」，唔准叫用家喺睇唔到呢粒欄嘅格搵佢。
+CF170_DUMPS = []
+
+
+def _s170_charge_field_seq():
+    """§170 充電場＋雷達讓路交替劇本（≈104 s，跑前 `seconds` 給 ≥115）。
+    映象前置：`-e esp32-s3-devkitc-1-charge`（HUD_CHARGE_FIELD＋HUD_BLEGALAXY＋
+    HUD_AERO_GYRO＋HUD_DEBUG_UI）。判詞主面係屏（用家目視），`[CF]`／`[BG]` 兩行係旁證。
+    ⚠ 場功率只食 `kwhChargeTotal` 差分（§111 嗰條賬），battVoltage×current 入唔到數；
+      ramp 一律由**牆鐘 elapsed × Wh/s** 顯式算（同 _charge_power_seq 同一條式：
+      `ser.write()` 背壓食時間 ⇒ 逐幀 +定值會少加，板读出嘅 kW 低過設定点）。
+    ⚠ `LOOP=2` 跑第二輪時 counter 由零再起（本函數每次重新累加）⇒ 板見 ΔWh<0 會歸零拆錨，
+      第二輪首個窗口讀 `kw=0` 屬預期，唔准當斷鏈（閘 ⑩ 只校**單個 generator 內**嘅逐格升降）。
+    """
+    c = _cf_consts_170()
+    CF170_TRACE.clear()
+    CF170_DUMPS.clear()
+    dc_kw = _hud_dc_proxy_kw()
+    fade_s = float(c["CF_LEVELS"]) / float(c["CF_FADE_STEP_PER_S"])
+    total_s = sum(p[1] for p in CF170_PHASES)
+    try:
+        cf_gear, cf_block, cf_safe = hv.bg_want_on_from_firmware()
+        want_on = (f"讓路基準（現讀固件）：檔位 {cf_gear} ＋ chargeStatus 喺 "
+                   f"{sorted(cf_block)} 先算「有充電語意」（安全值 {sorted(cf_safe)}）")
+    except Exception as e:
+        cf_block, cf_safe = frozenset(), frozenset()
+        want_on = (f"⚠ want-on 條件讀唔到固件（{type(e).__name__}: {e}）"
+                   f"⇒ 「P 檔就應該有場」呢句唔准當判詞")
+
+    def dump(tag, expect):
+        """~BLE dump：`p=` 係 want-on 位（讀的是板上狀態位，唔使等扫描窗）。"""
+        print(f"[cf170] {tag}（送 `~BLE` dump，只瞓 1 tick＝0.1 s，注入節拍不斷）")
+        print(f"[cf170]   預期：{expect}")
+        CF170_DUMPS.append(idx)   # 簿記邊一格有 `p=` 可睇（閘 ⑩ 食）
+        return {"_cmd": "~BLE", "_hold": 1}
+
+    print(f"[cf170] 口徑（現讀 {_CF170_H.name}／{_HUD_FEATURES_H.name}，改常數唔使改本檔）："
+          f"場環帶 r∈[{c['CF_R_IN']}, {c['CF_R_OUT']}] px、重生帶 {c['CF_R_SPAWN_MIN']}.."
+          f"{c['CF_R_SPAWN_MAX']}、屏 {c['CF_SCREEN']} px／圓心 {c['CF_C']}；"
+          f"粒數上限 {c['CF_MAX_PARTICLES']}；尾長鉗 {c['CF_TAIL_BASE']}.."
+          f"{c['CF_TAIL_MAX']} px；kw=0 時 `vr=`／`vt=` 基準 {c['CF_V_R_BASE_Q8']}／"
+          f"{c['CF_V_T_BASE_Q8']} Q8（向心／切向速度，兩者都必須跟 kw 單調爬）；"
+          "§171 刪走核心呼吸環 ⇒ 時間唔推任何形態，「場有冇上屏」只准睇 `px=`／`rows=`；"
+          f"淡入／退場 {c['CF_LEVELS']} 級 ÷ "
+          f"{c['CF_FADE_STEP_PER_S']} 級/s ≈ {fade_s:.1f} s；自主補推間隔 "
+          f"{c['CF_PUSH_MIN_MS']} ms（≈{1000.0 / c['CF_PUSH_MIN_MS']:.0f} Hz）；"
+          f"翻色線 {dc_kw} kW（AC 霓綠／DC 冰青）；全場 ≈{total_s:.0f} s；{want_on}")
+
+    wh = 0.0
+    for idx, (label, sec, cs, usoe, kw) in enumerate(CF170_PHASES):
+        if idx == 0:
+            verdict = (f"`[CF]` 照印（1 Hz）但 `lvl=0 act=0`、`pend=0`、`px=0`、`rows=0`"
+                       "⇒ 場構造上唔喺面板上；`[BG] p=1`（未讓路，呢格先係讓路判詞嘅基準；"
+                       "⚠ 呢粒欄只喺本格結尾 ①' 嗰次 `~BLE` dump 行有，1 Hz 條 [BG] 冇）。"
+                       "場帶睇唔到任何青／綠粒")
+        elif idx == 1:
+            verdict = (f"首個 ≥8 s 差分窗口係起錨（讀 `kw=0` 屬預期），收斂後 `kw≈{kw:.0f}`；"
+                       f"`dc=0`（未跨 {dc_kw} kW 代理線，AC 霓綠表）、`act=1 lvl={c['CF_LEVELS']}`"
+                       f"（淡入 ≈{fade_s:.1f} s 已完成）、`tail=` 貼住下限 "
+                       f"{c['CF_TAIL_BASE']} 而**唔係 0**（低功率都係活場）；"
+                       "`px=`>0 先係「屏上有墨」嘅正向證據（§171 案底③：呼吸環刪咗之後"
+                       "場冇第二個載體可以掩蓋『粒子根本畫唔到』，`lvl=`／`act=` 照綠但 "
+                       "`px=`＝0 就係全場無筆）；`[BG] p=0` ⇒ 入電即讓路")
+        elif idx == 2:
+            verdict = (f"`kw` 由 {CF170_PHASES[1][4]:.0f} EMA 爬向 {kw:.0f}（每窗口半衰一半，"
+                       f"唔係一步到）⇒ 跨過 {dc_kw} kW 嗰一刻 `dc` 由 0 翻 **1**"
+                       f"（AC 霓綠→DC 冰青，呢格就係「|kw| 只推翻色」同「kw 推流速／尾長」"
+                       "兩條路同時食數嘅證據）；`tail=` 必須跟住**單調變長**且 ≤ "
+                       f"{c['CF_TAIL_MAX']}（kw 升而 tail 唔升＝鏈斷咗）")
+        elif idx == 3:
+            verdict = (f"`kw≈{kw:.0f}`（鉗住 300 kW 物理上限以下）、`dc=1`、`tail=` 到封頂 "
+                       f"{c['CF_TAIL_MAX']} px（續加 kW 唔准再變長）；`rows=` 照 §171 host 包絡 "
+                       "345..427 行（§170 嗰版 183..189 係「粒粒喺環帶外、淨返一圈呼吸環」"
+                       "量出来嘅，已經成帳作廢）⇒ 逾屏高 "
+                       f"{c['CF_SCREEN']} 就係幾何漂咗，先查重生帶加尾跡有冇越過外緣 "
+                       f"{c['CF_R_OUT']} px 閘；`px=` 除幀率＝每幀光柵格數，唔准靠目測計成本")
+        elif idx == 4:
+            verdict = (f"`chargeStatus=5`（CHARGE STOPPED）⇒ 固件把 `kw` **即刻**歸零並拆錨"
+                       f"（唔使等 EMA 半衰）：`kw=0 dc=0`、`vr=/vt=` 落返 base "
+                       f"{c['CF_V_R_BASE_Q8']}/{c['CF_V_T_BASE_Q8']}、`tail=` 返 "
+                       f"{c['CF_TAIL_BASE']}；**但** `act=1 lvl={c['CF_LEVELS']}` 照轉"
+                       "（5 仲喺 1..5 充電語意域）⇒ 呢格先係「入場閘食狀態、流速／色食 kw」"
+                       "兩條路分開嘅唯一證據；屏上文字呢一刻應該係 CHARGE STOPPED")
+        else:
+            verdict = (f"chargeStatus=0 ⇒ `on=0`，場照每幀被呼叫（呼叫點唔收進 P 分支）"
+                       f"⇒ {fade_s:.1f} s 內 `lvl`→0，之後 `pend=0`、`px=0`、`rows=0`"
+                       "（`lvl=0` 而 `pend>0` 就係「簿記話清淨、盤上仲有渣」＝即判死）；"
+                       "同一刻雷達接手 `[BG] p=1`，屏上唔准留低一圈青痕或缺角圓盤")
+        print(f"[cf170] {label}（{sec:.0f} s｜chargeStatus={cs} uSOE={usoe} 設定点 "
+              f"{'凍結' if kw == 0 else f'{kw:.0f} kW'}）")
+        print(f"[cf170]   預期：{verdict}")
+        t0 = time.monotonic()
+        wh0 = wh
+        while True:
+            el = time.monotonic() - t0
+            if el >= sec:
+                break
+            if kw > 0:
+                wh = wh0 + kw * el / 3.6
+            st = base(gear=1, uiSpeed=0, uSOE=usoe, displayOn=1,
+                      chargeStatus=cs, kwhChargeTotal=int(wh))
+            CF170_TRACE.append((idx, kw, cs, int(st["kwhChargeTotal"])))
+            yield st
+        if kw > 0:
+            wh = wh0 + kw * sec / 3.6
+        # 讓路三頭對照：① 未插槍（p=1 基準）／② 入電中（p=0）／⑥ 退場後（p=1 接手）。
+        #   ⚠ `p=` 只喺 `~BLE` dump 嗰行有（1 Hz 條 [BG] 構造上冇呢粒欄，見
+        #   `BleGalaxyRadar.cpp` 條 dump printf 同 NaviUI 1 Hz printf 嘅欄名差異）⇒ 邊一格嘅
+        #   判詞寫咗 `p=`，嗰一格就要咪自己送 dump，唔准叫用家喺「睇唔到呢粒欄」嘅格入面
+        #   搵佢（失效形態同 §168「注入餓死雷達」嗰條一樣：板冇事、判詞永遠收唔到口）。
+        #   ①' 同 ②' 相隔成格 24 s 牆鐘，唔係「前后 0.1 s」，基準有佢自己嘅價值。
+        if idx == 0:
+            yield dump("①' 讓路基準取證（未插槍）",
+                       "`p=1`（未讓路，雷達照 want-on）＋ `[CF] lvl=0 act=0 px=0` 同一刻成立 ⇒ "
+                       "呢一刻係②' `p=0` 嘅**基準**；`plots=`／`prows=` 有數（場未上屏，"
+                       "雷達仲佔住屏）")
+        elif idx == 1:
+            yield dump("②' 雷達讓路取證（入電中）",
+                       f"`p=0`、`plots=0`／`prows=0` 凍住（場唔再上屏）；"
+                       "⚠ 呢度只校 want-on 位，唔校 `alive=`——注入令車況鏈常駐 ⇒ 扫描窗照拒"
+                       "（§168 第一輪實測嗰條），`alive=0` 喺呢格係預期唔係故障")
+        elif idx == len(CF170_PHASES) - 1:
+            yield dump("⑥' 退場＋接手取證（拔槍後）",
+                       "`p=1`（雷達 want-on 返嚟）＋ `[CF] lvl=0 pend=0` 同一刻成立 ⇒ "
+                       "讓路＋退場兩條收口齊；`ing=` 由呢一刻繼續爬")
+    print(f"[cf170] 完：三條未收口要板上答——(a) `rows=`／`px=` 實數只喺 host 模型有證"
+          "（固件未燒未枱架）；(b) 塊板舊 NVS 嘅 `ring_r_out=232` 唔會自己改口，"
+          "要 `bash tools/bench_reset.sh` 先食到新幾何 224；(c) AC／DC 25 kW 係**代理線**"
+          "（總線冇載體），翻色唔准當車嘅事實")
+
+
 SCENARIOS = {
     # ---- §168 星系雷達演示（**必須 -blegalaxy 映像**；粒子格靠「唔注入」食順風車料）
     #   判詞＝用家對屏講嘢；串口 `~BLE` 嘅 `tier=近/中/外`／`plots`／`rows`／`pend`／`pb`
@@ -998,14 +1235,14 @@ SCENARIOS = {
     "carpet_sweep_r":  lambda: sweep_state(12, gear=2, speed=6),
     # ---- §138 尾段台階（判詞＝260..360 每檔 `[FSD86] bb=` 要單調變，唔准逐字相同）
     "carpet_tail_s138": lambda: _s138_tail_seq(),
-    # ---- §149 G-Force 台階（**必須 -cs 映像**：default env 冇 HUD_CYBERSTAR ⇒ 粒場唔編譯）
-    #   判詞＝每檔 `[CS] lon=/lat=/lvl=/act=/rl=/rr=` 對帳 raw·128/15（±768 鉗位）
+    # ---- §149 G-Force 台階（**必須 -gyro 映像**：default env 冇 HUD_AERO_GYRO ⇒ 粒環唔編譯）
+    #   判詞＝每檔 `[AG] lon=/lat=/lvl=/act=/rl=/rr=` 對帳 raw·128/15（±768 鉗位）
     "g_force_steps":   lambda: _s149_g_steps_seq(),
-    # ---- §158 星場目測演示（**必須 -cs 映像**）：圓點基線→城市 0–60 流速→城市 tip-in→
-    #   實車全油門→參考圖档(160km/h@1.35G)→實車回收→彎道剪切→退 P。判詞＝用家對屏講嘢；
-    #   串口 `[CS] sf=/ext=/rows=/px=` 只係旁證（§158 起 sf= 就係**深度 1.0 嘅丝長 px**、
-    #   ext= 係 sf/CS_LEN_EXT_STEP(12) 嘅取證桶；呢兩格由 `_cs_expect_158()` 現算印出）。
-    "starfield_demo":  lambda: _s158_starfield_demo_seq(),
+    # ---- §172 姿態環目測演示（**必須 -gyro 映像**）：水平基線→城市 0–60 細 G 抬頭→
+    #   城市 tip-in（翻琥珀）→實車全油門→彎道橫滚→參考圖档(1.35G)→實車回收→超量程→退 P。
+    #   判詞＝用家對屏講嘢；串口 `[AG] pitch=/bank=/fam=/rows=/px=` 只係旁證（pitch= 係
+    #   縱 G 落嘅梯級平移 px、bank= 係橫 G 落嘅 Q16 環形角；呢兩格由 `_ag_expect()` 現算印出）。
+    "gyro_demo":       lambda: _s172_gyro_demo_seq(),
     # ---- 死區噪音閘對測（fw 舵角死區 3°）：
     #   carpet_noise_r ⇒ ±2° 抖動必須零重繪（睇串口 `[FSD86] cb=…` 行核對）
     #   carpet_slowturn_d ⇒ 每幀 1° 慢扭仍要跟住舵（delta 對插值角累積跨過 3°）
@@ -1025,6 +1262,12 @@ SCENARIOS = {
     "charge_restyle":  lambda: _charge_restyle_seq(),
     # ---- §111 充電功率差分劇本（kW 讀數只食 kwhChargeTotal ramp；判詞見 docstring）
     "charge_power":    lambda: _charge_power_seq(),
+    # ---- §170 充電能量向心場＋雷達讓路交替（**必須 -charge 映像**：HUD_CHARGE_FIELD＋
+    #   HUD_BLEGALAXY＋HUD_AERO_GYRO 三粒旗刻意同開，拆開燒就量唔到「讓路＋退場」）。
+    #   判詞＝屏（用家目視）＋串口 `[CF] kw=/lvl=/dc=/vr=/vt=/tail=/rows=/pend=/px=`
+    #   同 `[BG] p=`（界限／基準由 _cf_consts_170()／_hud_dc_proxy_kw() 現讀固件，
+    #   場物理斜率一律唔喺本檔鏡像——嗰份真相係 tools/charge_field_host.cpp 食真碼）。
+    "charge_field_demo": lambda: _s170_charge_field_seq(),
     # ---- LED 仲裁碰撞（AEB>硬煞>BSM>門>轉向>雙閃>AP>充電 逐格壓對家）
     "led_arb":         lambda: _led_arb_seq(),
     # ---- 亮度模式四段（§93）：預測 [DISP] 四條：200 → 75(dm=1) → 75(headlight=1) → 254
@@ -1329,10 +1572,12 @@ def _bg_demo_gate():
     點解要有呢條：`radar_demo` 係本檔第一條**主角唔係 raw76** 嘅劇本——粒子喺射頻順風車
     嗰邊，注入反而會餓死佢 ⇒ 劇本用 `{"_hold": N}`／`{"_cmd": ...}` 偽狀態講「呢格唔送幀」。
     偽狀態萬一同 `main()`／`selfcheck()` 嘅 pack 路徑無緣無故接錯線，失效形態係「板冇郁、
-    簿記話跑完咗」＝最難睇嘅假綠。呢度一次過校三樣：
+    簿記話跑完咗」＝最難睇嘅假綠。呢度一次過校四樣：
       ① 固件頭常數全部讀到（正則漂咗 ⇒ 判詞變錯數）；
       ② 偽狀態結構喺度（≥150 tick 靜默／`~BLE` dump／`~BLE=burst`／至少一格 D 檔注入）；
-      ③ 幾何排序講得通（三帶半徑同分帶界必須 monotone 且落喺場環帶內）。
+      ③ 幾何排序講得通（三帶半徑同分帶界必須 monotone 且落喺場環帶內）；
+      ④ §170 want-on 第二格條件：注入格唔准留喺「讓路」嘅 chargeStatus 段，而靜默格
+         （①⑤）構造上清唔到充電欄 ⇒ 讀固件派生嘅安全值集，唔准喺呢度抄 1..5。
     """
     errs = []
     try:
@@ -1361,6 +1606,7 @@ def _bg_demo_gate():
     silent = 0
     cmds = []
     gears = set()
+    charges = set()
     try:
         for st in SCENARIOS["radar_demo"]():
             if "_hold" in st:
@@ -1371,6 +1617,7 @@ def _bg_demo_gate():
             g = st.get("gear")
             if g is not None:
                 gears.add(int(g))
+            charges.add(int(st.get("chargeStatus", 0)))
     except Exception as e:
         return errs + [f"radar_demo generator 異常 {type(e).__name__}: {e}"]
     if silent < 150:
@@ -1382,6 +1629,319 @@ def _bg_demo_gate():
         errs.append("冇 `~BLE=burst` cmd ⇒ 脈衝環同掃描場同台嗰條判詞冇劇本可跑")
     if 4 not in gears:
         errs.append("冇 D 檔注入格（PRND 索引 4）⇒ self-erase 退 P 主判詞收唔到")
+    # ④ §170 want-on 第二格條件：值集委托 V2 嗰份現讀固件（照閘 ⑦／⑧ 口徑，唔喺呢度
+    #    重寫正則＝抄手變三份就白做）。兩邊都校：注入格唔准留喺讓路段，而 V2 面板嗰粒
+    #    「P 檔預設」要真係清得走（靜默格構造上清唔到，判詞先要講前置）。
+    try:
+        _bg_gear, bg_block, bg_safe = hv.bg_want_on_from_firmware()
+        bad_cs = sorted(charges & bg_block)
+        if bad_cs:
+            errs.append(f"radar_demo 注入格留喺讓路段 chargeStatus={bad_cs} ⇒ 板上 p=0 "
+                        f"會俾人誤診做「渲染壞」")
+        if hv.BG_PRESET_FIELDS.get("chargeStatus") not in bg_safe:
+            errs.append(f"V2「P 檔預設」嘅 chargeStatus="
+                        f"{hv.BG_PRESET_FIELDS.get('chargeStatus')} 唔喺固件安全段 "
+                        f"{sorted(bg_safe)} ⇒ 嗰粒掣嘅「活躍態」係假判詞")
+    except Exception as e:
+        errs.append(f"§170 want-on 線索讀唔到固件（{type(e).__name__}: {e}）⇒ 呢格冇判詞可用")
+    return errs
+
+
+CF170_ON_CALL_RE = re.compile(
+    r"const int cf_on = \(car\.gear == '(.)' &&\s*(\w+)\(car\)\s*\)\s*\?\s*1\s*:\s*0")
+
+
+def _cf_on_from_firmware():
+    """現讀 `NaviUI.cpp` 嗰句場入場閘，回 (檔位字母, 判準函數名)。
+    點解要讀：本劇本全部格都假設「P 檔＋充電語意先有場」。呢句一旦改檔位（例如 R 檔都要場）
+    或改成第二個判準，劇本印出嘅「呢格應該 act=1」就係錯判詞；拋 ValueError 畀閘 ⑩ 點名，
+    唔准默默當「P 就係啱」。判準名都要係 `charge_view_active`——同雷達讓路食**同一條**閘
+    （兩邊各判一份就係「場上緊、雷達未讓路」同屏嗰個失效形態）。"""
+    nav = (_HUD_FEATURES_H.parent / "NaviUI.cpp").read_text(encoding="utf-8", errors="replace")
+    m = CF170_ON_CALL_RE.search(nav)
+    if m is None:
+        raise ValueError("讀唔到 ChargeEnergyField 入場閘（cf_on 嗰句改咗 ⇒ 本劇本檔位假設作廢）")
+    if m.group(2) != "charge_view_active":
+        raise ValueError(f"場入場判準唔係 charge_view_active 而係 {m.group(2)} ⇒ "
+                         "同雷達讓路分咗兩份，讓路判詞構造上唔再成立")
+    return m.group(1), m.group(2)
+
+
+def _cf_demo_gate():
+    """§170 充電場劇本口徑閘（回傳錯誤 list，空＝通過）。
+    點解要有呢條：呢條劇本嘅判詞係「常數偏序＋固件派生嘅 want-on 值集＋counter 單調」砌出
+    嚟嘅，正則一漂（常數改名／入場閘改檔位／chargeStatus 語意改口）就變成用家照住錯判詞
+    目視收貨。呢度校五樣：
+      ① 場幾何／時間常數全部讀到，且偏序講得通（環帶包住重生帶、
+         尾長上下限齊、淡入淡出至少 1 s 先至俾 1 Hz 取證行見到過渡）；
+      ② 場入場閘（檔位字母＋判準函數名）讀到，而且同雷達讓路食**同一條**判準；
+      ③ 劇本真係有「讓路→接手」對照：注入格嘅 chargeStatus 必須全部落喺固件派生嘅
+         讓路／安全兩段之一，且 `~BLE` dump 兩頭都落過（`p=0`／`p=1` 冇對照＝判詞唔成立）；
+      ④ 功率段要跨過 AC／DC 代理線（兩邊都冇＝翻色判詞根本冇被量過），而停電格要真係 kw=0；
+      ⑤ 逐格 counter 對得住設定点：kw>0 格必須嚴升、kw=0 格必須凍住、全場唔准倒退
+         （§111 嗰條差分賬係本檔最贵嘅案底：ramp 冇郁 ⇒ 板永遠讀 0 而簿記照睇落跑完咗）。
+    """
+    errs = []
+    try:
+        c = _cf_consts_170()
+        dc_kw = _hud_dc_proxy_kw()
+    except Exception as e:
+        return [f"讀 §170 固件常數失敗 {type(e).__name__}: {e}"]
+    # ① 偏序（呢啲係「判詞講得通」嘅前提，唔係审美）
+    if not (0 < c["CF_R_IN"] <= c["CF_R_SPAWN_MIN"] <= c["CF_R_SPAWN_MAX"] < c["CF_R_OUT"]):
+        errs.append(f"場環帶／重生帶排序唔啱：{c['CF_R_IN']}≤{c['CF_R_SPAWN_MIN']}"
+                    f"..{c['CF_R_SPAWN_MAX']}<{c['CF_R_OUT']} 唔成立")
+    if not (c["CF_R_OUT"] <= c["CF_C"] and c["CF_C"] == c["CF_SCREEN"] // 2):
+        errs.append(f"場帶越出圓內（R_OUT={c['CF_R_OUT']}／中心={c['CF_C']}／"
+                    f"屏={c['CF_SCREEN']}）⇒ spawn r 加尾跡會喺邊緣被閘截死")
+    if not (0 < c["CF_TAIL_BASE"] <= c["CF_TAIL_MAX"]):
+        errs.append(f"尾長鉗位唔啱 BASE={c['CF_TAIL_BASE']} MAX={c['CF_TAIL_MAX']}")
+    if c["CF_LEVELS"] < c["CF_FADE_STEP_PER_S"] or dc_kw <= 0:
+        errs.append(f"淡入／退場 {c['CF_LEVELS']} 級 ÷ {c['CF_FADE_STEP_PER_S']} 級/s "
+                    f"<1 s ⇒ 1 Hz 嘅 [CF] 行構造上見唔到過渡（判詞變賭）；或 DC 代理線 "
+                    f"{dc_kw} kW 唔係正數")
+    if c["CF_MAX_PARTICLES"] < 1 or c["CF_PUSH_MIN_MS"] < 1:
+        errs.append(f"粒數／補推間讀到零值：n={c['CF_MAX_PARTICLES']} "
+                    f"push={c['CF_PUSH_MIN_MS']}ms")
+    # ② 入場閘同檔位
+    cf_gear_letter = None
+    try:
+        cf_gear_letter, cf_pred = _cf_on_from_firmware()
+        want_gear = hs.GEAR_RAW[cf_gear_letter]
+    except Exception as e:
+        return errs + [f"讀唔到場入場閘 {type(e).__name__}: {e} ⇒ 本劇本全部格冇基準"]
+    if cf_pred != "charge_view_active":
+        return errs + [f"場入場判準＝{cf_pred}，同雷達讓路嗰份（charge_view_active）唔係同一條"
+                       "⇒「場上緊、雷達未讓路」兩條向心場同屏，本劇本嘅讓路判詞作廢"]
+    # ③④⑤ 劇本結構
+    try:
+        cmds = []
+        gears = set()
+        states = []
+        for st in SCENARIOS["charge_field_demo"]():
+            if "_hold" in st:
+                if st.get("_cmd"):
+                    cmds.append(st["_cmd"].strip())
+                continue
+            states.append(st)
+            gears.add(int(st.get("gear", 0)))
+    except Exception as e:
+        return errs + [f"charge_field_demo generator 異常 {type(e).__name__}: {e}"]
+    if not states:
+        return errs + ["charge_field_demo 冇吐出任何注入格"]
+    if gears != {want_gear}:
+        errs.append(f"劇本檔位必須全場一致（固件入場閘＝{cf_gear_letter}⇒raw {want_gear}），"
+                    f"實食到 {sorted(gears)}")
+    if cmds.count("~BLE") < 2:
+        errs.append(f"`~BLE` dump 只得 {cmds.count('~BLE')} 粒 ⇒ 讓路（p=0）／接手（p=1）"
+                    "兩頭冇對照，呢條劇本嘅主判詞構造上收唔到口")
+    # dump 要落喺**有判詞嘅嗰一格**：`p=` 只喺 dump 行有（1 Hz 條 [BG] 冇呢粒欄），
+    #     所以「未充電基準 p=1／入電中 p=0／退場後 p=1」三頭各自要咪都有一粒 dump 先至量到。
+    #     舊閘只校「全場 ≥2 粒」⇒ 兩粒就算全部堆喺充電格，場都收唔到口而閘照綠（呢條
+    #     正正係 §168 立檔嗰類：判詞寫住一粒睇唔到嘅欄，板上冇事、簿記話跑完咗）。
+    dump_idx = set(CF170_DUMPS)
+    if len(dump_idx) != len(CF170_DUMPS):
+        errs.append(f"dump 簿記有重複格（{sorted(CF170_DUMPS)}）⇒ 一格食兩粒，判詞會誤讀")
+    charging_idx = [i for i, p in enumerate(CF170_PHASES) if p[4] > 0.0]
+    if charging_idx:
+        first_c, last_c = charging_idx[0], charging_idx[-1]
+        heads = (
+            ("未充電基準 p=1", list(range(0, first_c)),
+             "無基準 ⇒「讓路係入電造成」變咗推論唔係量出來"),
+            ("入電中 p=0", list(range(first_c, last_c + 1)),
+             "讓路主判詞收唔到口"),
+            ("退場後 p=1", list(range(last_c + 1, len(CF170_PHASES))),
+             "場擦清＋雷達接手冇同刻證據"),
+        )
+        for name, pool, why in heads:
+            if not (set(pool) & dump_idx):
+                errs.append(f"dump 冇落喺「{name}」嗰格（可用格 {pool}，實有 "
+                            f"{sorted(dump_idx)}）⇒ {why}")
+    # ⑤ counter 對得住設定点（逐格校，唔校「全場唔好倒退」嗰種：累加器只喺 kw>0 先郁，
+    #    倒退喺本劇本構造上發唔生＝死閘）。會靜靜壞嘅係另外兩邊：
+    #      · kw>0 格 ⇒ counter 必須**嚴升**（冇郁 ⇒ 板差分永遠讀 0，②③④ 條條判詞變賭）；
+    #      · kw=0 格 ⇒ counter 必須**凍住**（照爬 ⇒ ⑤「ΔWh=0 ⇒ kw 即刻 0」嗰格根本冇注入到）；
+    #      · 全場唔准倒退（固件見 ΔWh<0 即刻歸零拆錨，判詞會誤讀做「差分路徑壞咗」）。
+    tr = list(CF170_TRACE)
+    if len(tr) != len(states):
+        errs.append(f"CF170_TRACE {len(tr)} 格 ⇄ 注入格 {len(states)} 格唔齊 ⇒ 簿記同劇本分咗家"
+                    "（累加器改咗而閘未跟 ⇒ ⑤ 變假綠）")
+    by_phase = {}
+    for idx, kw, _cs, w in tr:
+        by_phase.setdefault(idx, [kw, []])[1].append(w)
+    for idx, (kw, ws) in sorted(by_phase.items()):
+        if len(ws) < 2:
+            errs.append(f"格 {idx} 只得 {len(ws)} 個注入格 ⇒ counter 有冇郁根本量唔到")
+            continue
+        if kw > 0 and ws[-1] <= ws[0]:
+            errs.append(f"格 {idx}（設定点 {kw:.0f} kW）counter 全場冇郁 {ws[0]}→{ws[-1]}"
+                        "⇒ 板差分構造上讀 0，呢格嘅 kw／dc／tail 判詞係賭唔係測")
+        if kw == 0 and ws[-1] != ws[0]:
+            errs.append(f"格 {idx}（kw=0，設定要係「counter 凍結」）卻由 {ws[0]} 爬到 "
+                        f"{ws[-1]} ⇒ 呢格冇注入到 ΔWh=0 嗰條路徑")
+    seq = [w for (_i, _k, _c, w) in tr]
+    back = next((i for i in range(1, len(seq)) if seq[i] < seq[i - 1]), None)
+    if back is not None:
+        errs.append(f"kwhChargeTotal 喺第 {back} 格倒退 "
+                    f"{seq[back - 1]}→{seq[back]} ⇒ 固件"
+                    "見 ΔWh<0 即刻歸零拆錨，判詞會誤讀做「差分路徑壞咗」")
+    # ③ chargeStatus 落喺固件派生嘅兩段之一
+    try:
+        _g, block, safe = hv.bg_want_on_from_firmware()
+        seen_charging = seen_idle = 0
+        for st in states:
+            cs = int(st.get("chargeStatus", 0))
+            if cs in block:
+                seen_charging += 1
+            elif cs in safe:
+                seen_idle += 1
+            else:
+                errs.append(f"chargeStatus={cs} 唔喺固件派生嘅讓路／安全值集 ⇒ 判詞冇依據")
+        if not (seen_charging and seen_idle):
+            errs.append(f"劇本冇「入電（{seen_charging} 格）＋退場（{seen_idle} 格）」交替"
+                        "⇒ 讓路／接手兩條都未被人量過")
+    except Exception as e:
+        errs.append(f"§170 want-on 值集讀唔到固件（{type(e).__name__}: {e}）⇒ ③ 冇判詞")
+    # ④ 跨線：功率設定点必須兩邊都有（②③④ 低／高，⑤ 停電）
+    kws = [p[4] for p in CF170_PHASES]
+    lo = [k for k in kws if 0 < k < dc_kw]
+    hi = [k for k in kws if k >= dc_kw]
+    if not (lo and hi):
+        errs.append(f"功率段冇跨過 AC／DC 代理線 {dc_kw} kW（低段 {lo}、高段 {hi}）"
+                    "⇒ `dc=` 翻色判詞構造上冇被量過")
+    if 0.0 not in kws:
+        errs.append("冇 kw=0 格 ⇒ 「場照轉但流速返 base」嗰條分工判詞冇劇本可跑")
+    if not any(p[2] == 5 for p in CF170_PHASES):
+        errs.append("冇 chargeStatus=5 格 ⇒ 只能靠 EMA 半衰先至睇到 kw 落返線下，"
+                    "劇本會為一格判詞多食 20 s 牆鐘（見 CF170_PHASES 嗰段註）")
+    total_s = sum(p[1] for p in CF170_PHASES)
+    if total_s < 60.0:
+        errs.append(f"全場只得 {total_s:.0f} s ⇒ 唔夠 8 s 差分窗口 ×（EMA 收斂）＋"
+                    f"{c['CF_LEVELS'] // c['CF_FADE_STEP_PER_S']} s 淡入淡出，判詞會食唔到穩態")
+    return errs
+
+
+# ----------------------------------------------------------------------------
+# 取證行「欄名」對帳（§168 [BG] dump ／ §170 [CF] ／ §172 [AG]）
+# ----------------------------------------------------------------------------
+# 點解要有呢條：三條 demo 劇本嘅判詞直接唸出板上欄名（`tail=`／`px=`／`prows=`…），
+#   而呢啲名全部手抄自固件條 printf。同一款漂移而家就發生緊：
+#   `src/ChargeEnergyField.cpp`「取證判詞」段嘅註列低 `n=`／`drawn=`，但 NaviUI.cpp 條 `[CF]`
+#   printf 從未吐過呢兩粒 ⇒ 「判詞寫住板上冇嘅欄」唔係假想。失效形態同 §168 立檔嗰條一樣：
+#   板冇事、用家照住睇唔到嘅數目視收貨、簿記話跑完咗。
+# 口徑紀律：下面嗰三份清單只講「判詞依賴邊幾粒欄」，唔抄格式（%d／欄序係固件自己嘅事），
+#   所以唔係第二份真相；真正嘅欄名一律現讀 `src/*.cpp` 入面條 printf 派生。
+CF170_LINE_KEYS = ("kw", "lvl", "act", "dc", "vr", "vt", "tail",
+                   "rows", "pend", "px")
+BG_EVIDENCE_KEYS = ("p", "tier", "ing", "alive", "plots", "rows",
+                    "push", "pend", "pb", "prows")
+AG172_LINE_KEYS = ("lon", "lat", "lvl", "act", "rl", "rr", "el", "er", "bank",
+                   "pitch", "fam", "rows", "px")
+
+# 判詞欄名抽取只食**同一粒反引號之內有標籤**嗰啲組（`[CF] lvl=0 act=0`）：
+#   一行之內可以同時講 [CF] 同 [BG] 兩條取證行，逐行攞聯集就會把 `p=` 當 [CF] 欄
+#   ⇒ 假紅（寫閘時喺呢三份判詞文本量過：逐行聯集 15 條假紅、逐組 0 條）。
+#   組外嘅散文欄（`on=0` 嗰類講語意、唔係板上欄名）一律放過。
+_EVID_DEMO_SCENARIOS = ("charge_field_demo", "radar_demo", "gyro_demo")
+# 每條 demo 嘅判詞食邊幾粒取證 tag（main() 收口簿記食：冇上線＝判詞冇板數）
+DEMO_EVID_TAGS = {"charge_field_demo": ("CF", "BG"),
+                  "radar_demo": ("BG",),
+                  "gyro_demo": ("AG",)}
+_EVID_SRC_DIR = Path(__file__).resolve().parent.parent / "src"
+_EVID_BACKTICK_RE = re.compile(r"`([^`]*)`")
+_EVID_TAG_HEAD_RE = re.compile(r"^\s*\[([A-Za-z][A-Za-z0-9_]{1,15})\]")
+_EVID_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _fw_log_keys_by_tag():
+    """現讀 `src/*.cpp` 全部 `Serial.printf("[TAG] …")`，回 tag → 欄名集合。
+    格式字串抽取照用 V1 `CFG_PRINTF_RE`／`CFG_LIT_RE`（同一份正則，唔准本檔重寫），
+    本檔只加「標籤頭 ＋ `k=` 拆欄」呢步。"""
+    out = {}
+    for path in sorted(_EVID_SRC_DIR.glob("*.cpp")):
+        try:
+            txt = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for m in hs.CFG_PRINTF_RE.finditer(txt):
+            fmt = "".join(hs.CFG_LIT_RE.findall(m.group(1)))
+            head = _EVID_TAG_HEAD_RE.match(fmt)
+            if not head:
+                continue
+            keys = out.setdefault(head.group(1), set())
+            for tok in fmt[head.end():].split():
+                for part in tok.split("/"):
+                    if "=" not in part:
+                        continue
+                    k = part.split("=", 1)[0]
+                    if _EVID_KEY_RE.fullmatch(k):
+                        keys.add(k)
+    return out
+
+
+def _evidence_keys_gate():
+    """劇本判詞 ⇄ 固件取證行欄名閘（回傳錯誤 list，空＝通過）。校兩樣：
+      ① 方向「固件有冇」：三份 required 清單逐粒要喺對應 tag 條 printf 搵到（改名／刪欄
+         ⇒ 呢度先報，唔准等用家喺板上搵唔到先算）；
+      ② 方向「判詞有冇抄錯」：真食緊嘅劇本印出嚟嗰啲 `[TAG] k=` 組，逐粒都要喺固件有；
+         抽取格數有下限（正則一失效就係假綠，照 LED／AG 兩條閘口徑）。
+    """
+    errs = []
+    try:
+        fw = _fw_log_keys_by_tag()
+    except Exception as e:
+        return [f"讀固件 printf 失敗 {type(e).__name__}: {e}"]
+    for tag, label, want in (("CF", "§170 [CF]", CF170_LINE_KEYS),
+                             ("BG", "§168 [BG] dump", BG_EVIDENCE_KEYS),
+                             ("AG", "§172 [AG]", AG172_LINE_KEYS)):
+        got = fw.get(tag)
+        if not got:
+            errs.append(f"{label} 條 printf 喺 src/*.cpp 讀唔到（檔名／標籤改咗 ⇒ 判詞冇基準）")
+            continue
+        missing = [k for k in want if k not in got]
+        if missing:
+            errs.append(f"{label} 判詞食嘅欄固件唔吐 {missing} ⇒ 用家要搵嘅數構造上睇唔到"
+                        f"（固件而家得 {sorted(got)}）")
+    # ② 判詞文本面：跑一次三條 demo 抽**實際印出俾用家睇嘅字**，唔准另抄一份判詞清單當真相。
+    #   ⚠ 本閘自己換假時鐘（唔係靠 selfcheck 嗰邊已經換）：否則單獨 call 呢格會食成場
+    #   104 s 牆鐘，而劇本「跑完與否」同判詞冇關係——照 `_AccelClock` 檔頭口徑。
+    import io
+    import contextlib
+    checked = 0
+    real_time = globals()["time"]
+    globals()["time"] = _AccelClock()
+    try:
+        for name in _EVID_DEMO_SCENARIOS:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                try:
+                    for _ in SCENARIOS[name]():
+                        pass
+                except Exception as e:
+                    errs.append(f"{name} generator 異常 {type(e).__name__}: {e} ⇒ 判詞文本面抽唔到嘢")
+                    continue
+            for line in buf.getvalue().splitlines():
+                for grp in _EVID_BACKTICK_RE.findall(line):
+                    head = _EVID_TAG_HEAD_RE.match(grp)
+                    if not head or head.group(1) not in fw:
+                        continue
+                    pool = fw[head.group(1)]
+                    for tok in re.split(r"[^\w=/]+", grp[head.end():]):
+                        for part in tok.split("/"):
+                            if "=" not in part:
+                                continue
+                            k = part.split("=", 1)[0]
+                            if not _EVID_KEY_RE.fullmatch(k) or k in hs.FIELDS:
+                                continue    # raw76 欄名（chargeStatus= 嗰類）唔係取證行欄
+                            checked += 1
+                            if k not in pool:
+                                errs.append(f"{name} 判詞寫咗 `[{head.group(1)}] … {k}=`，"
+                                            f"但固件嗰行冇呢粒欄")
+    finally:
+        globals()["time"] = real_time
+    if checked < 6:
+        errs.append(f"判詞欄名抽取只得 {checked} 格（<6）⇒ 反引號／標籤格式改咗，"
+                    "呢條閘空轉＝假綠")
     return errs
 
 
@@ -1395,11 +1955,19 @@ def selfcheck():
       ⑤ 舵角**刻度**閘（0.1°/tic，防「±360 變 ±36」靜靜回流）；
       ⑥ 信封**同位 byte 契約**閘（工具 ENVELOPE × 源碼有冇 check 0x5A）；
       ⑦ LED 仲裁**特權值／次序**閘（本檔判詞 ⇄ `LedLink.cpp` `consider()` 逐格對帳）；
-      ⑧ CyberStarfield **鏡像常數**閘（`_cs_expect_q8`／淡入退場時間所食的 CS_* 全部
-         委托 V2 嗰份 `cs_mirror_vs_firmware()` 對帳 `CyberStarfield.h`，唔喺呢度重寫正則）；
+      ⑧ AeroGyro **鏡像常數**閘（`_ag_expect_q8`／`_ag_expect`／淡入退場時間所食嘅 AG_*
+         全部委托 V2 嗰份 `ag_mirror_vs_firmware()` 對帳 `AeroGyro.h`／`.cpp`，唔喺呢度重寫正則）；
       ⑨ §168 雷達演示**偽狀態＋固件常數**閘（`_bg_demo_gate()`：正則讀 `BleGalaxyRadar.h`
          嘅三帶／掃描場常數全部食到，同 `radar_demo` 真係有靜默格＋`~BLE`／`~BLE=burst`
-         ＋D 檔注入格——見落講明：呢條劇本嘅主角係「唔注入」，偽狀態接錯線就係假綠）。
+         ＋檔位切換格，再加 §170 want-on 第二格條件（充電讓路嘅 chargeStatus 值集由 V2
+         現讀固件派生）——見落講明：呢條劇本嘅主角係「唔注入」，偽狀態接錯線就係假綠）；
+      ⑩ §170 充電場劇本**常數偏序＋入場閘＋counter 單調**閘（`_cf_demo_gate()`：現讀
+         `ChargeEnergyField.h`／`HudFeatures.h`／`NaviUI.cpp` 嗰句 `cf_on`，校 `charge_field_demo`
+         真係有「讓路→接手」兩頭 `~BLE` 對照、功率段跨過 AC／DC 代理線、而 `kwhChargeTotal`
+         逐格對得住設定点（kw>0 格嚴升／kw=0 格凍住／全場唔准倒退＝§111 差分賬最贵嘅案底））。
+      ⑪ 取證行**欄名**閘（`_evidence_keys_gate()`：`[CF]`／`[BG]`／`[AG]` 三條 printf 現讀
+         `src/*.cpp`，判詞所食嘅欄名——包括劇本實際印出嚟嗰啲 `[TAG] k=` 組——全部要喺固件
+         搵到；固件改欄名／刪欄 ⇒ 用家會照住板上永遠唔存在嘅數目視，呢度先報）。
     用假時鐘跑完全部場景 ⇒ 秒級完成，可以掛喺 CI／每次改渲染前跑。
     """
     import check_raw76_alignment as align
@@ -1437,22 +2005,23 @@ def selfcheck():
         led_errs.append(f"鏡像／固件欄名互相唔齊 {led_orphan[:6]}")
     if led_errs:
         failures.append(("LED 仲裁鏡像", led_errs))
-    # ⑧ CS 鏡像常數閘：本檔 `_cs_expect_q8` 嘅 128/15/±768 同 `_cs_expect_158` 嘅整套
-    #   §158 形態預期（sf／flow／shear／hot）全部食 V2 嗰份鏡像 ⇒ 鏡像漂咗，
-    #   [g149]/[cs158] 印出嘅「預期」就係錯判詞。
-    #   檢查本身只委托 `cs_mirror_vs_firmware()`（同一條式唔准抄第三份正則，照閘 ⑦ 口徑）。
-    #   ⚠ 覆蓋下限 30（§158 實算 compared=37）：正則失效／檔頭改結構 ⇒ 共同欄跌穿就報，
-    #     唔准等到低至 24 先覺（旧下限係徑向模型嗰陣嘅格子數）。
-    cs_n, cs_bad, cs_orphan = hv.cs_mirror_vs_firmware()
-    cs_errs = []
-    if cs_bad:
-        cs_errs.append(f"鏡像⇄固件常數唔啱 {cs_bad[:4]}")
-    if cs_n < 30:
-        cs_errs.append(f"對帳覆蓋空轉 compared={cs_n}（正則失效／檔頭改結構 ⇒ 假 OK）")
-    if cs_orphan:
-        cs_errs.append(f"鏡像有／固件冇嘅殭屍欄 {cs_orphan[:6]}")
-    if cs_errs:
-        failures.append(("CS 鏡像常數", cs_errs))
+    # ⑧ AG 鏡像常數閘：本檔 `_ag_expect_q8` 嘅 128/15/±768 同 `_ag_expect` 嘅整套
+    #   §172 形態預期（pitch／bank／fam／level）全部食 V2 嗰份鏡像 ⇒ 鏡像漂咗，
+    #   [g149]/[gyro] 印出嘅「預期」就係錯判詞。
+    #   檢查本身只委托 `ag_mirror_vs_firmware()`（同一條式唔准抄第三份正則，照閘 ⑦ 口徑）。
+    #   ⚠ 覆蓋下限 35（§172 實算 compared=44；§159 餵方 6 格＋兜底兩粒閘上船 ⇒ 現算 52）：
+    #     正則失效／檔頭改結構 ⇒ 共同欄跌穿就報，
+    #     唔准等到低過下限先覺（旧 30 係星場年代嘅格子數，場換成姿態環後已過時）。
+    ag_n, ag_bad, ag_orphan = hv.ag_mirror_vs_firmware()
+    ag_errs = []
+    if ag_bad:
+        ag_errs.append(f"鏡像⇄固件常數唔啱 {ag_bad[:4]}")
+    if ag_n < 35:
+        ag_errs.append(f"對帳覆蓋空轉 compared={ag_n}（正則失效／檔頭改結構 ⇒ 假 OK）")
+    if ag_orphan:
+        ag_errs.append(f"鏡像有／固件冇嘅殭屍欄 {ag_orphan[:6]}")
+    if ag_errs:
+        failures.append(("AG 鏡像常數", ag_errs))
     # ⑨ 雷達演示口徑閘：`radar_demo` 嘅全部預期數字食 `_bg_consts_168()`（正則讀固件頭），
     #   而呢條劇本嘅主角係「**唔注入**」嘅 `_hold` 偽狀態 ⇒ 偽狀態萬一唔俾 main() 認得，
     #   板就成場乜都冇發生而簿記照睇落「跑完咗」。呢條閘一次過校三樣：常數讀到／
@@ -1460,6 +2029,22 @@ def selfcheck():
     bg_errs = _bg_demo_gate()
     if bg_errs:
         failures.append(("雷達演示口徑", bg_errs))
+    # ⑩ 充電場劇本口徑閘：`charge_field_demo` 嘅判詞食 `_cf_consts_170()`＋現讀嘅場入場閘
+    #   （cf_on 嗰句）＋V2 派生嘅 want-on 值集；而佢係本檔第一條「主角同場有兩粒」
+    #   （[CF] 場＋[BG] 讓路位）嘅劇本 ⇒ 常數一漂／入場閘改檔位／counter 砌錯，失效形態都係
+    #   「板睇落正常、判詞講錯嘢」。呢條閘一次過校五樣：常數偏序／入場閘讀到／讓路→接手對照
+    #   （`~BLE` 兩頭）／功率跨 AC／DC 代理線／kwhChargeTotal 單調非遞減。
+    cf_errs = _cf_demo_gate()
+    if cf_errs:
+        failures.append(("充電場劇本口徑", cf_errs))
+    # ⑪ 取證行欄名閘：三條 demo 嘅判詞直接唸板上欄名（`tail=`／`px=`／`prows=`），呢啲名
+    #   全部手抄自固件 printf——`ChargeEnergyField.cpp:467` 嘅註就列低過兩粒 `[CF]` 從來唔吐
+    #   嘅欄（`n=`／`drawn=`）⇒ 漂移係現案。呢條閘双向校：required 清單逐粒要喺固件搵到，
+    #   而**實際印出嚟俾用家睇**嗰啲 `[TAG] k=` 組亦逐粒要喺固件有（抽取格數有下限，
+    #   正則一失效就報「空轉＝假綠」，照 LED／AG 兩條閘口徑）。
+    ev_errs = _evidence_keys_gate()
+    if ev_errs:
+        failures.append(("取證行欄名", ev_errs))
     total_states = 0
     total_silent = 0
     global TPMS_CFG
@@ -1565,16 +2150,25 @@ def main():
               f"         板未插／被 GUI 或燒錄佔住？先釋放個端口再跑。")
         sys.exit(3)
     # ⚠ RX 簿記改絕對計數：舊寫法把全部行留喺 list，但 rdiag 映像逐幀吐
-    #   [FRAMESTAT]／[CS]／[BG] ＋ LOOP=n 長跑 ⇒ list 無上限累積（同上面
+    #   [FRAMESTAT]／[AG]／[BG] ＋ LOOP=n 長跑 ⇒ list 無上限累積（同上面
     #   64 KB buffer 嗰條「無上限累積」同一類問題）。收口只需要四粒數：
     #   總行數／[Tesla] 計數／最後一條 [Tesla]／有冇見過 Gear: ⇒ 唔使留全行。
     rx_seen = 0
     rx_tesla = 0
     rx_last_tesla = ""
     rx_saw_gear = False
+    # §168／§170／§172 三條 demo 嘅判詞食 [CF]／[BG]／[AG] 行，而舊簿記只 tally [Tesla] ⇒
+    #   「板一行取證都冇吐」（映像冇粒旗／取證面耳聾）同「跑完咗」喺收口一模一样。
+    #   呢度落三粒數：邊粒 tag 有上線、各行幾多、最後一行實數（唔留全行＝照上面
+    #   「無上限累積」嗰條口徑；板上 tag 40+，池住 32 粒已經食晒取證面嗰啲）。
+    rx_tag_count = {}
+    rx_tag_last = {}
+    rx_tag_cap = 32
+    # 讀線程死因：正常收工（finally 嗰邊 stop.set() 之後先 close）唔當故障。
+    rx_reader_error = ""
 
     def reader():
-        nonlocal rx_seen, rx_tesla, rx_last_tesla, rx_saw_gear
+        nonlocal rx_seen, rx_tesla, rx_last_tesla, rx_saw_gear, rx_reader_error
         buf = b""
         # ⚠ ser.read 要護住（同 V1 _read_loop 一口徑）：拔線瞬間 read 抛 SerialException，
         #   舊寫法成條線程靜死 ⇒ 板上嘢繼續吐但簿記停喺死前一刻，結尾 rx_seen=0 會被
@@ -1593,13 +2187,25 @@ def main():
                     s = line.decode("utf-8", "replace").strip()
                     if s:
                         rx_seen += 1
+                        tm = _EVID_TAG_HEAD_RE.match(s)
+                        if tm and (tm.group(1) in rx_tag_count
+                                   or len(rx_tag_count) < rx_tag_cap):
+                            rx_tag_count[tm.group(1)] = \
+                                rx_tag_count.get(tm.group(1), 0) + 1
+                            rx_tag_last[tm.group(1)] = s
                         if s.startswith("[Tesla]"):
                             rx_tesla += 1
                             rx_last_tesla = s
                             if "Gear:" in s:
                                 rx_saw_gear = True
                         print("  <", s)
-        except Exception:
+        except Exception as e:
+            # ⚠ 死因要留痕（照 V1 `reader_error` 同口徑）：write 路徑照得、read 路徑
+            #   死咗（拔線瞬間 USB-CDC 常見）⇒ 主迴圈唔會抛，成簿記就凍喺死前一刻，
+            #   結尾 `rx_seen=0` 會被讀做「板冇講嘢」呢條假紅。正常收工（finally 已
+            #   stop.set() 先 close）唔當故障，唔准誤報。
+            if not stop.is_set():
+                rx_reader_error = repr(e)
             return
 
     stop = threading.Event()
@@ -1680,6 +2286,22 @@ def main():
         ser.close()
     print(f"[done] tx_frames={tx} silent_ticks={silent} rx_lines={rx_seen} "
           f"[Tesla] lines={rx_tesla}")
+    if rx_reader_error:
+        # 取證面中途死：上面嘅 rx_lines 係死前一刻嘅數，唔代表成場板冇講嘢
+        print(f"  ⚠ 讀線程意外退出（{rx_reader_error}）⇒ rx_lines={rx_seen} 只計到死前，"
+              f"唔准讀做「板冇講嘢」")
+    # 取證面簿記：逐粒 tag 有冇上線＋最後一行實數。判詞食嘅 tag 一條都冇 ⇒ 呢場根本
+    #   量唔到（映像冇粒旗／板未吐），唔准同「跑完咗、用家仲未睇」混做一樣。
+    if rx_tag_count:
+        print("  tags:", " ".join(f"{t}={rx_tag_count[t]}"
+                                  for t in sorted(rx_tag_count)))
+    for tg in DEMO_EVID_TAGS.get(name, ()):
+        last = rx_tag_last.get(tg)
+        if last:
+            print(f"  last [{tg}]:", last)
+        elif not rx_reader_error:
+            print(f"  ⚠ 全場冇讀到 [{tg}] 行 ⇒ {name} 嗰格判詞冇板數"
+                  f"（要 -charge-field／-blegalaxy／-gyro 嗰啲旗先至會吐）")
     if rx_last_tesla:
         print("  last:", rx_last_tesla)
         if not rx_saw_gear:

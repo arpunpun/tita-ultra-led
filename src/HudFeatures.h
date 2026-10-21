@@ -101,7 +101,7 @@
 //  HUD_GMETER（D 檔動態 G 值球；純 raw76 推導，冇 IMU）
 //      ⚠ §148（2026-10-18）用家直令「D檔刪除左下角的 G force」⇒ 預設改 **0**，
 //        靶心成組唔編譯（閘 0＝逐位相同，同 §24④ 量過嘅冪等口徑一致）；
-//        G 視覺由 HUD_CYBERSTAR 粒子流承接（拉絲／消失點偏移食同一套訊號衛生）。
+//        G 視覺由 HUD_AERO_GYRO 姿態環承接（§172；此前係 HUD_CYBERSTAR 粒子流，已全面刪除）。
 //        用家話「simulator 嘅 G force 好似有問題」屬**撤回設計**唔係修 bug——
 //        要重開先至落 `-DHUD_GMETER=1` 覆寫，同時要返先至要修 sim 端（見下）。
 //      1        ：車速 >25 km/h 嘅 D 檔、且光毯唔喺屏、且左後胎壓膠囊唔喺屏 ⇒
@@ -117,20 +117,27 @@
 #endif
 
 //
-//  HUD_CYBERSTAR（D 檔背景「賽博空間粒子流」；定點、零 LVGL 物件、零 malloc）
-//      0（預設）：成組唔編譯 ⇒ 出貨映像零 footprint（照 §S3 提取時「draw cb 都要包
-//                 閘」嘅教訓：閘 0 時連 unused function 都唔留，先至量到「逐位相同」）。
-//      1        ：粒子流上屏——44 粒（§155，28→44）、Q8.8 全程整數、RGB565 16 級雙色 LUT（青／琥珀→紅）、
-//                 中央 r<20 禁區（§152，105→80→20）＋黑像素先寫雙閘＋§152 self-erase 保前景。
-//                 消費者見 src/CyberStarfield.*。
-//      ⚠ 未上枱架、未計入成本：佢每幀要 push 一條全寬 Y 帶（CS_PUSH_MIN_MS 節流），
-//        行數聯集可能 ~300+ ⇒ 照 §131 模型屬「同 FSD 光毯同級」嘅推送负担。
-//        開閘之前必須先量 [FRAMESTAT] render p50／[FLUSH_STAT]，唔准目測拍板。
-//      §147 已接線：flush 三掛鉤 composite()（main.cpp）＋ g_NaviUI 段尾 tick／Port attach
-//        （NaviUI.cpp + main.cpp:3390 區）；出货 env 恒 0，枱架 env ＝ `-cs`（platformio.ini）。
+//  HUD_AERO_GYRO（D 檔「戰鬥機陀螺儀姿態環」；定點、零 LVGL 物件、零 malloc）
+//      §172（2026-10-20）用家直令「賽博粒子流全面刪除，G force 改為 html 中嘅戰鬥機
+//      陀螺儀姿態環」⇒ 本粒就係承接 G 視覺嘅**唯一**模組（HUD_GMETER 已 §148 撤回）。
+//      0（預設）：成組唔編譯 ⇒ 出貨映像零 footprint（閘 0 連 unused function 都唔留）。
+//      1        ：規格書＝ /Users/arpunpun/Downloads/esp32_466x466_g_force_hud.html 嘅
+//                 `drawMode7AeroGyro()`。分工（構造上三口徑互唔串線）：
+//                   橫向 G → 成個刻度盤繞圓心旋轉（−g_lat·0.45 rad，±1.5 G 鉗）；
+//                   縱向 G → 俯仰梯沿旋轉後嘅豎軸平移（g_lon·55 px）；
+//                   |G|²   → 色表翻檔（青／綠回收／琥珀／紅，HTML auto 閘值原樣）；
+//                   車速   → **唔係輸入**（mode 7 冇食 speed，唔准私自補假輸入）。
+//                 無粒子池：成幀形態係 f(bank,pitch,level,fam) 嘅純函數 ⇒ self-erase 憑證
+//                 16 B（CS 嗰份係 52×28＝1.46 KB）；中央閱讀區由「幾何淨空 86 px」＋
+//                 「黑像素先寫」兩條獨立閘夾住，唔靠遮罩、唔靠 alpha。
+//      ⚠ 未上枱架、未計入成本：圓環恆跨行 27..439 ⇒ 單次推送 413 行＝~24.8 ms（§131
+//        模型），同 CS（413..461）／CF（345..427）同級；開閘前必須先量 [FRAMESTAT]
+//        render p50／[FLUSH_STAT]，唔准目測拍板。
+//      接線：flush 三掛鉤 composite()（main.cpp）＋ tick／Port attach（NaviUI.cpp＋main.cpp）；
+//        出货 env 恒 0，枱架 env ＝ `-gyro`／`-gyro-rdiag`（platformio.ini）。
 //
-#ifndef HUD_CYBERSTAR
-#define HUD_CYBERSTAR 0
+#ifndef HUD_AERO_GYRO
+#define HUD_AERO_GYRO 0
 #endif
 
 //

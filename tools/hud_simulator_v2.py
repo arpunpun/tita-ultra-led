@@ -10,34 +10,40 @@ HUD 枱架模擬器 V2 — 介面全面重塑（深色主题＋新分組），�
     build_config_tab 全部係 v1.App 方法原粒接駁 ⇒ 幀路徑（collect→pack_frame→
     0xA5A55A 信封）同 V1 逐 byte 相同，固件零改。
   * 新功能分區：
-      ① 「星場劇本」— CyberStarfield 時序劇本引擎＋G 值鏡像面板（§146–§152）。
+      ① 「姿態環劇本」— AeroGyro 時序劇本引擎＋G 值鏡像面板（§146–§152 星場年代起家，
+        §172 用家直令改口徑：粒子流全刪、G force 改做規格書 mode 7 姿態環）。
       ② 「星系雷達」— BleGalaxyRadar 嘅 ~BLE 命令面＋[BG] 取證视图（§151–§153）。
       ③ 「構建／燒錄」— env 由 platformio.ini 派生，背景線程跑 pio／esptool（GUI 唔凍死）；
         燒錄前置檢查照用家 memory 嘅四條紅線逐條落：四片齊先准燒（firmware 獨吞 0x0＝
         變磚案）、自動閂返自己 Sender 交還串口、lsof／pgrep 見第三者即拒（搶枱架案）、
         --no-compress 唔帶 -z（argparse 打架案）；成敗只判 exit code 唔准 grep 輸出
         （假 21/21 案）；每次 job 開頭落一格 git HEAD ⇒ 「燒出嚟嘅係邊份樹」有數得下。
-      ④ 劇本包 15 條：星場 5＋行車工況 4（城市衝街停/高速巡航/山路連彎/泊車入位）＋
+      ④ 劇本包 15 條：姿態環 5＋行車工況 4（城市衝街停/高速巡航/山路連彎/泊車入位）＋
         充電全流程＋AP 全程＋警示燈光 4（AEB/BSM/夜燈循環/胎壓突發）。
   * ⚠ 劇本引擎係**疊加語義**：每 tick 只寫劇本列明嘅欄入现有 tk 變數（其他欄持原值），
     再 push() 行 V1 唯一幀路徑 ⇒ 唔會喺工具度另砌幀路；用家隨時人手接手拉 bar，
     「幀解碼對帳」對劇本輸出同樣生效。
 
 新增功能邊界（構造上答唔到嘅嘢，先講明，唔准當已證）：
-  * G 鏡像面板係「預測板會算到嘅 Q8 G／流速 flow／丝長 sf／剪切 shear／色表」，依據係
-    逐字抄 src/CyberStarfield.cpp `updateTelemetry()` 嘅整數路徑（同干常數、C 截斷
-    除法、EMA 微步、D 檔淡入閘、幀距鉗 8..250ms）。板嘅幀距同工具 tick 唔同步 ⇒ 鏡像
-    係同干訊號衛生下嘅**參考值**，收口只准睺板上實測（[CS]／[FRAMESTAT] 取證行）。
-    ⚠ §158 起場幾何係**平行剪切場**：消失點偏移／vz／0..200 係數三條路徑已連透視投影
-    一齊刪走，呢度唔准留低第二份口徑（留低就係錯判詞）。
-  * CS_LAT_SIGN／CS_FLOW_*／CS_LEN_*／CS_TILT_K 全部係裸 #define（冇 #ifndef、
-    ~CFGSET 改唔到）⇒ 要 A/B 只能重燒，本工具只反映固件出廠值。
+  * G 鏡像面板係「預測板會算到嘅 Q8 G／俯仰 px／盤面翻滾角／色表」，依據係
+    逐字抄 src/AeroGyro.cpp `updateTelemetry()` 嘅整數路徑（同干常數、C 截斷除法、
+    EMA 微步、D 檔淡入閘、幀距鉗 8..250ms）。板嘅幀距同工具 tick 唔同步 ⇒ 鏡像
+    係同干訊號衛生下嘅**參考值**，收口只准睺板上實測（[AG]／[FRAMESTAT] 取證行）。
+    ⚠ §172 起規格書＝ /Users/arpunpun/Downloads/esp32_466x466_g_force_hud.html 嘅
+    `drawMode7AeroGyro()`：粒子池／流速 flow／丝長 sf／剪切 shear／深度 dq 五條路徑
+    全部連同 CyberStarfield 一齊刪走，呢度唔准留低第二份口徑（留低就係錯判詞）；
+    mode 7 得返兩條幾何賬（橫 G→成盤旋轉、縱 G→梯級平移）＋一条色賬（|G|² 平方閘），
+    而**車速構造上唔係輸入**（HTML mode 7 冇食 speed ⇒ 鏡像 update() 冇 speed 參數，
+    selfcheck 閘 7a 直接釘住呢條結構）。
+  * AG_LAT_SIGN／AG_ROLL_K_Q16／AG_PITCH_PX_PER_G／AG_DISP_CEIL_Q8 全部係裸 #define
+    （冇 #ifndef、~CFGSET 改唔到）⇒ 要 A/B 只能重燒，本工具只反映固件出廠值。
   * 星系雷達嘅**粒子資料只能嚟自真 BLE 廣播**（noteAdvertised 由車況鏈順風車轉交，
     TeslaSerial.cpp:132）⇒ 串口層構造上注入唔到假廣播；本 tab 只控制同觀察
     ~BLE／~BLE=burst／~BLE=win=0|1 呢四條命令鏈。
-  * 編譯閘：HUD_CYBERSTAR 開喺 [env:esp32-s3-devkitc-1-cs]、HUD_BLEGALAXY 開喺
-    [env:esp32-s3-devkitc-1-blegalaxy]（platformio.ini），**冇一條 env 同時開兩粒**
-    ⇒ 同時玩兩 tab 需要兩份燒錄，或者自行加 env（固件改動要你批准先做）。
+  * 編譯閘：本檔**唔抄 env 清單**（抄就係 platformio.ini 以外嘅第二份真相，§170 嗰輪
+    就係呢度寫死「冇一條 env 同時開兩粒」而 platformio.ini 已有 `-bgalaxy-rdiag`／
+    `-charge` 兩條齊開嘅組 ⇒ 判詞變「要多燒一份」）。揀環境時嘅真實旗標一律睺
+    「構建／燒錄」tab status 行——佢由 `_bf_flags_show()` 即時讀 platformio.ini。
 
 用法（⚠ 同 V1 一樣必須用 brew python；系統 Tk 8.5 有空白窗 bug）：
     /opt/homebrew/bin/python3 tools/hud_simulator_v2.py        # 圖形介面（V1＋新 tab）
@@ -47,6 +53,7 @@ HUD 枱架模擬器 V2 — 介面全面重塑（深色主题＋新分組），�
 回退：V2 只加唔改 — 殺咗 V2 直接跑 tools/hud_simulator.py 就係 V1，板完全無感。
 """
 import glob
+import inspect
 import math
 import os
 import re
@@ -293,112 +300,107 @@ def run_capture(argv):
         return -1, f"({e})"
 
 # ============================================================================
-# CyberStarfield §159 平行剪切場鏡像（逐字照抄 src/CyberStarfield.cpp
-#   `updateTelemetry()` 嘅整數運算：raw76／兜底仲裁 → G 合成 → 向量流速 →
-#   合矢量丝長 → 剪切（斜度＋橫漂）→ 色表）
+# AeroGyro §172「戰鬥機陀螺儀姿態環」鏡像（逐字照抄 src/AeroGyro.cpp
+#   `updateTelemetry()` 嘅整數運算：幀距鉗 → 淡入/淡出 → G EMA → 俯仰／翻滾 → 色表）
 #   ⚠ 錨點一律用 #define 名／段名，唔准寫行號（行號隨後續改動漂移，§157／§158／§162
-#     已各食過一輪；呢度 formerly 寫死 `.cpp:154-241` 就係一例）。
-#   呢批 CS_* 係固件常數嘅第二份抄手 ⇒ 由 selfcheck 閘 ①`cs_mirror_vs_firmware()`
+#     已各食過一輪）。
+#   呢批 AG_* 係固件常數嘅第二份抄手 ⇒ 由 selfcheck 閘 0`ag_mirror_vs_firmware()`
 #     逐格對帳，唔准靠人眼跟。
+#   ⚠ 呢度冇粒子池／flow／丝長 sf／剪切 shear／深度 dq——五條全部屬 §158 平行剪切場，
+#     §172 用家直令「賽博粒子流全面刪除」⇒ mode 7 嘅形態就係 f(bank, pitch, level, fam)
+#     四粒輸入嘅純函數；留低任何一條舊賬都係第二份口徑（＝錯判詞）。
 # ============================================================================
-CS_ACCEL_NUM_Q8 = 128      # raw·128/15 ≡ raw/30 G
-CS_ACCEL_DEN = 15
-CS_ACCEL_LON_SIGN = 1      # §159 raw76 縱向落屏符號（出廠 +1＝食總線原樣，未實車對過）
-CS_ACCEL_LAT_SIGN = 1      # §159 raw76 橫向落屏符號（同上）
-CS_G_CEIL_Q8 = 768         # ±3.0G 鉗位
-CS_FB_MIN_Q8 = 8           # §159 仲裁閘：|raw76 g_q8| ≤ 呢格 ⇒ 食推算兜底（一次取大，唔准相加）
-CS_FB_MIN_SPEED_KMH = 20   # §159 餵方閘：車速 < 呢度 ⇒ 橫向兜底餵 0（泊位扭盡舵唔使有反應）
-CS_TAU_LON_MS = 90         # 縱向 EMA τ（§157 180→90，跟手）
-CS_TAU_LAT_MS = 90         # 橫向 EMA τ
-CS_BRAKE_HOLD_MS = 500     # 熱調（紅/琥珀）保持窗
-CS_LEVELS = 16             # 淡入淡出級數
-CS_FADE_STEP_PER_S = 32    # §173：每秒 32 級 ⇒ 入/退場 0.5 s（旧 8 ⇒ 2 s＝交棒 delay 嘅載體）
-CS_FRAME_DT_MIN = 8        # 幀距鉗位下限（固件係 `cs_clampi((int)dt, 8, 250)` 字面量，冇 #define）
-CS_FRAME_DT_MAX = 250      # 幀距鉗位上限（同上）
+AG_ACCEL_NUM_Q8 = 128      # raw·128/15 ≡ raw/30 G
+AG_ACCEL_DEN = 15
+AG_G_CEIL_Q8 = 768         # ±3.0G 總線衛生鉗（raw ±127 ⇒ 理論 ±4.2 G）
+AG_FB_MIN_Q8 = 8           # §159 仲裁閘：|raw76 g_q8| < 呢格 ⇒ 該軸食推算兜底
+AG_FB_MIN_SPEED_KMH = 20   # §159 餵方閘：車速 < 呢度 ⇒ 橫向兜底餵 0（判詞③要嘅就係 20–30 km/h 彎道）
+AG_TAU_LON_MS = 90         # 縱向 EMA τ（§157 定低嘅 90 ms 一階常數，§172 原值搬嚟 ⇒ 城市 0–60 跟手）
+AG_TAU_LAT_MS = 90
+AG_LEVELS = 16             # 淡入淡出級數
+AG_FADE_STEP_PER_S = 8     # 每秒 8 級 ⇒ 入/退場 2 s
+AG_PUSH_MIN_MS = 33        # 自主補推最小間隔 ≈30 Hz
+AG_FRAME_DT_MIN = 8        # 幀距鉗位下限（固件係 `ag_clampi((int)dt, 8, 250)` 字面量，冇 #define）
+AG_FRAME_DT_MAX = 250      # 幀距鉗位上限（同上）
 
-# ---- §158 場幾何（平行剪切場：冇 z、冇焦距、冇消失點）----
-CS_SCREEN = 466            # 面板邊長
-CS_C = 233                 # 圓心
-CS_R_IN = 0              # §158：20→0——平行場冇輻射中心，中央死區存在理由消失
-CS_R_OUT = 226             # 圓盤半徑（帶閘上界）
-CS_MAX_PARTICLES = 52      # §158：44→52（on-panel 粒數對齊參考圖 33）
-CS_DQ_MIN_Q8 = 128         # 最遠 0.5×
-CS_DQ_MAX_Q8 = 640         # 最近 2.5× ⇒ 深度決定快／長／粗／亮四條一次過
-CS_RAIL = 298              # 重生平面 = R_OUT + LEN_MAX
+# ---- 姿態映射（HTML bankAngle = −g_lat·0.45 rad／pitchPx = g_lon·55）----
+AG_ROLL_K_Q16 = 4694       # 0.45 rad 換 Q16 角 ⇒ 1 G 傾 25.8°
+AG_PITCH_PX_PER_G = 55     # 1 G 落 55 px（HTML 逐字）
+AG_LAT_SIGN = +1           # 未收口：accelLateral 正負未對過駕駛員視角 ⇒ 符號 A/B 旋鈕
+AG_DISP_CEIL_Q8 = 384      # 姿態顯示鉗 ±1.5 G（HTML 兩粒滑桿範圍，唔係總線鉗位）
 
-# ---- 流速：**向量**（§159）——大小只食車速＋|縱向 G| 加成，方向食縱向 G **反號** ----
-#   落煞／回收由「稍微慢咗」升級做**成場向上掃**（用家判詞②）；下限食 |vy| ⇒ 反轉照郁。
-#   ⚠ §159 起 |G| 加成係**恒正**（舊版負 G 減速嗰條路構造上冇咗）：煞車係「向上掃得更快」
-#     而唔係「慢落嚟」⇒ 呢度唔准再寫 `if g>0 … elif g<0 …` 兩向加減（會同固件分岔）。
-CS_FLOW_BASE_Q8 = 25600    # 100 px/s 恆動底（§172：40→100；v=0 都郁）
-CS_FLOW_K_Q8 = 1760        # px/s ≈ 6.9·(m/s)
-CS_FLOW_G_SHIFT = 9        # |flow| += |flow|·|g|/512
-CS_FLOW_MIN_Q8 = 5120      # 20 px/s **大小**下限（反轉向上掃之後都要郁）
+# ---- 色表閘（鐵律 2：|G|² 平方比較，唔開 sqrt；次序照 HTML getThemeColors）----
+AG_G2_RED_Q16 = 59148      # |G|>0.95 ⇒ 紅（0.95²×65536）
+AG_G2_AMBER_Q16 = 19828    # |G|>0.55 ⇒ 琥珀
+AG_REGEN_Q8 = -115         # g_lon ≤ −0.45 G ⇒ 綠（回收）；閘喺紅之後、琥珀之前
 
-# ---- 丝長：食**合矢量 |G|**（0 G ⇒ 圓點）；§157 折線形狀原樣搬嚟 ----
-#   ⚠ 舊版條「速度加性底」（CS_STREAK_V_SHIFT）就係「放射图案永遠喺度、油門→拉丝
-#     無從分辨」嘅真兇，§158 構造上刪走 ⇒ 呢度唔准留低任何速度→丝長嘅路徑。
-#   ⚠ §159：食嘅唔再係 |縱向 G| 而係 ag = gmax + (gmin>>CS_G_MAG_SHIFT)（八角形近似）
-#     ⇒ 純橫向彎道都有丝（用家判詞③「20–30 km/h 轉彎完全冇反應」嘅第二條根）。
-CS_LEN_K1 = 60             # 低段斜率（≤KNEE＝0.25 G，日常城市帶；§159 46→60 加敏 ≈30%）
-CS_LEN_KNEE_Q8 = 64        # 轉折點 0.25 G（raw +8 tic）
-CS_LEN_K2 = 11             # 高段斜率（收斂，唔准一踩就頂死）
-CS_LEN_MAX = 72            # 封頂 ⇒ 光柵步數有界
-CS_DOT_LEN = 2             # ln ≤ 呢格 ⇒ 畫圓點唔畫線
-CS_LEN_EXT_STEP = 12       # [CS] ext= 取證桶寬（sf px /12 ⇒ 0..6）
-CS_G_MAG_SHIFT = 2         # §159 合矢量整數近似 |G| ≈ max + (min>>2)（唔准 sqrt／浮點）
+# ---- 幾何／推送帶（本檔只用嚟計「每幀成本」同中央淨空呢兩條賬；updateTelemetry 唔食）----
+#   ⚠ 呢批照抄係**改名陷阱**：固件把粒常數改名或刪走，下面 `ag_mirror_vs_firmware()`
+#     嘅殭屍欄就報，唔准靠人眼跟（同 CS 年代一條理）。
+AG_SCREEN = 466            # 面板邊長
+AG_C = 233                 # 圓心（HTML CENTER = 233，同板同制）
+AG_R_OUT = 212             # 落筆閘：圓盤外沿（`AG_R_OUT2` 係表達式 ⇒ 呢度唔抄，抄就係殭屍欄）
+AG_R_RING = 205            # 外圈陀螺環半徑（233−28）
+AG_R_RING2 = 206           # lineWidth 2 ⇒ 整數只能兩圈 ⇒ 推送帶恆等 2·206+1 行
+AG_TH_PER_DEG_Q16 = 182    # 65536/360 ⇒ 每度誤 0.022°，細過弦表 0.352° 量子
+AG_TICK_DEG = 15           # 24 條刻度
+AG_TICK_MAJOR_DEG = 45     # 8 條粗（deg%45==0）
+AG_R_TICK_OUT = 205        # 粗細共用外端（=環半徑，刻度由環向內生）
+AG_R_TICK_IN_MAJ = 193     # 粗刻度跨 12 px
+AG_R_TICK_IN_MIN = 199     # 幼刻度跨 6 px
+AG_TICK_W_MAJ = 2
+AG_LAD_N = 7               # 俯仰梯 −3..3
+AG_LAD_STEP_PX = 36
+AG_LAD_IN_MAJ = 86         # innerClearance ⇒ 中央淨空係**幾何**，唔係「畫咗再遮」
+AG_LAD_IN_WNG = 98         # 86+12
+AG_LAD_OUT_HOR = 173       # 155+18：地平線外端
+AG_LAD_OUT = 155           # outerLadder
+AG_LAD_TAPER = 10          # 外端隨 |step| 縮 10 px/級
+AG_LAD_DROP = 7            # 內端指向地平線嘅短豎
+AG_LAD_SKIP = 188          # |ladderY| > 233−45 ⇒ 呢一級唔畫（HTML 原條閘）
+AG_LAD_W_HOR = 2           # HTML 2.5/1.5 ⇒ 整數只能 2/1
+AG_LAD_W_WNG = 1
+AG_TIER_RING = 45          # HTML alpha 0.45 ⇒ 我哋只有「查表位置」，鐵律 4 唔准混合
+AG_TIER_WING = 55
+AG_TIER_BAR = 100          # 地平線＋粗刻度＝primary 實色
+AG_MINOR_MIN_LEVEL = 8     # 幼刻度（具名暗灰）喺淡入过半先至有
 
-# ---- 逐粒形態（全部由 dq 單調推出）----
-CS_LW_BASE = 2             # 線寬 = 2 + dq>>8 ⇒ 2..4 px
-CS_LI_BASE = 5             # 頭部亮度級 = 5 + dq>>6 ⇒ 7..15
-CS_DOT_CORE_BOOST = 3      # 圓點「亮核＋暈」抬級；§159 判據係 **t ≥ 2**（唔再係 lw≠0）
-CS_DOT_T1_Q8 = 192         # §159 帶界 256→192：dq < 呢格 ⇒ t=0（實心盒 3×3）
-CS_DOT_T2_Q8 = 384         # §159 帶界 512→384：dq ≥ 呢格 ⇒ t=2（5×5 盒＋四支暗暈臂，外接 7×7）
-                           # 中間帶 t=1 ⇒ 5×5 盒（核 3×3 ＋外圈收一級）
-
-# ---- 彎道剪切（整場斜切 ＋ §159 頭位橫向累積）----
-CS_TILT_K = 140            # shear_q8 = (g_lat·140)>>8 每郁 1 px（|dy|）嘅 X 位移；§159 90→140
-CS_TILT_MAX = 128          # 鉗 ±0.5 px/px（≈27°）；§159 起同時係橫向速度上限
-CS_LAT_SIGN = -1           # §159 出廠 −1＝「場行虛擬力方向」（右彎＝橫 G＋ ⇒ 場向左飄＋丝向右斜）
-
-# ---- 色調表（一刀決定成場青定紅雨）----
-CS_HOT_MIN_Q8 = 16         # §159：32→16 ⇒ 0.0625 G 就切熱表（食合矢量 ag，判詞③）
-CS_HOT_ON_POS_G = 1        # 1=加速都食熱表（照用家參考圖）；0=退回 §148 口徑
-CS_PUSH_MIN_MS = 33        # 自主補推最小間隔 ≈30 Hz
 
 # ============================================================================
-# §159 推算兜底**餵方**鏡像（照抄 NaviUI.cpp 星場段 `#if HUD_CYBERSTAR` 嗰一隻 block）
+# §159 推算兜底「餵方」鏡像（NaviUI.cpp 姿態環段，唔係 AeroGyro.cpp 嗰半邊）
 # ----------------------------------------------------------------------------
-# 點解餵方都要抄：用家判詞②「只有向前加速有 G force 反應」＋判詞③「20–30 km/h 轉彎完全
-#   冇反應」兩條嘅**修法都喺呢度**（raw76 橫向嗰欄構造上近零 ⇒ 由舵角＋車速補一份同刻度
-#   嘅數）。如果枱架只抄 CyberStarfield 嗰半邊，面板就會永遠食 raw76＝0 ⇒ 判詞③喺枱架
+# 點解餵方都要抄：用家板上判詞②「只有向前加速有 G force 反應」＋判詞③「20–30 km/h 轉彎
+#   完全冇反應」兩條嘅**修法都喺呢度**（raw76 橫向嗰欄構造上近零 ⇒ 由舵角＋車速補一份
+#   同刻度嘅數）。如果枱架只抄 AeroGyro 嗰半邊，面板就會永遠食 raw76=0 ⇒ 判詞③喺枱架
 #   構造上測唔到，用家上板先見到「有反應」——呢種「枱架講冇、板講有」嘅落差正正係紅線 8
 #   想殺死嘅嘢，所以餵方必抄。
-# ⚠ 命名刻咁用 **FB_*** 唔用 CS_*：呢批唔係 CyberStarfield.h 嘅欄（佢哋喺 NaviUI.h／
-#   FSD_STEER_CEIL_DEG），混入 CS_ 前綴會令 `cs_mirror_vs_firmware()` 以為要喺星場檔頭
-#   搵到佢哋 ⇒ 假 mismatch。對帳由第二條式（FB_MIRROR_PAIRS）獨立負責。
+#   §172 口徑：呢成組原本掛喺 CyberStarfield 名下去答呢三條判詞；粒子流已全面刪除，
+#   但**訊號來源嘅決定唔隨佢死**（承接者係姿態環）⇒ 欄名一律改食 AG_FB_*，物理式逐字唔改。
+# ⚠ 命名刻咁用 **FB_***／**GM_*** 唔用 AG_*：呢批唔係 AeroGyro.h 嘅欄（佢哋喺 NaviUI.h／
+#   NaviUI.cpp），加 AG_ 前綴會令 `ag_mirror_vs_firmware()` 以為要喺檔頭搵到佢哋 ⇒ 假 mismatch。
+#   對帳由第二條式（FB_MIRROR_PAIRS）獨立負責。
 # ============================================================================
 FB_LON_TIC_PER_MS = 849     # tic = Δv(km/h)·849/Δt(ms)（= Δv/3.6 /Δt·1000 /9.81 ·30 嘅整數式）
-FB_G_TIC = 30.0            # G → raw76 tic（同 CS_ACCEL_NUM_Q8/CS_ACCEL_DEN 嗰條刻度）
+FB_G_TIC = 30.0             # G → raw76 tic（同 AG_ACCEL_NUM_Q8/AG_ACCEL_DEN 嗰條刻度）
 FB_RAD_PER_DEG = 0.01745329252
 FB_G_ACCEL = 9.81
-GM_MIN_DT_MS = 50          # ⇄ NaviUI.h（Δv 樣本下限：低於呢度算唔到導數）
-GM_MAX_DT_MS = 500         # ⇄ NaviUI.h（Δt 上限：隔太耐嘅兩格唔准當「急加速」）
-GM_SAMPLE_HOLD_MS = 400    # ⇄ NaviUI.h（一次 Δv 嘅新鮮期，過咗 target 歸零）
-GM_STEER_RATIO = 10.3      # ⇄ NaviUI.h（方向盤齒比 ⇒ 前輪角）
-GM_WHEELBASE_M = 2.875     # ⇄ NaviUI.h（Model 3/Y 軸距）
+GM_MIN_DT_MS = 50           # ⇄ NaviUI.h（Δv 樣本下限：低於呢度算唔到導數）
+GM_MAX_DT_MS = 500          # ⇄ NaviUI.h（Δt 上限：隔太耐嘅兩格唔准當「急加速」）
+GM_SAMPLE_HOLD_MS = 400     # ⇄ NaviUI.h（一次 Δv 嘅新鮮期，過咗 target 歸零）
+GM_STEER_RATIO = 10.3       # ⇄ NaviUI.h（方向盤齒比 ⇒ 前輪角）
+GM_WHEELBASE_M = 2.875      # ⇄ NaviUI.h（Model 3/Y 軸距）
 FSD_STEER_CEIL_DEG = 360.0  # ⇄ NaviUI.cpp（訊號衛生閘；本批**只借用**，唔碰光毯幾何＝紅線 3）
 
 
-def cs_fallback_state() -> dict:
+def ag_fallback_state() -> dict:
     """固件嗰五隻 static 變數嘅鏡像容器（面板每次 Start／連接要 reset 一次）。"""
     return {"v_prev": -1, "v_seen_ms": 0, "lon": 0, "lon_ms": 0, "lat": 0}
 
 
-def cs_fallback_tics(st, speed_kmh, gear, steer_deg, now_ms):
+def ag_fallback_tics(st, speed_kmh, gear, steer_deg, now_ms):
     """§159 推算兜底：回 (fb_lon_tic, fb_lat_tic)，單位同 raw76 兩欄（÷30≈G）。
     st 當固件嘅 static（跨幀持有）⇒ 面板每 tick 帶同一份跑，唔准每次新建。
-    ⚠ 呢度只算**輸入**：仲裁（一次取大）＋EMA 全部留喺 CsGPMirror，度兩次 EMA＝τ 翻倍。
+    ⚠ 呢度只算**輸入**：仲裁（一次取大）＋EMA 全部留喺 AgGPMirror，度兩次 EMA＝τ 翻倍。
     ⚠ 縱向係「衝量」（車速欄整數 km/h）⇒ 過咗新鮮期必須歸零，唔准講成持續 G；
       橫向係「連續量」⇒ 每幀照算（穩態過彎舵角恆定，用「有冇變化」判新會構造上誤殺）。"""
     if gear != "D":
@@ -423,9 +425,9 @@ def cs_fallback_tics(st, speed_kmh, gear, steer_deg, now_ms):
     g_lat = clampi(v_mps * v_mps *
                    math.tan((s / GM_STEER_RATIO) * FB_RAD_PER_DEG) /
                    (GM_WHEELBASE_M * FB_G_ACCEL), -3.0, 3.0)
-    #   符號口徑（餵方定義，星場唔再反）：舵角＋＝向右彎＝橫 G＋；出廠 CS_LAT_SIGN=−1
-    #   ⇒ 場向左飄＝「行虛擬力方向」。⚠ C 做嘅係 `(int8_t)(g*30.0f)`＝向零截斷 ⇒ int() 同式。
-    st["lat"] = 0 if v < CS_FB_MIN_SPEED_KMH else int(g_lat * FB_G_TIC)
+    #   符號口徑（餵方定義，環唔再反）：舵角＋＝向右彎＝橫 G＋；翻向由 AG_LAT_SIGN 一粒管。
+    #   ⚠ C 做嘅係 `(int8_t)(g*30.0f)`＝向零截斷 ⇒ int() 同式。
+    st["lat"] = 0 if v < AG_FB_MIN_SPEED_KMH else int(g_lat * FB_G_TIC)
     return st["lon"], st["lat"]
 
 
@@ -433,23 +435,23 @@ def cs_fallback_tics(st, speed_kmh, gear, steer_deg, now_ms):
 # 鏡像常數 ⇄ 固件 `#define` 逐格對帳（把上面嗰份「改咗固件就要跟住改」嘅註解紀律
 #   收做 `--selfcheck` 一條硬閘）
 # ----------------------------------------------------------------------------
-# 點解要機械化和解：上面成批 CS_* 係固件常數嘅**第二份抄手**，而面板 sf／flow／剪切
+# 點解要機械化和解：上面成批 AG_* 係固件常數嘅**第二份抄手**，而面板 pitch／bank／色表
 #   全部由佢哋派生 ⇒ 固件郁咗一粒常數、呢度冇跟，枱架就照錯嘅常數吐「預測值」，用家
-#   攞住錯嘅預期去對板上 `[CS]` ⇒ 錯嘅判詞比冇判詞更糟（同 V1 `temp_line()` 改口徑
+#   攞住錯嘅預期去對板上 `[AG]` ⇒ 錯嘅判詞比冇判詞更糟（同 V1 `temp_line()` 改口徑
 #   嗰條紀律同一樣）。舊寫法只靠人眼逐行睇註解，呢度改做 selfcheck 即時讀返固件檔頭。
-# ⚠ 正則只收「值係純整數字面量」嘅 #define：`(226 * 226)`／`((v) >> 8)` 呢類表達式一律
+# ⚠ 正則只收「值係純整數字面量」嘅 #define：`(212 * 212)`／`((v) >> 8)` 呢類表達式一律
 #   唔收 ⇒ 寧可少比一格，唔准比分錯格（收錯值就係假對帳，仲壞過冇對帳）。
 # ============================================================================
-CS_DEFINE_RE = re.compile(
-    r'^\s*#\s*define\s+(CS_[A-Z0-9_]+)\s+\(?\s*([+-]?\d+)[uUlL]?\s*\)?\s*(?://.*)?$',
+AG_DEFINE_RE = re.compile(
+    r'^\s*#\s*define\s+(AG_[A-Z0-9_]+)\s+\(?\s*([+-]?\d+)[uUlL]?\s*\)?\s*(?://.*)?$',
     re.M)
-# 幀距鉗位喺固件係**字面量**（`updateTelemetry()` 入面 `cs_clampi((int)dt, 8, 250)`，
+# 幀距鉗位喺固件係**字面量**（`updateTelemetry()` 入面 `ag_clampi((int)dt, 8, 250)`，
 #   冇 #define）⇒ 呢兩粒要食多一條式先至對得到帳。
-CS_DT_CLAMP_RE = re.compile(
-    r'cs_clampi\(\s*\(\s*int\s*\)\s*dt\s*,\s*(\d+)\s*,\s*(\d+)\s*\)')
-# §159 餵方（NaviUI）刻度：同一條紀律、多兩條式（int 帶 u 後綴／float 帶 f 後綴都要收）。
+AG_DT_CLAMP_RE = re.compile(
+    r'ag_clampi\(\s*\(\s*int\s*\)\s*dt\s*,\s*(\d+)\s*,\s*(\d+)\s*\)')
+# §159 餵方（NaviUI 姿態環段）刻度：同一條紀律、多兩條式（int 帶 u 後綴／float 帶 f 後綴都要收）。
 #   ⚠ 呢度**容許** float 係有條件嘅：GM_STEER_RATIO／GM_WHEELBASE_M 喺固件就係浮點，
-#     鏡像照抄做 float，比對用 1e-9 絕對差；唔准借此放寬上面 CS_* 嗰條「只收整數」閘。
+#     鏡像照抄做 float，比對用 1e-9 絕對差；唔准借此放寬上面 AG_* 嗰條「只收整數」閘。
 #   ⚠ 每粒常數**各自一條式**（名入喺 pattern 度）：用一條通用式 search 會命中檔頭任何
 #     一個 `#define X 1.5f`，嗰種「對到帳」係假嘅（比唔到實名就係冇對過）。
 FB_MIRROR_PAIRS = (("GM_MIN_DT_MS", "int"), ("GM_MAX_DT_MS", "int"),
@@ -465,44 +467,44 @@ def fw_navi_def_re(name: str, kind: str):
                       r'\s+\(?\s*([+-]?\d+(?:\.\d+)?)f?\s*\)?\s*(?://.*)?$', re.M)
 
 
-def load_fw_cs_defines(path: Path) -> dict:
-    """name -> int：固件 `CyberStarfield.h` 嘅純整數 `#define CS_*`。攞唔到檔就回空表
+def load_fw_ag_defines(path: Path) -> dict:
+    """name -> int：固件 `AeroGyro.h` 嘅純整數 `#define AG_*`。攞唔到檔就回空表
     （空表由 selfcheck 嗰邊嘅覆蓋下限閘住，唔准默默變「全部通過」）。"""
     try:
         txt = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return {}
-    return {m.group(1): int(m.group(2)) for m in CS_DEFINE_RE.finditer(txt)}
+    return {m.group(1): int(m.group(2)) for m in AG_DEFINE_RE.finditer(txt)}
 
 
-def cs_mirror_vs_firmware():
+def ag_mirror_vs_firmware():
     """回 (對帳格數, 唔啱清單 [(欄名, 鏡像值, 固件值)], 殭屍欄清單)。
     ⚠ 格數必須一齊回傳畀 selfcheck 釘下限：正則失效／檔頭改結構 ⇒ 共同欄為零 ⇒
       「冇 mismatch」構造上會假 OK（同 §158「讀取證面前先設護欄」一口徑）。"""
-    fw = load_fw_cs_defines(REPO_ROOT / "src" / "CyberStarfield.h")
+    fw = load_fw_ag_defines(REPO_ROOT / "src" / "AeroGyro.h")
     mirror = {k: v for k, v in globals().items()
-              if k.startswith("CS_") and isinstance(v, int) and not isinstance(v, bool)}
+              if k.startswith("AG_") and isinstance(v, int) and not isinstance(v, bool)}
     shared = sorted(set(mirror) & set(fw))
     bad = [(k, mirror[k], fw[k]) for k in shared if mirror[k] != fw[k]]
     n = len(shared)
     try:
-        cpp = (REPO_ROOT / "src" / "CyberStarfield.cpp").read_text(
+        cpp = (REPO_ROOT / "src" / "AeroGyro.cpp").read_text(
             encoding="utf-8", errors="replace")
     except OSError:
         cpp = ""
-    m = CS_DT_CLAMP_RE.search(cpp)
+    m = AG_DT_CLAMP_RE.search(cpp)
     if m:
         n += 2
-        if int(m.group(1)) != CS_FRAME_DT_MIN:
-            bad.append(("CS_FRAME_DT_MIN", CS_FRAME_DT_MIN, int(m.group(1))))
-        if int(m.group(2)) != CS_FRAME_DT_MAX:
-            bad.append(("CS_FRAME_DT_MAX", CS_FRAME_DT_MAX, int(m.group(2))))
+        if int(m.group(1)) != AG_FRAME_DT_MIN:
+            bad.append(("AG_FRAME_DT_MIN", AG_FRAME_DT_MIN, int(m.group(1))))
+        if int(m.group(2)) != AG_FRAME_DT_MAX:
+            bad.append(("AG_FRAME_DT_MAX", AG_FRAME_DT_MAX, int(m.group(2))))
     # 鏡像有、固件 #define 冇嘅欄名（固件改名／刪咗粒常數，而呢度照抄舊值）：
     #   呢啲欄對唔住數（唔喺 shared 入面），所以要另外回傳，唔准靠「唔比較」當無事發生。
-    orphan = sorted(set(mirror) - set(fw) - {"CS_FRAME_DT_MIN", "CS_FRAME_DT_MAX"})
+    orphan = sorted(set(mirror) - set(fw) - {"AG_FRAME_DT_MIN", "AG_FRAME_DT_MAX"})
     # —— §159 餵方對帳（第二條式）：兜底估算器嘅刻度住喺 **NaviUI.h／NaviUI.cpp**，
-    #   唔係星場檔頭 ⇒ 食多一條 float 都收嘅式，逐粒實名釘住。餵方郁咗而呢度冇跟，
-    #   枱架就會吐一個板上永遠唔會出現嘅 fb_lat ⇒ 判詞③嘅驗證直接失效。
+    #   唔係姿態環檔頭 ⇒ 食多一條 float 都收嘅式，逐粒實名釘住。餵方郁咗而呢度冇跟，
+    #   枱架就會吐一個板上永遠唔會出現嘅 fb_lat ⇒ 判詞③（彎道有冇反應）嘅驗證直接失效。
     navi_txt = ""
     for rel in ("src/NaviUI.h", "src/NaviUI.cpp"):
         try:
@@ -523,6 +525,151 @@ def cs_mirror_vs_firmware():
     return n, bad, orphan
 
 
+# ============================================================================
+# 跨模組色值零重疊閘（§168 硬閘机械化，§170 補帳）
+# ----------------------------------------------------------------------------
+# 三粒 direct-fb 場作者（AG 姿態環／BG 雷達／CF 充電向心場）嘅 self-erase 判據都係
+#   「`*px == 上幀呢度畫嘅色` 先擦」⇒ 兩張色表只要有**一格同值**，喺檔位交替／淡入淡出
+#   重疊嘅窗口就會擦走別人啱啱畫咗嘅一筆（§152 條碼堆積同一類根因，唔係审美問題）。
+#   呢條規則已經實際踩過兩手：§168 舊稿 0x0861 正好 == BG_LUT[UNKNOWN][3]、§170 規格書
+#   0x47FF 正好 == 星場青表末格——兩手都靠目測先食到。
+# ⚠ `src/ChargeEnergyField.h` 檔頭白纸黑字寫「由 tools/hud_simulator_v2.py 嘅 [CF] 色閘
+#   逐格對帳，唔准靠目測」，而呢條閘本檔之前構造上唔存在 ⇒ 固件嗰邊嘅承諾唔係證據，
+#   本批把佢補做返一条真閘（照 `ag_mirror_vs_firmware()`／V1 `led_mirror_vs_firmware()`
+#   同一口徑：註解紀律收做 `--selfcheck` 硬閘）。
+# ⚠ 正則只收**具名色表**（`s_lut_*`／`BG_LUT*` 陣式 ＋ `*_COLOR*` #define）：呢三檔同時
+#   住埋 BLE company ID（0x004C…）、NimBLE UUID（0xFE95…）、xorshift 種子（0x9E3779B9）
+#   呢類唔係色嘅字面量，淨掃「檔內全部 0xNNNN」會砌出假重疊；`(?![0-9A-Fa-f])` 又係
+#   必需——否則 0xFFFFFFFF 會俾人當佢含 0xFFFF（= BG 激發白）而報錯。
+# ⚠ 覆蓋格數要一齊畀 selfcheck 釘下限＋表名改冇人要講：正則失效 ⇒「零重疊」會構造性
+#   假 OK（照 §158「讀取證面前先設護欄」口徑）。
+# ⚠ §172：CS 嗰條「兩張表同值但憑證食表號」嘅豁免連同 CyberStarfield 一齊刪走；
+#   AeroGyro 四張表 64 格＋具名幼刻度 `AG_MINOR_COLOR` 一律**互唔同值**（檔頭白纸黑字
+#   嘅宣稱），呢條就係將該宣稱机械化 ⇒ AG 入 `PALETTE_INTRA_CHECKED`，唔准留豁免。
+# ============================================================================
+FW_COLOR_ARRAY_RE = re.compile(
+    r'\b((?:s_lut_\w+|BG_LUT\w*))\b\s*(?:\[[^\]]*\])*\s*=\s*\{(.*?)\};', re.S)
+FW_COLOR_DEFINE_RE = re.compile(
+    r'^\s*#\s*define\s+((?:BG|CF|AG)_[A-Z0-9_]*COLOR[A-Z0-9_]*)\s+\(?\s*(0x[0-9A-Fa-f]{4})'
+    r'\s*\)?\s*(?://.*)?$',
+    re.M)
+FW_HEX16_RE = re.compile(r'0x([0-9A-Fa-f]{4})(?![0-9A-Fa-f])')
+
+# 模組 -> 要掃嘅 src 檔（新增一場就要喺呢度加檔名；表名本身靠正則食，唔抄死）
+FIELD_PALETTE_SRC = {
+    "AG": ("AeroGyro.cpp", "AeroGyro.h"),
+    "BG": ("BleGalaxyRadar.cpp", "BleGalaxyRadar.h"),
+    "CF": ("ChargeEnergyField.cpp", "ChargeEnergyField.h"),
+}
+# 需要「表同表都唔准同值」嘅模組（無表號憑證 ⇒ 只認色）：BG 結清食 (brand, level,
+#   excite) 重算、CF 食 (table, li) 但跨表同值照樣撞 ⇒ 兩邊都校；AG 四張表嘅檔頭宣稱
+#   本身就係「65 格全部互唔同值」⇒ 照校（宣稱寫咗就要有閘，唔准當审美註解）。
+PALETTE_INTRA_CHECKED = ("BG", "CF", "AG")
+
+
+def field_palettes_vs_firmware():
+    """回 (每模組 (具名表數, 色格數), 撞色清單 [(類別, "0xNNNN", [(模組, 表名, 索引)…])],
+    讀唔到／無表嘅模組清單)。唔連板、唔開串口，只讀 src/。"""
+    spots = {}           # color -> [(mod, table, idx)]
+    counts = {}          # mod -> (具名表數, 色格數)
+    missing = []
+    for mod, files in FIELD_PALETTE_SRC.items():
+        tables = {}
+        seen_any = False
+        for fn in files:
+            try:
+                txt = (REPO_ROOT / "src" / fn).read_text(encoding="utf-8",
+                                                          errors="replace")
+            except OSError:
+                continue
+            for m in FW_COLOR_ARRAY_RE.finditer(txt):
+                tables.setdefault(m.group(1), []).extend(
+                    int(h, 16) for h in FW_HEX16_RE.findall(m.group(2)))
+            for m in FW_COLOR_DEFINE_RE.finditer(txt):
+                tables.setdefault(m.group(1), []).append(int(m.group(2), 16))
+            if tables:
+                seen_any = True
+        if not seen_any:
+            missing.append(mod)
+            continue
+        counts[mod] = (len(tables), sum(len(c) for c in tables.values()))
+        for tname, cols in tables.items():
+            for i, c in enumerate(cols):
+                spots.setdefault(c, []).append((mod, tname, i))
+    bad = []
+    for c, owners in sorted(spots.items()):
+        mods = {o[0] for o in owners}
+        if len(mods) > 1:
+            bad.append(("跨模組", f"0x{c:04X}", sorted(owners)))
+        elif owners[0][0] in PALETTE_INTRA_CHECKED and len(owners) > 1:
+            bad.append(("同模組跨表", f"0x{c:04X}", sorted(owners)))
+    return counts, bad, missing
+
+
+# ============================================================================
+# §170 雷達 want-on 仲裁（現讀固件四條線索，唔准喺工具抄第二份 1..5）
+# ----------------------------------------------------------------------------
+# 固件路徑：`NaviUI.cpp` 唯一呼叫點把 `charge_view_active(car)` 當第三粒參數落入
+#   `BleGalaxyRadar::updateFrame()`，而 `BleGalaxyRadar.cpp` 得返
+#   `s_gear_p = (gear == 'P' && !charging)` ⇒ **充電態會令雷達讓路**（`p=0`／`alive=0`／
+#   `tier=0/0/0`）。呢個形態喺板上同「渲染壞咗」一模一樣（§168 枱架第一輪就食過注入
+#   餓死雷達嗰條），而充電欄係第二條出口 ⇒ 判詞唔講清楚就係錯判詞。
+# 「安全 chargeStatus 值集」由固件推落嚟，唔准硬編 0：`Raw76Codec.cpp` 有兩條閘
+#   （`chargeStatusCode=(cs<=5)?cs:0xFF` 同 `isChargingNow=(cs>=2)`）⇒ 6/7 唔喺 1..5 但
+#   經 `isChargingNow` 照樣算充電中。邊格安全要固件答，唔係本檔記憶。
+# ============================================================================
+BG_CHARGE_CALL_RE = re.compile(
+    r'BleGalaxyRadar::updateFrame\(\s*\(uint8_t\)\s*car\.gear\s*,\s*\w+\s*,\s*'
+    r'(\w+)\(\s*car\s*\)')
+BG_GEAR_P_RE = re.compile(r"s_gear_p\s*=\s*\(\s*gear\s*==\s*'(.)'\s*&&\s*!charging\s*\)")
+CHARGE_VIEW_ACTIVE_RE = re.compile(
+    r'charge_view_active\(\s*const\s+\w+\s*&\s*\w+\s*\)\s*\{\s*return\s+'
+    r'(\w+(\.isChargingNow)?)\s*\|\|\s*\(\s*car\.chargeStatusCode\s*>=\s*(\d+)u\s*&&\s*'
+    r'car\.chargeStatusCode\s*<=\s*(\d+)u\s*\)')
+CODEC_CHARGE_CODE_RE = re.compile(
+    r'car\.chargeStatusCode\s*=\s*\(\s*s\.chargeStatus\s*<=\s*(\d+)\s*\)\s*\?\s*'
+    r's\.chargeStatus\s*:\s*(0x[0-9A-Fa-f]+)')
+CODEC_CHARGING_NOW_RE = re.compile(
+    r'car\.isChargingNow\s*=\s*\(\s*s\.chargeStatus\s*>=\s*(\d+)\s*\)')
+
+
+def bg_want_on_from_firmware():
+    """回 (活躍檔位字母, 讓路嘅 chargeStatus 值 frozenset, 安全值 frozenset)。
+
+    任何一條線索讀唔到即抛 ValueError：默默回空集合會將「未對帳」講成「冇任何值擋到雷達」
+    ＝假綠（照 §158「讀取證面前先設護欄」口徑）。"""
+    nav = (REPO_ROOT / "src" / "NaviUI.cpp").read_text(encoding="utf-8", errors="replace")
+    radar = (REPO_ROOT / "src" / "BleGalaxyRadar.cpp").read_text(encoding="utf-8",
+                                                                  errors="replace")
+    codec = (REPO_ROOT / "src" / "Raw76Codec.cpp").read_text(encoding="utf-8",
+                                                             errors="replace")
+    call = BG_CHARGE_CALL_RE.search(nav)
+    gate = BG_GEAR_P_RE.search(radar)
+    active = CHARGE_VIEW_ACTIVE_RE.search(nav)
+    code = CODEC_CHARGE_CODE_RE.search(codec)
+    now = CODEC_CHARGING_NOW_RE.search(codec)
+    missing = [n for n, m in (("updateFrame 充電參數呼叫點", call),
+                              ("s_gear_p want-on 閘", gate),
+                              ("charge_view_active 判準", active),
+                              ("codec chargeStatusCode 閘", code),
+                              ("codec isChargingNow 閘", now)) if m is None]
+    if missing:
+        raise ValueError(f"固件線索讀唔到：{'／'.join(missing)}")
+    code_max, code_unk = int(code.group(1)), int(code.group(2), 16)
+    now_min = int(now.group(1))
+    lo, hi = int(active.group(3)), int(active.group(4))
+    width = v1.FIELDS["chargeStatus"][1]          # 欄寬由位表現讀（唔抄 3 bit／0..7）
+    block, safe = set(), set()
+    for cs in range(1 << width):
+        charging = (cs >= now_min) or (lo <= (cs if cs <= code_max else code_unk) <= hi)
+        (block if charging else safe).add(cs)
+    return gate.group(1), frozenset(block), frozenset(safe)
+
+
+# 雷達 tab「P 檔預設」一齊落嘅欄位（唔准只設檔位＋車速：§170 之後充電欄都係 want-on 條件）
+BG_PRESET_FIELDS = {"gear": "P", "uiSpeed": 0, "chargeStatus": 0, "$sim_kw": 0.0}
+
+
 def cdiv(a, b):
     """C 語言整數除法（向零截斷）。Python // 係 floor ⇒ 負數會錯（例如
     -896//15=-60 而 gcc 俾 -59），呢度構造上唔准同固件行分岔。"""
@@ -534,11 +681,57 @@ def clampi(v, lo, hi):
     return lo if v < lo else (hi if v > hi else v)
 
 
-class CsGPMirror:
-    """CyberStarfield §159 嘅 G／流速／丝長／剪切／色表鏡像。內部全程整數（同固件一樣），
-    float 只准喺「顯示換算」出現。update() 語義＝固件 updateTelemetry 嘅物理段。
-    ⚠ 呢度冇「消失點／vz／streak_f(0..200 係數)」——嗰三條屬於已刪嘅徑向模型：
-      平行剪切場得返 vy（帶號流速）＋ L（合矢量 |G|）＋ shear（橫 G：斜度＋頭位橫漂）三條。"""
+def ag_luts_from_firmware():
+    """現讀 `src/AeroGyro.cpp` 四張 16 級實色表（name -> [16 個 RGB565 int]）。
+    呢度唔准喺本檔抄色值：色就係 `field_palettes_vs_firmware()` 嗰三粒模組嘅色賬，
+    抄一份變第二份真相，而失效形態係「面板吐嘅預測色同板上唔同，用家以為固件錯咗」。
+    讀唔到（表名改／檔冇）⇒ 回空表，由调用端（tab 嗰格）老實講「讀唔到」，唔准默默當全暗。"""
+    try:
+        txt = (REPO_ROOT / "src" / "AeroGyro.cpp").read_text(encoding="utf-8",
+                                                              errors="replace")
+    except OSError:
+        return {}
+    out = {}
+    for m in FW_COLOR_ARRAY_RE.finditer(txt):
+        cols = [int(h, 16) for h in FW_HEX16_RE.findall(m.group(2))]
+        if len(cols) >= AG_LEVELS:               # 只收真色表（唔收 `s_lut[4]` 嗰張 pointer 表）
+            out[m.group(1)] = cols[:AG_LEVELS]
+    return out
+
+
+def ag_tier_index(top, tier):
+    """固件 `ag_clampi((top * tier) / 100, 0, AG_LEVELS-1)`（top = level−1；全正 ⇒ / 同 // 一致）。"""
+    return clampi((int(top) * int(tier)) // 100, 0, AG_LEVELS - 1)
+
+
+_AG_LUT_BY_FAM = ("s_lut_cyan", "s_lut_green", "s_lut_amber", "s_lut_red")
+
+
+def ag_frame_colors(level, fam):
+    """回 (粗, 翼, 環) 三格色值；讀唔到表／level<1 ⇒ None（面板要講「讀唔到」，唔准當 0x0000）。
+    ⚠ 四張表嘅**順序**呢度係鏡像；表名改咗就回 None，由面板講出嚟（唔准抄死色值頂數）。"""
+    if level < 1:
+        return None
+    luts = ag_luts_from_firmware()
+    name = _AG_LUT_BY_FAM[fam] if 0 <= fam < len(_AG_LUT_BY_FAM) else None
+    lut = luts.get(name)
+    if lut is None:
+        return None
+    top = level - 1
+    return (lut[ag_tier_index(top, AG_TIER_BAR)],
+            lut[ag_tier_index(top, AG_TIER_WING)],
+            lut[ag_tier_index(top, AG_TIER_RING)])
+
+
+class AgGPMirror:
+    """AeroGyro §172 嘅 G→姿態／色表鏡像。內部全程整數（同固件一樣），float 只准喺「顯示換算」。
+    update() 語義＝固件 `AeroGyro::updateTelemetry()` 嘅**全部**賬：幀距鉗 → 淡入/淡出 →
+    G EMA → 姿態映射（奇函數）→ |G|² 色表。呢個模組同 CS 最大嘅分別：形態就係
+    f(bank, pitch, level, fam) 嘅純函數 ⇒ 冇池、冇隨機、冇逐粒狀態，賬得返四粒。
+    ⚠ 冇 speed 參數——規格書 `drawMode7AeroGyro()` 構造上唔食車速（selfcheck 閘 7a 直接釘
+      呢條結構）：為咗「接線似啲」補粒假輸入，就係把 §158 已刪嘅第二條車速賬搬返入嚟。"""
+
+    FAM_NAMES = ("青", "綠（回收）", "琥珀", "紅")
 
     def __init__(self):
         self.reset()
@@ -547,131 +740,95 @@ class CsGPMirror:
         self.level = 0                 # init()（完全退場後由零起手）
         self.g_lon_q8 = 0
         self.g_lat_q8 = 0
-        self.eff_lon_q8 = 0            # 仲裁後嘅縱向目標（[CS] el= 來源）
-        self.eff_lat_q8 = 0            # 仲裁後嘅橫向目標（[CS] er= 來源）
-        self.raw_lon_q8 = 0            # raw76 落屏後、仲裁**之前**（[CS] rl= 來源）
-        self.raw_lat_q8 = 0            # 同上（[CS] rr=）⇒ 面板比 eff 就知邊個上位
-        self.flow_q8 = CS_FLOW_BASE_Q8  # |vy| 大小（selfcheck 舊欄名照用）
-        self.flow_sgn = 1              # §159 Y 方向：+1=向下掃（加速／零 G）、−1=向上
-        self.vy_q8 = CS_FLOW_BASE_Q8   # 帶號流速（固件 s_vy_q8 同義）
-        self.len_px = 0                # s_streak_f：深度 1.0 時嘅丝長 px（0..CS_LEN_MAX）
-        self.shear_q8 = 0              # s_shear：每郁 1 px 嘅 X 位移（Q8，斜度＋橫漂同源）
-        self.hot = 0                   # s_hot：0=青表 1=熱表（紅雨）
-        self.v_q8 = 0                  # 車速 m/s Q8（只入流速大小，構造上唔准入丝長）
-        self.ag_q8 = 0                 # 合矢量 |G| 近似（丝長＋色表共同來源）
-        self.fb_lon_q8 = 0             # 推算兜底（set_g_fallback 嘅鏡像欄）
-        self.fb_lat_q8 = 0
-        self.brake_hold_left_ms = 0
-        self._acc_on = 0               # static acc（入/出各一隻，固件同款）
-        self._acc_off = 0
-        self.now_ms = 0                # 內部假時計（劇本引擎餵實際 dt）
+        self.eff_lon_q8 = 0            # §159 仲裁**之後**、EMA **之前**＝固件 s_eff_lon_q8
+        self.eff_lat_q8 = 0
+        self.now_ms = 0                # 餵方（ag_fallback_tics）要用絕對時間，同面板 tick 同步遞增
+        self.bank_q16 = 0              # Q16 環形角（0..65535 ≡ 0°..360°）＝固件 s_bank_q16
+        self.pitch_px = 0              # 本幀俯仰偏移 px＝固件 s_pitch_px
+        self.fam = 0                   # 0=青 1=綠 2=琥珀 3=紅＝固件 s_fam
+        self._acc_on = 0               # 淡入 dt 累積器（固件檔層 s_fade_acc；唔准函數內 static
+        self._acc_off = 0              #   ⇒ init() 清唔到就係跨運行非確定性，host 閘⑧食過呢手）
 
-    def set_g_fallback(self, fb_lon_tic, fb_lat_tic):
-        """§159 推算兜底餵口（固件 `CyberStarfield::set_g_fallback` 逐字抄手）。單位同 raw76
-        兩欄（tic，÷30≈G）；符號語義喺餵方已定義（正＝加速／向右彎）⇒ ⚠ 呢度唔食
-        CS_ACCEL_*_SIGN（嗰兩粒只校 raw76 總線落屏符號，A/B 收口時郁佢哋、唔准郁餵方）。"""
-        self.fb_lon_q8 = clampi(cdiv(int(fb_lon_tic) * CS_ACCEL_NUM_Q8, CS_ACCEL_DEN),
-                               -CS_G_CEIL_Q8, CS_G_CEIL_Q8)
-        self.fb_lat_q8 = clampi(cdiv(int(fb_lat_tic) * CS_ACCEL_NUM_Q8, CS_ACCEL_DEN),
-                               -CS_G_CEIL_Q8, CS_G_CEIL_Q8)
+    @staticmethod
+    def _odd(disp, k):
+        """固件 `ag_odd()`：先取幅度、後還符號。
+        ⚠ 唔准直接 `(disp·k)>>8`：算術右移向下取整 ⇒ 負半邊多 1 格，而 HTML mode 7 兩條映射
+          本身就係奇函數 ⇒ 「左右唔對稱」係實作偏差唔係規格（host 閘⑥實測 pitch 跑到 −83..+82）。"""
+        mag = (abs(int(disp)) * int(k)) >> 8
+        return -mag if disp < 0 else mag
 
-    def update(self, speed_kmh, gear, accel_lon, accel_lat, dt_ms,
-               fb_lon=None, fb_lat=None):
-        """gear 傳 'D'/'P'/'R'/'N' 名稱；accel_* 傳 raw8（÷30≈G 嗰套刻度）。
-        fb_* 傳推算兜底 tic；None ⇒ 沿用上一幀（固件 s_fb_* 係 static，同款口徑）。
+    def update(self, gear, accel_lon, accel_lat, dt_ms, fb_lon=0, fb_lat=0):
+        """gear 傳 'D'/'P'/'R'/'N' 名稱；accel_* 傳 raw8（÷30≈G 嗰套刻度）；
+        fb_* 傳 §159 推算兜底 tic（同 raw76 完全同一條刻度；唔餵就係 0＝舊形態）。
         回傳自身狀態供顯示；唔回傳副本 ⇒ 面板讀就讀呢個物件（一份真相）。"""
-        dt = clampi(int(dt_ms), CS_FRAME_DT_MIN, CS_FRAME_DT_MAX)
+        dt = clampi(int(dt_ms), AG_FRAME_DT_MIN, AG_FRAME_DT_MAX)
         self.now_ms += dt
         # —— 淡入/淡出（非 D ⇒ 只郁 level，唔算物理）——
         want_on = (gear == "D")        # 固件比較嘅係 'D'（car.gear 落嚟口徑同 V1 面板）
         if want_on:
-            if self.level < CS_LEVELS:
+            if self.level < AG_LEVELS:
                 self._acc_on += dt
-                while self._acc_on >= 1000 // CS_FADE_STEP_PER_S and self.level < CS_LEVELS:
-                    self._acc_on -= 1000 // CS_FADE_STEP_PER_S
+                while self._acc_on >= 1000 // AG_FADE_STEP_PER_S and self.level < AG_LEVELS:
+                    self._acc_on -= 1000 // AG_FADE_STEP_PER_S
                     self.level += 1
         elif self.level > 0:
             self._acc_off += dt
-            while self._acc_off >= 1000 // CS_FADE_STEP_PER_S and self.level > 0:
-                self._acc_off -= 1000 // CS_FADE_STEP_PER_S
+            while self._acc_off >= 1000 // AG_FADE_STEP_PER_S and self.level > 0:
+                self._acc_off -= 1000 // AG_FADE_STEP_PER_S
                 self.level -= 1
-            if self.level == 0:        # 完全退場：釋放跟隨器＋場形態
+            if self.level == 0:        # 完全退場：釋放跟隨器＋姿態形態＋仲裁簿記
                 self.g_lon_q8 = 0
                 self.g_lat_q8 = 0
-                self.brake_hold_left_ms = 0
-                self.hot = 0
-                self.shear_q8 = 0
-                self.ag_q8 = 0
-        if self.level == 0:            # 退場中唔算物理（省電），鏡像照跟
-            self.flow_q8 = CS_FLOW_BASE_Q8
-            self.flow_sgn = 1
-            self.vy_q8 = CS_FLOW_BASE_Q8
-            self.len_px = 0
+                self.eff_lon_q8 = 0
+                self.eff_lat_q8 = 0
+                self.bank_q16 = 0
+                self.pitch_px = 0
+                self.fam = 0
+        if self.level == 0:            # 退場中唔算物理（固件同款早返；擦殘影係 present() 嗰邊嘅賬）
             return self
-        # —— §159 G 來源：raw76 真值優先 ＋ 推算兜底，**一次取大**仲裁 ——
-        #   ⚠ 唔准相加（雙重計數）／唔准平均（拖慢跟手）⇒ 一條式收晒。
-        raw_lon = clampi(cdiv(int(accel_lon) * CS_ACCEL_LON_SIGN * CS_ACCEL_NUM_Q8,
-                              CS_ACCEL_DEN), -CS_G_CEIL_Q8, CS_G_CEIL_Q8)
-        raw_lat = clampi(cdiv(int(accel_lat) * CS_ACCEL_LAT_SIGN * CS_ACCEL_NUM_Q8,
-                              CS_ACCEL_DEN), -CS_G_CEIL_Q8, CS_G_CEIL_Q8)
-        #   存低嗰兩份「邊個食住」先至答得出（[CS] rl=/rr= 同 el=/er= 就係為呢個而設）：
-        #   仲裁結果唔係 raw ⇒ 就係兜底上位，面板／selfcheck 一律直接比 q8，唔准再判一次。
-        self.raw_lon_q8 = raw_lon
-        self.raw_lat_q8 = raw_lat
-        if fb_lon is not None:
-            self.fb_lon_q8 = clampi(cdiv(int(fb_lon) * CS_ACCEL_NUM_Q8, CS_ACCEL_DEN),
-                                    -CS_G_CEIL_Q8, CS_G_CEIL_Q8)
-        if fb_lat is not None:
-            self.fb_lat_q8 = clampi(cdiv(int(fb_lat) * CS_ACCEL_NUM_Q8, CS_ACCEL_DEN),
-                                    -CS_G_CEIL_Q8, CS_G_CEIL_Q8)
-        al_r, al_f = abs(raw_lon), abs(self.fb_lon_q8)
-        aa_r, aa_f = abs(raw_lat), abs(self.fb_lat_q8)
-        #   判據：|raw76| 夠格（≥ CS_FB_MIN_Q8）⇒ 食真值；否側只要兜底唔細過真值就上位。
-        self.eff_lon_q8 = raw_lon if (al_r >= CS_FB_MIN_Q8 or al_f <= al_r) else self.fb_lon_q8
-        self.eff_lat_q8 = raw_lat if (aa_r >= CS_FB_MIN_Q8 or aa_f <= aa_r) else self.fb_lat_q8
-        lon_t, lat_t = self.eff_lon_q8, self.eff_lat_q8
-        # —— 熱調保持窗：食仲裁**之後**嘅目標（旧版食 accel_lon 原樣 ⇒ 兜底落煞唔會開窗）——
-        if lon_t < 0:
-            self.brake_hold_left_ms = CS_BRAKE_HOLD_MS
-        else:
-            self.brake_hold_left_ms = max(0, self.brake_hold_left_ms - dt)
-        # —— 一階整數 EMA＋微步補償（step 截 0 未達標 ⇒ 行 1 Q8）——
-        a_lon = (256 * dt) // (dt + CS_TAU_LON_MS)
+        # —— 真值/兜底 → Q8（÷30≈G，C 向零截斷），四條全部先食 ±3 G 衛生鉗 ——
+        raw_lon = clampi(cdiv(int(accel_lon) * AG_ACCEL_NUM_Q8, AG_ACCEL_DEN),
+                         -AG_G_CEIL_Q8, AG_G_CEIL_Q8)
+        raw_lat = clampi(cdiv(int(accel_lat) * AG_ACCEL_NUM_Q8, AG_ACCEL_DEN),
+                         -AG_G_CEIL_Q8, AG_G_CEIL_Q8)
+        fb_lon_q8 = clampi(cdiv(int(fb_lon) * AG_ACCEL_NUM_Q8, AG_ACCEL_DEN),
+                           -AG_G_CEIL_Q8, AG_G_CEIL_Q8)
+        fb_lat_q8 = clampi(cdiv(int(fb_lat) * AG_ACCEL_NUM_Q8, AG_ACCEL_DEN),
+                           -AG_G_CEIL_Q8, AG_G_CEIL_Q8)
+        # —— §159 仲裁：**逐軸**一次取大（|raw76| < AG_FB_MIN_Q8 先食兜底）——
+        #   ⚠ 唔准相加（雙重計數）／唔准加權平均（拖慢跟手）／唔准「全場二選一」
+        #     （raw 縱向聽得見、橫向耳背 ⇒ 兩軸各食各嘅，呢條係固件 er 欄嘅由來）。
+        lon_t = raw_lon if (abs(raw_lon) >= AG_FB_MIN_Q8 or abs(fb_lon_q8) <= abs(raw_lon)) else fb_lon_q8
+        lat_t = raw_lat if (abs(raw_lat) >= AG_FB_MIN_Q8 or abs(fb_lat_q8) <= abs(raw_lat)) else fb_lat_q8
+        self.eff_lon_q8 = lon_t
+        self.eff_lat_q8 = lat_t
+        # —— 一階整數 EMA＋微步補償（step 截 0 未達標 ⇒ 行 1 Q8；固件逐字）——
+        a_lon = (256 * dt) // (dt + AG_TAU_LON_MS)
         step = ((lon_t - self.g_lon_q8) * a_lon) >> 8
         if step == 0 and lon_t != self.g_lon_q8:
             step = 1 if lon_t > self.g_lon_q8 else -1
         self.g_lon_q8 += step
-        a_lat = (256 * dt) // (dt + CS_TAU_LAT_MS)
+        a_lat = (256 * dt) // (dt + AG_TAU_LAT_MS)
         step = ((lat_t - self.g_lat_q8) * a_lat) >> 8
         if step == 0 and lat_t != self.g_lat_q8:
             step = 1 if lat_t > self.g_lat_q8 else -1
         self.g_lat_q8 += step
-        # —— 流速：**向量**（§159）大小食車速＋|縱 G| **恒正**加成；方向食縱 G 反號 ——
-        #   ⚠ 旧版「−G 拖慢」嗰條路構造上冇咗：煞車＝成場**向上掃得更快**（用家判詞②），
-        #     唔係「慢落嚟」。呢度唔准再寫 if g>0/elif g<0 兩向加減（會同固件分岔）。
-        self.v_q8 = cdiv(int(speed_kmh) * 640, 9)     # km/h→m/s Q8（×256/3.6）
-        flow = CS_FLOW_BASE_Q8 + ((self.v_q8 * CS_FLOW_K_Q8) >> 8)
-        ag_lon = abs(self.g_lon_q8)
-        flow += (flow * ag_lon) >> CS_FLOW_G_SHIFT
-        self.flow_q8 = max(CS_FLOW_MIN_Q8, flow)      # 下限食 **|vy|** ⇒ 反轉照郁、唔凍屏
-        self.flow_sgn = -1 if self.g_lon_q8 < 0 else 1
-        self.vy_q8 = self.flow_sgn * self.flow_q8
-        # —— 丝長：食**合矢量 |G|**（0 G ⇒ 圓點），低段 K1／高段 K2@KNEE 折線 ——
-        #   §159：旧版只食縱向 ⇒「20–30 km/h 轉彎冇反應」嘅第二條根（橫向入唔到丝長，
-        #   而 0 G 圆點被斜切構造上睇唔到）。|G| ≈ max + (min>>2)（唔准 sqrt／浮點）。
-        al_lat = abs(self.g_lat_q8)
-        gmax, gmin = (ag_lon, al_lat) if ag_lon > al_lat else (al_lat, ag_lon)
-        self.ag_q8 = gmax + (gmin >> CS_G_MAG_SHIFT)
-        lo_seg = min(self.ag_q8, CS_LEN_KNEE_Q8)
-        hi_seg = max(0, self.ag_q8 - CS_LEN_KNEE_Q8)
-        self.len_px = clampi((lo_seg * CS_LEN_K1 + hi_seg * CS_LEN_K2) >> 8, 0, CS_LEN_MAX)
-        # —— 彎道剪切：丝條斜度＋頭位橫漂（同源同一條式，唔准再開第二條 vx）——
-        self.shear_q8 = clampi(CS_LAT_SIGN * ((self.g_lat_q8 * CS_TILT_K) >> 8),
-                               -CS_TILT_MAX, CS_TILT_MAX)
-        # —— 色表：一刀決定成場青定紅雨（門檻食 ag，同丝長同一條來源）——
-        brake_hold = self.brake_hold_left_ms > 0
-        self.hot = 1 if ((self.ag_q8 >= CS_HOT_MIN_Q8 and
-                          (CS_HOT_ON_POS_G or self.g_lon_q8 < 0)) or brake_hold) else 0
+        # —— 姿態映射：橫 G 只推旋轉、縱 G 只推平移（±1.5 G 顯示鉗＝HTML 滑桿範圍）——
+        lon_disp = clampi(self.g_lon_q8, -AG_DISP_CEIL_Q8, AG_DISP_CEIL_Q8)
+        lat_disp = clampi(self.g_lat_q8, -AG_DISP_CEIL_Q8, AG_DISP_CEIL_Q8)
+        self.pitch_px = self._odd(lon_disp, AG_PITCH_PX_PER_G)
+        #   固件：s_bank_q16 = (uint16_t)(int16_t)(-AG_LAT_SIGN · odd)；& 0xFFFF 就係嗰次回捲
+        self.bank_q16 = (-AG_LAT_SIGN * self._odd(lat_disp, AG_ROLL_K_Q16)) & 0xFFFF
+        # —— 色表：|G|² 平方比較（唔開 sqrt）＋回收閘，次序照 HTML getThemeColors ——
+        g2 = self.g_lon_q8 * self.g_lon_q8 + self.g_lat_q8 * self.g_lat_q8   # Q16
+        if g2 > AG_G2_RED_Q16:
+            self.fam = 3
+        elif self.g_lon_q8 <= AG_REGEN_Q8:
+            self.fam = 1
+        elif g2 > AG_G2_AMBER_Q16:
+            self.fam = 2
+        else:
+            self.fam = 0
         return self
 
     # —— 顯示換算（只准喺呢度見 float）——
@@ -684,71 +841,68 @@ class CsGPMirror:
         return self.g_lat_q8 / 256.0
 
     @property
-    def flow(self):
-        return self.flow_q8 / 256.0                  # |vy| px/s（深度 1.0）
+    def bank_deg_signed(self):
+        """盤面旋轉角，以 ±180° 講（人眼讀法）；固件嘅值係 Q16 環形，两者同一份真相。"""
+        a = self.bank_q16 & 0xFFFF
+        if a >= 32768:
+            a -= 65536
+        return a * 360.0 / 65536.0
 
     @property
-    def vy(self):
-        return self.vy_q8 / 256.0                    # 帶號：+ 向下掃／− 向上掃
+    def fam_name(self):
+        return self.FAM_NAMES[self.fam] if 0 <= self.fam < len(self.FAM_NAMES) else "?"
 
     @property
-    def speed(self):
-        return self.v_q8 / 256.0                     # m/s
+    def minor_on(self):
+        """幼刻度（具名暗灰）喺淡入过半先至有——呢條係「level 推形態」嘅第二格賬。"""
+        return self.level >= AG_MINOR_MIN_LEVEL
 
-    def stroke_px(self, dq_q8=256):
-        """逐粒丝長 = min(L·dq, CS_LEN_MAX)；深度 1.0（dq=256）時即 len_px。"""
-        return min((self.len_px * int(dq_q8)) >> 8, CS_LEN_MAX)
+    @property
+    def pitch_max_px(self):
+        """顯示鉗落尽時嘅俯仰極值（由常數派生，唔准抄死 82）。"""
+        return (AG_DISP_CEIL_Q8 * AG_PITCH_PX_PER_G) >> 8
 
-    def dot_tier(self, dq_q8=256):
-        """§159 圆點尺寸帶（固件 `cs_dot_tier()` 逐字抄手）：0=實心盒 3×3／1=盒 5×5
-        （核 3×3 ＋外圈收一級）／2=盒 5×5＋四支暗暈臂（外接 7×7）。呢條就係「慢嘅細、
-        快嘅大」嘅載體：速度本身已經食 dq（`px_per_frame`），所以大細同快慢構造上永遠
-        同向，唔准再開第二條旋鈕。
-        ⚠ §159 用家判詞①「粒子太細要加大」⇒ 三帶 footprint 2/4/6 行升做 **3/5/7**，
-          帶界同時由 256/512 落做 **192/384**（旧帶界下近帶 span 只得 25.1%，
-          「大粒」喺屏上偏稀 ⇒ 先至會讀成「全部一樣細」；閘 7d 釘住三帶 span 比例）。
-          ⚠ 呢度全部係**池（dq span）**口徑：屏上比例仲要食停留時間（`dy ∝ dq`）⇒
-          frac 呢三粒百分比唔准直接引用做「板上會見到幾多粒」，屏上實數見
-          `tools/cs_field_port.py` gate ①b／技術簡報 §8.7。
-        ⚠ 抬級判據 §159 改做 **t ≥ 2**（旧版 `lw != 0` 已廢）：t=0／t=1 都係無核心嘅
-          實心盒，構造上唔食 CS_DOT_CORE_BOOST，否則「遠／中嘅一粒」變全場最亮＝深度判詞反轉。
-        ⚠ 呢個帶即固件 `lw` 欄喺圆點形態下嘅**第二義**（憑證 `plw` 存同一份 ⇒ 擦除必然對稱）；
-          拉丝形態下 lw 仍係線寬 px，兩條路由 `ln ≤ CS_DOT_LEN` 分流，構造上撞唔到。"""
-        return 2 if int(dq_q8) >= CS_DOT_T2_Q8 else (1 if int(dq_q8) >= CS_DOT_T1_Q8 else 0)
+    @property
+    def bank_max_q16(self):
+        return (AG_DISP_CEIL_Q8 * AG_ROLL_K_Q16) >> 8
 
-    def px_per_frame(self, dt_ms, dq_q8=256):
-        """深度 1.0 每幀推進嘅**帶號** px（固件 dy_q8 = (base_q8·dq>>8)·flow_sgn）。
-        ⚠ §159 起呢個數可以係負（向上掃）⇒ 呼叫端唔准再假設「永遠向下」，展示要睺符號。"""
-        return ((((self.flow_q8 * int(dt_ms)) // 1000) * int(dq_q8)) >> 8) * self.flow_sgn
+    @property
+    def band_rows_floor(self):
+        """推送帶嘅**結構性下限**：外圈環恆喺 r=AG_R_RING..AG_R_RING2 ⇒ 帶高恆等
+        2·AG_R_RING2+1（唔食 bank／pitch），梯級只准向上加。§106g：X 恆全寬，只收窄 Y。"""
+        return 2 * AG_R_RING2 + 1
 
 
 # ============================================================================
-# 時序劇本（食「變化率」先至逼得到流速/丝長/剪切跟手；靜態滑桿永遠觸發唔到）
+# 時序劇本（食「變化率」先至逼得到 EMA τ90ms／淡入閘跟手；靜態滑桿永遠觸發唔到）
 #   每段劇本 = (名稱, 時長秒, fn(p)→{欄位: 顯示單位值})；p∈[0,1] 線性进度。
 #   ⚠ 值一律用「面板顯示單位」（accel 兩粒 slider 顯示單位＝raw8，FIELD_GAIN 冇入名）
 #     ⇒ 引擎寫返入 tk 變數，collect()/pack_frame() 照 V1 唯一路徑落線。
+#   ⚠ §172 姿態環得返**兩條輸入賬**（rl→俯仰平移、rr→成盤翻滾）＋一条色賬（|G|² 平方閘）
+#     ⇒ 劇本唔准再把車速送落 mirror：uiSpeed 照送（HUD 其他元素食），但環構造上食唔到佢
+#     ——呢條就係規格書 mode 7 同 mode 4 嘅分別，唔准為咗「劇本似啲」補假輸入。
 # ============================================================================
 def _ticks(g):
     """G → raw8 刻度（÷30≈G 反推）；鉗入 int8 欄位物理範圍。"""
     return clampi(int(round(g * 30.0)), -128, 127)
 
 
-def _sc_accel(p):
-    """①加速紅雨：D 檔 0→80 km/h；前 1/4 段 +0.85G（raw≈+25，實車加速經驗值），
-    之後线性收油到 0 ⇒ 睺 EMA τ90ms（§157）落回零嘅「液壓感」。
-    §158 兩條分工同時可讀：車速只推**流速**（flow 40→306 px/s）、|G| 只推**丝長**
-    （L 0→23 px），收油 ⇒ 丝退回圓點而場照郁（舊版兩條糾纏，睇唔到「收油」）。"""
+def _sc_pitch_up(p):
+    """①加速抬頭：D 檔；前 1/4 段 +0.85G（raw≈+26，實車加速經驗值）之後线性收油到 0。
+    呢度讀嘅係兩條账同場：俯仰梯沿旋轉後嘅豎軸**平移**（+0.85 G ⇒ pitch ≈+46 px），
+    同一時間色表由青→琥珀→紅（|G| 爬過 0.55／0.95 兩格閘）；收油 ⇒ 梯退回地平線、
+    色退回青 ⇒「入/退場」同「幾何／色」分得開（旧星場嗰套 flow/sf 已連粒子池一齊刪走）。"""
     return {"gear": "D",
             "uiSpeed": int(80 * min(1.0, p / 0.75)),
             "accelLongitudinal": _ticks(0.85 * (1.0 - clampi(p / 0.5, 0, 1)) if p < 0.5 else 0.0),
             "accelLateral": 0}
 
 
-def _sc_brake(p):
-    """②煞車/動能回收：D 檔 80→0；前半 -0.63G（raw≈-19，回收經驗值），後半 -1.0G 收停
-    ⇒ 睺 brake_hold 500ms 窗同**流速下限**（CS_FLOW_MIN_Q8=20 px/s，停紅燈都係活嘅場）。
-    ⚠ §158 起丝長食 |G| ⇒ 煞車都係長丝，但流速被拖慢＝「又長又慢」嘅紅雨，
-      同加速嘅「又長又快」分得開；旧 vz 0.4 wu/s 嗰套口徑已連透視路徑一刪刪走。"""
+def _sc_pitch_down(p):
+    """②煞車/動能回收：前半 -0.63G（raw≈-19，回收經驗值），後半 -1.0G 收停。
+    呢格係**次序**判詞：-0.63 G 嘅 g² 已經大過琥珀閘，但 HTML `getThemeColors()` 把「回收⇒綠」
+    排喺琥珀之前 ⇒ 屏上應該係綠；再加深到 -1.0 G，g² 大過紅閘 ⇒ 紅排最前 ⇒ 翻紅。
+    ⇒ 一次劇本食晒三格色（綠→紅），而且證到「色唔係由符號決定，係由 |G|² 同閘次序決定」。"""
     g = -0.63 if p < 0.6 else -1.0
     return {"gear": "D",
             "uiSpeed": int(80 * (1.0 - min(1.0, p / 0.9))),
@@ -756,12 +910,12 @@ def _sc_brake(p):
             "accelLateral": 0}
 
 
-def _sc_corner(p):
-    """③彎道剪切斜雨：D 檔恆速 50 km/h；橫向 G 做完整一個 sin 掃（±0.57G ⇒ raw±17，
-    實車過彎經驗值）＋舵角 ±90° 同步 ⇒ 枱架只能證「橫 G ⇒ 成場斜切往邊邊倒」，
-    符號懸案照 §S3 口徑等重燒 A/B（CS_LAT_SIGN 改唔到串口）。
-    ⚠ §158：消失點偏移已刪，橫向 G 只經 `s_shear`（每 px 行嘅 X 位移）落屏 ⇒
-      丝越長越斜、成場平行，構造上再冇「一張圖案跟住中心平移」呢條賬。"""
+def _sc_bank(p):
+    """③彎道橫滚：D 檔恆速；橫向 G 做完整一個 sin 掃（±0.57G ⇒ raw±17，實車過彎經驗值）
+    ＋舵角 ±90° 同步。判詞兩條：成個刻度盤**繞圓心旋轉**（bank = −g_lat·0.45 rad），而
+    俯仰梯構造上唔准郁（rl 恆 0 ⇒ pitch 凍結喺 0）——呢條就係「兩條賬唔准互串」嘅實證。
+    ⚠ 符號懸案照 §S3 口徑等重燒 A/B（`AG_LAT_SIGN` 改唔到串口）⇒ 枱架只能證「往邊邊傾」
+      嘅**對稱性**，唔准拿本檔出廠符號當車嘅事實。"""
     s = math.sin(2.0 * math.pi * p)
     return {"gear": "D",
             "uiSpeed": 50,
@@ -771,8 +925,9 @@ def _sc_corner(p):
 
 
 def _sc_gclamp(p):
-    """④G 標尺對帳：raw 由 -127→+127 匀掃 ⇒ 板嘅 rl/rr 同本鏡像應該逐幀對得上，
-    同時驗證 ±3.0G 鉗位（raw·128/15：±127 ⇒ ±1083 鉗到 ±768）同丝長封頂 CS_LEN_MAX。"""
+    """④G 標尺對帳：raw 由 -127→+127 匀掃（橫向食一半）⇒ 板嘅 rl/rr 同本鏡像應該逐幀對得上，
+    同時一次過驗證兩條鉗位：總生 ±3.0G（raw·128/15：±127 ⇒ ±1083 鉗到 ±768）同**姿態顯示鉗
+    ±1.5G**（HTML 兩粒滑桿嘅範圍 ⇒ pitch 頂 ±82 px、bank 頂 ±38.7°），而色表喺呢段掃到四格。"""
     raw = clampi(int(-127 + 254 * p), -127, 127)
     return {"gear": "D",
             "uiSpeed": 30,
@@ -780,18 +935,23 @@ def _sc_gclamp(p):
             "accelLateral": int(raw * 0.5)}
 
 
-def _sc_hold(p):
-    """⑤D 檔靜止漂浮：v=0、G=0 ⇒ flow 食 CS_FLOW_BASE_Q8（§172 起 100 px/s）、L=0 ⇒ 全場**圓點**
-    （參考圖 111 km/h@0 G 就係圓點；旧 §157 嘅速度加性底會喺呢度憑空拉丝，已刪）。"""
-    return {"gear": "D", "uiSpeed": 0, "accelLongitudinal": 0, "accelLateral": 0}
+def _sc_park_exit(p):
+    """⑤水平基線＋泊車退場：D 檔 G=0 企稳（環照畫、梯留地平線 ⇒ 「0 G 唔係冇嘢画」呢條
+    同星場年代一樣係本職），後半切 P 檔 ⇒ level 由 16 淡到 0（2 s）＋self-erase。
+    ⚠ 枱架證到嘅只有 mirror 呢邊：板上「P 檔之後盤上冇渣」一定要睺 [AG] lvl=0 加目視，
+      未燒未枱架 ⇒ 呢格只係**劇本存在**，唔係收口。"""
+    return {"gear": ("D" if p < 0.55 else "P"),
+            "uiSpeed": 0,
+            "accelLongitudinal": 0,
+            "accelLateral": 0}
 
 
 SCENARIOS = [
-    ("星場|加速紅雨", 6.0, _sc_accel),
-    ("星場|煞車回收", 5.0, _sc_brake),
-    ("星場|彎道剪切斜雨", 8.0, _sc_corner),
-    ("星場|G 標尺對帳", 8.0, _sc_gclamp),
-    ("星場|D 檔圓點漂浮", 4.0, _sc_hold),
+    ("姿態環|加速抬頭翻紅", 6.0, _sc_pitch_up),
+    ("姿態環|回收轉綠再到紅", 5.0, _sc_pitch_down),
+    ("姿態環|彎道橫滚", 8.0, _sc_bank),
+    ("姿態環|G 標尺對帳", 8.0, _sc_gclamp),
+    ("姿態環|水平基線＋泊車退場", 6.0, _sc_park_exit),
 ]
 
 
@@ -818,7 +978,7 @@ def phases(seg_list):
     return fn
 
 
-# ---- ①行車工況包（長時連環，星場/HUD 全部元素一齊食）----
+# ---- ①行車工況包（長時連環，姿態環/HUD 全部元素一齊食）----
 SCENARIOS += [
     ("工況|城市衝街停", 13.0, phases([
         (2.0, {"gear": "D", "uiSpeed": 0, "accelLongitudinal": 0}),
@@ -932,9 +1092,33 @@ SCENARIO_BOUNDS = {
     "sentryModeState": (0, 7), "simpleLockStatus": (0, 3),
 }
 SCENARIO_SPECIALS = {"$sim_kw", "$preset"}
-SCENARIO_PRESET_NAMES = {"tpms_fl_low", "charge", "charge_door", "drive", "reverse",
-                         "night_brake", "zero", "ap_handson", "ap_exit", "aeb",
-                         "night_lights", "traffic_red", "traffic_green"}
+
+
+def _v1_preset_names():
+    """V1 `App.preset()` 可用名**現讀**（照本檔「唔抄 env 清單」同一口徑）：
+    抄一份名單就係 V1 以外嘅第二份真相，而失效形態好靜——V1 改名的嗰刻，
+    本檔快捷條照畫、劇本閘 9 照過，但按落去 `preset()` 一路 fall-through
+    只 apply DEFAULTS ⇒「綠咗但冇做嘢」，枱架判詞當面講錯嘢。"""
+    return set(re.findall(r'name == "([a-z0-9_]+)"',
+                          inspect.getsource(v1.App.preset)))
+
+
+# 覆蓋下限 10（實算 13）：`preset()` 改成 dict 查表／字串唔再係 `name == "x"` ⇒ 正則
+#   攞返空集，呢度要喺 **import 階段**就炸，唔准默默變「任何 preset 名都算非法」
+#   （空集會令閘 9 全部假紅，假紅比盲更易搵，但盲嗰種先係貴：見 selfcheck 閘 9b）。
+SCENARIO_PRESET_NAMES = _v1_preset_names()
+if len(SCENARIO_PRESET_NAMES) < 10:
+    sys.exit(f"由 V1 App.preset() 只攞到 {len(SCENARIO_PRESET_NAMES)} 粒 preset 名"
+             " — preset() 結構改咗，正則失效（唔准抄返一份名單頂數）")
+
+# 快捷預設條（名稱全部要喺上面現讀出來，selfcheck 閘 9b 逐粒核；label 係本檔嘅事）
+QUICK_PRESETS = [("P檔充電", "charge"), ("充電+開門", "charge_door"),
+                 ("D檔行車", "drive"), ("R檔倒車", "reverse"),
+                 ("夜燈煞車", "night_brake"), ("全部熄", "zero"),
+                 ("AP扶手", "ap_handson"), ("AP將退出", "ap_exit"),
+                 ("AEB", "aeb"), ("胎壓FL低", "tpms_fl_low"),
+                 ("夜行全燈", "night_lights"), ("紅燈", "traffic_red"),
+                 ("綠燈", "traffic_green")]
 
 
 # ============================================================================
@@ -1005,14 +1189,10 @@ class AppV2(v1.App):
         self.stat_lbl.pack(side="left", padx=10)
 
         # ===================== 快捷預設條（全用 v1.App.preset 名，冇新邏輯）=====
+        # 名單放喺 module 層 `QUICK_PRESETS` ⇒ selfcheck 閘 9b 唔使開 Tk 就核到呢條鏈
+        #   （舊寫法個名單淨係喺 __init__ 入面，V1 改名時呢粒按鈕按落去係靜默冇效果）。
         q = ttk.Frame(root); q.pack(fill="x", padx=10, pady=2)
-        for txt, name in [("P檔充電", "charge"), ("充電+開門", "charge_door"),
-                          ("D檔行車", "drive"), ("R檔倒車", "reverse"),
-                          ("夜燈煞車", "night_brake"), ("全部熄", "zero"),
-                          ("AP扶手", "ap_handson"), ("AP將退出", "ap_exit"),
-                          ("AEB", "aeb"), ("胎壓FL低", "tpms_fl_low"),
-                          ("夜行全燈", "night_lights"), ("紅燈", "traffic_red"),
-                          ("綠燈", "traffic_green")]:
+        for txt, name in QUICK_PRESETS:
             ttk.Button(q, text=txt, command=lambda n=name: self.preset(n)).pack(
                 side="left", padx=2, pady=1)
 
@@ -1040,10 +1220,10 @@ class AppV2(v1.App):
         self._build_led_tab()
         ledtest = ttk.Frame(self.nb); self.nb.add(ledtest, text="LED 連線測試")
         self.build_led_test_tab(ledtest)          # V1 十步序列 builder 原粒
-        starf = ttk.Frame(self.nb); self.nb.add(starf, text="星場劇本")
+        gyro = ttk.Frame(self.nb); self.nb.add(gyro, text="姿態環劇本")
         bgtab = ttk.Frame(self.nb); self.nb.add(bgtab, text="星系雷達")
         bftab = ttk.Frame(self.nb); self.nb.add(bftab, text="構建／燒錄")
-        self._build_starfield_tab(starf)
+        self._build_gyro_tab(gyro)
         self._build_blegalaxy_tab(bgtab)
         self._build_bf_tab(bftab)
         logtab = ttk.Frame(self.nb); self.nb.add(logtab, text="串口取證 log")
@@ -1147,7 +1327,7 @@ class AppV2(v1.App):
         self.check(gf, "手煞 brakePark", "brakePark")
         self.check(gf, "里製單位 mph", "distanceUnits")
 
-        gf = self._group(right, "G-Force（raw8，÷30≈G）—星場鏡像嘅輸入")
+        gf = self._group(right, "G-Force（raw8，÷30≈G）—姿態環鏡像嘅兩條輸入")
         self.slider(gf, "縱向 accelLongitudinal", "accelLongitudinal", -128, 127)
         self.slider(gf, "橫向 accelLateral", "accelLateral", -128, 127)
 
@@ -1217,7 +1397,9 @@ class AppV2(v1.App):
         self.slider(gf, "剩餘時間 分鐘（SOC>90%=0）", "chargeHoursRemaining", 0, 4095)
         self.check(gf, "電池加熱 isHeatingBattery", "isHeatingBattery")
         sim = ttk.Frame(gf); sim.pack(anchor="w", pady=2)
-        ttk.Label(sim, text="模擬充電功率 kW（0=停；>0 且 cs∈[2,3] ⇒ counter 自增）:").pack(side="left")
+        ttk.Label(sim, text="模擬充電功率 kW（0=停；>0 且食固件 Δ→kw 差分閘"
+                            f"（cs≥{v1.CHARGE_NOW_MIN}、cs≠{v1.CHARGE_CODE_STOP}、"
+                            f"SOC<{v1.SOC_MAX}）⇒ counter 自增）:").pack(side="left")
         self.sim_kw_var = tk.DoubleVar(value=0.0)
         ttk.Spinbox(sim, from_=0, to=250, increment=0.5, textvariable=self.sim_kw_var,
                     width=8, justify="left").pack(side="left")
@@ -1349,13 +1531,15 @@ class AppV2(v1.App):
         self.led_status_lbl = ttk.Label(btn_f, text="未連接", foreground=self.C_SUB)
         self.led_status_lbl.pack(side="left", padx=8)
 
-    # ---------------- tab ①：星場劇本＋G 鏡像 ----------------
-    def _build_starfield_tab(self, f):
+    # ---------------- tab ①：姿態環劇本＋G 鏡像 ----------------
+    def _build_gyro_tab(self, f):
         ttk.Label(f, foreground="#555", justify="left", text=(
             "劇本引擎每 tick 只寫「劇本列明嘅欄」入现有控件（行車動態／充電／AP 等 tab），\n"
             "其餘控件持原值；再經 V1 唯一幀路徑落線 ⇒ 幀解碼對帳照食；掣「停」之後人手接手。\n"
-            "⚠ 板上星場要 -cs 映像（HUD_CYBERSTAR=1）先見到；右邊鏡像係固件整數路徑嘅預測，\n"
-            "   收口只准睺板實測（[CS]/[FRAMESTAT]），唔准拿預測當「板已咁畫」。"
+            "⚠ 板上姿態環要食開 `HUD_AERO_GYRO=1` 嘅映像先見到（邊條 env 開咗呢粒睺燒錄 tab）；右邊鏡像係固件整數路徑嘅預測，\n"
+            "   收口只准睺板實測（[AG]/[FRAMESTAT]），唔准拿預測當「板已咁畫」。\n"
+            "   ⚠ §172 起 CyberStarfield 已全面刪除 ⇒ 呢度冇粒子／流速／丝長／剪切四條賬；環得返「橫 G→成盤翻滾、\n"
+            "   縱 G→梯級平移、|G|²→色表」三條，而**車速構造上唔係輸入**（規格書 mode 7 冇食 speed）。"
         )).pack(anchor="w", pady=2)
 
         row = ttk.Frame(f); row.pack(fill="x", pady=2)
@@ -1371,58 +1555,40 @@ class AppV2(v1.App):
         self.sc_lbl = ttk.Label(row, text="未跑", foreground="#888")
         self.sc_lbl.pack(side="left", padx=8)
 
-        # 鏡像表：每格講「固件度而家應該係咩」，全部读 CsGPMirror 一份狀態
-        gf = ttk.LabelFrame(f, text="G 值鏡像（CyberStarfield::updateTelemetry ＋ NaviUI 兜底餵方，同條整數路徑）")
+        # 鏡像表：每格講「固件度而家應該係咩」，全部读 AgGPMirror 一份狀態
+        gf = ttk.LabelFrame(f, text="姿態鏡像（AeroGyro::updateTelemetry ＋ NaviUI 兜底餵方，同條整數路徑）")
         gf.pack(fill="x", pady=4)
-        self.cs_mirror = CsGPMirror()
-        self.cs_fb = cs_fallback_state()   # 固件嗰五隻 static ⇒ 面板只留一份
-        self.cs_lbls = {}
+        self.ag_mirror = AgGPMirror()
+        self.ag_fb = ag_fallback_state()   # 固件嗰五隻 static ⇒ 面板只留一份
+        self.ag_lbls = {}
         cells = [("g_lon", "縱向 G（EMA 後）"), ("g_lat", "橫向 G（EMA 後）"),
                  ("eff", "仲裁後目標 el/er"), ("fb", "推算兜底餵入 fb_lon/fb_lat"),
-                 ("flow", "流速 |vy| px/s（車速＋|G|）"), ("vy", "帶號 vy（↓掃／↑掃）"),
-                 ("len", "丝長 sf px（食合矢量 |G|）"),
-                 ("shear", "剪切 shear（斜度＋橫漂同源）"),
-                 ("hot", "色表（青／紅雨）"),
-                 ("level", "淡入級 level/16"), ("hold", "熱調保持窗 ms")]
-        for i, (key, txt) in enumerate(cells):
+                 ("pitch", "俯仰 pitch px（只食縱 G）"), ("bank", "翻滾 bank（只食橫 G）"),
+                 ("fam", "色表（|G|²＋回收閘）"), ("color", "查表即色 粗/翼/環"),
+                 ("level", "淡入級 level/16"), ("band", "推送帶行數（結構）")]
+        for key, txt in cells:
             r = ttk.Frame(gf); r.pack(fill="x", padx=4)
             ttk.Label(r, text=txt, width=22, anchor="w").pack(side="left")
             lbl = ttk.Label(r, text="—", font=("Menlo", 11))
             lbl.pack(side="left")
-            self.cs_lbls[key] = lbl
+            self.ag_lbls[key] = lbl
         # §159 手動撳掣都要有數：舊寫法鏡像只喺劇本 tick 先郁 ⇒ 用家拉「舵角＋車速」兩粒
         #   slider（判詞③ 20–30 km/h 彎道嘅正檔）枱架永遠吐 0，得返跑劇本先見到反應。
         #   呢條 100 ms 心跳只喺**冇跑劇本**時頂上（有劇本 ⇒ _sc_apply 食緊同一份狀態，
         #   兩邊一齊喂就會把同一幀推兩遍＝τ 變一半，屬第二種口徑事故）。
-        self.root.after(100, self._cs_manual_tick)
+        self.root.after(100, self._ag_manual_tick)
         ttk.Label(f, foreground="#888", justify="left", text=(
-            "邊界登記：CS_LAT_SIGN／CS_FLOW_*／CS_LEN_*／CS_TILT_K／CS_FB_MIN_Q8 係裸 #define（改唔到串口，只可重燒）；\n"
-            "鏡像 EMA 食嘅 dt 係工具 tick，板食渲染幀距（兩者鉗位同 8..250ms）⇒ 數唔同屬預期，\n"
+            "邊界登記：AG_LAT_SIGN／AG_ROLL_K_Q16／AG_PITCH_PX_PER_G／AG_DISP_CEIL_Q8／AG_FB_MIN_Q8 係裸 #define"
+            "（改唔到串口，只可重燒）；\n"
+            "鏡像 EMA 食嘅 dt 係工具 tick，板食渲染幀距（兩者鉗位同 8..250ms）⇒ 數唔同屬預期，"
             "只證「訊號衛生同干」。\n"
-            "§159 口徑分工：車速＋|縱G|→|vy|（掃幾快）、縱G 符號→vy 方向（落煞**向上**掃）、\n"
-            "合矢量 |G|→丝長（踩幾深，0 G＝圓點）、橫G→剪切（丝斜＋成場橫漂，兩件事同一粒數）。\n"
-            "G 來源：raw76 真值優先；|raw76| < CS_FB_MIN_Q8 先食推算兜底（一次取大，唔准相加）。"
+            "§172 三口徑分工：橫 G→盤面旋轉（HTML −g·0.45 rad）、縱 G→梯級平移（g·55 px）、"
+            "|G|²→色表（紅>回收綠>琥珀>青）；色嗰格係**現讀固件四張 LUT**，本檔冇抄色值。\n"
+            "G 來源（§159，唔隨粒子流死）：raw76 真值優先；|raw76| < AG_FB_MIN_Q8 先食推算兜底"
+            "（逐軸一次取大，唔准相加）。\n"
+            "推送帶嗰格係結構性下限（外圈環恆 r=205..206 ⇒ 帶高恆等），梯級平移只准向上加；"
+            "板上實數睺 [AG] rows=。"
         )).pack(anchor="w", pady=2)
-
-    def _cs_vals(self):
-        """面板→鏡像嘅**唯一**讀值口徑（劇本 tick 同手動 tick 都食呢份，唔准各寫一份）。"""
-        g = lambda k, d=0: int(self.vars[k][0].get()) if k in self.vars else d
-        return g("uiSpeed"), g("accelLongitudinal"), g("accelLateral"), g("steeringAngle")
-
-    def _cs_step(self, dt_ms):
-        speed, alon, alat, steer = self._cs_vals()
-        # 先算兜底（同固件順序：set_g_fallback → updateTelemetry ⇒ 仲裁食啱啱嗰份）
-        fb_lon, fb_lat = cs_fallback_tics(self.cs_fb, speed, self.gear_var.get(),
-                                          steer, self.cs_mirror.now_ms + dt_ms)
-        self.cs_mirror.update(speed, self.gear_var.get(), alon, alat, dt_ms,
-                              fb_lon=fb_lon, fb_lat=fb_lat)
-        self._cs_render()
-
-    def _cs_manual_tick(self):
-        """冇跑劇本時先頂上；跑緊就交返畀 _sc_apply（一份狀態、一條路徑）。"""
-        if not getattr(self, "_sc", None):
-            self._cs_step(100)
-        self.root.after(100, self._cs_manual_tick)
 
     def sc_start(self):
         self.sc_stop()
@@ -1484,54 +1650,69 @@ class AppV2(v1.App):
                 except (tk.TclError, ValueError):
                     pass
         self.push()
-        # 鏡像餵同一啲意圖值（唔准第二份來源：呢度讀嘅就係啱啱寫落去嘅變數）。
-        #   §159：兜底估算器都要食同一份 slider 值 ⇒ 全部收做 _cs_step 一條路。
-        self._cs_step(dt_ms)
+        self._ag_step(dt_ms)
 
-    def _cs_render(self):
-        m = self.cs_mirror
-        self.cs_lbls["g_lon"].configure(text=f"{m.g_lon:+.3f} G (q8={m.g_lon_q8})")
-        self.cs_lbls["g_lat"].configure(text=f"{m.g_lat:+.3f} G (q8={m.g_lat_q8})")
-        # el/er 對照板上 [CS] el=/er=：呢兩欄先係「呢一幀究竟 raw76 食住定兜底上位」嘅證據
-        #   判「邊個上位」用鏡像自己嘅 q8 直接比（唔准喺面板重做一條仲裁＝第二份口徑）：
-        #   eff == raw ⇒ raw76 食住；eff ≠ raw ⇒ 兜底頂上去（改 CS_FB_MIN_Q8 就睇呢兩欄）。
-        lon_src = "raw76" if m.eff_lon_q8 == m.raw_lon_q8 else "兜底"
-        lat_src = "raw76" if m.eff_lat_q8 == m.raw_lat_q8 else "兜底"
-        self.cs_lbls["eff"].configure(
-            text=f"el={cdiv(m.eff_lon_q8 * CS_ACCEL_DEN, CS_ACCEL_NUM_Q8)} "
-                 f"er={cdiv(m.eff_lat_q8 * CS_ACCEL_DEN, CS_ACCEL_NUM_Q8)} tic"
-                 f"｜rl={cdiv(m.raw_lon_q8 * CS_ACCEL_DEN, CS_ACCEL_NUM_Q8)} "
-                 f"rr={cdiv(m.raw_lat_q8 * CS_ACCEL_DEN, CS_ACCEL_NUM_Q8)}"
-                 f"｜縱 {lon_src}／橫 {lat_src}")
-        self.cs_lbls["fb"].configure(text=f"fb_lon={self.cs_fb['lon']} fb_lat={self.cs_fb['lat']} tic")
-        self.cs_lbls["flow"].configure(
-            text=f"{m.flow:6.1f} px/s｜遠 {m.flow * CS_DQ_MIN_Q8 / 256.0:5.1f}／"
-                 f"近 {m.flow * CS_DQ_MAX_Q8 / 256.0:5.1f} px/s")
-        # §159 vy 帶號（行號 space：+＝向下掃、−＝落煞向上掃）⇒ 判詞②「G 反方向」有數睇
-        self.cs_lbls["vy"].configure(
-            text=f"{m.vy:+7.1f} px/s ⇒ {'向下掃' if m.flow_sgn > 0 else '向上掃（落煞/回收）'}"
-                 f"｜q8={m.vy_q8}")
-        # §158：sf 本身就係「深度 1.0 時嘅丝長 px」，唔使再換算外圈（旧 off−off·256/(256+sf)
-        #   條式屬徑向模型，跟著 s_vp_* 一齊刪咗）。逐粒長短只由深度 dq 決定。
-        near = m.stroke_px(CS_DQ_MAX_Q8)
-        far = m.stroke_px(CS_DQ_MIN_Q8)
-        self.cs_lbls["len"].configure(
-            text=f"sf={m.len_px} ext={m.len_px // CS_LEN_EXT_STEP} px｜|G|合={m.ag_q8}q8"
-                 f"｜近 {near}／深 1.0 {m.len_px}／遠 {far}"
-                 + ("｜圓點場（sf ≤ CS_DOT_LEN）" if m.len_px <= CS_DOT_LEN else ""))
-        # 剪切直譯：一粒 shear 食兩件事——丝條斜度 ＋ 成場 X 漂移（§159，同源唔准開第二條 vx）
-        tilt = m.shear_q8 / 256.0
-        self.cs_lbls["shear"].configure(
-            text=f"{tilt:+.3f} px/px（最長丝 {near} px 橫移 {near * tilt:+.1f} px）"
-                 f"｜{tilt * m.flow:+.0f} px/s 橫漂")
-        self.cs_lbls["hot"].configure(text=("熱表（紅雨）" if m.hot else "青表"))
-        self.cs_lbls["level"].configure(text=f"{m.level}/{CS_LEVELS}")
-        self.cs_lbls["hold"].configure(text=f"{m.brake_hold_left_ms}")
+    def _ag_vals(self):
+        """面板→鏡像嘅**唯一**讀值口徑（劇本 tick 同手動 tick 都食呢份，唔准各寫一份）。"""
+        g = lambda k, d=0: int(self.vars[k][0].get()) if k in self.vars else d
+        return g("uiSpeed"), g("accelLongitudinal"), g("accelLateral"), g("steeringAngle")
+
+    def _ag_step(self, dt_ms):
+        # 鏡像餵同一啲意圖值（唔准第二份來源：呢度讀嘅就係啱啱寫落去嘅變數）
+        speed, alon, alat, steer = self._ag_vals()
+        dt = max(1.0, float(dt_ms))
+        # 先算兜底（同固件順序：set_g_fallback → updateTelemetry ⇒ 仲裁食啱啱嗰份）
+        fb_lon, fb_lat = ag_fallback_tics(self.ag_fb, speed, self.gear_var.get(),
+                                          steer, self.ag_mirror.now_ms + int(dt))
+        #   ⚠ 車速/舵角只准經「推算兜底」呢條路入鏡像：規格書 mode 7 唔食車速 ⇒
+        #     updateTelemetry 構造上收唔到 speed（唔准喺呢度「補返」一粒假輸入）。
+        self.ag_mirror.update(self.gear_var.get(), alon, alat, dt,
+                              fb_lon=fb_lon, fb_lat=fb_lat)
+        self._ag_render()
+
+    def _ag_manual_tick(self):
+        """冇跑劇本時先頂上；跑緊就交返畀 _sc_apply（一份狀態、一條路徑）。"""
+        if not getattr(self, "_sc", None):
+            self._ag_step(100)
+        self.root.after(100, self._ag_manual_tick)
+
+    def _ag_render(self):
+        m = self.ag_mirror
+        self.ag_lbls["g_lon"].configure(text=f"{m.g_lon:+.3f} G (q8={m.g_lon_q8})")
+        self.ag_lbls["g_lat"].configure(text=f"{m.g_lat:+.3f} G (q8={m.g_lat_q8})")
+        # 仲裁欄：el/er 用 tic 講（同板上 [AG] 嗰兩欄同一份換算），fb 係餵方輸入
+        self.ag_lbls["eff"].configure(
+            text=f"el={m.eff_lon_q8 * 15 // 128:+d} tic｜er={m.eff_lat_q8 * 15 // 128:+d} tic"
+                 f"（閘 |raw|<AG_FB_MIN_Q8={AG_FB_MIN_Q8} 先食兜底）")
+        self.ag_lbls["fb"].configure(
+            text=f"fb_lon={self.ag_fb['lon']:+d}｜fb_lat={self.ag_fb['lat']:+d} tic"
+                 f"（餵方閘 <{AG_FB_MIN_SPEED_KMH} km/h ⇒ 橫向 0）")
+        # 俯仰＝沿旋轉後豎軸平移嘅 px；顯示鉗 ±1.5 G 所以極值由常數派生（唔准抄死 82）
+        self.ag_lbls["pitch"].configure(
+            text=f"{m.pitch_px:+d} px（極 ±{m.pitch_max_px}＝±1.5 G 顯示鉗）")
+        # 翻滾＝成個刻度盤繞圓心旋轉；Q16 環形角同板上 [AG] bank= 同一份口徑
+        self.ag_lbls["bank"].configure(
+            text=f"{m.bank_q16:5d} q16（{m.bank_deg_signed:+.1f}°，極 ±"
+                 f"{m.bank_max_q16 * 360.0 / 65536.0:.1f}°）")
+        self.ag_lbls["fam"].configure(
+            text=f"{m.fam} {m.fam_name}" + ("｜幼刻度未到有" if not m.minor_on else "｜幼刻度已有"))
+        # 查表即色：色值**現讀固件四張 LUT**（本檔冇抄第二份），同 level/tier 一齊派生
+        cols = ag_frame_colors(m.level, m.fam)
+        if cols:
+            col_txt = "粗 0x%04X｜翼 0x%04X｜環 0x%04X" % cols
+        elif m.level < 1:
+            col_txt = "level=0 ⇒ 本幀唔畫（退場中）"
+        else:
+            col_txt = "讀唔到固件色表（表名改咗？selfcheck 色閘會講）"
+        self.ag_lbls["color"].configure(text=col_txt)
+        self.ag_lbls["level"].configure(text=f"{m.level}/{AG_LEVELS}")
+        self.ag_lbls["band"].configure(
+            text=f"≥{m.band_rows_floor} 行（環恆等 2·{AG_R_RING2}+1；板上實數睺 [AG] rows=）")
 
     # ---------------- tab ②：星系雷達 ~BLE ----------------
     def _build_blegalaxy_tab(self, f):
         ttk.Label(f, foreground="#555", justify="left", text=(
-            "BleGalaxyRadar（P 檔先活躍；粒子＝真 BLE 廣播，RSSI→半徑鉗 [-95,-35]）。\n"
+            "BleGalaxyRadar（want-on＝P 檔**同**唔喺充電態，§170；粒子＝真 BLE 廣播，RSSI→半徑鉗 [-95,-35]）。\n"
             "⚠ 串口構造上注入唔到假廣播 ⇒ 呢度只控制命令鏈＋食板自己嘅 [BG] 回讀行；\n"
             "   「已排入」唔等於「已落線」，判據只准睺串口 echo（§26 口徑）。"
         )).pack(anchor="w", pady=2)
@@ -1544,7 +1725,7 @@ class AppV2(v1.App):
                        command=lambda c=cmd: self.send_text_cmd(c)).pack(side="left", padx=3)
 
         row2 = ttk.Frame(f); row2.pack(fill="x")
-        ttk.Button(row2, text="P 檔預設（檔位=P、車速=0）", width=26,
+        ttk.Button(row2, text="P 檔預設（檔位=P、車速=0、chargeStatus=0）", width=34,
                    command=self.bg_p_preset).pack(side="left", padx=3)
         ttk.Button(row2, text="清 [BG] 视图", width=10,
                    command=self._bg_clear).pack(side="left", padx=3)
@@ -1561,19 +1742,25 @@ class AppV2(v1.App):
             "判讀表（~BLE dump 欄位，BleGalaxyRadar.cpp bleGalaxyDebugCommand）：ios/xiaomi/google/other/"
             "unknown=品牌粒子數；alive/vis=存活/可見節點；ing/evict=入環/逐出計數；\n"
             "win/refuse=觀察窗開成/被閘阻；burst=衝擊波進行中；r=目前半徑 px；"
-            "win_en=觀察窗开关；p=P 檔活躍位。自動脈衝：P 檔每 5 s 一次（BG_BURST_PERIOD_MS）。\n"
+            "win_en=觀察窗开关；p=want-on 位（§170：P 檔**同**唔喺充電態先會 1）。"
+            "自動脈衝：P 檔每 5 s 一次（BG_BURST_PERIOD_MS）。\n"
+            "⚠ `p=0`／`alive=0` 而檔位確實係 P ⇒ 先疑充電欄食咗 want-on（`chargeStatus` 1..5，"
+            "或 >=2 嗰條 `isChargingNow`＝「入電即讓路」），唔好讀做「渲染壞咗」；"
+            "上面「P 檔預設」已經連 `chargeStatus` 一齊清返 0。\n"
             "§157 成本賬：plots=本幀落筆嘗試（含 self-erase）／rows=最近補推帶行數（466 行≈28 ms 嗰條大頭）"
             "/push=累計補推筆數；§158 歸因：pend=待擦痕跡節點數／pb=脈衝環未結清位／prows=累計推送行。"
         )).pack(anchor="w", pady=2)
 
     def bg_p_preset(self):
-        """星系雷達只食 gear=P（NaviUI.cpp:5001／main.cpp:1450 口徑）⇒ 快捷設檔＋车速歸零，
-        其餘欄位唔郁（照 V1 唯一路徑 push）。"""
-        self.gear_var.set("P")
-        if "uiSpeed" in self.vars:
-            self.vars["uiSpeed"][0].set(0)
-        self.push()
-        self.stat_lbl.configure(text="已設 P 檔＋車速 0（星系雷達活躍態）")
+        """§170 want-on 有兩格條件：`gear == 'P'` **同** 板唔喺充電態（`charge_view_active`
+        食 `chargeStatus 1..5` 或 `>=2` 嗰條 `isChargingNow`）。舊寫法只設檔位＋車速，
+        「星系雷達活躍態」呢句判詞喺用家玩完充電 tab 之後構造上係假嘅——板上 `p=0`／
+        `alive=0` 會俾人讀做「渲染壞咗」（同 §168 注入餓死雷達嗰個形態同一類誤讀）。
+        欄位一律經 `_sc_apply`（面板唯一路徑），值集係 `BG_PRESET_FIELDS`，由 selfcheck
+        閘 9d 對住固件派生嘅「安全 chargeStatus 值集」驗。"""
+        self._sc_apply(dict(BG_PRESET_FIELDS), 100)
+        self.stat_lbl.configure(
+            text="已設 P 檔＋車速 0＋chargeStatus 0（§170 雷達 want-on 兩格條件齊）")
 
     def _bg_clear(self):
         self.bg_log.configure(state="normal")
@@ -1637,7 +1824,7 @@ class AppV2(v1.App):
             return
         hud = [t for t in e["flags"] if t.startswith("-DHUD") or "LED_LINK" in t]
         ext = f"（extends←{e['extends']}）" if e["extends"] else ""
-        # 揀中環境嘅旗標摘要直接講喺 status 行（邊條 env 開咗 HUD_CYBERSTAR 一眼看到）
+        # 揀中環境嘅旗標摘要直接講喺 status 行（邊條 env 開咗 HUD_AERO_GYRO 一眼看到）
         self.bf_status.configure(
             text="揀咗: " + e["name"] + ext + ": "
                  + (" ".join(hud) if hud else "冇 HUD_* 自訂旗標"))
@@ -1682,7 +1869,11 @@ class AppV2(v1.App):
         rc, out = run_capture(["pgrep", "-f", "esptool|scons.py.*upload|pio run"])
         mine = {str(os.getpid())}
         others = [p for p in out.split() if p not in mine]
-        if others:
+        # ⚠ 照上面 lsof 嗰步同一個 `rc == 0` 閘：run_capture 出錯時回 (-1, "(異常文字)")，
+        #   呢度唔校 rc 就將「pgrep 自己執行唔到」（例：路徑唔夾／權限）讀成一粒「其他
+        #   程序 pid」⇒ 前置檢查假拒絕、燒錄成世俾自己擋住（而判詞表面睇落好似真嘅）。
+        #   pgrep 冇匹配時 rc=1＋空輸出，呢度同樣放行，唔會漏判。
+        if rc == 0 and others:
             problems.append(f"見到其他構建／燒錄程序 (pid {','.join(others)}) ⇒ 枱架要排隊，唔准同燒")
         # ⑤ 映像齊唔齊（紅線 1：四片少一粒就唔准行 esptool 路徑）
         if need_images is not None:
@@ -1823,8 +2014,12 @@ class AppV2(v1.App):
                 self.bg_log.configure(state="normal")
                 for text in new:
                     if text.startswith("[BG] cmd:") or "ios=" in text:
+                        # ⚠ 唔准截斷：§168 主判詞（plots/pend/pb/prows，同 ~BLE dump 嘅
+                        #   tier=／win_en=）全喺行尾——舊 [:120] 標題窗對住 ~180 字嘅 dump
+                        #   行將判詞構造性切走，睇落「板上冇講」。行長由 printf 格式封頂
+                        #   （~200 字），唔使再護 window。
                         self.bg_state_lbl.configure(
-                            text="板上狀態 " + text[:120]
+                            text="板上狀態 " + text
                                  + (f"｜⚠ 截頭未睺 {self._bg_skipped} 行" if self._bg_skipped else ""))
                     self.bg_log.insert("end", text + "\n")
                 shown = int(float(self.bg_log.index("end-1c").split(".")[0]))
@@ -1839,14 +2034,6 @@ class AppV2(v1.App):
 # V2 selfcheck：唔開 Tk、唔開串口——斷言鏡像整數路徑＋劇本值域，再委托 V1 selfcheck
 #   ⚠ 只證「鏡像數學同固件抄手冇錯」，唔證「板嘅行為啱」（同 §26 selfcheck 同一條界線）。
 # ============================================================================
-def _feed(m, raw_lon, raw_lat, dt_ms, n, speed=0):
-    """餵 n 幀。⚠ 前三個位置參數係 **raw G**，車速要用 keyword `speed=`（§158 起車速係
-      一條獨立賬：佢只推 flow，唔准入丝長 ⇒ 有別於 §157 之前「餵 raw 就夠」嘅寫法）。"""
-    for _ in range(n):
-        m.update(speed, "D", raw_lon, raw_lat, dt_ms)
-    return m
-
-
 def _v2_selfcheck() -> int:
     bad = 0
 
@@ -1856,256 +2043,249 @@ def _v2_selfcheck() -> int:
         if not ok:
             bad += 1
 
-    # 0) 鏡像常數 ⇄ 固件**逐格對帳**（要喺最前面：下面全部數值斷言——剪切 ±CS_TILT_MAX、
-    #    flow 100→406 px/s（§172 抬底）、sf 7/15/27/45 px——都以呢批常數為前提 ⇒ 固件郁咗一粒而呢度冇跟，
-    #    期望值就集體過時，面板吐嘅「預測 sf」就係錯嘢（錯嘅判詞比冇判詞更糟）。
-    #    ⚠ 覆蓋下限 40（§159 實算 compared=50：37 粒 CS_* ＋ 2 粒幀距鉗位 ＋ 6 粒餵方 GM_*/FSD_*）：
-    #      正則失效／檔頭改結構 ⇒ 共同欄跌穿即報，唔准等到低過舊下限 30 先覺。
-    #    ⚠ 呢度連**餵方**（NaviUI 兜底估算器嘅齒比／軸距／Δt 閘）都一齊對：判詞③ 嘅數全部
-    #      由嗰邊產生，餵方郁咗冇人知 ⇒ 枱架就預測一個板上永遠唔會出現嘅 fb_lat。
-    n_cs, cs_bad, cs_orphan = cs_mirror_vs_firmware()
-    check("鏡像常數 == 固件 #define", not cs_bad, f"{cs_bad[:4]}")
-    check("對帳覆蓋唔准空轉", n_cs >= 40, f"compared={n_cs}")
-    check("鏡像冇殭屍欄（固件已冇呢粒常數）", not cs_orphan, f"{cs_orphan[:6]}")
+    # 0) 鏡像常數 ⇄ 固件**逐格對帳**（要喺最前面：下面全部數值斷言——pitch ±82 px、
+    #    bank ±7041 q16、色表四格閘位——都以呢批常數為前提 ⇒ 固件郁咗一粒而呢度冇跟，
+    #    期望值就集體過時，面板吐嘅「預測姿態」就係錯嘢（錯嘅判詞比冇判詞更糟）。
+    #    ⚠ 覆蓋下限 35（§172 實算 compared=44；§159 餵方對帳 6 格＋兜底兩粒閘上船 ⇒
+    #      現算 compared=52）：正則失效／檔頭改結構 ⇒ 共同欄跌穿即報，
+    #      唔准等到低過舊下限 30 先覺（30 係星場年代嘅格子數，場換成姿態環後已過時）。
+    n_ag, ag_bad, ag_orphan = ag_mirror_vs_firmware()
+    check("鏡像常數 == 固件 #define", not ag_bad, f"{ag_bad[:4]}")
+    check("對帳覆蓋唔准空轉", n_ag >= 35, f"compared={n_ag}")
+    check("鏡像冇殭屍欄（固件已冇呢粒常數）", not ag_orphan, f"{ag_orphan[:6]}")
+    # 0b) 跨模組色值零重疊（self-erase 硬閘，唔係审美）：三粒 direct-fb 場靠「色對得上」
+    #     先擦，同值格 ⇒ 檔位交替嘅淡入淡出窗口會擦走別人啱啱畫嘅一筆。§168（0x0861）同
+    #     §170（0x47FF）兩手都係目測食啱，而 ChargeEnergyField.h 檔頭一直宣稱呢條 [CF] 色閘
+    #     喺本檔存在——之前構造上唔存在，故机械化。覆蓋閘：表食唔到 ⇒ 零格要即刻報，
+    #     唔准「冇撞色」默認通過（同 0) 嗰條護欄同一口徑）。
+    pal_counts, pal_bad, pal_missing = field_palettes_vs_firmware()
+    check("[CF] 色閘 == 跨模組色值零重疊", not pal_bad,
+          f"{[(k, v, o) for k, v, o in pal_bad[:3]]}")
+    # 覆蓋閘只釘**結構**（具名表數／色格數唔准空轉），唔准抄死今轮嘅 32・51・32 當第二份
+    #   真相：固件改表長／加一級係合法改動，抄死就係每輪假紅（照 §168「預期值零抄死」）。
+    pal_present = {m: c for m, c in pal_counts.items() if m not in pal_missing}
+    check("[CF] 色閘唔准空轉（每粒落地嘅模組都要食到 ≥2 張具名色表）",
+          all(n_tab >= 2 and n_cell >= 8 for n_tab, n_cell in pal_present.values())
+          and len(pal_present) >= 2,
+          f"counts={pal_counts} missing={pal_missing}")
+    if "CF" in pal_missing:
+        # 充電場未落地（檔冇／未起用）唔算紅，但要喺 selfcheck 講明「今輪冇校 CF」，
+        # 唔准俺人睇落好似三粒都過咗。
+        print("[v2] 註：CF 色表讀唔到 ⇒ 本輪只校 AG×BG（ChargeEnergyField 未落地或已改名）")
     # 1) C 截斷除法（gcc 口徑，Python floor 會錯）
     check("cdiv 負數截斷", cdiv(-896, 15) == -59, f"got {cdiv(-896, 15)}")
     check("cdiv 正數", cdiv(896, 15) == 59, f"got {cdiv(896, 15)}")
     # 2) 目標 G 刻度：raw+30 ⇒ 恰 1.0G q8=256；raw-30 ⇒ -256
-    m = CsGPMirror()
-    m.level = CS_LEVELS  # 跳過淡入窗（本節只測物理段）
-    m._acc_on = 0
-    lon = clampi(cdiv(30 * CS_ACCEL_NUM_Q8, CS_ACCEL_DEN), -CS_G_CEIL_Q8, CS_G_CEIL_Q8)
+    lon = clampi(cdiv(30 * AG_ACCEL_NUM_Q8, AG_ACCEL_DEN), -AG_G_CEIL_Q8, AG_G_CEIL_Q8)
     check("raw30⇒256q8(1.00G)", lon == 256, f"got {lon}")
-    # 3) ±3.0G 鉗位：raw±127 ⇒ 1083 → 768
-    hi = clampi(cdiv(127 * CS_ACCEL_NUM_Q8, CS_ACCEL_DEN), -CS_G_CEIL_Q8, CS_G_CEIL_Q8)
+    # 3) ±3.0G 總生鉗：raw±127 ⇒ 1083 → 768
+    hi = clampi(cdiv(127 * AG_ACCEL_NUM_Q8, AG_ACCEL_DEN), -AG_G_CEIL_Q8, AG_G_CEIL_Q8)
     check("raw127 鉗到 768(3.0G)", hi == 768, f"got {hi}")
     # 4) EMA：dt=100ms 由零追 +256（raw+30 ⇒ 1.0G）⇒ 單調、唔准過頭、最終精準到 256
-    m = CsGPMirror()
+    m = AgGPMirror()
     trace = []
     for _ in range(400):
-        m.update(0, "D", 30, 0, 100)
+        m.update("D", 30, 0, 100)
         trace.append(m.g_lon_q8)
     mono = all(b >= a for a, b in zip(trace, trace[1:]))
     check("EMA 單調唔過頭", mono and max(trace) <= 256,
           f"max={max(trace)}")
     check("EMA 收歛到目標", abs(trace[-1] - 256) <= 1, f"q8={trace[-1]}")
     # 微步補償：目標差 1 q8 ⇒ 每幀行 1（液壓感唔會卡死喺差 1）
-    m = CsGPMirror(); m.level = CS_LEVELS; m.g_lon_q8 = 255
-    m.update(0, "D", 30, 0, 100)
+    m = AgGPMirror(); m.level = AG_LEVELS; m.g_lon_q8 = 255
+    m.update("D", 30, 0, 100)
     check("微步到 256", m.g_lon_q8 == 256, f"q8={m.g_lon_q8}")
-    # 5) 幀距鉗位：dt=1000 ⇒ α 照 dt=250 計：step=(256·α)>>8，α=(256·250)//340=188
-    #    （若冇鉗位 α=(256·1000)//(1000+90)=234 ⇒ step 234≠188，一幀就分岔。
-    #    ⚠ §157 起 α 期望值係**由 CS_TAU_LON_MS 派生**，唔准再硬編 148（τ 一郁就過時）。）
-    m = CsGPMirror(); m.level = CS_LEVELS
-    a250 = (256 * 250) // (250 + CS_TAU_LON_MS)
-    m.update(0, "D", 30, 0, 1000)
+    # 5) 幀距鉗位：dt=1000 ⇒ α 照 dt=250 計：step=(256·α)>>8，α=(256·250)//(250+τ)
+    #    （若冇鉗位 α=(256·1000)//(1000+τ)=234 ⇒ step 234≠188，一幀就分岔。
+    #    ⚠ α 期望值一律**由 AG_TAU_LON_MS 派生**，唔准硬編 148／188（τ 一郁就過時）。）
+    m = AgGPMirror(); m.level = AG_LEVELS
+    a250 = (256 * 250) // (250 + AG_TAU_LON_MS)
+    m.update("D", 30, 0, 1000)
     check("dt=1000 照 250 計", m.g_lon_q8 == ((256 * a250) >> 8),
           f"q8={m.g_lon_q8} α250={a250}")
-    # 5b) §159 仲裁「raw76 真值優先 ＋ 推算兜底」：**一次取大**，唔准相加／平均／取細。
-    #     呢節係用家判詞②（「只有向前加速有反應」）嘅收口證據：raw76 橫向構造上近零時，
-    #     兜底要上到場；raw76 有數（哪怕 1 tic）就必須食真值，唔准兩份疊加。
-    g = lambda raw: clampi(cdiv(raw * CS_ACCEL_LAT_SIGN * CS_ACCEL_NUM_Q8, CS_ACCEL_DEN),
-                           -CS_G_CEIL_Q8, CS_G_CEIL_Q8)
-    m = CsGPMirror(); m.level = CS_LEVELS
-    m.update(0, "D", 0, 0, 100, fb_lon=0, fb_lat=15)      # raw76 兩欄全 0，兜底 0.5 G
-    check("仲裁：raw76=0 ⇒ 兜底上位（er==fb q8）",
-          m.raw_lat_q8 == 0 and m.eff_lat_q8 == m.fb_lat_q8 == 128,
-          f"raw={m.raw_lat_q8} eff={m.eff_lat_q8} fb={m.fb_lat_q8}")
-    m = CsGPMirror(); m.level = CS_LEVELS
-    m.update(0, "D", 0, 30, 100, fb_lon=0, fb_lat=90)     # raw76 1.0 G，兜底 3.0 G
-    check("仲裁：raw76 有數 ⇒ 真值優先（唔准「取大」過頭變兜底）",
-          m.eff_lat_q8 == g(30) and m.eff_lat_q8 == 256,
-          f"raw={m.raw_lat_q8} fb={m.fb_lat_q8} eff={m.eff_lat_q8}")
-    m = CsGPMirror(); m.level = CS_LEVELS
-    m.update(0, "D", 0, 1, 100, fb_lon=0, fb_lat=127)     # 1 tic ⇒ q8=8==CS_FB_MIN_Q8 門檻
-    check("仲裁：1 tic 都算「有數」（閘係 ≥ 唔係 >）⇒ 食真值",
-          m.eff_lat_q8 == g(1) == CS_FB_MIN_Q8, f"raw={m.raw_lat_q8} eff={m.eff_lat_q8}")
-    # 結構性一條：eff 只准等於 raw 或 fb 其中一份 ⇒ 相加／平均會即刻畀呢條閘殺死
-    bad_arb = []
-    for r in (-127, -30, -1, 0, 1, 8, 30, 127):
-        for f in (-127, -8, -1, 0, 1, 8, 30, 90, 127):
-            mm = CsGPMirror(); mm.level = CS_LEVELS
-            mm.update(0, "D", 0, r, 100, fb_lon=0, fb_lat=f)
-            if mm.eff_lat_q8 not in (mm.raw_lat_q8, mm.fb_lat_q8):
-                bad_arb.append((r, f, mm.eff_lat_q8))
-    check("仲裁永遠二選一（eff ∈ {raw76, 兜底}，唔准混合）", not bad_arb, f"{bad_arb[:3]}")
-    # 5c) §159 餵方（NaviUI 星場段）：橫向係**連續量**，穩態過彎照講；縱向係**衝量**，
-    #     過咗新鮮期必須歸零（一次 Δv 唔准講成持續 G）。車速閘 CS_FB_MIN_SPEED_KMH 住喺餵方。
-    st = cs_fallback_state()
-    _, fb_l = cs_fallback_tics(st, 25, "D", 360, 1000)     # 25 km/h 滿舵（判詞③ 正檔）
-    check("餵方 25km/h＋滿舵 360° ⇒ 有橫向數（>0.5 G ⇒ tic>15）", fb_l > 15, f"fb_lat={fb_l}")
-    st = cs_fallback_state()
-    _, fb_l2 = cs_fallback_tics(st, 19, "D", 360, 1000)    # 低於 CS_FB_MIN_SPEED_KMH
-    check("餵方閘：車速 < CS_FB_MIN_SPEED_KMH ⇒ 橫向餵 0（泊位扭盡舵唔使有反應）",
-          fb_l2 == 0 and 19 < CS_FB_MIN_SPEED_KMH, f"fb_lat={fb_l2}")
-    st = cs_fallback_state()
-    cs_fallback_tics(st, 30, "D", 0, 1000)                 # 起手：得一個參考點
-    lon_a, _ = cs_fallback_tics(st, 40, "D", 0, 1100)      # Δv=+10 km/h / 100 ms
-    check("餵方 Δv/Δt 衝量：10km/h/100ms ⇒ 84 tic（≈2.8G，int km/h 欄嘅代價）",
-          lon_a == cdiv(10 * FB_LON_TIC_PER_MS, 100), f"fb_lon={lon_a}")
-    _, _ = cs_fallback_tics(st, 40, "D", 0, 1100 + GM_SAMPLE_HOLD_MS)
-    check("餵方新鮮期過 ⇒ 縱向歸零（唔准當持續 G）", st["lon"] == 0, f"fb_lon={st['lon']}")
-    st = cs_fallback_state()
-    cs_fallback_tics(st, 30, "P", 360, 1000)
-    check("餵方：非 D ⇒ 五隻 static 全清（唔准帶住上一段行程嘅陳舊樣本）",
-          st == cs_fallback_state(), f"st={st}")
-    # 6) §158 剪切 ＋ §159 頭位橫漂（同一粒 shear 食兩件事）：
-    #    ⚠ §159 K 90→140 之後 **1.0 G 橫向就頂死**（(256·140)>>8=140 > CS_TILT_MAX=128）⇒
-    #      舊閘「1.0 G ⇒ shear==(256·K)>>8」構造上已經量唔到斜率，改食 0.5 G（raw +15 ⇒
-    #      q8=128 ⇒ shear=(128·K)>>8）先至測到 K 本身；頂死嗰段另外釘（見落去兩條）。
-    #    ⚠ 出廠 CS_LAT_SIGN=−1（用家判詞②「粒子行 G 嘅反方向」）⇒ 「正 G ⇒ 正 shear」呢條
-    #      旧假設已廢：斷言一律食 CS_LAT_SIGN，唔准硬編正負。
-    m = _feed(CsGPMirror(), 0, 15, 100, 200)
-    check("剪切 0.5G ⇒ shear_q8 跟 CS_TILT_K（帶 CS_LAT_SIGN）",
-          m.shear_q8 == CS_LAT_SIGN * ((128 * CS_TILT_K) >> 8), f"shear={m.shear_q8}")
-    m = _feed(CsGPMirror(), 0, -15, 100, 200)
-    check("剪切負向對稱", m.shear_q8 == -CS_LAT_SIGN * ((128 * CS_TILT_K) >> 8),
-          f"shear={m.shear_q8}")
-    m = _feed(CsGPMirror(), 0, 30, 100, 200)
-    check("剪切 1.0G 已頂死（K 加敏之後嘅新事實：CS_TILT_MAX 同時係斜度＋橫速上限）",
-          m.shear_q8 == -CS_TILT_MAX and (256 * CS_TILT_K >> 8) > CS_TILT_MAX,
-          f"shear={m.shear_q8} 未鉗={(256 * CS_TILT_K) >> 8} 上限={CS_TILT_MAX}")
-    #    §159 口徑分工：斜度同橫漂都食 shear，而**橫漂只跟 |dy|**（唔食 flow 符號）⇒ 煞車
-    #    之時 Y 反咗向、X 唔准跟住反（否則落煞會「橫飄掉轉」＝虛擬力方向錯一半）。
-    m_brake = _feed(CsGPMirror(), -30, 15, 100, 200)       # 落煞 1G ＋ 右彎 0.5G
-    m_accel = _feed(CsGPMirror(), 30, 15, 100, 200)        # 加速 1G ＋ 同款右彎
-    check("煞車唔准反轉橫漂：shear 同 G 組合一樣就一樣（Y 先反，X 後算）",
-          m_brake.shear_q8 == m_accel.shear_q8 and m_brake.flow_sgn == -m_accel.flow_sgn,
-          f"shear {m_brake.shear_q8}=={m_accel.shear_q8}｜sgn {m_brake.flow_sgn}/{m_accel.flow_sgn}")
-    # 7) 流速：**向量**（§159）。大小只食車速＋|縱 G| 恒正加成，方向食縱 G 反號。
-    #    v=0 ⇒ CS_FLOW_BASE_Q8；111 km/h ⇒ 由常數派生，唔准硬編。
-    m = _feed(CsGPMirror(), 0, 0, 100, 100)
-    check("flow 靜止=base", m.flow_q8 == CS_FLOW_BASE_Q8, f"flow={m.flow_q8}")
-    exp111 = CS_FLOW_BASE_Q8 + (((cdiv(111 * 640, 9) * CS_FLOW_K_Q8) >> 8))
-    m = _feed(CsGPMirror(), 0, 0, 100, 100, speed=111)
-    check("flow 111km/h 由常數派生", m.flow_q8 == exp111,
-          f"flow={m.flow_q8} 預期={exp111}（{m.flow:.1f} px/s）")
-    # 7c) §159 判詞②：落煞由「稍微慢咗」升級做**成場向上掃** ⇒ 呢度釘三條：符號反、
-    #     大小唔減（恒正加成）、|vy| 同幅度加速對稱（唔准只係其中一邊有反應）。
-    m_b = _feed(CsGPMirror(), -30, 0, 100, 200)            # 落煞 1.0 G
-    m_a = _feed(CsGPMirror(), 30, 0, 100, 200)             # 加速 1.0 G
-    check("落煞 ⇒ vy 反號向上＋|vy| 增大（唔准再係「慢落嚟」）",
-          m_b.flow_sgn == -1 and m_b.vy_q8 == -m_b.flow_q8 and m_b.flow_q8 > CS_FLOW_BASE_Q8,
-          f"sgn={m_b.flow_sgn} vy={m_b.vy_q8} |vy|={m_b.flow_q8}>{CS_FLOW_BASE_Q8}")
-    check("加減速 |vy| 對稱（同幅度同速 ⇒ 大小唔准分邊）",
-          m_b.flow_q8 == m_a.flow_q8 and m_b.flow_sgn != m_a.flow_sgn,
-          f"{m_b.flow_q8}=={m_a.flow_q8}｜sgn {m_b.flow_sgn}/{m_a.flow_sgn}")
-    #     ⚠ 舊閘「−120 raw ⇒ flow 拖到 CS_FLOW_MIN_Q8」已刪：§159 加成改做恒正之後，
-    #       flow 大小永遠 ≥ base(25600) > min(5120) ⇒ 下限構造上**休眠**。呢條要老實講：
-    #       唔係 bug（佢係保險絲：萬一將來 base 落低過 min，照頂住唔准凍屏），亦唔准
-    #       繼續畀枱架吐一個板上唔會發生嘅「拖到下限」判詞。
-    check("flow 下限休眠中（base ≥ min ⇒ 恒頂唔到），但不變量 |vy| ≥ min 照守",
-          CS_FLOW_BASE_Q8 >= CS_FLOW_MIN_Q8 and m_b.flow_q8 >= CS_FLOW_MIN_Q8,
-          f"base={CS_FLOW_BASE_Q8} min={CS_FLOW_MIN_Q8}")
-    # 7e) §172（用家板上判詞「賽博粒子流沒有 G force 只會輕微移動」）：0 G 低中速嗰段每
-    #     **一次推送**（CS_PUSH_MIN_MS，≈30 Hz）深度 1.0 粒要郁到 ≥5 px。條數唔係審美：
-    #     圆點三帶外接 3/5/7 px ⇒ 每幀位移低過一粒本身嘅大細就係「原地震」，構造上睇唔到
-    #     方向。base=10240 嗰陣 40 km/h 實算 3.84 px/幀 ⇒ 呢條閘正正響（反證用過先落地）；
-    #     base=25600 ⇒ 5.82 px/幀（176.4 px/s × 33 ms）。⚠ 呢度釘嘅係**位移**唔係速度：K／base 邊一粒抬都要過，
-    #     但抬 K 會令 160 km/h 嗰格一齊爆（見 7a 嗰條圓點格），故本批只准抬 base。
-    m = _feed(CsGPMirror(), 0, 0, 100, 200, speed=40)
-    px_per_push = m.flow_q8 / 256.0 * CS_PUSH_MIN_MS / 1000.0
-    check("§172 0 G @40km/h 每推送幀位移 ≥ 5 px（唔准再退返原地震）",
-          px_per_push >= 5.0,
-          f"|vy|={m.flow:.1f}px/s × {CS_PUSH_MIN_MS}ms = {px_per_push:.2f} px/幀"
-          f"｜旧 base 10240 = 3.84")
-    # 7f) §173（用家「P 檔掃描時切到 D 檔有 delay」）：星場入/退場 ramp 必須 ≤0.6 s。
-    #     舊值 8 級/秒 ⇒ 16 級要 2.00 s，而 `ceiling=(s_level-1)-CS_DOT_CORE_BOOST` 再令
-    #     近帶圆點要到 level≥11（實算 1.375 s）先食返原級 ⇒ 交棒空窗係**斜率**造成嘅，
-    #     唔係雷達（BG 12 級/秒 ⇒ ≤0.5 s）。呢條閘釘嘅係「ramp 時間」唔係某粒常數：
-    #     改 CS_LEVELS 都要照過；退返 8 就響。
-    ramp_s = CS_LEVELS / float(CS_FADE_STEP_PER_S)
-    check("§173 星場入/退場 ramp ≤ 0.6 s（唔准退返 2 s 嗰格交棒空窗）",
-          ramp_s <= 0.6,
-          f"{CS_LEVELS}/{CS_FADE_STEP_PER_S} = {ramp_s:.2f}s｜旧 8 級/秒 = 2.00s"
-          f"｜近帶圆點全級起點 = {11 / float(CS_FADE_STEP_PER_S):.2f}s")
-    # 7a) §158 第三條根（旧 `CS_STREAK_V_SHIFT` 速度加性底 ⇒ 0 G 都拉丝 22 px，屏上永遠
-    #     係一張放射图案、「油門→拉丝」無從分辨）：呢度釘死「0 G 高速都係圓點」。
-    m = _feed(CsGPMirror(), 0, 0, 100, 200, speed=160)
-    check("160km/h @0G ⇒ 丝長 0＋青表（圓點場，唔准有速度加性底）",
-          m.len_px == 0 and m.hot == 0 and m.flow_q8 > CS_FLOW_BASE_Q8,
-          f"len={m.len_px} hot={m.hot} flow={m.flow:.0f}px/s")
-    # 7b) 丝長：食**合矢量 |G|**（低段 CS_LEN_K1／高段 CS_LEN_K2@CS_LEN_KNEE_Q8 折線）＋
-    #     同 G 唔同車速必須同長（分工唯一性）、轉折點連續、封頂由 CS_LEN_MAX 講、
-    #     逐粒再乘 dq ⇒ 近嘢畫得長。60 幀足以食完 EMA（微步保證到點）。
-    #     ⚠ §159 起期望值全部改唭 K1=60／shift=2 之後嘅數（旧 6/10/11/23/41 已過時）。
-    def _settle(spd, raw_lon, frames=60, raw_lat=0):
-        mm = CsGPMirror(); mm.level = CS_LEVELS
+
+    def _settle(raw_lon, raw_lat=0, frames=120, dt=100, fb_lon=0, fb_lat=0):
+        """企稳到 EMA 收口後嘅姿態鏡像（120 幀×100 ms 遠超 τ90 ⇒ 只剩常數決定形態）。
+        fb_* 係 §159 推算兜底 tic（唔傳就係「冇兜底」＝舊形態嗰格）。"""
+        mm = AgGPMirror(); mm.level = AG_LEVELS
         for _ in range(frames):
-            mm.update(spd, "D", raw_lon, raw_lat, 100)
+            mm.update("D", raw_lon, raw_lat, dt, fb_lon=fb_lon, fb_lat=fb_lat)
         return mm
-    m = _settle(30, 4)
-    check("sf 城市 +4tic(0.13G) ⇒ 7 px＋切熱表",
-          m.g_lon_q8 == 34 and m.len_px == 7 and m.hot == 1,
-          f"sf={m.len_px} q8={m.g_lon_q8} hot={m.hot}")
-    # 7a') 用家判詞③「20–30 km/h 轉彎完全睇唔到任何效果」嘅**收口欄**：橫滑桿單獨推、
-    #      縱向零 ⇒ 舊版丝長食唔到佢（sf 恆 0），§159 食合矢量 ⇒ 必須有丝＋食熱表。
-    m = _settle(25, 0, raw_lat=4)
-    check("判詞③：純橫向 +4tic（0.13G，25km/h）⇒ sf 7 px＋熱表（旧版呢度係 0）",
-          m.g_lon_q8 == 0 and m.len_px == 7 and m.hot == 1 and m.shear_q8 != 0,
-          f"sf={m.len_px} hot={m.hot} shear={m.shear_q8}｜lon q8={m.g_lon_q8}")
-    m_slow, m_fast = _settle(30, 4), _settle(160, 4)
-    check("同一個 G、唔同車速 ⇒ 丝長必須相同（速度唔准入丝長）",
-          m_slow.len_px == m_fast.len_px and m_slow.flow_q8 < m_fast.flow_q8,
-          f"len {m_slow.len_px}=={m_fast.len_px}｜flow {m_slow.flow:.0f}<{m_fast.flow:.0f} px/s")
-    m2 = _settle(30, 7)
-    m3 = _settle(30, 8)
-    check("sf 轉折點 q8=CS_LEN_KNEE_Q8 連續（+7→13、+8→15，唔准跳格）",
-          m2.len_px == 13 and m3.len_px == 15,
-          f"rl7={m2.len_px} rl8={m3.len_px}")
-    m = _settle(30, 41)                       # 用家參考圖嗰档＝1.35 G
-    check("sf 參考圖 1.35G ⇒ 27 px（深度 1.0，§159 K1 46→60 之後）",
-          m.len_px == 27, f"sf={m.len_px}")
-    check("sf 近粒 = L·dq 封頂 CS_LEN_MAX",
-          m.stroke_px(CS_DQ_MAX_Q8) == 67 and _settle(30, 90).stroke_px(CS_DQ_MAX_Q8) == CS_LEN_MAX,
-          f"near27={m.stroke_px(CS_DQ_MAX_Q8)} near45={_settle(30, 90).stroke_px(CS_DQ_MAX_Q8)}")
-    m = _settle(30, 90)                       # raw+90 ⇒ +3.0G（鉗位正好）
-    check("sf 3.0G ⇒ 45 px（CS_LEN_MAX=72 未頂死，留頭份）", m.len_px == 45, f"sf={m.len_px}")
-    m = _settle(30, -19)                      # 實車動能回收真值
-    idle_flow = _settle(30, 0).flow_q8
-    check("sf 負 G 食 |G| ⇒ 19 px＋熱表＋向上掃，|vy| 反而大過同速 0G（§159 反轉）",
-          m.len_px == 19 and m.hot == 1 and m.flow_sgn == -1 and m.flow_q8 > idle_flow,
-          f"sf={m.len_px} hot={m.hot} sgn={m.flow_sgn} |vy|={m.flow_q8}>{idle_flow}")
-    mm = CsGPMirror(); mm.level = CS_LEVELS
-    n = 0
-    while mm.g_lon_q8 < 32 and n < 40:        # τ90：3 幀×120 ms 就到 0.94 目標
-        mm.update(30, "D", 4, 0, 120); n += 1
-    check("τ90 城市目標落定 ≤4 幀（舊 τ180 要 6 幀）", n <= 4, f"frames={n}")
-    # 7d) §158d／§159 圆點尺寸帶（用家判詞①「粒子太細要加大」＋「快嘅大粒、慢嘅細粒」）：
-    #     帶一律由**已存在**嘅 dq 推出 ⇒ 呢度唔比較像素，只釘三條：
-    #     ① 帶唔准退化成一格（遠近賬消失）② 大細同快慢構造上同向 ③ 判詞① 要真有收益
-    #     （近帶比例必須比 §158d 旧帶界 256/512 嘅 25.1% 高，否則「加大」喺屏上冇發生）。
-    #     幾何／收斂（residual 0）係 host 端口嗰套實測。
-    mm = CsGPMirror(); mm.level = CS_LEVELS
-    span = list(range(CS_DQ_MIN_Q8, CS_DQ_MAX_Q8 + 1))
-    tiers = {mm.dot_tier(d) for d in span}
-    frac = {t: sum(1 for d in span if mm.dot_tier(d) == t) / float(len(span)) for t in (0, 1, 2)}
-    check("圆點三帶全部 reachable 且無一帶少過 10%（span 口徑；旧閘 20% 係 256/512 年代嘅數）",
-          tiers == {0, 1, 2} and min(frac.values()) >= 0.10,
-          f"tiers={sorted(tiers)} frac={ {k: round(v, 3) for k, v in frac.items()} }")
-    check("判詞①：近帶（5×5＋暈臂）span 比例要企到 ≥40%（旧界 25.1% ⇒ 大粒太稀）",
-          frac[2] >= 0.40, f"near={frac[2]:.3f}")
-    seq = [mm.dot_tier(d) for d in span]
-    check("大細同快慢同向（tier 對 dq 單調非遞減，唔准各開旋鈕）",
-          all(b >= a for a, b in zip(seq, seq[1:])) and seq[0] == 0 and seq[-1] == 2,
-          f"head={seq[0]} tail={seq[-1]} 逆轉位數={sum(1 for a, b in zip(seq, seq[1:]) if b < a)}")
-    # 帶界要講到明：**只有 t=2** 食 CS_DOT_CORE_BOOST（§159 判據由旧 `lw != 0` 改做 t≥2）。
-    # t=0（3×3）／t=1（5×5 實心盒）一抬級就會令「遠／中嘅一粒」變全場最亮 ⇒ 深度判詞反轉。
-    far, mid, near = CS_DQ_MIN_Q8, (CS_DOT_T1_Q8 + CS_DOT_T2_Q8) // 2, CS_DQ_MAX_Q8
-    li = lambda d, boost: min(CS_LI_BASE + (d >> 6) + boost, CS_LEVELS - 1)
-    check("t=0／t=1 唔抬級 ⇒ 有效亮度級 far < mid < near 核心（遠暗近光，深度判詞唔准反）",
-          mm.dot_tier(far) == 0 and mm.dot_tier(mid) == 1 and mm.dot_tier(near) == 2 and
-          li(far, 0) < li(mid, 0) < li(near, CS_DOT_CORE_BOOST),
-          f"far={li(far, 0)} mid={li(mid, 0)} near_core={li(near, CS_DOT_CORE_BOOST)}")
-    # 8) 淡入/退場閘：P 檔 ⇒ level 落 0 ⇒ 物理唔算（跟隨器＋場形態全部歸零）
-    m = _feed(CsGPMirror(), 30, 0, 100, 100)
+
+    def _q16_signed(a):
+        """固件 s_bank_q16 係 uint16 環形角；本閘只講「偏左定偏右」⇒ 折返 ±32768 講 signed。"""
+        return a - 65536 if a >= 32768 else a
+
+    # 6) 俯仰：**只食縱 G**（1.0 G ⇒ 55 px，HTML pitchPx=g·55 逐字）＋奇函數對稱＋顯示鉗。
+    #    ⚠ 「奇函數」呢條唔係审美：直接 `(disp·k)>>8` 因算術右移向下取整 ⇒ 負半邊多 1 格，
+    #      host 閘⑥實測 pitch 跑到 −83..+82（唔對稱）⇒ 固件改做 `ag_odd()`；呢度釘住兩端一致。
+    m = _settle(30, 0)
+    check("俯仰 1.0G ⇒ 55 px（跟 AG_PITCH_PX_PER_G）",
+          m.g_lon_q8 == 256 and m.pitch_px == AG_PITCH_PX_PER_G,
+          f"q8={m.g_lon_q8} pitch={m.pitch_px}")
+    m_neg = _settle(-30, 0)
+    check("俯仰奇函數對稱（−1.0G ⇒ −55 px，唔准負半邊多 1 格）",
+          m_neg.pitch_px == -m.pitch_px, f"+{m.pitch_px} / {m_neg.pitch_px}")
+    m = _settle(127, 0)
+    check("俯仰鉗到 ±1.5G 顯示極（raw127 照樣 ±82）",
+          m.g_lon_q8 == AG_G_CEIL_Q8 and m.pitch_px == m.pitch_max_px,
+          f"q8={m.g_lon_q8} pitch={m.pitch_px} 極={m.pitch_max_px}")
+    m = _settle(0, 30)
+    check("橫 G 構造上推唔到俯仰（兩條賬唔准互串）",
+          m.pitch_px == 0 and m.g_lon_q8 == 0 and m.bank_q16 != 0,
+          f"pitch={m.pitch_px} bank={m.bank_q16}")
+    # 6b) 翻滾：**只食橫 G**（1.0 G ⇒ 4694 q16 = 25.8°，HTML bank=−g·0.45 rad）＋對稱＋鉗位。
+    #    ⚠ 全部斷言只講**幅度**同 ± 配對，唔校符號方向：`AG_LAT_SIGN` 係未收口嘅 A/B 旋鈕
+    #      （總線正負未對過駕駛員視角），喺工具度硬編方向就係拿出廠值當車嘅事實。
+    m_p, m_n = _settle(0, 30), _settle(0, -30)
+    check("翻滾 1.0G ⇒ |bank|=4694 q16（25.8°，跟 AG_ROLL_K_Q16）",
+          abs(_q16_signed(m_p.bank_q16)) == ((256 * AG_ROLL_K_Q16) >> 8),
+          f"bank={m_p.bank_q16} signed={_q16_signed(m_p.bank_q16)}")
+    check("翻滾 ± 對稱（同 |G| 必須同幅度、反方向 ⇒ 唔准一側多 1 格）",
+          _q16_signed(m_p.bank_q16) == -_q16_signed(m_n.bank_q16),
+          f"{_q16_signed(m_p.bank_q16)} / {_q16_signed(m_n.bank_q16)}")
+    m = _settle(0, 127)
+    check("翻滾鉗到 ±1.5G 顯示極", m.bank_max_q16 == ((AG_DISP_CEIL_Q8 * AG_ROLL_K_Q16) >> 8)
+          and abs(_q16_signed(m.bank_q16)) == m.bank_max_q16,
+          f"|bank|={abs(_q16_signed(m.bank_q16))} 極={m.bank_max_q16}"
+          f"（{m.bank_max_q16 * 360.0 / 65536.0:.1f}°）")
+    check("縱 G 構造上推唔到翻滾", _settle(30, 0).bank_q16 == 0,
+          f"bank={_settle(30, 0).bank_q16}")
+    # 6c) 幀距脫鈐：同 (rl, rr) 用唔同 dt／幀數跑，穩定後形態必須一致（同 host 閘⑥同一判詞）
+    mA, mB = _settle(30, 20, frames=120, dt=100), _settle(30, 20, frames=400, dt=25)
+    check("形態唔食幀距／幀數（只食常數＋輸入）",
+          mA.pitch_px == mB.pitch_px and mA.bank_q16 == mB.bank_q16 and mA.fam == mB.fam,
+          f"A pitch={mA.pitch_px} bank={mA.bank_q16}｜B pitch={mB.pitch_px} bank={mB.bank_q16}")
+    # 7) 色表：|G|² 平方比較（唔開 sqrt）＋回收閘，次序照 HTML getThemeColors
+    #    （紅 > 回收綠 > 琥珀 > 青）。呢度每格都將「選嘅 raw」同「閘常數」對帳，唔准抄死結果。
+    m = _settle(0, 0)
+    check("0 G ⇒ 青表（盤面水平、色唔准憑空翻檔）", m.fam == 0 and m.pitch_px == 0,
+          f"fam={m.fam} pitch={m.pitch_px}")
+    m_lo, m_hi = _settle(16, 0), _settle(17, 0)
+    check("琥珀閘兩邊都校：16tic(136q8, g²≤AMBER)⇒青／17tic(145q8, g²>AMBER)⇒琥珀",
+          m_lo.g_lon_q8 ** 2 <= AG_G2_AMBER_Q16 and m_lo.fam == 0
+          and m_hi.g_lon_q8 ** 2 > AG_G2_AMBER_Q16 and m_hi.fam == 2,
+          f"lo q8={m_lo.g_lon_q8} fam={m_lo.fam}｜hi q8={m_hi.g_lon_q8} fam={m_hi.fam}")
+    m = _settle(19, 0)
+    check("19tic(0.63G) ⇒ 紅閘未過（g²≤RED）留返琥珀",
+          m.g_lon_q8 ** 2 <= AG_G2_RED_Q16 and m.fam == 2,
+          f"q8={m.g_lon_q8} g²={m.g_lon_q8 ** 2} RED={AG_G2_RED_Q16} fam={m.fam}")
+    m = _settle(30, 0)
+    check("1.0G ⇒ 紅（g²>AG_G2_RED_Q16，平方比較唔開 sqrt）",
+          m.g_lon_q8 ** 2 > AG_G2_RED_Q16 and m.fam == 3,
+          f"g²={m.g_lon_q8 ** 2} fam={m.fam}")
+    m = _settle(-19, 0)
+    check("回收 −0.63G ⇒ 綠（回收閘排喺琥珀**之前**：g²已過琥珀都係綠）",
+          m.g_lon_q8 <= AG_REGEN_Q8 and m.g_lon_q8 ** 2 > AG_G2_AMBER_Q16 and m.fam == 1,
+          f"q8={m.g_lon_q8} g²={m.g_lon_q8 ** 2} fam={m.fam}")
+    m = _settle(-30, 0)
+    check("重煞 −1.0G ⇒ 紅排最前（綠讓位：次序唔准由符號決定）",
+          m.g_lon_q8 <= AG_REGEN_Q8 and m.g_lon_q8 ** 2 > AG_G2_RED_Q16 and m.fam == 3,
+          f"q8={m.g_lon_q8} fam={m.fam}")
+    fam_seq = [_settle(r, 0).fam for r in range(0, 42, 3)]
+    check("|G| 由細到大 ⇒ 色表唔准回落（青→琥珀→紅；1 綠只属回收嗰格）",
+          all(b >= a for a, b in zip(fam_seq, fam_seq[1:])) and 1 not in fam_seq
+          and fam_seq[0] == 0 and fam_seq[-1] == 3,
+          f"seq={fam_seq}")
+    # 7a) 結構斷言：鏡像**冇 speed 參數**（規格書 mode 7 唔食車速）。
+    #     呢條閘點解唔能省：舊星場有 flow 條車速賬，只要有人為咗「接線似啲」喺 update()
+    #     補返一粒 speed，屏上就多出一條車速決定嘅形態 ⇒ 用家對住 [AG] 就永遠分唔清邊格推嘅。
+    ag_params = list(inspect.signature(AgGPMirror.update).parameters)
+    check("update() 唔准有 speed 參數（車速構造上唔係姿態環嘅輸入）",
+          "speed" not in ag_params and "speed_kmh" not in ag_params,
+          f"params={ag_params[1:]}")
+    # 7a2) §159「raw76 真值優先＋推算兜底」：呢條唔係調參閘，係**決定繼承閘**——
+    #      粒子流已刪，但板上「彎道有冇反應」嘅答案住喺餵方（NaviUI 段）＋仲裁（模組段）。
+    #      呢三格斷言各答一個失效形態：①只抄模組半邊 ⇒ 枱架永遠食 raw=0，判詞③測唔到；
+    #      ②仲裁寫成相加 ⇒ 同 G 之下 pitch 比「直接俵呢個值」更大（雙重計數）；
+    #      ③兩軸綁成一場二選一 ⇒ 縱向有真值時橫向兜底構造上永遠上唔到場。
+    st = ag_fallback_state()
+    fb_low = ag_fallback_tics(st, 15, "D", 360, 1000)      # 15 km/h ⇒ 低速閘（判詞③要嘅 20 以下）
+    st = ag_fallback_state()
+    fb_turn = ag_fallback_tics(st, 40, "D", 360, 1000)     # 40 km/h＋滿舵 ⇒ 有幾何合法橫 G
+    st = ag_fallback_state()
+    _ = ag_fallback_tics(st, 40, "D", 360, 1000)
+    fb_hold = ag_fallback_tics(st, 40, "P", 360, 1100)     # 退 D ⇒ 五隻 static 一齊歸零
+    check("§159 餵方：低速閘<20 ⇒ 橫向 0｜40 km/h 滿舵 ⇒ 有數（>0 tic）｜退 D ⇒ 全歸零",
+          fb_low[1] == 0 and fb_turn[1] != 0 and fb_hold == (0, 0),
+          f"low={fb_low} turn={fb_turn} hold={fb_hold}")
+    m_raw = _settle(15, 0, fb_lon=45, fb_lat=45)
+    m_only = _settle(15, 0)
+    m_fb = _settle(0, 0, fb_lon=45)
+    m_direct = _settle(45, 0)
+    q45 = clampi(cdiv(45 * AG_ACCEL_NUM_Q8, AG_ACCEL_DEN), -AG_G_CEIL_Q8, AG_G_CEIL_Q8)
+    q15 = clampi(cdiv(15 * AG_ACCEL_NUM_Q8, AG_ACCEL_DEN), -AG_G_CEIL_Q8, AG_G_CEIL_Q8)
+    check("§159 仲裁：raw15 贏過 fb45（el==raw、形態==冇兜底 ⇒ 唔准相加）",
+          m_raw.eff_lon_q8 == q15 and m_raw.pitch_px == m_only.pitch_px,
+          f"el={m_raw.eff_lon_q8} raw={q15} pitch={m_raw.pitch_px}/{m_only.pitch_px}")
+    check("§159 仲裁：raw 耳背 ⇒ 兜底上位，而且頂落嘅形態等於「raw 直接俵呢個值」",
+          m_fb.eff_lon_q8 == q45 and m_fb.pitch_px == m_direct.pitch_px and
+          m_fb.pitch_px != m_only.pitch_px,
+          f"fb={m_fb.pitch_px} direct={m_direct.pitch_px} raw15={m_only.pitch_px}")
+    check("§159 仲裁逐軸獨立（縱有真值、橫耳背 ⇒ el=raw 而 er=fb）",
+          m_raw.eff_lon_q8 == q15 and m_raw.eff_lat_q8 == q45,
+          f"el={m_raw.eff_lon_q8} er={m_raw.eff_lat_q8}")
+    # 固件側結構錨：仲裁規則郁咗（例如由「一次取大」改做「相加」），鏡像照舊就係假判詞。
+    try:
+        ag_cpp = (REPO_ROOT / "src" / "AeroGyro.cpp").read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        ag_cpp = ""
+    n_fb_gate = ag_cpp.count("AG_FB_MIN_Q8")
+    check("固件仲裁欄喺度（|raw|>=AG_FB_MIN_Q8 逐軸兩條式；鏡像先至有根據）",
+          n_fb_gate >= 2 and "s_eff_lon_q8 = " in ag_cpp and "s_fb_lon" in ag_cpp,
+          f"AG_FB_MIN_Q8 出現 {n_fb_gate} 次")
+    # 7b) 幾何偏序（全部由固件常數派生）：中央淨空 ⇒ 梯級構造上入唔到數字區；刻度由環向內生；
+    #     三檔 tier 次序＝落筆次序「亮者先行」嘅根據（黑像素閘先到先得 ⇒ 次序錯就係讀感錯）。
+    check("幾何偏序：中央淨空 < 翼內端 < 梯外端 < 地平線外端 < 圓盤閘",
+          AG_LAD_IN_MAJ < AG_LAD_IN_WNG < AG_LAD_OUT < AG_LAD_OUT_HOR < AG_R_OUT,
+          f"{AG_LAD_IN_MAJ}<{AG_LAD_IN_WNG}<{AG_LAD_OUT}<{AG_LAD_OUT_HOR}<{AG_R_OUT}")
+    check("刻度由環向內生（外端=環半徑；粗刻度內端比幼刻度更入 ⇒ 粗刻度較長）",
+          AG_R_TICK_OUT == AG_R_RING and AG_R_TICK_IN_MAJ < AG_R_TICK_IN_MIN < AG_R_TICK_OUT,
+          f"maj={AG_R_TICK_IN_MAJ} min={AG_R_TICK_IN_MIN} out={AG_R_TICK_OUT}")
+    check("tier 次序：環 < 翼 < 地平線（亮者先行先至食得到黑像素閘）",
+          AG_TIER_RING < AG_TIER_WING < AG_TIER_BAR,
+          f"{AG_TIER_RING}/{AG_TIER_WING}/{AG_TIER_BAR}")
+    # 7c) 淡入級推形態：幼刻度要 level ≥ AG_MINOR_MIN_LEVEL 先至有（唔准突現）；
+    #     同 level 三檔色必須**分得開**（用家鐵律：指示要喺最小輸入就睇到，唔准全場同色）。
+    probe = AgGPMirror()
+    probe.level = AG_MINOR_MIN_LEVEL - 1
+    minor_lo = probe.minor_on
+    probe.level = AG_MINOR_MIN_LEVEL
+    check("幼刻度帶閘：level=MIN−1 冇、level=MIN 有（淡入过半先至有墨，唔准突現）",
+          not minor_lo and probe.minor_on, f"MIN={AG_MINOR_MIN_LEVEL}")
+    # 8) 淡入/退場閘：D 檔 2 s 入場（AG_FADE_STEP_PER_S 級/秒）；P 檔 ⇒ level 落 0
+    #    ⇒ 物理唔算，跟隨器＋姿態形態全部歸零（呢度歸零係**鏡像**嘅賬，板上殘影要靠 self-erase）
+    mm = AgGPMirror()
+    elapsed = 0
+    while mm.level < AG_LEVELS and elapsed < 10000:
+        mm.update("D", 0, 0, 125)
+        elapsed += 125
+    check("入場時長 == 1000·LEVELS/FADE_STEP_PER_S（唔准突現）",
+          elapsed == 1000 * AG_LEVELS // AG_FADE_STEP_PER_S,
+          f"ms={elapsed} 預期={1000 * AG_LEVELS // AG_FADE_STEP_PER_S}")
+    m = _settle(30, 20, frames=100)
     for _ in range(300):
-        m.update(0, "P", 30, 0, 100)
-    check("退場後跟隨器與形態歸零",
-          m.level == 0 and m.g_lon_q8 == 0 and m.len_px == 0
-          and m.shear_q8 == 0 and m.hot == 0 and m.ag_q8 == 0
-          and m.flow_q8 == CS_FLOW_BASE_Q8 and m.flow_sgn == 1 and m.vy_q8 == CS_FLOW_BASE_Q8,
-          f"level={m.level} q8={m.g_lon_q8} len={m.len_px} shear={m.shear_q8} hot={m.hot}")
+        m.update("P", 30, 20, 100)
+    check("退場後跟隨器與姿態形態歸零",
+          m.level == 0 and m.g_lon_q8 == 0 and m.g_lat_q8 == 0
+          and m.bank_q16 == 0 and m.pitch_px == 0 and m.fam == 0,
+          f"level={m.level} q8={m.g_lon_q8}/{m.g_lat_q8} pitch={m.pitch_px} "
+          f"bank={m.bank_q16} fam={m.fam}")
+    # 8b) 色表**現讀**固件（呢度唔准抄色值）：四張表讀到、表長 == AG_LEVELS、64 格互唔同值，
+    #     而 level 满級時「粗」嗰格一定食到表末格（= 規格書主色，鐵律 4 查表即色嘅落點）。
+    luts = ag_luts_from_firmware()
+    all_cells = [c for cols in luts.values() for c in cols]
+    check("現讀固件色表：4 張、每張 AG_LEVELS 格、64 格全部互唔同值",
+          len(luts) == 4 and all(len(c) == AG_LEVELS for c in luts.values())
+          and len(set(all_cells)) == len(all_cells),
+          f"tables={sorted(luts)} 格={len(all_cells)} 去重={len(set(all_cells))}")
+    bar_full = ag_frame_colors(AG_LEVELS, 0)
+    check("满級 ⇒ 粗刻度色 == 表末格（primary），且三檔 tier 色分得開",
+          bar_full is not None and bar_full[0] == luts["s_lut_cyan"][AG_LEVELS - 1]
+          and len({ag_tier_index(AG_LEVELS - 1, t) for t in
+                   (AG_TIER_BAR, AG_TIER_WING, AG_TIER_RING)}) == 3,
+          f"colors={tuple('0x%04X' % c for c in bar_full) if bar_full else None}")
     # 9) 劇本值域：逐 50ms 採樣，全部欄位要喺面板顯示單位範圍＋gear 名稱合法＋特鑰有效
     #    （越界＝collect()/pack 截位假象；呢條界 V1「幀解碼對帳」同样答唔落線，先喺呢度擋）
     for name, dur, fn in SCENARIOS:
@@ -2128,6 +2308,12 @@ def _v2_selfcheck() -> int:
                         ok, detail = False, f"{k}={val}"
             t += 0.05
         check(f"劇本值域「{name}」", ok, detail)
+    # 9b) 快捷預設條逐粒核對**現讀自 V1** 嘅 preset 名單：閘 9 只食 SCENARIOS，而快捷條
+    #     要開咗 Tk 先執行 ⇒ 冇呢條閘就係「V1 改名／刪粒 preset ⇒ 按钮靜默 fall-through
+    #     只 apply DEFAULTS，selfcheck 照綠」。名單本身唔再抄死（見 SCENARIO_PRESET_NAMES）。
+    quick_bad = [n for _txt, n in QUICK_PRESETS if n not in SCENARIO_PRESET_NAMES]
+    check("快捷條 preset 名 == V1 現讀名單", not quick_bad,
+          f"缺={quick_bad[:4]} 現讀={len(SCENARIO_PRESET_NAMES)} 快捷={len(QUICK_PRESETS)}")
     # 9b) _bg_poll 餵食水位（唔開 Tk／唔開串口）：ring 截頭要**落數**並講喺面板上，
     #     唔准把「未睺」講成「板上冇講」（V1 §26 selfcheck 對 probe.skipped 有同樣斷言）
     class _Out:
@@ -2173,6 +2359,37 @@ def _v2_selfcheck() -> int:
           bg_app._bg_skipped == 1 and "截頭未睺 1 行" in bg_app.bg_state_lbl.text
           and any("ios=3" in r for r in bg_app.bg_log.rows),
           f"skipped={bg_app._bg_skipped} lbl={bg_app.bg_state_lbl.text[-24:]}")
+    # 9c) 真長嘅 ~BLE dump 行（BleGalaxyRadar.cpp printf 实际 ~190 字）：§168 主判詞
+    #     （tier=／win_en=／plots／pend／pb／prows）全部喺 120 字之後 ⇒ 邊日有人將
+    #     標題改返截斷窗，呢條閘即刻紅（上面兩條假行太短，構造上測唔到呢一點）。
+    ring.push("[BG] ios=1 xiaomi=0 google=2 other=0 unknown=3 alive=2 vis=1 "
+              "tier=0/1/4 ing=12 evict=3 win=5 refuse=20 burst=1 r=65 "
+              "win_en=1 p=1 plots=596 rows=88 push=3421 pend=2 pb=1 prows=15980")
+    bg_app._bg_poll()
+    lbl9c = bg_app.bg_state_lbl.text
+    check("[BG] 標題唔准截走行尾判詞（tier/win_en/plots/pend/pb/prows 要齊）",
+          all(t in lbl9c for t in ("tier=0/1/4", "win_en=1", "plots=596",
+                                   "pend=2", "pb=1", "prows=15980")),
+          f"len={len(lbl9c)} tail={lbl9c[-40:]}")
+    # 9d) §170 雷達 want-on 仲裁：`p=` 而家要**兩格**條件齊（P 檔 ＋ 唔喺充電態），而「邊格
+    #     chargeStatus 會擋」係固件四條線索派生嘅數（現讀，唔准喺呢度抄 1..5／硬編 0）。
+    #     呢條閘點解唔能省：面板快捷設檔淨設檔位＋車速 ⇒ 用家玩完充電 tab 再落 P 檔預設，
+    #     板上 `p=0`／`alive=0`／`tier=0/0/0` 睇落同「渲染壞咗」一模一樣＝錯判詞。
+    #     ⚠ 讓路段空集都要紅：正則失準會令「安全值」測試構造上永遠通過（假綠）。
+    try:
+        bg_gear, bg_block, bg_safe = bg_want_on_from_firmware()
+        bg_err = ""
+    except (ValueError, OSError, KeyError) as e:
+        bg_gear, bg_block, bg_safe, bg_err = "?", frozenset(), frozenset(), \
+            f"{type(e).__name__}: {e}"
+    check("§170 雷達 want-on 線索喺固件讀到（呼叫點／s_gear_p／charge_view_active／codec 兩閘）",
+          not bg_err and bool(bg_block) and bool(bg_safe),
+          bg_err or f"gear={bg_gear} 讓路段={sorted(bg_block)} 安全段={sorted(bg_safe)}")
+    check("§170「P 檔預設」落嘅欄位真係滿足固件 want-on（檔位字母＋充電欄唔喺讓路段）",
+          BG_PRESET_FIELDS.get("gear") == bg_gear
+          and BG_PRESET_FIELDS.get("chargeStatus") in bg_safe,
+          f"preset gear={BG_PRESET_FIELDS.get('gear')} "
+          f"chargeStatus={BG_PRESET_FIELDS.get('chargeStatus')} 固件檔位={bg_gear}")
     # 10) 構建／燒錄面（唔碰真硬件：只測派生同閘邏輯）
     ini_text = (REPO_ROOT / "platformio.ini").read_text(encoding="utf-8")
     envs = parse_pio_envs(ini_text)
@@ -2180,14 +2397,14 @@ def _v2_selfcheck() -> int:
     check("env 派生自 platformio.ini", len(names) >= 8,
           f"{len(names)} 條")
     by = {e["name"]: e for e in envs}
-    check("-cs 帶 HUD_CYBERSTAR=1",
-          "-DHUD_CYBERSTAR=1" in by.get("esp32-s3-devkitc-1-cs", {}).get("flags", []))
+    check("-gyro 帶 HUD_AERO_GYRO=1",
+          "-DHUD_AERO_GYRO=1" in by.get("esp32-s3-devkitc-1-gyro", {}).get("flags", []))
     check("-blegalaxy 帶 HUD_BLEGALAXY=1",
           "-DHUD_BLEGALAXY=1" in by.get("esp32-s3-devkitc-1-blegalaxy", {}).get("flags", []))
     base_flags = by.get("esp32-s3-devkitc-1", {}).get("flags", [])
-    check("base 唔帶星場/雷達旗",
-          all("-DHUD_CYBERSTAR=1" not in base_flags and "-DHUD_BLEGALAXY=1" not in base_flags
-              for _ in [0]))
+    check("base 唔帶姿態環/雷達旗",
+          "-DHUD_AERO_GYRO=1" not in base_flags and "-DHUD_BLEGALAXY=1" not in base_flags,
+          " ".join(base_flags[:6]))
     check("flash_size 派生", parse_board_flash_size(ini_text) in ("8MB", "16MB", "4MB"),
           parse_board_flash_size(ini_text))
     # 四片閘（紅線 1）：冇構建過嘅 env ⇒ missing 要釘住 firmware/bootloader，pairs 唔准得 firmware 獨吞

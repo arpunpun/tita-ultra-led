@@ -65,9 +65,11 @@ async def main():
         await asyncio.sleep(3)
 
         # Test 4: Segment HSV - BLUE
+        #   hue 刻度 = 色相度數 ÷ 2（鏡像 src/LedLink.h::rgbToHsv）：藍 240° ⇒ 0x78；
+        #   本腳本舊稿寫 0xAA，枱架 2026-10-19 實測嗰粒係 340° 桃紅。
         print("\n" + "="*60)
-        print("📤 Test 4: Segment HSV - BLUE (hue=0xAA, sat=0x64, val=0x64)")
-        blue_hsv = bytes.fromhex("e1030001000001aa6464")  # 1 segment, blue
+        print("📤 Test 4: Segment HSV - BLUE (hue=0x78, sat=0x64, val=0x64)")
+        blue_hsv = bytes.fromhex("e1030001000001786464")  # 1 segment, blue
         blue_frame = frame(blue_hsv)
         print(f"  Sending: {blue_frame.hex(' ')}")
         await client.write_gatt_char(WRITE_CHAR, blue_frame, response=True)

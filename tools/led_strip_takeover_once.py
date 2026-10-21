@@ -26,20 +26,20 @@ async def main():
     print(f"[takeover] 命中 {dev.name}，送 3B23 開燈 ＋ 靜態綠，停 12 s 等你目視，然後斷線")
     echo = []
 
-    async with BleakClient(dev) as client:
-        client.set_disconnected_callback(lambda *_: echo.append("disc"))
+    # 新版 bleak 冇 `set_disconnected_callback`（舊 API 已刪）⇒ 一定要喺構造參數入面俾
+    async with BleakClient(dev, disconnected_callback=lambda *_: echo.append("disc")) as client:
         try:
             await client.start_notify(NOTIFY_UUID, lambda _, d: echo.append(d.hex()))
         except Exception as e:
             print(f"[takeover] 訂閱失敗：{e}")
         for f, tag in ((POWER_ON, "3B23"), (GREEN, "3BA1 綠")):
+            print(f"[takeover] 送出 {tag}: {f.hex()}")
             await client.write_gatt_char(WRITE_UUID, f, response=True)
-            print(f"[takeover] 已送 {tag}")
             await asyncio.sleep(0.3)
         await asyncio.sleep(12)
     print(f"[takeover] 已斷線（燈帶應該返返去廣播）。notify 收到 {len(echo)} 條：")
-    for e in echo[:4]:
-        print("   ", e)
+    for e in echo:
+        print("   ", f"{len(bytes.fromhex(e))} B" if e != "disc" else "disconnect", e)
     return 0
 
 

@@ -44,7 +44,7 @@
 #include "HudBleServer.h"
 #include "TeslaSerial.h"
 #include "NaviUI.h"
-#include "CyberStarfield.h"   // HUD_CYBERSTAR 粒子流模組（flag 0 時係空頭，零 footprint）
+#include "AeroGyro.h"        // HUD_AERO_GYRO 姿態環模組（§172；flag 0 時係空頭，零 footprint）
 #include "BleGalaxyRadar.h"   // §151 HUD_BLEGALAXY P 檔星系雷達（flag 0 時零 footprint）
 #include "ChargeEnergyField.h" // §170 HUD_CHARGE_FIELD 充電向心能量場（flag 0 時零 footprint）
 #include "BleDebug.h"
@@ -1070,14 +1070,14 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
                     // 全寬帶 ⇒ 環行複寫＋寫回都係一段連續位址
                     naviui_ring_composite_rows(&s_panelShadow[(uint32_t)bb.y1 * SCREEN_WIDTH],
                                                bb.y1, bb.y2);
-#if HUD_CYBERSTAR
-                    // §147：粒子行複寫夾喺環複寫之後、寫回之前 ⇒ 星場像素一併落 PSRAM，
+#if HUD_AERO_GYRO
+                    // §172：姿態環複寫夾喺環複寫之後、寫回之前 ⇒ 環像素一併落 PSRAM，
                     //   且黑像素閘天然贏唔過環／前景（模組鐵律 4）。
-                    CyberStarfield::composite(&s_panelShadow[(uint32_t)bb.y1 * SCREEN_WIDTH],
-                                             bb.y1, bb.y2);
+                    AeroGyro::composite(&s_panelShadow[(uint32_t)bb.y1 * SCREEN_WIDTH],
+                                        bb.y1, bb.y2);
 #endif
 #if HUD_BLEGALAXY
-                    // §151：星系雷達同星場食同一個切片口徑（P／D 檔構造上唔會同屏，
+                    // §151：星系雷達同姿態環食同一個切片口徑（P／D 檔構造上唔會同屏，
                     //   順序只決定誰先佔黑像素；兩者都受「黑像素先寫」閘約束）。
                     BleGalaxyRadar::composite(&s_panelShadow[(uint32_t)bb.y1 * SCREEN_WIDTH],
                                               bb.y1, bb.y2);
@@ -1113,9 +1113,9 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
         //     由 is_last 後嘅環 tick 自行補返。）
         if (area->x1 == 0 && area->x2 == SCREEN_WIDTH - 1) {
             naviui_ring_composite_rows((uint16_t *)&color_p->full, area->y1, area->y2);
-#if HUD_CYBERSTAR
-            // §147：同上行距 466 切片口徑；之後①段「抄檔＋寫回」自然帶埋星場像素入陰影。
-            CyberStarfield::composite((uint16_t *)&color_p->full, area->y1, area->y2);
+#if HUD_AERO_GYRO
+            // §172：同上行距 466 切片口徑；之後①段「抄檔＋寫回」自然帶埋姿態環像素入陰影。
+            AeroGyro::composite((uint16_t *)&color_p->full, area->y1, area->y2);
 #endif
 #if HUD_BLEGALAXY
             // §151：同上——行距 466 切片，只覆寫 [y1,y2]，唔碰 x（§106g 全寬紅線）。
@@ -1195,9 +1195,9 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
         //   啱啱寫過嘅環形段食正 miss ⇒ 「隨住亮帶走」嘅黑凹口（用家實見）。
         if (w == SCREEN_WIDTH && h == SCREEN_HEIGHT) {
             naviui_ring_composite((uint16_t *)&color_p->full);
-#if HUD_CYBERSTAR
-            // §147：整屏幀路徑（full_refresh=1）—複寫喺寫回之前，星場像素同幀上屏。
-            CyberStarfield::composite((uint16_t *)&color_p->full, 0, SCREEN_HEIGHT - 1);
+#if HUD_AERO_GYRO
+            // §172：整屏幀路徑（full_refresh=1）—複寫喺寫回之前，姿態環像素同幀上屏。
+            AeroGyro::composite((uint16_t *)&color_p->full, 0, SCREEN_HEIGHT - 1);
 #endif
 #if HUD_BLEGALAXY
             // §151：整屏幀路徑——複寫必須喺 Cache_WriteBack_Addr 之前，否则推上去係舊內容。
@@ -2730,8 +2730,10 @@ void TaskDisplay(void *pvParameters) {
         //   三條候选載體各有各嘅時間常数，靠眼分唔到邊條食咗嗰一格：
         //     ① 射頻窗尾——窗一經起身就食足 1 s（§173 已改為離開 P 即刻收窗）；
         //     ② 雷達退場 ramp——BG 12 級/秒、≤6 級 ⇒ 上限 0.5 s；
-        //     ③ 星場入場 ramp——CS 舊值 16 級 @8 級/秒＝2.0 s（§173 抬到 32 ⇒ 0.5 s），
-        //        而 `ceiling=(s_level-1)-CS_DOT_CORE_BOOST` 令近帶圓點要到 level≥11 先食返原級。
+        //     ③ D 檔入場 ramp——舊值係星場 CS（§173 由 8 抬到 32 級/秒 ⇒ 0.5 s）；§172 星場
+        //        全面刪除、承接者係 AeroGyro 姿態環，而 AG 嗰邊係 `AG_FADE_STEP_PER_S 8` ×
+        //        `AG_LEVELS 16` ＝**2.0 s** ⇒ §173 對 CS 做過嘅加敏喺接手者身上構造上冇做過，
+        //        呢格（`ag=`）就係「交棒 delay 嘅第三條載體假設要唔要照 §173 抬到 32」嘅新判詞。
         //   呢度一次量齊三條，欄位語義：`0`＝到印行嗰刻都未成立、`-1`＝本次唔適用
         //   （未入 D ⇒ 冇入場賬；上一檔唔係 P ⇒ 冇雷達可退）、`≥1`＝由檔位邊沿計嘅 ms
         //   （亞 ms 一律抬做 1，唔准讀做「1 毫米秒嘅真相」）。一行一次、只喺檔位邊沿起手，
@@ -2741,7 +2743,7 @@ void TaskDisplay(void *pvParameters) {
         {
             static char     s_sw_prev = 0, s_sw_old = 0, s_sw_new = 0;
             static uint32_t s_sw_t0 = 0, s_sw_arm = 0, s_sw_flush0 = 0;
-            static int32_t  s_sw_first = 0, s_sw_bg = 0, s_sw_cs = 0;
+            static int32_t  s_sw_first = 0, s_sw_bg = 0, s_sw_ag = 0;
             const uint32_t t_wall = (uint32_t)millis();
             if (car.gear != s_sw_prev) {
                 //   開機第一幀（`s_sw_prev == 0`）只係「首次知道檔位」，唔係交棒 ⇒ 唔起手，
@@ -2761,13 +2763,13 @@ void TaskDisplay(void *pvParameters) {
 #else
                 s_sw_bg = -1;
 #endif
-#if HUD_CYBERSTAR
-                s_sw_cs = (car.gear == 'D') ? 0 : -1;
+#if HUD_AERO_GYRO
+                s_sw_ag = (car.gear == 'D') ? 0 : -1;
 #else
-                s_sw_cs = -1;
+                s_sw_ag = -1;
 #endif
             }
-            if (s_sw_t0 != 0 && (s_sw_first == 0 || s_sw_bg == 0 || s_sw_cs == 0)) {
+            if (s_sw_t0 != 0 && (s_sw_first == 0 || s_sw_bg == 0 || s_sw_ag == 0)) {
                 int32_t el = (int32_t)(t_wall - s_sw_t0);
                 if (el <= 0) el = 1;
                 if (s_sw_first == 0 && g_lvFlushCount != s_sw_flush0) s_sw_first = el;
@@ -2779,14 +2781,14 @@ void TaskDisplay(void *pvParameters) {
                         BleGalaxyRadar::activeNodes() == 0) s_sw_bg = el;
                 }
 #endif
-#if HUD_CYBERSTAR
-                if (s_sw_cs == 0 && CyberStarfield::level() >= CS_LEVELS) s_sw_cs = el;
+#if HUD_AERO_GYRO
+                if (s_sw_ag == 0 && AeroGyro::level() >= AG_LEVELS) s_sw_ag = el;
 #endif
-                const bool settled = (s_sw_first != 0 && s_sw_bg != 0 && s_sw_cs != 0);
+                const bool settled = (s_sw_first != 0 && s_sw_bg != 0 && s_sw_ag != 0);
                 if (settled || (uint32_t)(t_wall - s_sw_arm) >= 3000u) {
-                    Serial.printf("[SWITCH] %c>%c first=%ld bg=%ld cs=%ld\n",
+                    Serial.printf("[SWITCH] %c>%c first=%ld bg=%ld ag=%ld\n",
                                   s_sw_old ? s_sw_old : '?', s_sw_new ? s_sw_new : '?',
-                                  (long)s_sw_first, (long)s_sw_bg, (long)s_sw_cs);
+                                  (long)s_sw_first, (long)s_sw_bg, (long)s_sw_ag);
                     s_sw_t0 = 0;
                 }
             }
@@ -3514,13 +3516,14 @@ void setup() {
         naviui_attach_ring_direct(&s_ring_direct_api);
         Serial.printf("[UI] charge ring direct-push attached (mirror=%s)\n",
                       s_ringMirrorShadow ? "shadow" : "full-frame");
-#if HUD_CYBERSTAR
-        // §147：星場復用同一對 fb/push（唔另開第二條推送路）；前置條件同環直寫一模一樣
-        //   ——冇「面板所見」完整座標系就唔接，粒子寧願不顯示。
-        static CyberStarfield::Port s_cs_port = { hudRingFb, hudRingPushRect };
-        CyberStarfield::init();
-        CyberStarfield::attach(&s_cs_port);
-        Serial.println("[CS] CyberStarfield attached (port=ring direct, D-gear fade-in by telemetry)");
+#if HUD_AERO_GYRO
+        // §172：姿態環復用同一對 fb/push（唔另開第二條推送路）；前置條件同環直寫一模一樣
+        //   ——冇「面板所見」完整座標系就唔接，環寧願不顯示。DRAM 帳＝憑證 16 B＋
+        //   四張 16 格色表 128 B（弦表 2 KB 係同 BG／CF 共用嘅 HudSincos，唔算本模組新增帳）。
+        static AeroGyro::Port s_ag_port = { hudRingFb, hudRingPushRect };
+        AeroGyro::init();
+        AeroGyro::attach(&s_ag_port);
+        Serial.println("[AG] AeroGyro attached (port=ring direct, D-gear fade-in by telemetry)");
 #endif
 #if HUD_BLEGALAXY
         // §151：P 檔星系雷達復用同一對 fb/push（唔另開第二條推送路）；前置條件同環直寫

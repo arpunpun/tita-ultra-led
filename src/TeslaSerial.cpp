@@ -418,6 +418,8 @@ static bool teslaHandleCommandChar(uint8_t c) {
             } else if (strcmp(name, "LED") == 0 || strncmp(name, "LED=", 4) == 0) {
                 // 燈帶取證／控制：`~LED` dump 狀態、`~LED=scan` 強制開一窗掃描、
                 //   `~LED=<mac>` 釘住直連、`~LED=on|off` 用固件推送路徑試開熄、
+                //   `~LED=hsv=<h>,<s>,<v>[,<bri>]` 直接送一格靜態色（h 0..255 半度数
+                //   ＝度數÷2，台架逐格目視閉環嘅刻度；唔使繞效果表先試到色），
                 //   `~LED=clr` 清 NVS（唯一刪 MAC 嘅路，失敗自癒唔准自己刪）。
                 ledLinkDebugCommand(name[3] == '=' ? name + 4 : "");
 #endif
@@ -510,7 +512,8 @@ static bool teslaHandleCommandChar(uint8_t c) {
                               "~SENT, ~BYE, ~CFG, ~SWC=<l>/<ls>/<r>/<rs>, "
                               "~CFGSET=<key>=<值>, ~RST"
 #ifdef ENABLE_LED_LINK
-                              ", ~LED（取證）/ ~LED=scan / ~LED=<mac> / ~LED=on|off / ~LED=clr"
+                              ", ~LED（取證）/ ~LED=scan / ~LED=<mac> / ~LED=on|off "
+                              "/ ~LED=hsv=<h>,<s>,<v>[,<bri>] / ~LED=clr"
 #endif
 #if HUD_BLEGALAXY
                               ", ~BLE（取證）/ ~BLE=burst / ~BLE=win=0|1"

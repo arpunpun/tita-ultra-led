@@ -12,7 +12,7 @@
 // ⚠ §148（2026-10-18）：用家直令「D檔刪除左下角的 G force」⇒ G 球由本合成退場
 //   （`gmeterStep`／`renderGmeter` 取消掛鉤），同韌體 `HUD_GMETER` 預設改 0 同步；
 //   `gmeter.ts` 檔保留係因為韌體碼亦保留喺閘後面（重開＝-DHUD_GMETER=1，先修 sim 再掛）。
-//   G 視覺改由 CyberStarfield 粒子流承接（韌體 fb 直寫路徑，sim 未鏡像——枱架目測以板上為準）。
+//   G 視覺改由 AeroGyro 姿態環承接（§172；韌體 fb 直寫路徑，sim 未鏡像——枱架目測以板上為準）。
 import { CX, CY, R_PANEL, SCREEN } from "./geom";
 import { chargeViewActive, renderChargeView } from "./charge";
 import { renderLoadingView } from "./loading";

@@ -43,13 +43,16 @@ async def main():
         colors = [
             ("RED", 0x00, 0x64, 0x64),
             ("GREEN", 0x3C, 0x64, 0x64),
-            ("BLUE", 0xAA, 0x64, 0x64),
+            # hue 刻度 = 色相度數 ÷ 2（鏡像 src/LedLink.h::rgbToHsv）：藍 240° ⇒ 0x78，
+            #   舊稿嗰行「BLUE=0xAA」立喺已證偽嘅分段假設上，0xAA 實測係 340° 桃紅。
+            ("BLUE", 0x78, 0x64, 0x64),
+            ("MAGENTA(舊稿誤標做藍)", 0xAA, 0x64, 0x64),
             ("YELLOW", 0x1C, 0x64, 0x64),
             ("WHITE", 0x00, 0x00, 0x64),
         ]
 
         for name, hue, sat, val in colors:
-            print(f"\n🎨 {name}...")
+            print(f"\n🎨 {name} (hue=0x{hue:02x})...")
             payload = bytes.fromhex(f"3ba1{hue:02x}{sat:02x}{val:02x}00000000000032")
             cmd = frame(payload)
             await client.write_gatt_char(WRITE_CHAR, cmd, response=True)

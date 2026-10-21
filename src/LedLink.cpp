@@ -102,7 +102,10 @@ size_t encodeFrame(uint8_t* buf, size_t cap, uint8_t seq,
 // ------------------------------------------------------------------------------
 // 3B A1 靜態 HSV 色（繞過 effect mode）
 // 格式：3B A1 <hue> <sat> <val> 00 00 00 00 00 00 <bri>
-// hue: 0-0xFF, sat/val: 0-0x64, bri: 0-0x64
+// hue: 0-180（＝色相度數 ÷ 2，見 LedLink.h::rgbToHsv 嗰五點枱架實據）
+// sat/val/bri: 0-0x64
+// ⚠ 呢條命令族本身仍未收口（設備會 ack、自報狀態跟住變，但喺**持續連線**下像素有冇跟
+//   住變，用家判詞仲未落齊）⇒ 改色判詞一律用目視，唔准拿 ack／report 當「亮咗」。
 // ------------------------------------------------------------------------------
 size_t encodeStaticHsv(uint8_t* buf, size_t cap, uint8_t seq,
                        uint8_t hue, uint8_t sat, uint8_t val, uint8_t brightness) {
@@ -192,6 +195,7 @@ size_t encodeEffectPreset(uint8_t* buf, size_t cap, uint8_t seq, uint8_t effectI
 #include <NimBLEDevice.h>
 #include <Preferences.h>
 #include <ctype.h>       // ~LED=<mac> 校驗：isxdigit／tolower
+#include <stdlib.h>      // ~LED=hsv=… 解析：strtoul
 #include <stdio.h>       // snprintf（notify hex dump）
 #include <string.h>
 #include "FlightLog.h"
@@ -216,6 +220,14 @@ static constexpr uint32_t LED_CONNECT_THROTTLE  = 30000;
 static constexpr uint32_t LED_BACKOFF_INIT_MS   = 5000;
 static constexpr uint32_t LED_BACKOFF_MAX_MS    = 60000;
 static constexpr uint32_t LED_PING_INTERVAL_MS  = 5000;
+// 發送節拍下限＋重送上限（枱架 2026-10-19/20 兩手對起來定嘅值）
+//   • `Write Command`（no-response）約**一半幀靜默唔著**；`Write Request` 51/51 全到
+//     ⇒ 病根喺傳輸面，唔係控制器唔理 ⇒ 排環一律用 write-with-response。
+//   • 設備喺持續 ~5.6–6.5 幀/秒 會**主動斷鏈** ⇒ 每幀最少隔 170 ms（≈5.9 幀/秒以內）。
+//   • Mac 側逐條 ack 實測 ≈119 ms/幀 ⇒ 呢度 170 ms 係**下限**唔係目標，ack _round trip_
+//     通常已經食住一大半。
+static constexpr uint32_t LED_TX_MIN_GAP_MS     = 170;
+static constexpr uint8_t  LED_TX_RETRY_MAX      = 3;
 // 俾車機掃描讓路嘅**上限**（冇上限＝枱架無車時燈帶結構性永不發起掃描，見 ledScanYieldRequired）
 static constexpr uint32_t LED_SCAN_YIELD_MAX_MS = 12000;
 // 直連連續幾多先放低 RAM 入面嘅目標、返去等掃描結果（NVS 一律唔自動刪）
@@ -228,6 +240,12 @@ enum LedState : uint8_t { LED_OFF = 0, LED_IDLE, LED_SCANNING, LED_CONNECTING,
 static uint8_t  s_ring[8][led::MAX_FRAME + 1];
 static volatile uint8_t s_ringHead = 0, s_ringTail = 0;
 static uint32_t s_txCount = 0, s_txDropped = 0;
+// 出線節拍／重送簿記（全由**同一支任務**叫 ⇒ 唔使鎖）：
+//   s_nextTxMs＝下一幀最早時刻、s_txRetry＝tail 嗰幀已試送次數、
+//   s_txAckMs／s_txAckMax＝write-with-response 實測阻塞耗時（呢度阻塞就係車況 RX 嘅塞點）。
+static uint32_t s_nextTxMs = 0, s_txAckMs = 0, s_txAckMax = 0;
+static uint32_t s_txRetried = 0;
+static uint8_t  s_txRetry = 0;
 
 static NimBLEClient* s_client = nullptr;
 static NimBLERemoteCharacteristic* s_writeChr = nullptr;
@@ -319,7 +337,14 @@ static LedScanCallbacks s_ledScanCb;
 //   `01 00 AD` 開始數**。舊寫法 `data[9..11]` 直接當 payload 起點 ⇒ 印出嚟嘅
 //   「hsv=」永遠係錯位元組（枱架取證會誤導成「燈帶冇跟命令變色」）。
 //   同一份錨定邏輯 Mac 側已驗證（tools/led_strip_proto_ab.py parse_status）。
+// ⚠ 索引全部照「同 seq／同 payload 長度」嘅成對樣本量出嚟（p[i] = data[a + i - 2]，
+//   a＝`01 00 AD` 喺 envelope 入面嘅位置）：p[6] 電源 23/24、p[11..13] 色三元組、
+//   p[17..18] 燈珠數 BE16（枱架條 180、用家條 140 ⇒ 兩個獨立來源同一對位）。
+//   ⚠ 舊寫法把 p[14]（data[a+12]）當燈珠數印 ⇒ 嗰個 `led=` 從來唔係粒數。
+//   ⚠ p[11..13] 嘅**順序**未收口（成對樣本指 (sat, val, hue) 兼滯後一條命令），
+//   所以呢度只印 raw 三元組，唔准印成「hsv=」俾判詞面當已成語義。
 // ⚠ report 係 **report-on-change**：冇 notify ≠ 命令冇實作（docs §5／§12）。
+//   反過嚟都要講：report 有變只證明「設備收咗並記住咗」，**唔證明像素跟住變**。
 static void ledNotifyCallback(NimBLERemoteCharacteristic* chr, uint8_t* data, size_t len, bool isNotify) {
     static const uint8_t kAnchor[3] = {0x01, 0x00, 0xAD};
     size_t a = 0;
@@ -334,11 +359,12 @@ static void ledNotifyCallback(NimBLERemoteCharacteristic* chr, uint8_t* data, si
         Serial.printf("[LED] notify（未識格式 %zu B）: %s\n", len, hx);
         return;
     }
-    if (a + 12 > len) { Serial.println("[LED] notify（錨定命中但太短）"); return; }
+    if (a + 17 > len) { Serial.println("[LED] notify（錨定命中但太短）"); return; }
     const uint8_t power = data[a + 4];
-    Serial.printf("[LED] notify: power=%s hsv=%02x %02x %02x led=%u\n",
+    const unsigned nled = ((unsigned)data[a + 15] << 8) | data[a + 16];
+    Serial.printf("[LED] notify: power=%s raw=%02x %02x %02x nled=%u\n",
                   power == 0x23 ? "on" : (power == 0x24 ? "off" : "?"),
-                  data[a + 9], data[a + 10], data[a + 11], data[a + 12]);
+                  data[a + 9], data[a + 10], data[a + 11], nled);
 }
 
 // ---- 連線後探索可寫特徵 + 訂閱 FF02 ------------------------------------------
@@ -375,27 +401,88 @@ static bool ledDiscoverChars(NimBLEClient* client) {
 }
 
 // ---- 排空發送環 ---------------------------------------------------------------
+// 斷鏈 ⇒ 未送嘅幀全部作廢：重連之後補排一疊「舊狀態」會令燈帶展示幾格之前嘅色，
+//   而新節拍每 170 ms 先出到一幀 ⇒ 8 格最坏 1.4 s 先排完，成段都係錯嘅判詞面。
+static void ledRingFlush(const char* why) {
+    uint8_t n = 0;
+    while (s_ringTail != s_ringHead) {
+        s_ring[s_ringTail][0] = 0;
+        s_ringTail = (uint8_t)((s_ringTail + 1) % 8);
+        n++;
+    }
+    s_txRetry = 0;
+    if (n) {
+        s_txDropped += n;
+        Serial.printf("[LED] 未送 %u 格作廢（%s）drop=%u\n", (unsigned)n, why, (unsigned)s_txDropped);
+    }
+}
+
+
+// ⚠ 為咩要 write-**with**-response（而唔係原本嗰個 `false`）：`writeValue(...,false)`
+//   回 true 只代表「交俾咗協議棧」，構造上冇任何面證明控制器收到；枱架實測同一類幀
+//   用 no-response 送約一半靜默唔著、用 write-with-response 51/51 全到。
+//   舊寫法仲有一個更致命嘅組合：失敗都照推 `s_ringTail` ⇒ 幀永久 Lost，而判詞面
+//   （`tx=`／`drop=`）睇落好似跑完咗 ⇒ 板上「送咗幀但燈帶黑」永遠分唔開邊一環冇到。
+// ⚠ 成本要講清：`needResponse=true` 喺 NimBLE 1.x 係 `ulTaskNotifyTake(portMAX_DELAY)`
+//   （NimBLERemoteCharacteristic.cpp 嗰條等待），靠 ATT 回包／斷鏈先醒。而呢度由
+//   taskReadSerial（Core 1）叫 ⇒ 塞住嘅係車況 RX，所以**每 tick 最多排一幀**＋
+//   LED_TX_MIN_GAP_MS 節拍下限，並把實測耗時落帳（超 HUD_RXSTALL_MS 自然由 main.cpp
+//   嘅 [RXSTALL] 一齊捉到；`s_txAckMax` 俾 `~LED?` 直接睇到最坏幾長）。
+//   射頻窗嘅「同任務」紀律（見 BleGalaxyRadar.cpp 檔頭）冇改：唔准另起一支任務去掃。
 static void ledDrainRing() {
     if (s_writeChr == nullptr || !s_client || !s_client->isConnected()) return;
-    while (s_ringTail != s_ringHead) {
-        uint8_t len = s_ring[s_ringTail][0];
-        if (s_writeChr->writeValue(&s_ring[s_ringTail][1], len, false)) {
-            s_txCount++;
-            if (len <= led::MAX_FRAME) {
-                memcpy(s_lastFrame, &s_ring[s_ringTail][1], len);
-                s_lastFrameLen = (uint8_t)len;
-            }
-        } else {
-            s_txDropped++;
-        }
+    if (s_ringTail == s_ringHead) return;              // 冇嘢送 ⇒ 一行都唔准阻塞
+    const uint32_t now = millis();
+    if ((int32_t)(now - s_nextTxMs) < 0) return;       // 節拍下限未到（唔准一次排晒）
+
+    const uint8_t len = s_ring[s_ringTail][0];
+    if (len == 0 || len > led::MAX_FRAME) {            // 環入面冇理由有呢個，守住越界
+        s_txDropped++;
         s_ringTail = (uint8_t)((s_ringTail + 1) % 8);
+        return;
     }
+
+    const uint32_t t0 = now;
+    const bool ok = s_writeChr->writeValue(&s_ring[s_ringTail][1], len, true);
+    s_txAckMs = millis() - t0;
+    if (s_txAckMs > s_txAckMax) s_txAckMax = s_txAckMs;
+    s_nextTxMs = millis() + LED_TX_MIN_GAP_MS;
+
+    if (ok) {
+        s_txCount++;
+        s_txRetry = 0;
+        memcpy(s_lastFrame, &s_ring[s_ringTail][1], len);
+        s_lastFrameLen = len;
+        s_ring[s_ringTail][0] = 0;
+        s_ringTail = (uint8_t)((s_ringTail + 1) % 8);
+        return;
+    }
+    // 失敗：呢格**留喺 tail**，下一拍重送；食滿 LED_TX_RETRY_MAX 先肯認損（並落名講）
+    if (++s_txRetry < LED_TX_RETRY_MAX) { s_txRetried++; return; }
+    Serial.printf("[LED] 寫入連續失敗 %u 次 → 放棄呢格（%u B seq=%02x）drop=%u ackmax=%lu ms\n",
+                  (unsigned)LED_TX_RETRY_MAX, len, s_ring[s_ringTail][1],
+                  (unsigned)s_txDropped + 1u, (unsigned long)s_txAckMax);
+    s_txRetried++;
+    s_txDropped++;
+    s_txRetry = 0;
+    s_ring[s_ringTail][0] = 0;
+    s_ringTail = (uint8_t)((s_ringTail + 1) % 8);
 }
 
 bool ledLinkSend(const uint8_t* frame, size_t len) {
     if (len == 0 || len > led::MAX_FRAME) return false;
-    const uint8_t next = (uint8_t)((s_ringHead + 1) % 8);
-    if (next == s_ringTail) { s_txDropped++; return false; }
+    uint8_t next = (uint8_t)((s_ringHead + 1) % 8);
+    if (next == s_ringTail) {
+        // 環滿 ⇒ 丟**最旧**嗰格。燈效係**狀態**語義（最後一格先係而家應該亮嘅色），
+        //   而新節拍每 170 ms 先出到一幀 ⇒ 一疊車況變化好快就會爆環；旧寫法丟新嘅，
+        //   結果係「燈帶永遠展示幾格之前嘅狀態」，同用家目視判詞對唔落。
+        //   ⚠ 清 tail 要連重送計數一齊清，唔准留低一半狀態（否則新格繼承舊格嘅 retry 數）。
+        s_ring[s_ringTail][0] = 0;
+        s_ringTail = (uint8_t)((s_ringTail + 1) % 8);
+        s_txRetry = 0;
+        s_txDropped++;
+        next = (uint8_t)((s_ringHead + 1) % 8);
+    }
     s_ring[s_ringHead][0] = (uint8_t)len;
     memcpy(&s_ring[s_ringHead][1], frame, len);
     s_ringHead = next;
@@ -592,6 +679,7 @@ static void ledClientTick() {
             s_writeChr = nullptr;
             s_notifyChr = nullptr;
             s_notifySubscribed = false;
+            ledRingFlush("鏈斷");
             ledSetState(LED_BACKOFF);
             break;
         }
@@ -680,14 +768,23 @@ static bool ledMacLooksValid(const char* s) {
 void ledLinkDebugCommand(const char* arg) {
     // `~LED`／`~LED?`／`~LED=?` ⇒ 一行講清點解連唔到（成日係閘，唔係協議）
     if (!arg || !*arg || strcmp(arg, "?") == 0) {
+        // 節拍簿記要一齊睇：`ring=` 未送幾多格、`gap=` 幾時輪到下一幀出線。
+        //   只有 tx/drop 嘅話，「板唔郁」會俾人讀做「協議錯」，實情可能係閂喺節拍下限。
+        unsigned ring = 0;
+        for (uint8_t i = s_ringTail; i != s_ringHead; i = (uint8_t)((i + 1) % 8)) ring++;
+        const uint32_t now = millis();
+        const long gap = (long)(s_nextTxMs - now);
         Serial.printf("[LED] st=%s(%lu ms) tgt=%s ready=%d sub=%d gate=%d "
-                      "onAir=%d fromScan=%d fails=%u tx=%u drop=%u yield=%lu ms\n",
-                      ledStateName(s_state), (unsigned long)(millis() - s_stateMs),
+                      "onAir=%d fromScan=%d fails=%u tx=%u drop=%u retried=%u "
+                      "ack=%lu/%lu ms ring=%u gap=%ld ms yield=%lu ms\n",
+                      ledStateName(s_state), (unsigned long)(now - s_stateMs),
                       s_targetAddrStr.empty() ? "(未定)" : s_targetAddrStr.c_str(),
                       ledLinkIsReady() ? 1 : 0, s_notifySubscribed ? 1 : 0,
                       s_driveGate ? 1 : 0, s_seenOnAir ? 1 : 0, s_addrFromScan ? 1 : 0,
                       (unsigned)s_connectFails, (unsigned)s_txCount, (unsigned)s_txDropped,
-                      s_yieldSinceMs ? (unsigned long)(millis() - s_yieldSinceMs) : 0UL);
+                      (unsigned)s_txRetried, (unsigned long)s_txAckMs,
+                      (unsigned long)s_txAckMax, ring, (long)(gap > 0 ? gap : 0),
+                      s_yieldSinceMs ? (unsigned long)(now - s_yieldSinceMs) : 0UL);
         return;
     }
     if (strcmp(arg, "SCAN") == 0) {
@@ -715,16 +812,46 @@ void ledLinkDebugCommand(const char* arg) {
             ? led::encodePowerOn(buf, sizeof(buf), s_seq++, 0x32)
             : led::encodePowerOff(buf, sizeof(buf), s_seq++);
         const bool ok = n && ledLinkSend(buf, n);
-        Serial.printf("[LED] cmd: ~LED=%s → %s（ready=%d tx=%u drop=%u）\n", arg,
-                      ok ? "已入環" : "丟棄（未連線／環滿）",
+        Serial.printf("[LED] cmd: ~LED=%s → %s（ready=%d tx=%u drop=%u retry=%u）\n", arg,
+                      ok ? "已入環" : "入環失敗（幀無效）",
                       ledLinkIsReady() ? 1 : 0,
-                      (unsigned)s_txCount, (unsigned)s_txDropped);
+                      (unsigned)s_txCount, (unsigned)s_txDropped, (unsigned)s_txRetried);
+        return;
+    }
+    // `~LED=hsv=<h>,<s>,<v>[,<bri>]`：用固件**自己條**推送路徑直接送一格靜態色。
+    //   h 係**原始 hue 位元組**（＝色相度數 ÷ 2，枱架五點實證），唔係角度；
+    //   s/v/bri 0..100，bri 唔填就用效果表嗰個 50%（0x32）。
+    //   點解要呢條：之前只能靠 `~LED=on|off` 同車況映射間接出色 ⇒ 判「呢格色有冇落地」
+    //   一定要改固件；而 Mac 逐格工具又唔能證固件嗰邊嘅編碼器（見 rgbToHsv 嗰段教訓）。
+    if (strncmp(arg, "HSV=", 4) == 0) {
+        const char* p = arg + 4;
+        char* e = nullptr;
+        const unsigned long h = strtoul(p, &e, 10);
+        const bool c1 = (e && *e == ',');
+        const unsigned long s = c1 ? strtoul(e + 1, &e, 10) : 0UL;
+        const bool c2 = (e && *e == ',');
+        const unsigned long v = c2 ? strtoul(e + 1, &e, 10) : 0UL;
+        const bool c3 = (e && *e == ',');
+        const unsigned long bri = c3 ? strtoul(e + 1, &e, 10) : 0x32UL;
+        if (!c1 || !c2 || h > 0xFFUL || s > 100UL || v > 100UL || bri > 100UL || (e && *e)) {
+            Serial.printf("[LED] cmd: 格式 ~LED=hsv=<0..255>,<0..100>,<0..100>[,<0..100>]，收到 '~LED=%s'\n", arg);
+            return;
+        }
+        uint8_t buf[led::MAX_FRAME];
+        const size_t n = led::encodeStaticHsv(buf, sizeof(buf), s_seq++, (uint8_t)h,
+                                             (uint8_t)s, (uint8_t)v, (uint8_t)bri);
+        const bool ok = n && ledLinkSend(buf, n);
+        Serial.printf("[LED] cmd: ~LED=hsv=%lu,%lu,%lu,%lu → %s（ready=%d tx=%u drop=%u retry=%u ackmax=%lu ms）\n",
+                      h, s, v, bri, ok ? "已入環" : "入環失敗（幀無效）",
+                      ledLinkIsReady() ? 1 : 0,
+                      (unsigned)s_txCount, (unsigned)s_txDropped, (unsigned)s_txRetried,
+                      (unsigned long)s_txAckMax);
         return;
     }
     char mac[20];
     ledLowerMac(arg, mac, sizeof(mac));
     if (!ledMacLooksValid(mac)) {
-        Serial.printf("[LED] cmd: 格式 ~LED(=?|scan|clr|on|off|<xx:xx:xx:xx:xx:xx>)，收到 '~LED=%s'\n", arg);
+        Serial.printf("[LED] cmd: 格式 ~LED(=?|scan|clr|on|off|hsv=<h>,<s>,<v>[,<bri>]|<xx:xx:xx:xx:xx:xx>)，收到 '~LED=%s'\n", arg);
         return;
     }
     s_targetAddrStr = mac;

@@ -21,7 +21,7 @@ except ImportError:
 WRITE_UUID = "0000FF01-0000-1000-8000-00805F9B34FB"
 NOTIFY_UUID = "0000FF02-0000-1000-8000-00805F9B34FB"
 
-# 固件 led::color::* 常數（LedLink.h:71-78）＋ chargeColor（LedLink.h:84-86）
+# 固件 led::color::* 常數（LedLink.h `namespace color`）＋ chargeColor()（≤8% 紅／≤20% 黃／餘綠）
 STEPS = [
     ("power_on",   "3B 23 開燈",          None,                      None),
     ("turn",       "轉向（綠）",           (0, 255, 0),               None),
@@ -76,9 +76,18 @@ async def main():
     seq = 0
     async with BleakClient(dev) as client:
         def on_notify(_, data):
-            if len(data) >= 13:
-                print(f"        notify hsv={data[9]:02x} {data[10]:02x} "
-                      f"{data[11]:02x} led={data[12]}")
+            # ⚠ 一定要錨定設備標識 `01 00 AD`：FF02 返嚟係成條 envelope（前 8 byte 係
+            #   header），舊寫法 `data[9..12]` 印嘅係錯位元組，而 `data[12]` 從來唔係燈珠數。
+            #   同口徑見固件 LedLink.cpp ledNotifyCallback／tools/led_strip_proto_ab.py
+            #   parse_status。三色組**順序未收口** ⇒ 只印 raw，唔准印成 hsv 俾判詞食。
+            a = data.find(bytes([0x01, 0x00, 0xAD]))
+            if a < 0 or a + 17 > len(data):
+                print(f"        notify（未識格式 {len(data)} B）: {bytes(data[:16]).hex(' ')}")
+                return
+            pw = data[a + 4]
+            nled = (data[a + 15] << 8) | data[a + 16]
+            print(f"        notify power={'on' if pw == 0x23 else ('off' if pw == 0x24 else '?')}"
+                  f" raw={data[a + 9]:02x} {data[a + 10]:02x} {data[a + 11]:02x} nled={nled}")
         try:
             await client.start_notify(NOTIFY_UUID, on_notify)
             print("[ble] FF02 已訂閱（唔訂閱設備會唔食命令）")

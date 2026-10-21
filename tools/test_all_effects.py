@@ -28,10 +28,11 @@ def hsv_to_payload(hue, sat=0x64, val=0x64):
     """Convert HSV to E1 03 Segment payload (1 segment, full strip)"""
     return bytes.fromhex(f"e1030001000001{hue:02x}{sat:02x}{val:02x}")
 
-# Color definitions (hue values from protocol doc)
+# Color definitions — Zengge hue 刻度 = 色相度數 ÷ 2（枱架 2026-10-19 五點目視釘死，
+#   鏡像 src/LedLink.h::rgbToHsv；0x78 先係藍 240°，0xAA 實測出 340° 桃紅）
 RED = 0x00
 GREEN = 0x3C
-BLUE = 0xAA
+BLUE = 0x78
 YELLOW = 0x1C  # 估算：紅(00)到綠(3C)中間
 ORANGE = 0x10  # 估算：偏紅
 ORANGE_RED = 0x08  # 估算：橙紅

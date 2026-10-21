@@ -163,7 +163,13 @@ SRC_DIR = Path(__file__).resolve().parent.parent / "src"
 # ⚠ 標籤最短兩粒：§157 起星場／雷達的主力取證行就係 [CS]／[BG] 兩字 tag——舊寫法
 #   {2,15}（即成粒標籤最少 3 字）把佢哋兩粒構造性排除咗，V1 console 嘅 tag 下拉＋
 #   逐 tag 計數對最新兩條取證鏈全盲（板上明明吐緊，計數面睇落「冇呢粒 tag」）。
-TAG_RE = re.compile(r'"[^"\n]*\[\s*([A-Z][A-Z0-9_]{1,15})\][^"\n]*"')
+# ⚠ 首粒大寫、其餘接受細寫（CamelCase 都算）：[FlightLog]／[TeslaSerial]／
+#   [TeslaBleHost]／[Display]／[System]／[FreeRTOS] 六粒就係呢種寫法——舊字面類
+#   [A-Z0-9_] 將成條 flash log 鏡射鏈＋BLE host 取證鏈喺下拉清單入面整個抹走（板上吐緊，
+#   清單讀做「冇呢粒 tag」），同上面 {2,15} 係同一類口徑盲點，只係方向相反。
+#   點解唔准首粒細寫：源碼字面量入面嘅 escaped quote 會砌出假括號
+#   （HudPortal.cpp:432 嗰行 `f.opts[o]` 會俾人讀做 tag `[o]`）⇒ 首粒必須大寫先分得嘜真 tag。
+TAG_RE = re.compile(r'"[^"\n]*\[\s*([A-Z][A-Za-z0-9_]{1,15})\][^"\n]*"')
 
 def load_log_tags(src_dir: Path):
     tags = {}
@@ -178,8 +184,10 @@ def load_log_tags(src_dir: Path):
 
 LOG_TAGS = load_log_tags(SRC_DIR)
 # 一行裏面嘅 [TAG]（計數用；ESP log 行頭通常係 `I (12345) TAG:`，所以唔靠行首）
-# ⚠ 同 TAG_RE 同一口徑收兩字 tag（[CS]／[BG]）：計數面同下拉面唔准食兩份寬度規則。
-TAG_IN_LINE_RE = re.compile(r'\[([A-Z][A-Z0-9_]{1,15})\]')
+# ⚠ 同 TAG_RE 用同一份字面類（兩字 [CS]／[BG] 同 CamelCase [FlightLog] 兩邊都要收）：
+#   計數面同下拉面食兩份寬度規則就係「清單有、計數冇」或者反過嚟，自己同自己打嘅判詞
+#   ——§158 收兩字 tag 嗰輪踩過一次，正則一齊改先至係嗰輪嘅收口口徑。
+TAG_IN_LINE_RE = re.compile(r'\[([A-Z][A-Za-z0-9_]{1,15})\]')
 # 崩潰標記：呢啲行一出现就唔係「睇唔見到」而係「要即刻知」⇒ console 標紅＋計數
 LOG_CRASH_RE = re.compile(
     r'Guru Meditation|abort\(\)|panic|Stack canary|__assert_func|Invalid image block|'
@@ -248,7 +256,10 @@ def cfg_clamp(vals: dict) -> int:
 
 def cfg_line(vals: dict) -> str:
     """砌出固件 `hudConfigLog()` 同一格式嘅一行（用嚟同板印嘅 [CFG] 逐字對帳）。
-    欄序一改就要同步改呢度 ⇒ 呢度係**取證工具**，唔係第二份配置真相。"""
+    欄序一改就要同步改呢度 ⇒ 呢度係**取證工具**，唔係第二份配置真相。
+    ⚠ 欄序由 `cfg_line_mirror_vs_firmware()` 逐格對帳固件條 printf（§170 加咗 `chg=`、
+      §175（用家「充電上限刻記 刪除」）連欄位一齊退場 ⇒ 呢度跟住拆：固件改咗格式而呢度
+      冇跟，就係將「固件改格式」讀做「配置未落板」＝假紅，白食一輪枱架）。"""
     g = lambda k: int(vals.get(k, CFG_FIELDS[k]["default"]))
     return ("[CFG] src=local br=%d/%d/%d night=%d..%d off=%d/%d/%d/%d "
             "telem=%d fsd=%d..%d dead=%d ring=%d r=%d tail=%d sweep=%d "
@@ -260,6 +271,50 @@ def cfg_line(vals: dict) -> str:
         g("ring_w"), g("ring_r"), g("ring_tail"), g("ring_sweep"),
         g("soc_green"), g("soc_red"), g("led_on"),
         g("trig_src"), g("trig_code"), g("trig_hold"))
+
+# 固件 `hudConfigLog()` 條 printf：抽出佢嘅 key 序列（順序即判據）
+# ⚠ 錨點必須係 `[CFG] src=`：HudConfig.cpp 裏頭仲有 `[CFG] clamped=`／`[CFG] save %s`
+#   呢類短行，淨係「邊條 printf 含 [CFG]」會先撞到佢哋（實測撞到就係 clamped 嗰條），
+#   對帳面對比嘅係完全唔同嘅一行 ⇒ 假紅。
+CFG_PRINTF_RE = re.compile(r'Serial\.printf\(\s*((?:"(?:[^"\\]|\\.)*"\s*)+)', re.S)
+CFG_LIT_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
+
+def cfg_line_key_seq(line: str):
+    """[CFG] 行 → key 序（同 `App._cfg_tokens` 口徑：剝 src=、只留 `k=` 嘅 k）。"""
+    seq = []
+    for t in line.split():
+        if "=" not in t or t.startswith("src="):
+            continue
+        seq.append(t.split("=", 1)[0])
+    return seq
+
+def cfg_line_mirror_vs_firmware():
+    """回 (對帳格數, 唔啱清單 [(欄序, 鏡像, 固件)])：逐格比 `cfg_line()` 嘅 key 序
+    ⇄ `src/HudConfig.cpp` 度 `hudConfigLog()` 嘅 printf 格式序。
+    ⚠ 只抽**格式字串**（%u/%d 食咗邊格係固件個人在場嘅事），正則收唔到結構 ⇒ 格數 0
+      要畀 selfcheck 嗰邊當失效，唔准默默「全部通過」（照 LED／CS 兩條閘口徑）。
+    讀取證面之前先設護欄：呢條閘一盲，`[CFG]` 板回讀對帳就係一整版假紅。"""
+    try:
+        txt = CFG_SRC.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return 0, [("讀唔到 src/HudConfig.cpp", "-", "-")]
+    fmt = ""
+    for m in CFG_PRINTF_RE.finditer(txt):
+        joined = "".join(CFG_LIT_RE.findall(m.group(1)))
+        if joined.startswith("[CFG] src="):        # hudConfigLog 嗰條，唔係 clamped/save
+            fmt = joined
+            break
+    if not fmt:
+        return 0, [("搵唔到 hudConfigLog 條 printf", "-", "-")]
+    fw = cfg_line_key_seq(re.sub(r'%[-0-9.]*[usdc]', '0', fmt))
+    local = cfg_line_key_seq(cfg_line(cfg_defaults()))
+    bad = []
+    if len(fw) != len(local):
+        bad.append(("欄數", len(local), len(fw)))
+    for i, (a, b) in enumerate(zip(local, fw)):
+        if a != b:
+            bad.append((f"第 {i + 1} 欄", a, b))
+    return max(len(fw), len(local)), bad
 
 def cfg_save_json(vals: dict):
     CFG_JSON.write_text(json.dumps({"_note": "TITA HUD 配置鏡像（生效值喺板 NVS，"
@@ -347,13 +402,14 @@ ZENGGE_PRESETS = {
 }
 
 def rgb_to_hsv(r, g, b):
-    """RGB888 → Zengge HSV (hue 0-0xFF, sat/val 0-0x64)
+    """RGB888 → Zengge HSV（hue 0-180 ＝ 色相度數 ÷ 2，sat/val 0-0x64）
 
-    Zengge uses a non-standard hue mapping:
-    - Red (0°) → 0x00
-    - Green (120°) → 0x3C (60)
-    - Blue (240°) → 0xAA (170)
-    Piecewise linear interpolation between these points.
+    鏡像 `src/LedLink.h::rgbToHsv`。刻度係枱架 2026-10-19 逐格目視五點釘死：
+      0x00⇒紅 0°／0x0A⇒橙 20°／0x3C⇒綠 120°／0x78⇒藍 240°／0xAA⇒桃紅 340°
+    ⇒ 一條直線 `位元組 = 度數 ÷ 2`（四捨五入）。
+    ⚠ 舊嘅三段線性映射（Red 0x00／Green 0x3C／Blue 0xAA）立喺「240°→0xAA」呢個錯錨上，
+      h≥120° 全段送錯色（送藍出桃紅），已由上面五點否證 ⇒ 唔准返生，
+      `--selfcheck` 有閘盯住固件源碼入面嗰句舊註解。
     """
     rf, gf, bf = r / 255.0, g / 255.0, b / 255.0
     maxc = max(rf, gf, bf)
@@ -375,21 +431,21 @@ def rgb_to_hsv(r, g, b):
     s = (delta / maxc) if maxc > 0.001 else 0.0
     v = maxc
 
-    # Zengge non-standard hue mapping (piecewise linear)
-    # 0°-120°: 0x00-0x3C (0-60)
-    # 120°-240°: 0x3C-0xAA (60-170)
-    # 240°-360°: 0xAA-0xFF (170-255)
-    if h < 120:
-        hue = int(h / 2)
-    elif h < 240:
-        hue = int(60 + (h - 120) * 110 / 120)
-    else:
-        hue = int(170 + (h - 240) * 85 / 120)
-    hue &= 0xFF
-
+    hue = int(h * 0.5 + 0.5) & 0xFF   # 度數 ÷ 2，四捨五入；360° ⇒ 180
     sat = int(s * 100.0)
     val = int(v * 100.0)
     return hue, sat, val
+
+# 枱架五點實據（hue 位元組 → 佢哋實際睇到嘅色相角度）：閘用，唔係註解。
+#   對照方法：由角度砌 RGB ⇒ 食 rgb_to_hsv ⇒ 攞返 hue 位元組，逐點核。
+ZENGGE_HUE_POINTS = [(0x00, 0.0), (0x0A, 20.0), (0x3C, 120.0),
+                     (0x78, 240.0), (0xAA, 340.0)]
+
+def hsv_to_rgb(deg, sat=1.0, val=1.0):
+    """色相度數 → RGB888（只俾 hue 刻度閘用，唔係固件路徑）。"""
+    import colorsys
+    r, g, b = colorsys.hsv_to_rgb((deg % 360.0) / 360.0, sat, val)
+    return int(round(r * 255)), int(round(g * 255)), int(round(b * 255))
 
 def zengge_checksum(payload):
     return sum(payload) & 0xFF
@@ -573,6 +629,28 @@ def led_mirror_vs_firmware():
     return n, bad, orphan
 
 
+# 燈帶排環／讓路嘅固件常數（src/LedLink.cpp 一齊晒喺一舊 constexpr 塊內）。
+#   只食 `= 數字`，唔食算式——呢三粒係純字面量，正則食得郁；萬一固件改成算式
+#   （例：`170 * 2`），讀唔到會由閘 0f 直接點名，唔會默默返一個舊值。
+_LED_LINK_CONST_RE = re.compile(
+    r"^[ \t]*(?:static\s+)?(?:constexpr\s+(?:const\s+)?|[ \t]*#\s*define[ \t]+)"
+    r"(?:[A-Za-z_][A-Za-z0-9_]*[ \t]+)?(LED_\w+)[ \t]+=[ \t]*(\d+)\s*;", re.M)
+
+
+def _led_link_consts():
+    """現讀 `src/LedLink.cpp` 嘅燈帶節拍常數 → {名: int ms}。
+
+    讀唔到一律**唔畀兜底值**：缺欄係本體，畀個「170」返去就係本閘存在嘅理由
+    （抄手變第二份真相，§168④ 口徑）。有欄值但本檔冇講過嘅（LED_CONNECT_GIVEUP 呢類）
+    照樣讀得到，唔使本函數識得清單——只由閘 0f 逐條點名要印喺面板嗰三粒。
+    """
+    try:
+        txt = (SRC_DIR / "LedLink.cpp").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    return {k: int(v) for k, v in _LED_LINK_CONST_RE.findall(txt)}
+
+
 def zengge_encode_effect_preset(seq, effect_id, soc=None):
     """效果預設 → 3B A1 靜態色。
 
@@ -627,34 +705,52 @@ LED_EFFECT_PRESETS = {
 }
 
 # ------------------------------------------------- 燈帶連線取證（README §25／§26）
-# 呢度只解**鏈路事實**（st=／ready=／sub=／gate=／onAir=／tx／drop／yield／notify），
-#   唔判顏色亦唔判燈珠：docs/ZENGGE_IOTBT_PROTOCOL.md §12 嗰條「命令有 ack、燈珠從未
-#   顯示要求嘅顏色」屬**像素層**，一錘定音係用家手機廠商 App 嘅 A/B ⇒ 本工具永遠唔准
-#   拿 `notify: hsv=` 嘅 echo 當「燈珠變咗色」（呢個誤讀 §12 已犯過一次）。
-# ⚠ 正則逐條照 `src/LedLink.cpp` 嘅 Serial 輸出抄（行號喺每條上面），固件改字就要跟住改；
-#   判據只准有一份，唔准喺工具度發明第二套「好似連得上」嘅條件。
-LED_SNAPSHOT_RE = re.compile(                       # LedLink.cpp:683（~LED 快照行）
+# 呢度只解**鏈路事實**（st=／ready=／sub=／gate=／onAir=／tx／drop／retried／ack／
+#   ring／gap／yield／notify），唔判顏色亦唔判燈珠：docs/ZENGGE_IOTBT_PROTOCOL.md §12
+#   嗰條「命令有 ack、燈珠從未顯示要求嘅顏色」屬**像素層**，一錘定音係用家手機廠商 App
+#   嘅 A/B ⇒ 本工具永遠唔准拿 `notify: raw=` 嘅 echo 當「燈珠變咗色」（呢個誤讀 §12 已犯過一次）。
+# ⚠ 正則逐條照 `src/LedLink.cpp` 嘅 Serial 輸出抄（錨點用函數名，唔寫行號：行號隨後續改動
+#   漂移，已经食過三輪），固件改字就要跟住改；判據只准有一份，唔准喺工具度發明第二套
+#   「好似連得上」嘅條件。
+LED_SNAPSHOT_RE = re.compile(                       # ledLinkDebugCommand() 快照行
     r"^\[LED\] st=(\S+)\((\d+) ms\) tgt=(\S+) ready=(\d) sub=(\d) gate=(\d) "
-    r"onAir=(\d) fromScan=(\d) fails=(\d+) tx=(\d+) drop=(\d+) yield=(\d+) ms$")
-LED_STATE_RE = re.compile(r"^\[LED\] 狀態 (\S+) → (\S+)$")          # :269
-LED_CAND_RE = re.compile(r"^\[LED\] 候選燈帶: (\S+) \((\S+) rssi=(-?\d+)\)$")  # :297
-LED_CONN_TRY_RE = re.compile(r"^\[LED\] 連線燈帶 (\S+)\.\.\.$")      # :521
-LED_BLOCK_RE = re.compile(                                          # :534
+    r"onAir=(\d) fromScan=(\d) fails=(\d+) tx=(\d+) drop=(\d+) retried=(\d+) "
+    r"ack=(\d+)/(\d+) ms ring=(\d+) gap=(\d+) ms yield=(\d+) ms$")
+LED_STATE_RE = re.compile(r"^\[LED\] 狀態 (\S+) → (\S+)$")          # ledSetState()
+LED_CAND_RE = re.compile(r"^\[LED\] 候選燈帶: (\S+) \((\S+) rssi=(-?\d+)\)$")  # ledAdoptTarget()
+LED_CONN_TRY_RE = re.compile(r"^\[LED\] 連線燈帶 (\S+)\.\.\.$")      # ledClientTick() CONNECTING
+LED_BLOCK_RE = re.compile(                                          # ledClientTick() connect 計時
     r"^\[BLEBLOCK\] led_connect=(\d+)us ok=(\d) task=(\S+) core=(\d+)$")
-LED_SUB_OK_RE = re.compile(r"^\[LED\] FF02 訂閱成功$")               # :365
-LED_SUB_BAD_RE = re.compile(r"^\[LED\] FF02 訂閱失敗")               # :367
-LED_READY_RE = re.compile(r"^\[LED\] 就緒 svc=(\S+) chr=(\S+)$")     # :373
-LED_NOCHR_RE = re.compile(r"^\[LED\] 找不到")                        # :348/355/370/578
-LED_NOTIFY_RE = re.compile(                                          # :339
-    r"^\[LED\] notify: power=(\S+) hsv=([0-9a-fA-F]{2}) ([0-9a-fA-F]{2}) "
-    r"([0-9a-fA-F]{2}) led=(\d+)$")
-LED_NOTIFY_UNKNOWN_RE = re.compile(r"^\[LED\] notify（未識格式 (\d+) B）")  # :334（全形括號）
-LED_CREATEFAIL_RE = re.compile(r"^\[LED\] createClient 失敗")  # :524（NimBLE 未就緒／DRAM 唔夠）
-LED_CMD_RE = re.compile(r"^\[LED\] cmd: ~LED=(\S+) → (.+)$")         # :699/708/718/735
-LED_BADCMD_RE = re.compile(r"^\[LED\] cmd: 格式 ")                    # :727
-LED_YIELD_RE = re.compile(r"^\[LED\] 車鏈空轉逾 (\d+) ms 未命中 → 放行燈帶掃描一窗$")  # :447
-LED_GIVEUP_RE = re.compile(r"^\[LED\] 直連連續 (\d+) 次失敗 → 放低目標")   # :559
-LED_GATE_OFF_RE = re.compile(r"^\[LED\] 行車門解除")                  # :645
+LED_SUB_OK_RE = re.compile(r"^\[LED\] FF02 訂閱成功$")               # ledDiscoverChars()
+LED_SUB_BAD_RE = re.compile(r"^\[LED\] FF02 訂閱失敗")               # ledDiscoverChars()
+LED_READY_RE = re.compile(r"^\[LED\] 就緒 svc=(\S+) chr=(\S+)$")     # ledDiscoverChars()
+LED_NOCHR_RE = re.compile(r"^\[LED\] 找不到")                        # ledDiscoverChars()／連線分支
+LED_NOTIFY_RE = re.compile(                                          # ledNotifyCallback()
+    r"^\[LED\] notify: power=(\S+) raw=([0-9a-fA-F]{2}) ([0-9a-fA-F]{2}) "
+    r"([0-9a-fA-F]{2}) nled=(\d+)$")
+LED_NOTIFY_UNKNOWN_RE = re.compile(r"^\[LED\] notify（未識格式 (\d+) B）")  # ledNotifyCallback()（全形括號）
+LED_CREATEFAIL_RE = re.compile(r"^\[LED\] createClient 失敗")  # ledClientTick()（NimBLE 未就緒／DRAM 唔夠）
+LED_CMD_RE = re.compile(r"^\[LED\] cmd: ~LED=(\S+) → (.+)$")         # ledLinkDebugCommand()
+# cmd 回讀行入面嗰組簿記（`（ready=… tx=… drop=… retry=…）`）：判「入咗環但冇連線」要食
+#   呢一行自己嘅 ready=，唔准食 `p.snap` 嘅ready——快照可能係幾步之前嘅，而回讀行就喺
+#   嗰一刻講（呢度正正係 §25⑦「同一判據兩份真相」會踩嘅格）。
+LED_CMD_ECHO_RE = re.compile(r"（ready=(\d) tx=(\d+) drop=(\d+) retry=(\d+)")
+
+
+def ltx_cmd_ready(text):
+    """攞 cmd 回讀行**自己**嗰粒 ready。讀唔到 ⇒ None（唔准當 0 亦唔准當 1：
+    判詞面 invented 一個讀唔到嘅欄位，就等同將「我哋睇唔明」講成「板話冇連線」）。"""
+    m = LED_CMD_ECHO_RE.search(text or "")
+    return None if m is None else m.group(1) == "1"
+LED_BADCMD_RE = re.compile(r"^\[LED\] cmd: 格式 ")                    # ledLinkDebugCommand()
+LED_YIELD_RE = re.compile(r"^\[LED\] 車鏈空轉逾 (\d+) ms 未命中 → 放行燈帶掃描一窗$")  # ledScanYieldRequired()
+LED_GIVEUP_RE = re.compile(r"^\[LED\] 直連連續 (\d+) 次失敗 → 放低目標")   # ledClientTick()
+LED_GATE_OFF_RE = re.compile(r"^\[LED\] 行車門解除")                  # ledLinkSetDriveGate()
+# 新舊兩代排環嘅分水嶺：固件送出失敗時會落名講呢一行（ledDrainRing 重送滿 LED_TX_RETRY_MAX）。
+LED_TXGIVEUP_RE = re.compile(r"^\[LED\] 寫入連續失敗 (\d+) 次 → 放棄呢格（(\d+) B seq=([0-9a-fA-F]{2})）"
+                             r"drop=(\d+) ackmax=(\d+) ms$")
+# 斷鏈作廢未送嘅幀（ledRingFlush）：呢行係「drop 升咗但冇寫失敗」嘅另一條解釋，唔准混。
+LED_RINGFLUSH_RE = re.compile(r"^\[LED\] 未送 (\d+) 格作廢（(\S+?)）drop=(\d+)$")
 
 
 class LedLinkProbe:
@@ -671,19 +767,21 @@ class LedLinkProbe:
         self.ev = {"snap": 0, "scan": 0, "cand": 0, "conn": 0, "ok1": 0, "ok0": 0,
                    "ready": 0, "subok": 0, "subbad": 0, "nochr": 0, "notify": 0,
                    "cmd": 0, "badcmd": 0, "connfail": 0, "yield": 0, "giveup": 0, "gateoff": 0,
-                   "unknown_fmt": 0}
+                   "txgiveup": 0, "ringflush": 0, "unknown_fmt": 0}
         self.lines = []          # [(stamp, text)] 全部 LED 相關原文（上限 400）
         self.max_lines = 400
         self.last_block_us = None
         self.last_notify = ""
         self.last_cmd = ""
+        self.last_txgiveup = ""
         self.skipped = 0         # buffer 截頭而睇唔到嘅行數（判詞要承認）
 
     def feed(self, stamp, text):
         m = LED_SNAPSHOT_RE.match(text)
         if m:
             k = ("st", "held_ms", "tgt", "ready", "sub", "gate", "onAir",
-                 "fromScan", "fails", "tx", "drop", "yield_ms")
+                 "fromScan", "fails", "tx", "drop", "retried",
+                 "ack_ms", "ack_max_ms", "ring", "gap_ms", "yield_ms")
             self.snap = dict(zip(k, m.groups()))
             self.snap_line, self.snap_at = text, stamp
             self.ev["snap"] += 1
@@ -697,8 +795,7 @@ class LedLinkProbe:
             self.ev["cand"] += 1
         elif LED_CONN_TRY_RE.match(text):
             self.ev["conn"] += 1
-        elif LED_BLOCK_RE.match(text):
-            b = LED_BLOCK_RE.match(text)
+        elif (b := LED_BLOCK_RE.match(text)):
             self.last_block_us = int(b.group(1))
             self.ev["ok1" if b.group(2) == "1" else "ok0"] += 1
         elif LED_SUB_OK_RE.match(text):
@@ -723,6 +820,11 @@ class LedLinkProbe:
             self.ev["giveup"] += 1
         elif LED_GATE_OFF_RE.match(text):
             self.ev["gateoff"] += 1
+        elif LED_TXGIVEUP_RE.match(text):
+            self.ev["txgiveup"] += 1     # 寫到攞唔到 ack ⇒ 呢格真係冇到控制器（舊寫法靜默吃掉）
+            self.last_txgiveup = text
+        elif LED_RINGFLUSH_RE.match(text):
+            self.ev["ringflush"] += 1    # drop 升咗但冇寫失敗嘅另一條解釋：斷鏈作廢未送幀
         elif LED_CREATEFAIL_RE.match(text):
             self.ev["connfail"] += 1
         elif LED_NOCHR_RE.match(text):
@@ -874,8 +976,8 @@ def temp_line(idx: int, raw: int) -> str:
     c = temp_c(idx, raw)
     if c is None:
         return f"idx={idx} raw={raw} ⇒ 固件唔落 car 溫度模型 ⇒ 注入照送、唔上屏"
-    if c > 127.0:
-        return (f"idx={idx} raw={raw} ⇒ {c:+.1f}°C > 127 ⇒ 固件唔寫入"
+    if c > TEMP_WRITE_CEILING_C:
+        return (f"idx={idx} raw={raw} ⇒ {c:+.1f}°C > {TEMP_WRITE_CEILING_C:.0f} ⇒ 固件唔寫入"
                 f"（int8 表示唔到，§140b⑥ 閘）⇒ 膠囊維持舊值")
     return f"idx={idx} raw={raw} ⇒ {c:+.1f}°C ⇒ 板畫 {lroundf(c)}°C"
 
@@ -889,9 +991,48 @@ def temp_line(idx: int, raw: int) -> str:
 # 冇公式嘅欄唔好亂填「未定案」以外嘅嘢（§140b⑥ 立嘅規矩：冇可信策略之前唔靠猜）。
 # ============================================================================
 MPH_TO_KM = 1609344  # 固件整數算式：round(raw × 1.609344) = (raw×1609344+500000)/1e6
+# —— `fw_view()` 食嘅换算／守門常量。本檔其他鏡像（LED／CFG／CS／BG）全部有逐格對帳，
+#   唯獨呢批以前係散水魔術數字＋人手抄公式 ⇒ 由 `fw_view_mirror_vs_firmware()` 每粒
+#   核返 `src/Raw76Codec.cpp`／`src/TeslaSerial.cpp`：固件郁咗閘值而呢度冇跟，
+#   selfcheck 即刻見紅，唔會印出「板會畫 X」而板其實畫 Y（錯判詞比冇判詞更糟）。
+SPEED_SNA_MAX = 510            # uiSpeed >510 ⇒ 固件唔更新 car.speed（保留舊值）
+RANGE_SNA_RAW = 1023           # uiRange 0／1023 ⇒ 當無資料
+SOC_MIN, SOC_MAX = 1, 100      # uSOE 收數閘（唯一權威格，唔准由 range 反推）
+STEER_CENTER_RAW = 8192        # 舵角中心：raw − 8192，0.1°/tic
+TPMS_RAW_EXCLUSIVE = 200       # 固件只收 raw < 200（面板上限照 TPMS_RAW_MAX=199）
+TPMS_MAX_LOCATION = 3          # 2-bit location：0..3 先落 car.tpms[]
+TEMP_WRITE_CEILING_C = 127.0   # §140b⑥ 表示閘：°C > 127 ⇒ 唔寫、保留舊值
+LIMIT_TIC_KMH = 5              # 牌面 km/h = fused × 5
+LIMIT_CLAMP_KMH = 0xFF
+OVERSPEED_NUM, OVERSPEED_DEN = 11, 10   # 超速：speed >= floor(牌 × 11 / 10)
+OVERSPEED_MIN_KMH = 60
+TC_SNA_MIN = 254               # tcControlDistance >= 254 ⇒ SNA
+CHARGE_NOW_MIN = 2             # chargeStatus >= 2 ⇒ isChargingNow
+CHARGE_CODE_MAX = 5            # >5 ⇒ chargeStatusCode = 0xFF（未知碼）
+CHARGE_CODE_UNKNOWN = 0xFF
+CHARGE_CODE_STOP = 5           # chargeStatusCode == 5 ⇒「CHARGE STOPPED」：固件即刻歸零＋拆錨
+POWER_KW_DIV = 1e6             # kW = V_raw × A_raw / 1e6
+ACCEL_PER_G = 30               # raw / 30 ≈ G（codec 盲點破解段）
+MOTOR_POWER_OFFSET = 1024      # kW = raw − 1024（靜止實證）
+MOTOR_TORQUE_OFFSET = 4096     # Nm = raw − 4096（靜止實證）
+BRAKE_TEMP_OFFSET = 40         # °C = raw − 40（靜止 raw 70 ⇒ 30 °C）
+TZ_OFFSET_MIN = 480            # UTC+8：只影響 car.hour/minute/second
 
 def _mph_to_km(raw: int) -> int:
     return (int(raw) * MPH_TO_KM + 500_000) // 1_000_000
+
+
+def charge_power_live(cs: int, usoe: int) -> bool:
+    """固件 §111 差分閘嘅鏡像：邊啲 `chargeStatus` 落嘅 Wh 先至會變成板上 `kw`。
+    真相喺 `Raw76Codec.cpp` 嗰句「未插／完成／停止 ⇒ 歸零＋拆錨」，由
+    `fw_view_mirror_vs_firmware()` 逐格對帳（`CHARGE_CODE_STOP` 就係由嗰度抽出）。
+    ⚠ 舊寫法喺注入側硬鉗 `2 <= cs <= 3`，把固件**會計數**嘅 cs=4／6／7 當做冇充電
+      ⇒ 面板掟 11 kW 落去、板上差分永遠 `kw=0`（§170「`tail=` 必須跟 `kw=` 單調爬」
+      喺呢啲狀態構造上量唔到）；反过来 cs=2..3 而 SOC≥100 時固件已當 COMPLETE 歸零，
+      counter 照升只係餵緊一筆板上食唔到嘅數。"""
+    if cs < CHARGE_NOW_MIN or cs == CHARGE_CODE_STOP:
+        return False
+    return usoe < SOC_MAX          # chargeComplete ⇒ 歸零＋拆錨
 
 def load_field_mentions(exclude_codecs=True):
     """name -> 其他檔（Raw76Codec 以外）有冇出現過呢個**欄名**（'yes'／''）。
@@ -926,39 +1067,47 @@ def fw_view(raw: dict, temp_mux: bool = False) -> dict:
     v = {}
     spd = raw.get("uiSpeed", 0)
     mph = bool(raw.get("distanceUnits", 0))
-    # 車速（:313-322）：≤510 先收；distanceUnits 置位 ⇒ raw 係英里
+    # 車速（codec「—— 車速：官方 9-bit」段）：≤510 先收；distanceUnits 置位 ⇒ raw 係英里
     speed_km = _mph_to_km(spd) if mph else spd
-    if spd > 510:
+    if spd > SPEED_SNA_MAX:
         v["uiSpeed"] = (str(spd), "511+＝SNA ⇒ 固件唔更新 car.speed（維持舊值）")
     else:
         v["uiSpeed"] = (f"{speed_km} km/h", "mph 旗置位 ⇒ 固件 ×1.609344 轉 km/h"
                         if mph else "km/h 直通")
-    # 檔位（:335-347）＋物理仲裁
+    # 檔位（codec「—— 檔位」段）＋物理仲裁
+    #   ⚠ car.gear 嘅**唯一**寫入者係 codec 嗰條 `P＋速>0 ⇒ D`；檔位段註明「唔做 isHold
+    #   覆寫」。TeslaSerial 嗰兩條 OVR-SPEED／OVR-HOLD 只填 `decision_basis`（= `[Tesla]`
+    #   行嘅 `Basis=` 字串欄），構造上改唔到 car.gear ⇒ hold=1＋速 0 板仍係 P。
+    #   呢條分別唔講清，取證面會將「Basis 印 OVR-HOLD」讀做「檔位變咗 D」（判詞錯）。
     g = GEAR_NAME.get(raw.get("gear", 1), "P?")
-    v["gear"] = (g, "1P/2R/3N/4D；0/5/6/7 ⇒ 落 P")
     if g == "P" and speed_km > 0:
-        v["gear"] = ("D", "⚠ 固件仲裁：P＋車速>0 ⇒ 修正做 D（TeslaSerial::ingestRaw76 檔位段 `OVR-SPEED` 分支）")
-    # 時鐘（:302-311，tz 預設 UTC+8）
+        v["gear"] = ("D", "⚠ 固件仲裁：P＋車速>0 ⇒ 修正做 D（Raw76Codec「—— 檔位」段，car.gear 唯一寫入者）")
+    else:
+        v["gear"] = (g, "1P/2R/3N/4D；0/5/6/7 ⇒ 落 P"
+                        + ("｜hold=1＋速 0 ⇒ car.gear 照係 P；`[Tesla]` 行 Basis=OVR-HOLD 只係诊断字符串"
+                           if raw.get("vehicleHoldTelltaleOn") else ""))
+    # 時鐘（codec「—— 時間：raw76 只有 Unix 秒」段，tz 預設 UTC+8）
     ts = raw.get("timeStamp", 0)
     if ts:
-        v["timeStamp"] = (time.strftime("%H:%M:%S", time.gmtime(ts + 480 * 60)),
-                          "解碼用 UTC+8（Raw76Codec s_tz_offset_minutes=480）")
+        v["timeStamp"] = (time.strftime("%H:%M:%S", time.gmtime(ts + TZ_OFFSET_MIN * 60)),
+                          f"解碼用 UTC+8（Raw76Codec s_tz_offset_minutes={TZ_OFFSET_MIN}）")
     else:
         v["timeStamp"] = ("0", "0 ⇒ 固件唔更新 car.hour/minute/second")
-    # 轉向（:398-400 0.1°/tic → 度；光毯另有一層 clamp）
-    st01 = raw.get("steeringAngle", 8192) - 8192
+    # 轉向（codec「—— 轉向」段：raw−8192，0.1°/tic → 度；光毯另有一層 clamp）
+    st01 = raw.get("steeringAngle", STEER_CENTER_RAW) - STEER_CENTER_RAW
     deg = lroundf(st01 / 10.0)
     note = "光毯用呢個度數：曲率分母 FSD_PRACTICAL_LOCK_DEG 260°／訊號衛生閘 FSD_STEER_CEIL_DEG ±360°（NaviUI.cpp 兩粒 #define，clamp 喺 updateFsdGeometry）"
     if abs(deg) > 360:
         note = f"⚠ |{deg}°| > 360 ⇒ 光毯俾 FSD_STEER_CEIL_DEG 閘住，只有數字跟住變"
     v["steeringAngle"] = (f"{deg}°", note)
-    # SoC／續航（:349-355）
+    # SoC／續航（codec「—— SoC」＋「—— 續航」兩段）
     soc = raw.get("uSOE", 0)
-    v["uSOE"] = (str(soc), "OK" if 1 <= soc <= 100 else "⚠ 固件只收 1..100 ⇒ 呢格唔落 batterySoc")
+    v["uSOE"] = (str(soc), "OK" if SOC_MIN <= soc <= SOC_MAX
+                 else f"⚠ 固件只收 {SOC_MIN}..{SOC_MAX} ⇒ 呢格唔落 batterySoc")
     rng = raw.get("uiRange", 0)
-    v["uiRange"] = (f"{_mph_to_km(rng)} km" if 0 < rng != 1023 else str(rng),
-                    "raw 係英里 ⇒ 固件 ×1.609344" if 0 < rng != 1023
-                    else "0／1023(SNA) ⇒ 保留舊值")
+    v["uiRange"] = (f"{_mph_to_km(rng)} km" if 0 < rng != RANGE_SNA_RAW else str(rng),
+                    "raw 係英里 ⇒ 固件 ×1.609344" if 0 < rng != RANGE_SNA_RAW
+                    else f"0／{RANGE_SNA_RAW}(SNA) ⇒ 保留舊值")
     # 燈（codec「—— 轉向：indicator」＋「—— 大燈：lightingState」兩段）
     for k, lbl in (("indicatorLeft", "左"), ("indicatorRight", "右")):
         r = raw.get(k, 0)
@@ -974,29 +1123,39 @@ def fw_view(raw: dict, temp_mux: bool = False) -> dict:
                                "7bit ⇒ 0..127（127=最光）")
     v["isDarkMode"] = (str(raw.get("isDarkMode", 0)), "§93 夜間亮度判據（車燈 OR isDarkMode）")
     v["isSunUp"] = (str(raw.get("isSunUp", 0)), "⚠ 語義未經實車證實 ⇒ 只准取證，唔准入決策")
-    # HOLD（:331-333）
+    # HOLD（codec「—— HOLD」段）
     hold = raw.get("vehicleHoldTelltaleOn", 0)
     v["vehicleHoldTelltaleOn"] = (str(hold),
-                                  "⚠ 車速>0 ⇒ 固件強制 isHold=false（:333）" if hold and speed_km > 0
-                                  else "§173：HOLD 介面已全面取消 ⇒ 板唔再畫「HOLD」大字，呢格只入數據模型＋取證欄（`[UI] hold=`）")
-    # 限速／超速（:501-505）
+                                  "⚠ 車速>0 ⇒ 固件強制 isHold=false（codec「—— HOLD」段）"
+                                  if hold and speed_km > 0
+                                  else "isHold ⇒ 板畫 uni_105「HOLD」大字（§144① 已取消 §137 嘅「H」，速 0 都係同一個字）")
+    # 限速／超速（codec「—— 限速牌＋超速」段）
     fl = raw.get("fusedSpeedLimit", 0)
-    v["fusedSpeedLimit"] = (f"{min(fl * 5, 255)} km/h" if fl else "0",
-                            "牌面 = raw×5，clamp 0xFF；超速 = speed≥floor(1.1×牌) 且 ≥60")
-    # 交通燈（:507-517）
+    v["fusedSpeedLimit"] = (f"{min(fl * LIMIT_TIC_KMH, LIMIT_CLAMP_KMH)} km/h" if fl else "0",
+                            f"牌面 = raw×{LIMIT_TIC_KMH}，clamp 0xFF；超速 = speed≥"
+                            f"floor(牌×{OVERSPEED_NUM}/{OVERSPEED_DEN}) 且 ≥{OVERSPEED_MIN_KMH}")
+    # 交通燈（codec「—— 交通燈控制」段）
     td = raw.get("tcControlDistance", 255)
-    v["tcControlDistance"] = (str(td), "≥254＝SNA ⇒ 有舊值就保留（避免閃爍）"
-                              if td >= 254 else "m")
+    v["tcControlDistance"] = (str(td), f"≥{TC_SNA_MIN}＝SNA ⇒ 有舊值就保留（避免閃爍）"
+                              if td >= TC_SNA_MIN else "m")
     # 充電（codec「—— 充電：官方 BMS_uiChargeStatus」段）
     cs = raw.get("chargeStatus", 0)
-    v["chargeStatus"] = (str(cs), f"isChargingNow={cs >= 2}"
-                         + ("；chargeComplete=1（SOC≥100 且 ≥2）"
-                            if cs >= 2 and soc >= 100 else ""))
+    v["chargeStatus"] = (str(cs), f"isChargingNow={cs >= CHARGE_NOW_MIN}"
+                         + (f"；chargeComplete=1（SOC≥{SOC_MAX} 且 ≥{CHARGE_NOW_MIN}）"
+                            if cs >= CHARGE_NOW_MIN and soc >= SOC_MAX else "")
+                         # §111 差分閘（`charge_power_live()` 同一條式）：唔收 ⇒「模擬充電
+                         #   功率 kW」餵幾多都係板上 `kw=0`，唔好當渲染壞。
+                         + f"｜Δ→kw 差分閘={'收' if charge_power_live(cs, soc) else '唔收'}"
+                         # 訊號衛生閘（codec `chargeStatusCode = (cs<=5)? cs : 0xFF`）：
+                         #   滑桿畀到 0..7（欄寬 3 bit）⇒ 6/7 落板係「未知碼」，唔係另一種充電態。
+                         + (f"｜⚠ cs>{CHARGE_CODE_MAX} ⇒ 固件 chargeStatusCode=0xFF（未知）：充電版面照入場"
+                            "（判準食 isChargingNow），但食 code 嘅文字判據（COMPLETE／STOPPED）"
+                            "構造上命中唔到" if cs > CHARGE_CODE_MAX else ""))
     v["chargeHoursRemaining"] = (str(raw.get("chargeHoursRemaining", 0)),
                                  "欄名係歷史誤名 ⇒ 固件當**分鐘**用（chargeRemainMin）")
-    kw = (raw.get("battVoltage", 0) * raw.get("smoothBattCurrent", 0)) / 1e6
+    kw = (raw.get("battVoltage", 0) * raw.get("smoothBattCurrent", 0)) / POWER_KW_DIV
     v["battVoltage"] = (str(raw.get("battVoltage", 0)),
-                        f"powerKw = V_raw×A_raw/1e6 = {kw:+.1f} kW（:488）"
+                        f"powerKw = V_raw×A_raw/1e6 = {kw:+.1f} kW（codec「—— 功率」段）"
                         f"｜驅動量程 {'135' if raw.get('drivetrainType') else '108'} kW")
     # 溫度（codec「—— 溫度：tempIdx 多工」段 ＋ §140b⑥ 「°C ≤ 127 先寫入」閘）
     idx, traw = raw.get("tempIdx", 0), raw.get("temperature", 0)
@@ -1005,30 +1164,207 @@ def fw_view(raw: dict, temp_mux: bool = False) -> dict:
     v["tempIdx"] = (str(idx), "0=車內 raw/10−40、1=車外 raw/2−40；2/3/6 唔落 car 模型"
                     + ("｜車內/車外 輪替 mux 已開 ⇒ 呢兩格由 Sender 逐幀覆寫，人手 slider 唔生效"
                        if temp_mux else ""))
-    v["brakeTemp"] = (f"{raw.get('brakeTemp', 0) - 40}°C",
-                      "°C=raw−40（靜止 raw=70 ⇒ 30°C，codec:281 實證）")
+    v["brakeTemp"] = (f"{raw.get('brakeTemp', 0) - BRAKE_TEMP_OFFSET}°C",
+                      f"°C=raw−{BRAKE_TEMP_OFFSET}（靜止 raw=70 ⇒ 30°C，codec 盲點破解段實證）")
     # 胎壓（codec「—— 胎壓：每幀一輪 mux」段；收數閘 `s.tpmsLocation <= 3`）
     p = raw.get("tpmsPressure", 0)
     loc = raw.get("TPMSLocation", 0)
     bar = p * TPMS_BAR_PER_RAW
-    v["tpmsPressure"] = (f"{bar:.2f} bar" if 0 < p < 200 else str(p),
+    v["tpmsPressure"] = (f"{bar:.2f} bar" if 0 < p < TPMS_RAW_EXCLUSIVE else str(p),
                          f"輪={TPMS_WHEELS[loc]}｜0<raw<200 先收，×0.025 bar"
-                         if loc <= 3 else "⚠ location>3 ⇒ 固件唔收")
-    # G-Force／電機（:266-281 註解；HUD_AUX_BADGES=0 ⇒ 唔上屏）
+                         if loc <= TPMS_MAX_LOCATION else "⚠ location>3 ⇒ 固件唔收")
+    # G-Force／電機（codec 盲點破解段註解；HUD_AUX_BADGES=0 ⇒ 唔上屏）
     for k in ("accelLongitudinal", "accelLateral"):
-        v[k] = (f"{raw.get(k, 0) / 30.0:+.2f} G", "raw/30 ≈ G（食變化率嘅取樣窗先會觸發）")
-    for k, off, unit in (("frontPower", 1024, "kW"), ("rearPower", 1024, "kW"),
-                        ("frontTorque", 4096, "Nm"), ("rearTorque", 4096, "Nm")):
+        v[k] = (f"{raw.get(k, 0) / ACCEL_PER_G:+.2f} G",
+                f"raw/{ACCEL_PER_G} ≈ G（食變化率嘅取樣窗先會觸發）")
+    for k, off, unit in (("frontPower", MOTOR_POWER_OFFSET, "kW"),
+                         ("rearPower", MOTOR_POWER_OFFSET, "kW"),
+                         ("frontTorque", MOTOR_TORQUE_OFFSET, "Nm"),
+                         ("rearTorque", MOTOR_TORQUE_OFFSET, "Nm")):
         v[k] = (f"{raw.get(k, 0) - off} {unit}", "⚠ HUD_AUX_BADGES=0：注入照送、唔上屏")
     # 能量／里程
     v["kwhChargeTotal"] = (f"{raw.get('kwhChargeTotal', 0)} Wh",
                            "§111 充電功率由呢個累計計 ≥8 s 窗口差分 ⇒ 要揞 sim kW 先有 kW 讀數")
     v["odometer"] = (f"{raw.get('odometer', 0)} km", "raw 直通")
     v["vehicleHeading"] = (f"{raw.get('vehicleHeading', 0)}°",
-                           "0=北、90=西（§117⑦ 實車證逆時針；板上渲染取負做水平鏡像）")
+                           "0=北、90=西（§117⑦ 實車證逆時針；板上渲染取負做水平鏡像）"
+                           "｜⚠ codec「—— 羅盤方位」段檔註仍寫 90=正東 ⇒ 兩份口徑未收口，"
+                           "呢格只准取證唔准入決策")
     v["sentryModeState"] = (str(raw.get("sentryModeState", 0)),
                             "⚠ 只證 0=關／1=武裝；其餘語義未定案 ⇒ 渲染閘未接")
     return v
+
+
+# ============================================================================
+# `fw_view()` ⇄ 固件源文 逐格對帳（照 `led_mirror_vs_firmware()` 口徑）
+# ----------------------------------------------------------------------------
+# 點解要呢條閘：`fw_view()` 係「幀解碼對帳」分頁嘅「固件讀到」欄，V2 面板同
+#   `inject_scenarios.py` 嘅判詞都食同一份换算。呢批數字以前靠人眼跟固件 ⇒ 固件郁咗
+#   一粒閘值（510／1023／0xFF／127／8192…）而工具冇跟，面板就印出一個「好似真」嘅
+#   預期數而板畫另一個數（§170 `chg=` 踩過嘅正正係呢類）。
+# 口徑：正則食唔到 ⇒ 當漂移報錯，唔准默默跳過變「全部通過」（同 §158 覆蓋下限護欄）。
+# 錨點一律用式子／段名，唔抄行號（行號隨後續改動漂移，§163⑤ 已食過三輪）。
+# ============================================================================
+FWV_CODEC = "Raw76Codec.cpp"
+FWV_TESLA = "TeslaSerial.cpp"
+
+# (標籤, 源檔, 正則, [(鏡像常數名, 捕獲序號)…], 必須命中幀數)
+#   捕獲清單空＝只校「呢條式喺度」（守門／仲裁類，冇數字可對）。
+FWV_ANCHORS = (
+    ("車速 SNA 上界", FWV_CODEC, r"if \(s\.uiSpeed <= (\d+)\)",
+     [("SPEED_SNA_MAX", 1)], 1),
+    ("續航 SNA", FWV_CODEC, r"s\.uiRangeRaw != (\d+)u",
+     [("RANGE_SNA_RAW", 1)], 1),
+    ("SoC 收數閘", FWV_CODEC, r"if \(s\.uSOE >= (\d+) && s\.uSOE <= (\d+)\)",
+     [("SOC_MIN", 1), ("SOC_MAX", 2)], 1),
+    ("舵角中心值", FWV_CODEC, r"F_steeringAngle\) - (\d+)u",
+     [("STEER_CENTER_RAW", 1)], 1),
+    ("牌面 tic", FWV_CODEC, r"s\.fusedSpeedLimit\) \* (\d+)u",
+     [("LIMIT_TIC_KMH", 1)], 1),
+    ("牌面 clamp", FWV_CODEC, r"\(limitKmh > (0x[0-9A-Fa-f]+)u\)",
+     [("LIMIT_CLAMP_KMH", 1)], 1),
+    ("超速係數／分母", FWV_CODEC, r"limitKmh \* (\d+)u\) / (\d+)u",
+     [("OVERSPEED_NUM", 1), ("OVERSPEED_DEN", 2)], 1),
+    ("超速下界", FWV_CODEC, r"car\.speed >= (\d+)\)",
+     [("OVERSPEED_MIN_KMH", 1)], 1),
+    ("交通燈 SNA", FWV_CODEC, r"if \(s\.tcControlDistance < (\d+)\)",
+     [("TC_SNA_MIN", 1)], 1),
+    ("充電 code 上限／未知碼", FWV_CODEC,
+     r"s\.chargeStatus <= (\d+)\) \? s\.chargeStatus : (0x[0-9A-Fa-f]+)",
+     [("CHARGE_CODE_MAX", 1), ("CHARGE_CODE_UNKNOWN", 2)], 1),
+    ("isChargingNow 閘", FWV_CODEC, r"car\.isChargingNow\s*=\s*\(s\.chargeStatus >= (\d+)\)",
+     [("CHARGE_NOW_MIN", 1)], 1),
+    ("chargeComplete 閘（SOC 上界）", FWV_CODEC,
+     r"car\.chargeComplete\s*=\s*\(s\.chargeStatus >= \d+ && s\.uSOE >= (\d+)\)",
+     [("SOC_MAX", 1)], 1),
+    ("充電差分歸零閘（未插／完成／停止 ⇒ kw=0）", FWV_CODEC,
+     r"if \(!car\.isChargingNow \|\| car\.chargeComplete \|\| "
+     r"car\.chargeStatusCode == (\d+)u\)",
+     [("CHARGE_CODE_STOP", 1)], 1),
+    ("充電餘時欄接駁（欄名誤名實證）", FWV_CODEC,
+     r"car\.chargeRemainMin\s*=\s*s\.chargeHoursRemaining;", [], 1),
+    ("功率分母", FWV_CODEC, r"\)\ / (1e\d+)f;", [("POWER_KW_DIV", 1)], 1),
+    ("TPMS raw -exclusive 上界", FWV_CODEC, r"s\.tpmsPressureRaw < (\d+) &&",
+     [("TPMS_RAW_EXCLUSIVE", 1)], 1),
+    ("TPMS bar／raw", FWV_CODEC, r"s\.tpmsPressureRaw\) \* (0\.\d+)f",
+     [("TPMS_BAR_PER_RAW", 1)], 1),
+    ("溫度 SNA", FWV_CODEC, r"s\.temperatureRaw != (\d+)u",
+     [("TEMP_RAW_SNA", 1)], 1),
+    ("G 刻度（註解錨點）", FWV_CODEC, r"除以常數 (\d+)", [("ACCEL_PER_G", 1)], 1),
+    ("電機功率偏移（註解錨點）", FWV_CODEC, r"kW = raw - (\d+)",
+     [("MOTOR_POWER_OFFSET", 1)], 1),
+    ("電機扭力偏移（註解錨點）", FWV_CODEC, r"Nm = raw - (\d+)",
+     [("MOTOR_TORQUE_OFFSET", 1)], 1),
+    ("brakeTemp 偏移（註解錨點）", FWV_CODEC, r"°C = raw - (\d+)",
+     [("BRAKE_TEMP_OFFSET", 1)], 1),
+    ("tz 偏移分鐘", FWV_CODEC, r"s_tz_offset_minutes = (\d+);",
+     [("TZ_OFFSET_MIN", 1)], 1),
+    ("車速 mph 极性", FWV_CODEC, r"car\.unitIsMph = s\.distanceUnits;", [], 1),
+    ("HOLD 物理仲裁", FWV_CODEC, r"if \(car\.speed > 0\) car\.isHold = false;", [], 1),
+    ("檔位仲裁 P＋速>0 ⇒ D", FWV_CODEC,
+     r"if \(g == 'P' && car\.speed > 0\) g = 'D';", [], 1),
+)
+
+# 必須**命中 0 次**：car.gear 嘅真相只准有 codec 一條路。
+#   TeslaSerial 嗰兩條 OVR-SPEED／OVR-HOLD 只填 decision_basis（`[Tesla]` 行嘅 `Basis=`
+#   欄）⇒ 萬一日後有人把 resolved_gear 寫返落 car.gear，本檔 gear 判詞（連同 §169
+#   `gear_sweep` 嗰四格）就要跟著改口徑，唔准由呢度默默跟過。
+FWV_FORBIDDEN = (
+    ("诊断唔准寫返 car.gear", FWV_TESLA, r"s_car\.gear\s*=\s*resolved_gear"),
+    ("檔位段唔准加 isHold 覆寫", FWV_CODEC, r"if \(g == 'P'[^\n]*isHold[^\n]*\) g = 'D';"),
+)
+
+# 逐幀輪替嘅 mux 落點（工具同固件兩邊都係「每幀一輪」，次序錯一格就係錯輪嘅讀數）
+FWV_TPMS_LOC_RE = re.compile(r"s\.tpmsLocation <= (\d+)")
+FWV_MPH_RE = re.compile(r"\* (\d+)u \+ 500000u\) / 1000000u")
+FWV_TEMP_TIC_RE = re.compile(r"float\(s\.temperatureRaw\) / ([\d.]+)f - ([\d.]+)f")
+FWV_TEMP_FENCE_RE = re.compile(r"if \(c <= ([\d.]+)f\)")
+FWV_GEAR_CASE_RE = re.compile(r"case (\d): g = '([PRND])'; break;")
+
+
+def _fwv_num(text: str, want):
+    """捕獲字串 → 同鏡像常量比：int 常量食 `0x..`／十進，float 常量食 `0.025`／`1e6`。"""
+    if isinstance(want, float):
+        return float(text) == want
+    return int(text, 0) == want
+
+
+def fw_view_mirror_vs_firmware():
+    """回 (對帳格數, 唔啱清單 [(標籤, 鏡像值, 固件值)])。
+    只讀 `src/`，唔連板、唔開串口。讀唔到源文 ⇒ 回 0 格，由 selfcheck 嗰邊嘅
+    覆蓋下限閘住（唔准默默變「全部通過」）。"""
+    bad = []
+    try:
+        src = {name: (SRC_DIR / name).read_text(encoding="utf-8", errors="replace")
+               for name in (FWV_CODEC, FWV_TESLA)}
+    except OSError as e:
+        return 0, [("讀唔到固件源文", "-", repr(e))]
+
+    n = 0
+    for label, fname, pat, specs, need in FWV_ANCHORS:
+        ms = list(re.finditer(pat, src[fname]))
+        if len(ms) != need:
+            bad.append((label, f"源文命中 {len(ms)} 幀（預期 {need}）", pat))
+            continue
+        if not specs:
+            n += 1                     # 守門／仲裁類：式子喺度就係一格
+            continue
+        for const, group in specs:
+            want = globals().get(const)
+            if want is None:
+                bad.append((label, f"鏡像冇常量 {const}", "-"))
+                continue
+            n += 1
+            got = ms[0].group(group)
+            if not _fwv_num(got, want):
+                bad.append((label, want, got))
+
+    for label, fname, pat in FWV_FORBIDDEN:
+        n += 1
+        hit = re.search(pat, src[fname])
+        if hit:
+            bad.append((label, "必須命中 0 次", hit.group(0).strip()))
+
+    # ① 英里換算式：車速＋續航兩條路必須**同一條式、同一個分子**（抄兩份就係兩份真相）
+    mph = FWV_MPH_RE.findall(src[FWV_CODEC])
+    if len(mph) != 2 or any(not _fwv_num(x, MPH_TO_KM) for x in mph):
+        bad.append(("英里換算式（車速＋續航）", MPH_TO_KM, mph or "搵唔到"))
+    else:
+        n += 2
+    # ② TPMS location 閘：收數同警告位兩條式都要 == 3（少一格就係錯輪寫入）
+    locs = FWV_TPMS_LOC_RE.findall(src[FWV_CODEC])
+    if len(locs) != 2 or any(not _fwv_num(x, TPMS_MAX_LOCATION) for x in locs):
+        bad.append(("TPMS location 閘（兩條式）", TPMS_MAX_LOCATION, locs or "搵唔到"))
+    else:
+        n += 2
+    # ③ 溫度 tic：第 1 幀＝車內、第 2 幀＝車外，兩條嘅 −40 偏移必須一致
+    tics = FWV_TEMP_TIC_RE.findall(src[FWV_CODEC])
+    if len(tics) != 2 or not _fwv_num(tics[0][0], TEMP_INSIDE_TIC) \
+            or not _fwv_num(tics[1][0], TEMP_OUTSIDE_TIC) \
+            or tics[0][1] != tics[1][1]:
+        bad.append(("溫度 tic（車內 10.0／車外 2.0／同一 −40）",
+                    (TEMP_INSIDE_TIC, TEMP_OUTSIDE_TIC), tics or "搵唔到"))
+    else:
+        n += 2
+    # ④ §140b⑥ 表示閘：idx0／idx1 各一條，兩條閘值必須相同
+    fence = FWV_TEMP_FENCE_RE.findall(src[FWV_CODEC])
+    if len(fence) != 2 or any(not _fwv_num(x, TEMP_WRITE_CEILING_C) for x in fence):
+        bad.append(("溫度寫入閘（idx0／idx1 兩條）", TEMP_WRITE_CEILING_C,
+                    fence or "搵唔到"))
+    else:
+        n += 2
+    # ⑤ 檔位對映：固件 switch 逐格 ⇄ GEAR_NAME（錯一格就係「板上 R、面板唞 D」）
+    fw_gear = {int(m.group(1)): m.group(2) for m in
+               FWV_GEAR_CASE_RE.finditer(src[FWV_CODEC])}
+    if not fw_gear:
+        bad.append(("檔位對映", GEAR_NAME, "搵唔到 switch"))
+    else:
+        for raw_g, name in sorted(fw_gear.items()):
+            n += 1
+            if GEAR_NAME.get(raw_g) != name:
+                bad.append((f"檔位 raw={raw_g}", GEAR_NAME.get(raw_g), name))
+    return n, bad
+
 
 # ---------------------------------------------------------------- 发送线程
 class Sender(threading.Thread):
@@ -1042,12 +1378,13 @@ class Sender(threading.Thread):
         self.temp = temp_cfg or default_temp_cfg()
         self.rate = 10.0
         self.auto_ts = True
-        # §111 模擬充電功率（kW）：>0 且 chargeStatus∈[2,3] ⇒ run() 逐幀把
-        #   kwhChargeTotal 依 P×dt 自增（Wh），令固件 Δ 差分讀到非零 chargingPowerKw。
+        # §111 模擬充電功率（kW）：>0 且 `charge_power_live()`（鏡像固件差分閘）⇒ run()
+        #   逐幀把 kwhChargeTotal 依 P×dt 自增（Wh），令固件 Δ 差分讀到非零 chargingPowerKw。
         self.sim_charge_kw = 0.0
         self.charge_wh = None      # 自增累加器（float；停 ramp 時拆返去食人手欄）
         self.tx_frames = 0
         self.error = None            # 寫串口失敗等致命錯；GUI poll 見到就報
+        self.reader_error = None     # 讀線程死因：寫照得但讀死咗＝取證面變耳聾（見 _read_loop）
         # 時間斜坡：(欄名, 起點, 終點, monotonic 起点, 時長秒)。
         #   用家揳「急煞」呢類食「變化率」嘅效果：靜態值永遠唔會觸發韌體取樣環，
         #   需要喺Sender 循環內逐幀插值。任何 GUI push() 會整塊替換 state（斜坡照跑，
@@ -1109,8 +1446,21 @@ class Sender(threading.Thread):
         buf = b""
         while not self.stop_evt.is_set():
             try:
-                chunk = self.ser.read(512)
-            except Exception:
+                # ⚠ 唔准寫死 `read(512)`：pyserial 有 timeout 時係「凑夠 512 粒先返，
+                #   否則食到 1 s 超時為止」（serialposix `Serial.read()` 條 while）。
+                #   板上取證行通常遠低於 512 B/s ⇒ 每一輪都跑滿 1 s 先攞到一批，而
+                #   `_push_log()` 係喺**批返嚟嗰一刻**先蓋 time.time() ⇒ 成批行共用同一
+                #   個 ms 戳、批同批之間跳 1 s。呢個正好廢咗本 tab 存在嘅理由（L1071 註：
+                #   毫秒戳係俾 [S134G] cad/gap 呢類幀距判詞量嘅），枱架會量到「0 ms 間隔」
+                #   嘅假象。改讀「而家buffer 裏頭有幾多」；冇嘢時 read(1) 照住超時瞓，
+                #   空轉成本同舊寫法一樣。
+                chunk = self.ser.read(self.ser.in_waiting or 1)
+            except Exception as e:
+                # ⚠ 正常收工（Disconnect 關 fd）唔當故障；意外死就要留痕：讀線程
+                #   無痕 break ⇒ 取證 console 永久靜默，而面板照睇落「注入中」—
+                #   呢個「板講緊嘢但取證面睇唔到」形態同 §168 餓死雷達嗰條係同一類。
+                if not self.stop_evt.is_set():
+                    self.reader_error = repr(e)
                 break
             if not chunk:
                 continue
@@ -1197,16 +1547,18 @@ class Sender(threading.Thread):
                 if self.auto_ts:
                     self.state["timeStamp"] = int(time.time())
                 self._advance_ramp()   # 逐幀插值（急煞等食變化率嘅效果）
-                # §111 模擬充電功率：chargeStatus 2(ABOUT_TO)/3(CHARGING) 先升 counter。
+                # §111 模擬充電功率：只有固件「會計數」嘅充電態先升 counter
+                #   （判據見 `charge_power_live()`，唔准喺呢度再寫一份 cs 範圍）。
                 #   1 kW × 1 s = 1000/3600 Wh = 1/3.6 Wh；ΔWh = kW × **實際幀距** / 3.6。
                 #   累加器 float 保留小數（低 kW/高 Hz 時 int 增量會歸 0 餓死差分）。
                 #   ⚠ 名義 1/rate 講唔準：`ser.write()` 有背壓時一筆可以停幾秒（見
                 #     send_cmd 檔頭實測），嗰段時間幀少咗但牆鐘照行 ⇒ 舊寫法加少 Wh，
                 #     板 §111 差分（ΔWh/Δt 牆鐘）读出嘅 kW 就低過面板設定点。
                 #   ⚠ ramp 進行中本欄由自增攞權：人手改 kwhChargeTotal 下一幀即被覆寫；
-                #     停 ramp（kW=0 或 chargeStatus 出 2..3）先交還人手值重新起錨。
+                #     停 ramp（kW=0 或 cs 出咗差分閘）先交還人手值重新起錨。
                 cs = self.state.get("chargeStatus", 0)
-                if self.sim_charge_kw > 0 and 2 <= cs <= 3:
+                if self.sim_charge_kw > 0 and charge_power_live(
+                        cs, self.state.get("uSOE", 0)):
                     if self.charge_wh is None:
                         self.charge_wh = float(self.state.get("kwhChargeTotal", 0))
                     self.charge_wh += self.sim_charge_kw * dt_real / 3.6
@@ -1538,12 +1890,13 @@ class App:
         kwh_c = tk.IntVar(value=DEFAULTS["kwhChargeTotal"])
         ttk.Entry(ef2, textvariable=kwh_c, width=12).pack(side="left")
         self.var("kwhChargeTotal", kwh_c)
-        # §111 模擬充電功率：>0 且 chargeStatus∈[2,3] ⇒ 上面 counter 逐幀自增
+        # §111 模擬充電功率：>0 且 cs 喺固件 Δ→kw 閘**收**嘅狀態（`charge_power_live()`：
+        #   cs≥2、cs≠5、SOC<100）⇒ 上面 counter 逐幀自增
         #   （固件要食足 ~8 s 差分窗先出第一個 kW 讀數；掃速倍率 f=1+kW/10、4× 封頂）。
         sim_kw = tk.DoubleVar(value=0.0)
         self.sim_kw_var = sim_kw
         ef2b = ttk.Frame(misc); ef2b.pack(anchor="w", pady=2)
-        ttk.Label(ef2b, text="模擬充電功率 kW (0=停):").pack(side="left")
+        ttk.Label(ef2b, text="模擬充電功率 kW (0=停；cs 出咗 Δ→kw 閘 ⇒ 唔自增):").pack(side="left")
         ttk.Spinbox(ef2b, from_=0, to=250, increment=0.5, textvariable=sim_kw,
                     width=8, justify="left").pack(side="left")
         ef3 = ttk.Frame(misc); ef3.pack(anchor="w", pady=2)
@@ -1618,6 +1971,23 @@ class App:
         self.build_frame_tab(frmtab)
         self._log_poll()
         self.push()
+        # 收窗一定要自己過一道放串口（V2 `_on_close` 已有，V1 係用家講明嘅回退路徑，
+        #   唔准留低「窗已無、串口未放」）
+        root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _on_close(self):
+        """收窗：先條件式放串口（內含 join），最後先至 destroy。
+
+        ⚠ 舊寫法冇 WM_DELETE 處理 ⇒ 掯 X 係靠 daemon 線程隨進程陪葬：釋放順序交畀
+          直譯器收尾，而 `ser.write()` 喺 USB-CDC 背壓下可以停幾秒（見 `send_cmd` 檔頭）
+          ⇒「窗已無、串口未放」呢段窗口就係燒錄食 Resource busy 嘅來源。Disconnect
+          掣嗰條路本来就有 join（`toggle_conn`），呢度照抄同一條，唔另發第二套收工路徑。"""
+        if self.sender is not None:
+            try:
+                self.toggle_conn()
+            except Exception:
+                pass      # 收工路上 widget 可能已拆 ⇒ 唔好為報錯留低未關嘅窗
+        self.root.destroy()
 
     # ---------------- 控件 helpers ----------------
     @staticmethod
@@ -1953,6 +2323,29 @@ class App:
                    command=lambda: self.send_text_cmd(
                        "~LED=" + self.ltx_mac_var.get().strip())).pack(side="left", padx=2)
 
+        # `~LED=hsv=` 一格：用固件**自己條**推送路徑直接出色（唔靠 Mac 接管、唔靠車況映射間接路）。
+        #   h 欄係**原始 hue 位元組**＝色相度數÷2（枱架五點實證），唔係角度；面板度俾用家
+        #   同時睇到兩個口徑，就唔使心算（送藍要 120 而唔係 240）。
+        rh = ttk.Frame(tab); rh.pack(fill="x", padx=4)
+        ttk.Label(rh, text="hsv（h=度數÷2）:").pack(side="left")
+        self.ltx_h_var = tk.StringVar(value="60")
+        self.ltx_s_var = tk.StringVar(value="100")
+        self.ltx_v_var = tk.StringVar(value="100")
+        self.ltx_bri_var = tk.StringVar(value="50")
+        for v, w, lbl in ((self.ltx_h_var, 5, "h"), (self.ltx_s_var, 4, "s"),
+                          (self.ltx_v_var, 4, "v"), (self.ltx_bri_var, 4, "bri")):
+            ttk.Label(rh, text=lbl).pack(side="left", padx=(6, 1))
+            ttk.Entry(rh, textvariable=v, width=w).pack(side="left")
+        self.ltx_deg_lbl = ttk.Label(rh, text="", foreground="#666")
+        self.ltx_deg_lbl.pack(side="left", padx=6)
+        self.ltx_h_var.trace_add("write", lambda *_: self.led_hsv_echo())
+        self.led_hsv_echo()
+        ttk.Button(rh, text="~LED=hsv 送一格",
+                   command=self.led_send_hsv).pack(side="left", padx=2)
+        for hv, name in ((0, "紅"), (0x0A, "橙"), (0x3C, "綠"), (0x78, "藍"), (0xAA, "桃紅")):
+            ttk.Button(rh, text=name,
+                       command=lambda x=hv: self.led_hsv_preset(x)).pack(side="left", padx=1)
+
         r2 = ttk.Frame(tab); r2.pack(fill="x", padx=4, pady=(4, 2))
         self.ltx_run_btn = ttk.Button(r2, text="跑連線測試序列", command=self.led_test_run)
         self.ltx_run_btn.pack(side="left")
@@ -1981,6 +2374,35 @@ class App:
             "唔准拿之前開機嘅歷史計數當本次成功。"
         )).pack(anchor="w", padx=6, pady=(0, 6))
         self._ltx_poll()
+
+    def led_hsv_echo(self):
+        """h 欄改動即reflect 成角度＋預期色块說明，防止用家心算錯刻度（送藍要 120 唔係 240）。"""
+        try:
+            h = int(self.ltx_h_var.get(), 0)
+        except (ValueError, TypeError):
+            self.ltx_deg_lbl.configure(text="h 要係數字")
+            return
+        self.ltx_deg_lbl.configure(text=f"h={h} ⇒ {h * 2}°（0..180 覆蓋 0..360°）")
+
+    def led_hsv_preset(self, hue):
+        self.ltx_h_var.set(str(hue))
+        self.led_send_hsv()
+
+    def led_send_hsv(self):
+        try:
+            h = int(self.ltx_h_var.get(), 0)
+            s = int(self.ltx_s_var.get(), 0)
+            v = int(self.ltx_v_var.get(), 0)
+            bri = int(self.ltx_bri_var.get(), 0)
+        except (ValueError, TypeError):
+            self.stat_lbl.configure(text="hsv 四欄要全部係數字")
+            return
+        # 校驗口徑同固件 `ledLinkDebugCommand()` 嗰條一致（h≤255／s,v,bri≤100）：
+        #   工具放行咗、板拒絕 ⇒ 判詞面會變做「板唔聽」，實則係我哋送咗一條無效命令。
+        if not (0 <= h <= 255 and 0 <= s <= 100 and 0 <= v <= 100 and 0 <= bri <= 100):
+            self.stat_lbl.configure(text=f"hsv 越界 {h},{s},{v},{bri}（h 0..255／s,v,bri 0..100）")
+            return
+        self.send_text_cmd(f"~LED=hsv={h},{s},{v},{bri}")
 
     def _ltx_write(self, kind, text):
         self.ltx_out.configure(state="normal")
@@ -2013,6 +2435,12 @@ class App:
             self._ltx_write("FAIL", "未連接串口 ⇒ 冇嘢可測（Connect 先）")
             return
         p = self.probe
+        # 判詞文案食固件現值（唔抄死 170／12／3）：郁咗常數而面板繼續印舊數，
+        #   用家就會照住一個固件早已唔再做嘅節拍去解讀 `gap=`／`yield=` 嗰手實測。
+        lc = _led_link_consts()
+        def _lcv(name, div=1, unit="ms"):
+            v = lc.get(name)
+            return f"{v // div} {unit}" if v is not None else "常數讀唔到"
         steps = [
             dict(name="① 命令入到板未（基線快照）", key="snap", cmd="~LED", tmo=5.0,
                  judge=lambda a: ("PASS", f"板自己印咗快照：{p.snap_line}")
@@ -2042,7 +2470,7 @@ class App:
                      if (p.ev["scan"] > a["base"]["scan"] or p.ev["cand"] > a["base"]["cand"]
                          or p.ev["yield"] > a["base"]["yield"]) else None,
                  tmo_v=("FAIL", "25 s 內未見過入 SCANNING／候選／放行 ⇒ 讓路閘仍然食住。"
-                               "判別：`yield=` 有冇喺 LED_SCAN_YIELD_MAX_MS(12 s) 之後自己歸零放行一窗；"
+                               f"判別：`yield=` 有冇喺 LED_SCAN_YIELD_MAX_MS({_lcv('LED_SCAN_YIELD_MAX_MS', 1000, 's')}) 之後自己歸零放行一窗；"
                                "若車況鏈正在搵 TITA（d.scanHit）則**應該**唔放行（紅線：車況優先）。"),
                  note="~LED=scan 係**略過讓路閘一次**嘅插隊（用家明確要求先至可以做），所以本步判嘅係「插隊之後開唔開到窗」，唔係「自動放行」。"),
             dict(name="⑤ 連線嘗試＋阻塞實數（[BLEBLOCK]）", tmo=35.0,
@@ -2054,7 +2482,10 @@ class App:
                       if p.ev["ok0"] > a["base"]["ok0"] else None),
                  tmo_v=("FAIL", "35 s 內未見過 [LED] 連線燈帶…／led_connect= ⇒ 根本未進入連線分支。"
                                "睺 ④ 有冇開到窗、tgt 有冇來源、gate 有冇鎖。"),
-                 note="⚠ 呢條呼叫喺 taskReadSerial（Core 1／pri 5），`connect(2500)` 上限 2.5 s 係**阻塞**；led_connect 接近 2.5 s 就係壓住車況 RX 嘅證據。"),
+                 note="⚠ 呢條呼叫喺 taskReadSerial（Core 1／pri 5），`connect(2500)` 上限 2.5 s 係**阻塞**；led_connect 接近 2.5 s 就係壓住車況 RX 嘅證據。"
+                      "⚠ §本批起排環改做 write-with-response，同一條任務會多一個阻塞點（NimBLE 嗰邊等 ack＝`portMAX_DELAY`，"
+                      f"靠回包／斷鏈先醒）⇒ 固件用「每 tick 最多一幀＋LED_TX_MIN_GAP_MS({_lcv('LED_TX_MIN_GAP_MS')})」收口，"
+                      "判詞面睇 `ack=`／`ackmax=`（同 [RXSTALL]／[BLEBLOCK] 對起來睇）。"),
             dict(name="⑥ 服務／特徵探索（FFFF＋FF01 可寫）", tmo=12.0,
                  judge=lambda a: ("FAIL", f"createClient 失敗（{p.ev['connfail']} 行）⇒ NimBLE 未就緒／"
                                          "內部 DRAM 唔夠（同 §124 WiFi／OTA 搶同一舊 DRAM 就係呢類症狀）。")
@@ -2075,13 +2506,27 @@ class App:
                  judge=lambda a: ("FAIL", f"板回『格式 ~LED(...)』⇒ 呢條命令喺**本映像**入面唔存在／唔認得"
                                           f"（新增 {p.ev['badcmd'] - a['base']['badcmd']} 行拒絕）。")
                      if p.ev["badcmd"] > a["base"]["badcmd"] else
-                     (("PASS", f"已入環：{p.last_cmd}")
-                      if (p.ev["cmd"] > a["base"]["cmd"] and "已入環" in p.last_cmd) else
-                      (("FAIL", f"環丟咗：{p.last_cmd}（ready=0 ⇒ 未連線；drop= 有升 ⇒ 環滿／寫失敗）")
-                       if (p.ev["cmd"] > a["base"]["cmd"] and "丟棄" in p.last_cmd) else None)),
+                     # 入環 ≠ 寫入成功：而家固件逐條 write-with-response，攞唔到 ack 會落名講
+                     #   （ledDrainRing 重送滿 LED_TX_RETRY_MAX 先放棄）⇒ 呢行係「幀真係冇到
+                     #   控制器」嘅第一手證據，舊寫法（no-response ＋失敗照推 tail）構造上睇唔到。
+                     (("FAIL", f"寫入失敗：{p.last_txgiveup}｜retried={p.snap.get('retried','—')} "
+                               f"ackmax={p.snap.get('ack_max_ms','—')}ms")
+                      if p.ev["txgiveup"] > a["base"]["txgiveup"] else
+                      (("PASS", f"已入環：{p.last_cmd}（ready=1 ⇒ 等排環出線；tx= 有冇跟住升先算寫到）")
+                       if (p.ev["cmd"] > a["base"]["cmd"] and "已入環" in p.last_cmd
+                           and ltx_cmd_ready(p.last_cmd) is True) else
+                       (("FAIL", f"入環但冇連線：{p.last_cmd} ⇒ 回讀行自己講 ready=0，呢格構造上寫唔出"
+                                 "（斷鏈時由 ledRingFlush 作廢，drop= 會跟住升）")
+                        if (p.ev["cmd"] > a["base"]["cmd"] and "已入環" in p.last_cmd
+                            and ltx_cmd_ready(p.last_cmd) is False) else
+                       (("FAIL", f"入環失敗：{p.last_cmd}（幀無效／編碼器冇吐出嚟）")
+                        if (p.ev["cmd"] > a["base"]["cmd"] and "入環失敗" in p.last_cmd) else None)))),
                  tmo_v=("FAIL", "8 s 內冇 [LED] cmd: ~LED= 回讀 ⇒ 命令未入板（同 ① 同一條根因）。"),
-                 note="⚠ 「已入環」＝排入固件 8 格環（LedLink.cpp:395 ledLinkSend），唔係 GATT 寫成功；真正寫結果反映喺 tx=／drop= 兩欄（tx++ 喺 writeValue 成功嗰一刻，:383）。"),
-            dict(name="⑨ 回報（notify: power=／hsv=）", tmo=12.0,
+                 note="⚠ 「已入環」＝排入固件 8 格環（ledLinkSend），唔係 GATT 寫成功；真正寫結果"
+                      "反映喺 tx=／drop=／retried= 三欄（tx++ 只喺 writeValue 攞到 ack 嗰一刻）。"
+                      "环滿時固件丟**最旧**嗰格（狀態語義：最後一格先係應該亮嘅色），所以 drop= 有升"
+                      "唔再等於「呢格冇送出」。"),
+            dict(name="⑨ 回報（notify: power=／raw=／nled=）", tmo=12.0,
                  judge=lambda a: ("PASS", f"{p.last_notify}（錨定 01 00 AD 先至讀得啱偏移）")
                      if p.ev["notify"] > a["base"]["notify"] else
                      (("INFO", f"收到 notify 但格式未識（新增 {p.ev['unknown_fmt'] - a['base']['unknown_fmt']} 行）"
@@ -2089,7 +2534,9 @@ class App:
                       if p.ev["unknown_fmt"] > a["base"]["unknown_fmt"] else None),
                  tmo_v=("INFO", "冇 notify ⇒ **唔可以**判 FAIL：docs §5 講明 report 係 report-on-change，"
                                 "冇變化就唔會吐行。想强制變化就送 ~LED=off 再跑本步。"),
-                 note="⚠ HSV echo 只係「鏈路雙向」嘅證據，**唔係**「燈珠變咗色」嘅證據（docs §12 就係咁錯過一次）。"),
+                 note="⚠ `raw=` 嗰三粒係設備自報嘅**原位元組**，欄位順序未收口（成對樣本指佢係 (sat, val, hue)"
+                      "兼滯後一條命令）⇒ 唔准當「燈珠變咗色」嘅證據，亦唔准當已經讀懂（docs §12 就係咁錯過一次）。"
+                      "`nled=` 先係燈珠數（錨定後 p[17..18] BE16；枱架條 180／用家條 140）。"),
             dict(name="⑩ 像素層邊界（明確唔測）", tmo=0.0,
                  judge=lambda a: ("INFO", "顏色／燈珠屬像素層：本測試**永遠唔判**，判詞只准嚟自用家手機廠商 App 嘅 A/B（docs §12）。"),
                  tmo_v=("INFO", "—")),
@@ -2201,7 +2648,9 @@ class App:
                     text=(f"最新快照 @{self.probe.snap_at}｜st={sp['st']}({sp['held_ms']}ms) "
                           f"tgt={sp['tgt']} ready={sp['ready']} sub={sp['sub']} gate={sp['gate']} "
                           f"onAir={sp['onAir']} fromScan={sp['fromScan']} fails={sp['fails']} "
-                          f"tx={sp['tx']} drop={sp['drop']} yield={sp['yield_ms']}ms"))
+                          f"tx={sp['tx']} drop={sp['drop']} retried={sp['retried']} "
+                          f"ack={sp['ack_ms']}/{sp['ack_max_ms']}ms ring={sp['ring']} "
+                          f"gap={sp['gap_ms']}ms yield={sp['yield_ms']}ms"))
         if self._ltx:
             self._ltx_tick()
         self.root.after(250, self._ltx_poll)
@@ -2699,10 +3148,10 @@ class App:
         return all(t in low for t in terms)
 
     def _log_line(self, stamp, text):
-        self.log_text.configure(state="normal")
+        """畫一行。**状态翻轉归调用方成批做一次**：舊寫法每行 configure normal/disabled
+        兩趟 Tcl 往返 ⇒ 全量重畫 1200 行＝2400 次冇用嘅開銷（取證行生猛嗰陣先最傷）。"""
         self.log_text.insert("end", f"{stamp}  {text}\n",
                              "crash" if LOG_CRASH_RE.search(text) else "normal")
-        self.log_text.configure(state="disabled")
 
     def _log_resume(self):
         # 「暫停」期間 buffer 照收；放開時由全量重畫追返，唔靠補水水位（會漏畫）
@@ -2719,8 +3168,12 @@ class App:
             terms = self._log_terms()
             rows = [(st, tx) for st, tx in s.log_lines if self._log_hit(tx, terms)]
             head = max(0, len(rows) - self.log_show_max)
-            for st, tx in rows[head:]:
-                self._log_line(st, tx)
+            self.log_text.configure(state="normal")   # 成批只翻一次狀態
+            try:
+                for st, tx in rows[head:]:
+                    self._log_line(st, tx)
+            finally:
+                self.log_text.configure(state="disabled")
             self._log_shown_rows = len(rows) - head
             self._log_seen = s.log_total      # 追平水位：之後只 append 新增行
             if self.log_autoscroll_var.get():
@@ -2778,8 +3231,9 @@ class App:
         self.log_stat_lbl.configure(
             text=(f"板行累計 {total}｜buffer {len(s.log_lines)}（上限 {s.log_max_lines}）｜"
                   f"顯示 {self._log_shown_rows}｜{rtxt}｜⚠ 崩潰/異常 {s.log_crash}"
-                  f"｜tx_frames={s.tx_frames}"),
-            foreground="#c00" if s.log_crash else "#333")
+                  f"｜tx_frames={s.tx_frames}"
+                  + (f"｜⚠ 讀線程已退出: {s.reader_error}" if s.reader_error else "")),
+            foreground="#c00" if (s.log_crash or s.reader_error) else "#333")
         hits = sorted(s.log_tags.items(), key=lambda kv: -kv[1])[:12]
         self.log_tagcount_lbl.configure(
             text="tag 計數：" + ("  ".join(f"[{t}]={c}" for t, c in hits) if hits else "（而家冇 [TAG] 行）"))
@@ -2799,10 +3253,14 @@ class App:
                     # ⚠ 切片必須封頂 lo+new：讀線程喺 total 起錨之後還在 append，
                     #   食晒 `rows[lo:]` 會畫多嘅行、下一輪水位追唔上 ⇒ 同一段取證
                     #   行重複入 Text（判據面睇落多幾條重複 notify）。
-                    for st, tx in rows[lo:lo + new]:
-                        if self._log_hit(tx, terms):
-                            self._log_line(st, tx)
-                            self._log_shown_rows += 1
+                    self.log_text.configure(state="normal")   # 增量成批只翻一次狀態
+                    try:
+                        for st, tx in rows[lo:lo + new]:
+                            if self._log_hit(tx, terms):
+                                self._log_line(st, tx)
+                                self._log_shown_rows += 1
+                    finally:
+                        self.log_text.configure(state="disabled")
                     shown = int(self.log_text.index("end-1c").split(".")[0]) - 1
                     if shown > self.log_show_max + 200:
                         self.log_text.configure(state="normal")
@@ -3136,11 +3594,14 @@ def _ltx_selfcheck() -> int:
             got.append((kind, body))
         return got
 
+    # 固件嗰三粒節拍常數只喺呢度讀一次，下面 cases 文案同閘 0f 食同一份（唔准兩邊各抄一手）
+    lc = _led_link_consts()
+    lcr = lambda k: lc.get(k, 0)
     cases = [
         ("A 全程順利（掃描→連線→訂閱→入環→notify）",
          [
              ["[LED] st=IDLE(120 ms) tgt=(未定) ready=0 sub=0 gate=0 onAir=0 "
-              "fromScan=0 fails=0 tx=0 drop=0 yield=0 ms"],
+              "fromScan=0 fails=0 tx=0 drop=0 retried=0 ack=0/0 ms ring=0 gap=0 ms yield=0 ms"],
              [],          # ② gate=0 ⇒ PASS（食 ① 嗰份快照）
              [],          # ③ tgt=(未定) ⇒ INFO
              ["[LED] cmd: ~LED=scan → 下一次 IDLE 強制開一窗掃描（略過讓路閘一次）",
@@ -3151,8 +3612,9 @@ def _ltx_selfcheck() -> int:
              ["[LED] 就緒 svc=0000FFFF-0000-1000-8000-00805F9B34FB "
               "chr=0000FF01-0000-1000-8000-00805F9B34FB"],
              ["[LED] FF02 訂閱成功", "[LED] 狀態 SCANNING → READY"],
-             ["[LED] cmd: ~LED=ON → 已入環（ready=1 tx=3 drop=0）"],
-             ["[LED] notify: power=on hsv=0a ff 80 led=140"],
+             # 回讀行而家自己附帶 retry= 欄（⑧ 判 ready 就食呢行，唔食上面嗰份舊快照）
+             ["[LED] cmd: ~LED=ON → 已入環（ready=1 tx=3 drop=0 retry=0）"],
+             ["[LED] notify: power=on raw=0a ff 80 nled=140"],
              [],
          ],
          ["PASS", "PASS", "INFO", "PASS", "PASS", "PASS", "PASS", "PASS", "PASS", "INFO"]),
@@ -3162,14 +3624,16 @@ def _ltx_selfcheck() -> int:
         ("C 俾 Mac 搶連（gate=0、onAir=0、connect ok=0）",
          [
              ["[LED] st=IDLE(840 ms) tgt=08:65:F0:20:8C:D0 ready=0 sub=0 gate=0 onAir=0 "
-              "fromScan=1 fails=2 tx=0 drop=0 yield=0 ms"],
+              "fromScan=1 fails=2 tx=0 drop=0 retried=0 ack=0/0 ms ring=0 gap=0 ms yield=0 ms"],
              [], [],
              ["[LED] cmd: ~LED=scan → 下一次 IDLE 強制開一窗掃描（略過讓路閘一次）",
               "[LED] 狀態 IDLE → SCANNING"],
              ["[LED] 連線燈帶 08:65:F0:20:8C:D0...",
               "[BLEBLOCK] led_connect=2500001us ok=0 task=taskReadSerial core=1"],
              [], [],
-             ["[LED] cmd: ~LED=ON → 丟棄（未連線／環滿）（ready=0 tx=0 drop=0）"],
+             # ⚠ 入環唔查連線：ledLinkSend 只排環 ⇒ 板照講「已入環」，但回讀行自己寫住
+             #   ready=0 ⇒ ⑧ 要食呢粒判 FAIL（舊寫法靠「丟棄（未連線／環滿）」措辭，而家冇呢句）。
+             ["[LED] cmd: ~LED=ON → 已入環（ready=0 tx=0 drop=0 retry=0）"],
              [], [],
          ],
          # ⑥ FAIL＝ok=0 之後根本冇探索特徵；⑦ INFO＝構造上判唔到；⑧ FAIL＝板自己講 ready=0
@@ -3177,17 +3641,40 @@ def _ltx_selfcheck() -> int:
         ("D 連到但唔係 Zengge（找不到服務）／冇 notify（report-on-change）",
          [
              ["[LED] st=IDLE(50 ms) tgt=(未定) ready=0 sub=0 gate=1 onAir=1 "
-              "fromScan=0 fails=0 tx=0 drop=0 yield=0 ms"],
+              "fromScan=0 fails=0 tx=0 drop=0 retried=0 ack=0/0 ms ring=0 gap=0 ms yield=0 ms"],
              [], [],
              ["[LED] 狀態 IDLE → SCANNING"],
              ["[LED] 連線燈帶 08:65:F0:20:8C:D0...",
               "[BLEBLOCK] led_connect=120000us ok=1 task=taskReadSerial core=1"],
              ["[LED] 找不到可寫特徵（不是 Zengge IOTBT 燈帶？）"],
              [],
-             ["[LED] cmd: ~LED=ON → 丟棄（未連線／環滿）（ready=0 tx=0 drop=0）"],
+             ["[LED] cmd: ~LED=ON → 已入環（ready=0 tx=0 drop=0 retry=0）"],
              [], [],
          ],
          ["PASS", "WARN", "INFO", "PASS", "PASS", "FAIL", "INFO", "FAIL", "INFO", "INFO"]),
+        # E ＝本批新形態：鏈路全部同 A 一樣順利、幀入咗環，但 write-with-response 攞唔到 ack。
+        #   舊寫法（no-response＋失敗照推 tail）構造上**永远**入唔到呢一格 ⇒ 板上
+        #   「送咗幀但燈帶黑」分唔開係丟包定協議錯；而家呢行會落名講，判詞面先有得判。
+        #   ⇒ 期望只有 ⑧ 由 PASS 翻 FAIL，其餘同 A 逐格相同（唔准靠「唔判」混過關）。
+        (f"E 連住、入環，但寫入攞唔到 ack（write-with-response 重送滿 {lcr('LED_TX_RETRY_MAX')} 次）",
+         [
+             ["[LED] st=IDLE(120 ms) tgt=(未定) ready=0 sub=0 gate=0 onAir=0 "
+              "fromScan=0 fails=0 tx=0 drop=0 retried=0 ack=0/0 ms ring=0 gap=0 ms yield=0 ms"],
+             [], [],
+             ["[LED] cmd: ~LED=scan → 下一次 IDLE 強制開一窗掃描（略過讓路閘一次）",
+              "[LED] 狀態 IDLE → SCANNING",
+              "[LED] 候選燈帶: IOTBTCD0 (08:65:F0:20:8C:D0 rssi=-71)"],
+             ["[LED] 連線燈帶 08:65:F0:20:8C:D0...",
+              "[BLEBLOCK] led_connect=2499876us ok=1 task=taskReadSerial core=1"],
+             ["[LED] 就緒 svc=0000FFFF-0000-1000-8000-00805F9B34FB "
+              "chr=0000FF01-0000-1000-8000-00805F9B34FB"],
+             ["[LED] FF02 訂閱成功", "[LED] 狀態 SCANNING → READY"],
+             ["[LED] cmd: ~LED=ON → 已入環（ready=1 tx=9 drop=0 retry=0）",
+              "[LED] 寫入連續失敗 3 次 → 放棄呢格（20 B seq=0A）drop=1 ackmax=140 ms"],
+             ["[LED] notify: power=on raw=0a ff 80 nled=140"],
+             [],
+         ],
+         ["PASS", "PASS", "INFO", "PASS", "PASS", "PASS", "PASS", "FAIL", "PASS", "INFO"]),
     ]
 
     bad = 0
@@ -3208,6 +3695,124 @@ def _ltx_selfcheck() -> int:
     print(f"[led] 鏡像／固件欄名互相存在: {'OK' if not led_orphan else 'MISMATCH'} "
           f"{led_orphan[:6]}")
     if led_orphan:
+        bad += 1
+    # 0b) `cfg_line()` ⇄ 固件 `hudConfigLog()` 欄序逐格對帳（同上面 LED 一條道理：
+    #     呢行係「板回讀 [CFG] 對帳」嘅本地預測面。固件加／刪／改一格而呢度冇跟 ⇒
+    #     枱架見到嘅係「欄數唔同」呢條假紅，判詞會將「固件改咗格式」讀做「配置未落板」，
+    #     成頁 §124 對帳作廢（§170 加 `chg=` 就係實際踩過嘅一格）。
+    n_cfg, cfg_bad = cfg_line_mirror_vs_firmware()
+    ok_cfg = not cfg_bad and n_cfg >= 10
+    print(f"[cfg] cfg_line == hudConfigLog 欄序: {'OK' if ok_cfg else 'MISMATCH'} "
+          f"compared={n_cfg} {cfg_bad[:4]}")
+    if not ok_cfg:
+        bad += 1
+    # 0c) hue 刻度 ⇄ 固件**一條直線**（位元組＝度數÷2）。枱架 2026-10-19 逐格目視五點全中：
+    #     0x00 紅 0°／0x0A 橙 20°／0x3C 綠 120°／0x78 藍 240°／0xAA 桃紅 340°。
+    #     舊三段映射立喺「Blue(240°)→0xAA(170)」呢個錯錨上 ⇒ h≥120° 全段送錯色（送藍出桃紅），
+    #     已被五點否證 ⇒ 本閘同時釘兩樣：① 固件源碼唔准再出現嗰句錨／兩段斜率（否證過嘅
+    #     假設唔准返生）；② 鏡像函數要逐點還原五格目視結果。
+    try:
+        hdr_txt = (SRC_DIR / "LedLink.h").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        hdr_txt = ""
+    zombie = [s for s in ("(h - 120.0f) * 110.0f", "(h - 240.0f) * 85.0f", "110.0f / 120.0f")
+              if s in hdr_txt]
+    hue_anchor_ok = "h * 0.5f + 0.5f" in hdr_txt
+    hue_pt_bad = []
+    for hb, deg in ZENGGE_HUE_POINTS:
+        got = rgb_to_hsv(*hsv_to_rgb(deg))[0]
+        if got != hb:
+            hue_pt_bad.append(f"{deg:.0f}°→{got:#04x}(期望 {hb:#04x})")
+    ok_hue = bool(hdr_txt) and hue_anchor_ok and not zombie and not hue_pt_bad
+    print(f"[led] hue=度數÷2 == 固件五點: {'OK' if ok_hue else 'MISMATCH'} "
+          f"錨={hue_anchor_ok} 殭屍分段={zombie} 錯點={hue_pt_bad}")
+    if not ok_hue:
+        bad += 1
+    # 0d) `[LED]` 取證行**欄序** ⇄ 固件（同 0b 一條道理：正則漂咗 ⇒ 判詞面會將「板講緊新欄」
+    #     讀做「冇呢格」）。本批快照加咗 retried/ack/ring/gap 四粒、notify 改 raw=／nled=、
+    #     排環多咗「寫入連續失敗」同「未送 N 格作廢」兩條新行 ⇒ 全部要食得到先算有判詞面。
+    pr = LedLinkProbe()
+    pr.feed("t", "[LED] st=READY(1 ms) tgt=AA:BB ready=1 sub=1 gate=0 onAir=1 fromScan=1 "
+                 "fails=0 tx=9 drop=1 retried=2 ack=118/140 ms ring=3 gap=40 ms yield=0 ms")
+    pr.feed("t", "[LED] notify: power=on raw=0a ff 80 nled=140")
+    pr.feed("t", "[LED] 寫入連續失敗 3 次 → 放棄呢格（20 B seq=0A）drop=4 ackmax=140 ms")
+    pr.feed("t", "[LED] 未送 3 格作廢（鏈斷）drop=7")
+    pr.feed("t", "[LED] cmd: ~LED=ON → 已入環（ready=1 tx=9 drop=0 retry=0）")
+    want_keys = {"st", "held_ms", "tgt", "ready", "sub", "gate", "onAir", "fromScan",
+                 "fails", "tx", "drop", "retried", "ack_ms", "ack_max_ms", "ring",
+                 "gap_ms", "yield_ms"}
+    ok_probe = (set(pr.snap) == want_keys and pr.snap["ack_ms"] == "118"
+                and pr.snap["ack_max_ms"] == "140" and pr.snap["ring"] == "3"
+                and pr.ev["notify"] == 1 and pr.ev["txgiveup"] == 1
+                and pr.ev["ringflush"] == 1 and ltx_cmd_ready(pr.last_cmd) is True)
+    print(f"[led] [LED] 行欄序 == 固件: {'OK' if ok_probe else 'MISMATCH'} "
+          f"keys={sorted(set(pr.snap) ^ want_keys)} ev="
+          f"{[pr.ev[k] for k in ('notify', 'txgiveup', 'ringflush')]}")
+    if not ok_probe:
+        bad += 1
+    # 0e) `fw_view()` 嘅换算／守門常量 ⇄ 固件源文**逐格對帳**（同上面 0/0b 一條道理：
+    #     呢欄係「幀解碼對帳」嘅「固件讀到」判詞來源，V2 面板同 inject 判詞都食佢。
+    #     固件郁咗一粒閘值（510／1023／0xFF／127／8192…）而呢度冇跟 ⇒ 面板印出
+    #     「板會畫 X」而板其實畫 Y；正則空轉唔准當全部通過，覆蓋下限一齊釘。
+    n_fwv, fwv_bad = fw_view_mirror_vs_firmware()
+    ok_fwv = not fwv_bad and n_fwv >= 25
+    print(f"[fwv] fw_view == 固件换算／守門: {'OK' if ok_fwv else 'MISMATCH'} "
+          f"compared={n_fwv} {fwv_bad[:4]}")
+    if not ok_fwv:
+        bad += 1
+    # 0f) 面板判詞文案入面嗰組**固件節拍常數** ⇄ src/LedLink.cpp（照 0／0b／0e 口徑）：
+    #     ④／⑤ 兩步嘅 tmo_v／note 文案同 case E 個名一向人手抄住「170 ms」「12 s」「3 次」。
+    #     固件調過呢三粒（重送節拍正正係本批 §170 調嘅嘢）而面板照印舊數 ⇒ 用家會照住
+    #     一個固件早已唔再做嘅節拍去解讀 `gap=`／`ackmax=` 嗰手實數；最壞係「冇抄到」
+    #     當「冇呢閘」。故常數讀唔到即紅，唔畀兜底值。
+    need_c = ("LED_TX_MIN_GAP_MS", "LED_TX_RETRY_MAX", "LED_SCAN_YIELD_MAX_MS")
+    miss_c = [k for k in need_c if k not in lc]
+    # 單位守門：gap 一旦 ≥ 1 s，文案嗰粒「ms」就係錯單位（唔係固件唔郁，係本檔讀錯口徑）
+    ok_unit = lc.get("LED_TX_MIN_GAP_MS", 1) < 1000
+    ok_pos = all(lc.get(k, 0) > 0 for k in need_c)
+    ok_lc = not miss_c and ok_unit and ok_pos
+    print(f"[led] 排環節拍常數 == 固件: {'OK' if ok_lc else 'MISMATCH'} "
+          f"gap={lc.get('LED_TX_MIN_GAP_MS')} retry={lc.get('LED_TX_RETRY_MAX')} "
+          f"yield={lc.get('LED_SCAN_YIELD_MAX_MS')}ms 缺={miss_c}")
+    if not ok_lc:
+        bad += 1
+    # 0g) tag 口徑閘（下拉清單 `LOG_TAGS` ＋計數面 `TAG_IN_LINE_RE`）：呢兩粒正則冇任何
+    #     固件常數可以對帳 ⇒ 佢哋收窄係**靜默**嘅失效形態：板明明吐緊 [FlightLog]，
+    #     下拉清單睇落「冇呢粒 tag」（§158 兩字 tag 嗰輪同一類，只係方向相反）。
+    #     三条規則全部用**合成樣本**釘，唔准喺呢度釘死固件嘅 tag 名（固件改名會假紅）：
+    #       ① 兩字（[CS]／[BG]）兩邊都要收；② CamelCase（[FlightLog]／[TeslaSerial]）兩邊都要收；
+    #       ③ 首粒細寫／單粒（[o]／[info]）兩邊一律唔准收——源碼 escaped quote 砌出嘅假括號
+    #          （HudPortal.cpp `f.opts[o]`）一旦入列，下拉就俾垃圾佔位，真 tag 反而擠唔落。
+    #     再加一條**獨立參照**：只喺 `Serial.print*("[TAG] …` 呢個位取 tag（位勢唔同、
+    #     字面類 independently 寫），佢食到而清單食唔到 ⇒ 逐粒點名。實測本閘用舊
+    #     [A-Z0-9_] 類會紅（點名 Display/FlightLog/FreeRTOS/System/TeslaBleHost/TeslaSerial），
+    #     唔係永綠嘅空閘。最後照 0b／0e 口徑釘一條覆蓋下限，防掃描結構性空轉。
+    tag_cases = [("CS", True), ("BG", True), ("S134G", True),
+                 ("FlightLog", True), ("TeslaBleHost", True), ("FreeRTOS", True),
+                 ("o", False), ("info", False), ("x1", False)]
+    tag_shape_bad = []
+    for tok, want in tag_cases:
+        line = f"[{tok}] notify: power=on"
+        got_count = TAG_IN_LINE_RE.search(line) is not None
+        got_scan = TAG_RE.search('"' + line + '"') is not None
+        if got_count != want or got_scan != want:
+            tag_shape_bad.append(f"{tok}: scan={got_scan} count={got_count} want={want}")
+    tag_ref_re = re.compile(r'Serial\.(?:print\w*|printf)\(\s*"\[\s*'
+                            r'([A-Za-z][A-Za-z0-9_]{0,15})\]')
+    ref_tags = set()
+    for pth in sorted(SRC_DIR.glob("*.[ch]")) + sorted(SRC_DIR.glob("*.cpp")):
+        try:
+            ref_tags.update(m.group(1) for m in
+                            tag_ref_re.finditer(pth.read_text(encoding="utf-8",
+                                                                errors="replace")))
+        except OSError:
+            continue
+    tag_blind = sorted(t for t in ref_tags if t[0].isupper() and t not in LOG_TAGS)
+    ok_tag = not tag_shape_bad and not tag_blind and len(LOG_TAGS) >= 40
+    print(f"[tag] 取證 tag 口徑（下拉==計數，CamelCase 要收、細寫首粒唔准收）: "
+          f"{'OK' if ok_tag else 'MISMATCH'} 清單={len(LOG_TAGS)} 參照={len(ref_tags)} "
+          f"盲粒={tag_blind} 形態={tag_shape_bad}")
+    if not ok_tag:
         bad += 1
     for name, script, expect in cases:
         app = App.__new__(App)
@@ -3266,7 +3871,7 @@ def _ltx_selfcheck() -> int:
     app.root = _Null()
     ring.push("[RAW76] 唔關事嘅行")
     ring.push("[LED] 狀態 IDLE → SCANNING")
-    ring.push("[LED] notify: power=on hsv=0a ff 80 led=140")
+    ring.push("[LED] notify: power=on raw=0a ff 80 nled=140")
     app._ltx_poll()
     ok = (app.probe.ev["scan"] == 1 and app.probe.ev["notify"] == 1 and app._ltx_seen == 3)
     print(f"[ltx] 餵食增量: {'OK' if ok else 'MISMATCH'} ev={app.probe.ev['scan']},"
@@ -3350,6 +3955,52 @@ def _ltx_selfcheck() -> int:
     print(f"[ltx] LED 截頭兜底重畫: {'OK' if ok5 else 'MISMATCH'} rows={app2.led_log.rows} "
           f"seen={app2._led_seen}")
     bad += 0 if ok5 else 1
+
+    # 收窗路徑：`_on_close` 要嘛經過 `toggle_conn` 嗰條 join（確定放串口），要嘛
+    #   喺放嘅過程炸咗都要 destroy（唔准為報錯留低未關嘅窗）。呢度唔開真 port，
+    #   只校接線次序：stop → join → destroy。舊寫法冇 WM_DELETE 處理，呢段係源頭。
+    class _CloseEvt:
+        def __init__(self, rec): self.rec = rec
+        def set(self): self.rec.append("stop")
+    class _CloseReader:
+        def join(self, timeout=None): pass
+        def is_alive(self): return False
+    class _CloseSender:
+        def __init__(self, rec, boom=False):
+            self.rec = rec; self.boom = boom
+            self.stop_evt = _CloseEvt(rec); self._reader = _CloseReader()
+        def join(self, timeout=None):
+            if self.boom:
+                raise OSError("假串口：join 之前炸")
+            self.rec.append("join")
+        def is_alive(self): return False
+    class _CloseRoot:
+        def __init__(self): self.destroyed = 0
+        def destroy(self): self.destroyed += 1
+
+    rec = []
+    cr = _CloseRoot()
+    appc = App.__new__(App)
+    appc.root = cr; appc.conn_btn = _Null(); appc.stat_lbl = _Null()
+    appc.sender = _CloseSender(rec)
+    appc._on_close()
+    ok6 = cr.destroyed == 1 and rec == ["stop", "join"]
+    print(f"[ltx] 收窗經過放串口（stop→join→destroy）: "
+          f"{'OK' if ok6 else 'MISMATCH'} rec={rec} destroyed={cr.destroyed}")
+    bad += 0 if ok6 else 1
+
+    cr2 = _CloseRoot()                       # 放串口半路炸 ⇒ 窗照樣要關到
+    appc2 = App.__new__(App)
+    appc2.root = cr2; appc2.conn_btn = _Null(); appc2.stat_lbl = _Null()
+    appc2.sender = _CloseSender([], boom=True)
+    try:
+        appc2._on_close()
+        ok7 = cr2.destroyed == 1
+    except Exception:
+        ok7 = False
+    print(f"[ltx] 放串口失敗仍收到窗: {'OK' if ok7 else 'MISMATCH'} "
+          f"destroyed={cr2.destroyed}")
+    bad += 0 if ok7 else 1
     return bad
 
 

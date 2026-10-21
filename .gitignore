@@ -10,3 +10,6 @@ dist/
 tools/hud_config.json
 # 真碼 host 驗收嘅編譯產物（每次 bash tools/charge_field_host.sh 重砌）
 tools/charge_field_host.bin
+
+# §172 AeroGyro 真碼 host 驗收嘅編譯產物（每次 bash tools/gyro_ring_host.sh 重砌）
+tools/gyro_ring_host.bin

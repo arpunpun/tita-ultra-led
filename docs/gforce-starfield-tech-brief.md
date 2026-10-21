@@ -1,12 +1,38 @@
 # G-Force 粒子流（CyberStarfield）原理／代碼／設計 — 交俾外部 AI 分析版
 
+> # ⚠⚠ 本檔全篇 **§172 作廢**（2026-10-21）⚠⚠
+>
+> 用家直令：「**賽博粒子流全面刪除，G force 改為 html 中的戰鬥機陀螺儀姿態環**」
+> （規格書＝ `/Users/arpunpun/Downloads/esp32_466x466_g_force_hud.html` 嘅 `drawMode7AeroGyro()`）。
+> 故 `src/CyberStarfield.{h,cpp}` **已從倉中刪除**、`HUD_CYBERSTAR` 閘同 `-cs`／`-cs-rdiag` 兩粒 env
+> 一齊拆走；連帶 `tools/cs_field_port.py`（佢現讀 `src/CyberStarfield.h` 嘅常數）亦删；
+> D 檔 G 視覺由 **`src/AeroGyro.{h,cpp}`** 接手。
+> **現行規格請讀 [`docs/aero-gyro-tech-brief.md`](aero-gyro-tech-brief.md)。**
+>
+> 以下全文（含 §159／§171／§172 嗰幾輪調參、§173 交棒三條載體、§176「同樹重建 A/B」
+> 同 **§175／§177 板級 `[CS]` 實數表**）保留只做一件事：**留返「透視徑向場→平行剪切場點解改口徑、
+> 又點解成條場最後俾刪」嘅量法記錄**——§0b 三條根連量法、§7.x 三圈板級判詞全部係用家實車判詞＋
+> 參考圖像素級測量得出，唔係审美偏好，之後再改任何「粒子／姿態」形態都應該先睇呢套量法。
+> 但裏面所有代碼節錄、`#define` 名、函數名（`cs_dot_tier`／`cs_foot_y`／`updateTelemetry` 嗰套）、
+> `CsGPMirror`／`cs_mirror_vs_firmware()` 鏡像閘、`starfield_demo` 劇本、`[cs158]`／`[CS]` 判詞行同
+> `-cs` env **喺今日嘅倉構造上已經唔存在** ⇒ 唔准照本檔改碼，亦唔准引用本檔數字做判詞；
+> 尤其 **§172／§173 嗰兩組 `CS_FLOW_*`／`CS_FADE_STEP_PER_S` 旋鈕唔再係「板上現況」**。
+> 工具側同步：V2 已改食 `AgGPMirror`／`ag_mirror_vs_firmware()`，inject 已改食 `gyro_demo`，
+> `[SWITCH]` 交棒載體由 `cs=` 改名 `ag=`（§173 嘅 `CS_FADE_STEP_PER_S` 8→32 加速**冇俾繼承** ⇒
+> 2.0 s 淡入重新開返「交棒 delay」呢條假設，判詞見 `docs/aero-gyro-tech-brief.md` §10）。
+> 唯留嘅係口徑級嘢：三口徑分工（一個來源只推一樣嘢）、self-erase 憑證回放、
+> 推送治理（X 恆 0..465）、鐵律 2／4／5——呢四條 AeroGyro 全部照用。⚠ **§159 嗰半段唔算「隨場刪除」**：
+> 「raw76 真值優先＋推算兜底」係用家已板級簽收嘅訊號鏈，而姿態環食嘅正係同一套 tic ⇒
+> 本批將 NaviUI 餵方段同一次取大仲裁**原樣繼承俾 AeroGyro**（新 `AG_FB_MIN_Q8`／`AG_FB_MIN_SPEED_KMH`，
+> 判詞見 `docs/aero-gyro-tech-brief.md` §3.2 連 host 閘⑥b）。
+
 > 本文件係**自包含**技術簡述：冇 repo 都得分析。代碼節錄自 2026-10-21 嘅 `origin/master`
 > （§159 `fafb6b0`、§170 `16f9d2c`、§173–§175 `7e57399`、§176 鏡像尾數 `3a04790` 全部已入倉）；
 > **板上而家嘅映像＝`[env:esp32-s3-devkitc-1-charge]`，星場代碼逐字等於 `3a04790` 嗰棵樹**
 > （§176 用「同樹重建 A/B」證明板上映像同本樹零代碼差異；判據係**位元組偏移差集＋RAM/Flash 字節數**，
 > 唔係 sha256——同樹兩次重建本来就有 65 B 差在時間戳／尾端摘要位）。
-> ⚠ 本地 `master` 落後 `origin/master`（本地 HEAD 仲係 §170）⇒ 本檔同 `src/CyberStarfield.*`
-> 一律以 `origin/master` 嗰份為準；喺本地樹改星場＝把板上已燒嘅 §159 改返走，屬回歸唔屬調參。
+> ⚠ 呢段「本地落后／以 origin-master 為準」嘅警告寫落嗰時本檔仲有代碼可改；§172 之後
+> `src/CyberStarfield.*` 已刪除 ⇒ 呢條回歸路構造上唔存在，改星場嘅選項已經冇咗。
 > 本檔**已入倉**部分＝§158d／§159／§172／§173 全部文字帳（§0／§0c／§2.1／§2.2／§2.4／§3.2～§3.9／
 > §4.2／§6／§7.1b／§7.1c／§7.1d／§7.2／§7.4／§8／§9／§10）；**本次新增**＝§7.5（2026-10-21 板級實數）
 > ＋九處指向（檔頭／§5.3 取證欄語義／§6 標題／§7.2 開頭／§7.4 標題＋狀態帳／§8.1 三粒掣／§8.4 恒動底／

@@ -20,10 +20,11 @@ def frame(payload: bytes, marker: int = 0x0A) -> bytes:
 def notification_handler(sender, data):
     print(f"    📥 NOTIFY: {data.hex(' ')}")
 
-# Color definitions
+# Color definitions — Zengge hue 刻度 = 色相度數 ÷ 2（枱架 2026-10-19 五點目視釘死，
+#   鏡像 src/LedLink.h::rgbToHsv；0x78 先係藍 240°，0xAA 實測出 340° 桃紅）
 RED = 0x00
 GREEN = 0x3C
-BLUE = 0xAA
+BLUE = 0x78
 WHITE_HUE = 0x00
 WHITE_SAT = 0x00
 

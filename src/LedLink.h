@@ -17,6 +17,9 @@
 // - 3B A1：靜態 HSV 色（繞過 effect mode，全條燈帶顯示同一顏色）
 // - 3B 23/3B 24：開燈/熄燈
 // - E1 03：Segment HSV（會被 effect mode 覆蓋，暫時唔用）
+//   ⚠ 官方 APK 反編譯（2026-10-19）喺 Java 層搵唔到呢條色命令（色全部係 RGB：0x74／
+//   0x51／0xA0，idx 由 1 數起），`0xE1` 只係 `3A E1 …` 配對子命令 ⇒ 「E1 03 HSV」係
+//   我哋自己照未外部驗證嘅 doc 砌出嚟嘅形頭，引用時要講明未收口。
 //
 // 分層
 // ----
@@ -87,13 +90,13 @@ inline const uint8_t* chargeColor(int socPercent) {
 }
 
 // ------------------------------------------------------------------------------
-// RGB → HSV 轉換（Zengge 協議用 HSV：hue 0-0xFF, sat/val 0-0x64）
+// RGB → HSV 轉換（Zengge 協議用 HSV：hue 0-180＝度數÷2, sat/val 0-0x64）
 // ------------------------------------------------------------------------------
 struct HsvColor {
     uint8_t h, s, v;
 };
 
-/** RGB888 → Zengge HSV（hue 0-0xFF, sat/val 0-0x64） */
+/** RGB888 → Zengge HSV（hue 0-180＝度數÷2, sat/val 0-0x64） */
 inline HsvColor rgbToHsv(uint8_t r, uint8_t g, uint8_t b) {
     const float rf = r / 255.0f, gf = g / 255.0f, bf = b / 255.0f;
     const float maxc = rf > gf ? (rf > bf ? rf : bf) : (gf > bf ? gf : bf);
@@ -115,19 +118,15 @@ inline HsvColor rgbToHsv(uint8_t r, uint8_t g, uint8_t b) {
     const float s = (maxc > 0.001f) ? (delta / maxc) : 0.0f;
     const float v = maxc;
 
-    // 映射到 Zengge 範圍：hue 0-0xFF, sat/val 0-0x64
-    // ⚠ Zengge 用非標準分段線性 hue 映射（唔係簡單嘅 degrees/360*256）：
-    //   Red(0°)→0x00, Green(120°)→0x3C(60), Blue(240°)→0xAA(170)
+    // 映射到 Zengge 範圍：hue 0-180（=度數÷2）, sat/val 0-0x64
+    // Zengge hue 刻度係**一條直線：位元組 = 度數 ÷ 2**。枱架 2026-10-19 逐格目視
+    //   五點全中：0x00⇒紅 0°／0x0A⇒橙 20°／0x3C⇒綠 120°／0x78⇒藍 240°／0xAA⇒桃紅 340°。
+    // ⚠ 舊寫法立喺「藍 240° 要送 0xAA」呢個錯錨上做三段線性（120°..240° 拉去 60..170），
+    //   故 h≥120° 全段送錯色（送藍出桃紅、送青光出錯色）；佢喺 h<120° 啱，淨係因為
+    //   嗰段本來就係 h/2。分段係多餘，作廢（`hud_simulator --selfcheck` 有閘盯住
+    //   返生嘅分段斜率，呢段註解唔算證據）。
     HsvColor out;
-    uint8_t hue;
-    if (h < 120.0f) {
-        hue = static_cast<uint8_t>(h / 2.0f);
-    } else if (h < 240.0f) {
-        hue = static_cast<uint8_t>(60.0f + (h - 120.0f) * 110.0f / 120.0f);
-    } else {
-        hue = static_cast<uint8_t>(170.0f + (h - 240.0f) * 85.0f / 120.0f);
-    }
-    out.h = hue & 0xFF;
+    out.h = static_cast<uint8_t>(h * 0.5f + 0.5f) & 0xFF;
     out.s = static_cast<uint8_t>(s * 100.0f);
     out.v = static_cast<uint8_t>(v * 100.0f);
     return out;
@@ -213,7 +212,8 @@ void ledLinkNoteAdvertised(const char* name, const char* addr, int rssi,
                            bool advertisesLedService);
 
 /** `~LED…` 串口取證／控制入口（`?` 狀態dump｜`=<mac>` 釘住目標｜`=scan` 即刻掃
- *  ｜`=clear` 清 NVS）。`arg` 係 `~LED` 之後嗰段（已由呼叫端大寫化）。 */
+ *  ｜`=clr` 清 NVS｜`=on|off` 開熄燈｜`=hsv=<h>,<s>,<v>[,<bri>]` 直接推一條靜態色）。
+ *  `arg` 係 `~LED` 之後嗰段（已由呼叫端大寫化）。 */
 void ledLinkDebugCommand(const char* arg);
 
 #endif  // ENABLE_LED_LINK
