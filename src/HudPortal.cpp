@@ -140,6 +140,8 @@ static void portalEnterNow() {
     if (!s_server) {
         Serial.println("[CFG] FATAL: no heap for WebServer");
         s_active = false;
+        teslaSetRadioPaused(false);      // 還返閘：同上——唔還就成條 BLE 死到重啟
+        WiFi.softAPdisconnect(true);     // AP 已起緊 ⇒ 唔准留低一個冇網頁嘅熱點
         portalSetMsg("記憶體唔夠啟動網頁");
         return;
     }
@@ -151,6 +153,8 @@ static void portalEnterNow() {
         s_task = nullptr;
         Serial.println("[CFG] FATAL: portal task create failed（內部 RAM 唔夠）");
         s_active = false;
+        teslaSetRadioPaused(false);      // 還返閘：同上
+        WiFi.softAPdisconnect(true);
         portalSetMsg("啟動失敗：內部 RAM 唔夠");
         return;
     }
