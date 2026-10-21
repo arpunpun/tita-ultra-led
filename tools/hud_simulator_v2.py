@@ -2464,6 +2464,60 @@ def _v2_selfcheck() -> int:
     check("SIGTERM 唔理嘅子工都要收口",
           stub.done.is_set() and not alive and stub.rc != 0,
           f"done={stub.done.is_set()} rc={stub.rc} alive={alive}")
+    # 10c) §178 S1「熄屏射頻退避」固件側結構錨（唔碰硬件、唔開串口）：
+    #   本批冇板級數（未燒），但有三條判詞屬**構造性**、今天就能釘死：
+    #     ① 兩道節流閘一定要食同一粒巨集——只改一道 ⇒ 内层 2 s 靜靜鉗返階梯，
+    #        睇落有 `[SLEEP] step=` 遞增而射頻佔空比冇變（最難由肉眼發現嘅假退避）；
+    #     ② 掃描參數（active／interval 160／window 80／3 s 窗）一行唔准改——改咗就
+    #        變成用「掃得淺」換「瞓得耐」，兩單账混做一體；
+    #     ③ 閘 0（出货）要展開成常數 `(2000u)` ⇒ 先至撑得住「default env 逐字相同」
+    #        呢條實證（本次沙箱實測：default 改前改後 RAM 145,752／Flash 2,404,293 一致）。
+    #   階梯表本身**現讀固件**（唔准喺呢度抄一份數字當第二份真相）。
+    try:
+        ts_cpp = (REPO_ROOT / "src" / "TeslaSerial.cpp").read_text(
+            encoding="utf-8", errors="replace")
+        ts_h = (REPO_ROOT / "src" / "TeslaSerial.h").read_text(
+            encoding="utf-8", errors="replace")
+        hf_h = (REPO_ROOT / "src" / "HudFeatures.h").read_text(
+            encoding="utf-8", errors="replace")
+        mn_cpp = (REPO_ROOT / "src" / "main.cpp").read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        ts_cpp = ts_h = hf_h = mn_cpp = ""
+    check("§178 閘預設 0（出货映像零 footprint；HUD_SLEEP_BACKOFF_MAX_MS 有值）",
+          "#define HUD_SLEEP_BACKOFF 0" in hf_h and "HUD_SLEEP_BACKOFF_MAX_MS" in hf_h,
+          "")
+    check("§178 兩道節流閘食同一粒 TESLA_SCAN_GAP_MS()（舊字面 2000 兩处全部退場）",
+          "m_lastReconnectAttemptMs > TESLA_SCAN_GAP_MS()" in ts_cpp and
+          "s_lastNimbleScanMs < gap_ms" in ts_cpp and
+          "const uint32_t gap_ms = TESLA_SCAN_GAP_MS();" in ts_cpp and
+          "m_lastReconnectAttemptMs > 2000" not in ts_cpp and
+          "s_lastNimbleScanMs < 2000" not in ts_cpp,
+          f"gap 呼叫 {ts_cpp.count('TESLA_SCAN_GAP_MS()')} 处")
+    check("§178 掃描射頻參數冇被退避拖細（interval 160／window 80／3 s 窗照舊）",
+          "pScan->setInterval(160);" in ts_cpp and "pScan->setWindow(80);" in ts_cpp and
+          "pScan->start(3, nullptr, false);" in ts_cpp,
+          "")
+    check("§178 閘 0 展開成常數（唔准留低冇人食嘅符號，否則 §176 對帳報銷）",
+          "#define TESLA_SCAN_GAP_MS()     (2000u)" in ts_cpp,
+          "")
+    lad = re.search(r"kBackoffLadderMs\[\]\s*=\s*\{([^}]*)\}", ts_cpp)
+    ladder = [int(x) for x in re.findall(r"\d+", lad.group(1))] if lad else []
+    mx = re.search(r"#define\s+HUD_SLEEP_BACKOFF_MAX_MS\s+(\d+)", hf_h)
+    check("§178 階梯現讀固件：首格 == 2000（屏亮恒等原節流）、單調不減、尾格 <= 上限",
+          bool(ladder) and ladder[0] == 2000 and
+          all(b >= a for a, b in zip(ladder, ladder[1:])) and
+          bool(mx) and ladder[-1] <= int(mx.group(1)),
+          f"ladder={ladder} max={mx.group(1) if mx else '?'}")
+    check("§178 歸零路徑齊（食到一幀／~R／退避解除各一手，升格只喺真起掃嗰度）",
+          ts_cpp.count("TESLA_BACKOFF_RESET();") >= 3 and
+          ts_cpp.count("TESLA_BACKOFF_STEP_UP();") == 1 and
+          "void teslaSetRadioBackoff(bool on);" in ts_h,
+          f"reset={ts_cpp.count('TESLA_BACKOFF_RESET();')} step={ts_cpp.count('TESLA_BACKOFF_STEP_UP();')}")
+    check("§178 餵方喺 `panel_off_request`（唔准自己再判一次「而家係咪瞇緊」）",
+          "teslaSetRadioBackoff(panel_off_request);" in mn_cpp and
+          mn_cpp.count("teslaSetRadioBackoff(") == 1,
+          f"main.cpp 呼叫 {mn_cpp.count('teslaSetRadioBackoff(')} 处")
     # 11) V1 selfcheck 委托（LED 連線判詞照過，V2 冇改 V1 一行判據）
     print("[v2] 委托 V1 --selfcheck …")
     v1_bad = v1._ltx_selfcheck()

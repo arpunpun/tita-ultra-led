@@ -34,6 +34,58 @@ bool teslaRadioPaused() { return s_radioPaused; }
 
 static TeslaCarStatus s_car;
 
+// ============================================================================
+// §178 S1 熄屏射頻退避（HUD_SLEEP_BACKOFF）
+// ----------------------------------------------------------------------------
+// 唯一被改嘅數＝「未連線時兩輪起掃之間最快間隔」。原代碼有**兩道**節流（重連引擎
+// 2000 ms ＋起掃入口 2000 ms），兩邊都一定要食同一粒 `TESLA_SCAN_GAP_MS()`：只改一邊
+// 就等於冇改（内层 2 s 會把階梯靜靜鉗返 2 s）。
+// 台階：2 → 4 → 8 → 上限（`HUD_SLEEP_BACKOFF_MAX_MS`，預設 10 s）。每**真起一輪**
+// 掃描先升一格；食到一幀／退避解除／手動 ~R 一律歸零 ⇒ 慢落去嘅路徑一定要量得到，
+// 唔准喺度留低一粒「睇落退避、實際照掃」嘅假狀態。
+// ⚠ 閘 0（出货）行 `#else`：三粒巨集全部展開成常數／空句 ⇒ 兩道節流回到字面 2000、
+//   階梯同取證行構造上唔入映像（§24「閘 0 連 unused function 都唔留」口徑，先至量到
+//   default env 對 §176 基數嘅真實差值）。呼叫端一律用巨集、唔准直接叫函數，
+//   否則 gate 0 會多一份冇人食嘅符號，A/B 就報銷。
+// ============================================================================
+#if HUD_SLEEP_BACKOFF
+static volatile bool s_radio_backoff = false;   // 寫入者＝TaskDisplay，讀者＝taskReadSerial
+static uint8_t s_backoff_step = 0;
+static const uint32_t kBackoffLadderMs[] = {2000u, 4000u, 8000u, 10000u};
+static const uint8_t kBackoffLadderLast =
+    (uint8_t)(sizeof(kBackoffLadderMs) / sizeof(kBackoffLadderMs[0]) - 1);
+
+uint32_t teslaScanGapMs() {
+    if (!s_radio_backoff) return 2000u;         // 屏亮 ⇒ 恒等原節流
+    const uint8_t i = (s_backoff_step > kBackoffLadderLast) ? kBackoffLadderLast : s_backoff_step;
+    const uint32_t gap = kBackoffLadderMs[i];
+    return (gap > (uint32_t)HUD_SLEEP_BACKOFF_MAX_MS) ? (uint32_t)HUD_SLEEP_BACKOFF_MAX_MS : gap;
+}
+
+void teslaSetRadioBackoff(bool on) {
+    if (s_radio_backoff == on) return;          // 一次邊沿先印一行（口徑同 [DISP]）
+    s_radio_backoff = on;
+    s_backoff_step = 0;
+    // 取證行：格式字串只寫一次。`gap=` 係**下一步**嘅間隔（step 已歸零 ⇒ 第一輪照樣
+    // 2 s 起掃），唔係「而家仲掃唔掃」；`link=` 先係「射頻有冇野做」嘅正面旁證
+    // （已連線 ⇒ 本閘構造上零作用，重連引擎唔起掃）。
+    char line[96];
+    snprintf(line, sizeof(line), "[SLEEP] st=%s step=%u gap=%ums link=%d max=%u",
+             on ? "backoff" : "active", (unsigned)s_backoff_step,
+             (unsigned)teslaScanGapMs(), s_car.isLinked ? 1 : 0,
+             (unsigned)HUD_SLEEP_BACKOFF_MAX_MS);
+    Serial.println(line);
+}
+
+#define TESLA_SCAN_GAP_MS()     teslaScanGapMs()
+#define TESLA_BACKOFF_STEP_UP() do { if (s_backoff_step < kBackoffLadderLast) s_backoff_step++; } while (0)
+#define TESLA_BACKOFF_RESET()   do { s_backoff_step = 0; } while (0)
+#else
+#define TESLA_SCAN_GAP_MS()     (2000u)
+#define TESLA_BACKOFF_STEP_UP() do { } while (0)
+#define TESLA_BACKOFF_RESET()   do { } while (0)
+#endif
+
 // ==============================================================================
 // 原生 NimBLE BLE 主機連線（TeslaBleHost）—— 唯一車況鏈路
 // ------------------------------------------------------------------------------
@@ -629,6 +681,7 @@ void TeslaSerial::ingestRaw76(const uint8_t* data, size_t len) {
     s_car.isLinked = true;
     s_car.lastUpdateMs = millis();
     m_lastSuccessPacketMs = millis();
+    TESLA_BACKOFF_RESET();     // §178：食到一幀就證明射頻搵到嘢 ⇒ 階梯即刻返 2 s
     diagSetState(BLE_LINKED);
 
     // 檔位仲裁鏡像（同 raw76ApplyTo 逐值一致；Basis 標明判決來源，調試用）
@@ -802,15 +855,20 @@ void TeslaSerial::update() {
     }
 
     const bool forceAttempt = m_forceReconnect;   // 手動 ~R 無條件生效
+    // §178 S1：呢道節流一定要食 TESLA_SCAN_GAP_MS()（同起掃入口嗰道同一粒數）。
+    //   手動 ~R／開機首試構造上唔食呢条閘 ⇒ 退避永遠唔會閂死「叫得返」呢條路。
+    //   ⚠ 裸減形態照留（uint32 對 uint32，同原代碼逐位同口徑）：改成 hud_elapsed_ms
+    //     會喺回捲時返 0 ⇒ 節流窗口喺回捲嗰一刻靜靜變長。
     if (forceAttempt
         || (!s_car.isLinked
-            && now - m_lastReconnectAttemptMs > 2000u)) {
+            && now - m_lastReconnectAttemptMs > TESLA_SCAN_GAP_MS())) {
         m_forceReconnect = false;
         m_lastReconnectAttemptMs = now;
         if (forceAttempt
             || hud_elapsed_ms(m_lastSuccessPacketMs, now) > 3000) {
             Serial.printf("[TeslaSerial] Reconnect attempt (%s)...\n",
                           forceAttempt ? "manual ~R" : "watchdog");
+            if (forceAttempt) TESLA_BACKOFF_RESET();   // ~R ⇒ 由最快嗰格重新上船
             startNimBleFallbackScan();
         }
     }
@@ -827,6 +885,7 @@ void TeslaSerial::requestReconnect() {
     // 手動重連一定要清咗掃描節流時間戳，否則會被 startNimBleFallbackScan() 嘅
     //   2 s 節流靜默吞掉（假確認：印咗「requested」但根本冇起掃）。
     s_lastNimbleScanMs = 0;
+    TESLA_BACKOFF_RESET();   // §178：~R 一定要由最快嗰格起步，否則枱架「叫得醒但慢半拍」
     Serial.println("[BLEDBG] Manual reconnect requested");
 }
 
@@ -848,6 +907,9 @@ void TeslaSerial::addScanDiag(const char* name, const char* mac, int16_t rssi, b
 
 // 唯一車況鏈路。掃描：active，interval 100 ms／window 50 ms，時長 3 s；
 // 同一輪起掃最快相隔 **2 秒**（見上面重連引擎），兼顧連線成功率與渲染效能。
+// §178 S1：熄屏退避**只改上面嗰個「最快相隔」**（TESLA_SCAN_GAP_MS()），掃描參數
+//   一律唔准郁——window/interval／3 s 窗係「命中率」，改咗就變成用「掃得淺」
+//   換「瞓得耐」，判詞會归唔到冧；退避要量到嘅係**佔空比**，唔係探測深度。
 // ⚠ callback 用**檔內靜態單例**（§151 連同觀察窗都要食呢一份）：舊寫法每輪起掃都
 //   `new TITAAdvertisedDeviceCallbacks()` 而 deleteCallbacks=false ⇒ 每 2 秒漏一粒。
 static TITAAdvertisedDeviceCallbacks s_titaScanCallbacks;
@@ -857,7 +919,8 @@ void TeslaSerial::startNimBleFallbackScan() {
     if (s_nimbleClientConnected || s_nimbleClientConnecting) return;
 
     uint32_t now = millis();
-    if (now - s_lastNimbleScanMs < 2000) return;
+    const uint32_t gap_ms = TESLA_SCAN_GAP_MS();   // §178：同重連引擎同一粒數
+    if (now - s_lastNimbleScanMs < gap_ms) return;
     s_lastNimbleScanMs = now;
 
     if (!NimBLEDevice::getInitialized()) {
@@ -866,6 +929,9 @@ void TeslaSerial::startNimBleFallbackScan() {
     }
 
     diagSetState(BLE_SCANNING);
+    // §178：真起咗一輪先升格（唔係「打算起」）⇒ 未連線期間先 2 s、再 4/8/10 s；
+    //   食到一幀或退避解除會由 TESLA_BACKOFF_RESET()／teslaSetRadioBackoff() 歸零。
+    TESLA_BACKOFF_STEP_UP();
     Serial.println("[TeslaBleHost] Native NimBLE active scanning for 'TITA' transmitter (3s)...");
     NimBLEScan* pScan = NimBLEDevice::getScan();
     pScan->setAdvertisedDeviceCallbacks(&s_titaScanCallbacks, false);

@@ -195,6 +195,33 @@
 #endif
 
 //
+//  HUD_SLEEP_BACKOFF（§178 S1「熄屏射頻退避」——休眠路線第一刀，只動重連節流）
+//      分析見 docs/sleep-mode-analysis.md：關屏而家嘅大頭電唔喺面板（0x28 已熄），
+//      喺「未連線时每 2 s 起一輪 3 s 主動掃描」⇒ 射頻佔空比構造上 ≈100%。
+//      0（預設）：成組唔編譯，`teslaScanAttemptGapMs()` 恆返 2000 ⇒ 重連節流同今日
+//                 逐位相同（閘 0 零 footprint 口徑同 §24／HUD_AERO_GYRO）。
+//      1        ：面板熄屏邊沿（`panel_off_request`，即告別圖跑完之後）喂一個旗俾
+//                 車況鏈，未連線時嘅重連起掃間隔照階梯退避 2→4→8→10 s（上限
+//                 `HUD_SLEEP_BACKOFF_MAX_MS`）。
+//      ⚠ 呢條階梯**只影響未連線**嗰段（已連線 ⇒ 重連引擎構造上唔起掃，退避零作用）；
+//        手動 `~R`（`requestReconnect()`）照舊穿透，枱架永远叫得醒。
+//      ⚠ 唯一用家拍板項＝喚醒延遲：熄屏＋未連線時「上車到屏亮」最壞係階梯上限
+//        （10 s）＋連結後首幀。分析報告原本提案 30 s，本批刻意收細到 10 s 先落，
+//        板上量到 `wake=` 實數、用家拍板之後先准抬。
+//      ⚠ 唔做嘅兩件事（各有各單）：面板 0x10 Sleep In 屬未驗硬件行為，挂 S2；
+//        LedLink／debug 廣告退避屬第二條刀，唔准同本批混做一體（判詞會归唔到冧）。
+//      取證行：`[SLEEP]`（格式字串只寫一次，USB＋FlightLog 兩路共用）。
+//      枱架 env ＝ `-sleep`（platformio.ini）；出货 env 恒 0。
+//
+#ifndef HUD_SLEEP_BACKOFF
+#define HUD_SLEEP_BACKOFF 0
+#endif
+
+#ifndef HUD_SLEEP_BACKOFF_MAX_MS
+#define HUD_SLEEP_BACKOFF_MAX_MS 10000
+#endif
+
+//
 //  HUD_DC_PROXY_KW（AC／DC 代理線：**一個數字、兩個消費者**）
 //      raw76 冇「充電電流類型」欄 ⇒ 全倉只能用功率作代理。呢粒係唯一真相：
 //        · src/ChargeEnergyField.h `CF_DC_KW_Q8` ＝ 背景場揀冰青／霓虹綠色表；

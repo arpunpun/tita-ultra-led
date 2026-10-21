@@ -501,3 +501,18 @@ const char* bleFailNamePublic(uint8_t f);
 void teslaSetRadioPaused(bool paused);
 bool teslaRadioPaused();
 
+// ------------------------------------------------------------------------------
+// §178 S1 熄屏射頻退避（語義＋拍板項見 HudFeatures.h 嘅 HUD_SLEEP_BACKOFF 檔頭）
+// ------------------------------------------------------------------------------
+// 呼叫者＝TaskDisplay（熄屏政策唯一判據 `panel_off_request`），消費者＝taskReadSerial
+// 嘅重連引擎 ⇒ 狀態一定要 volatile。
+// ⚠ 兩粒宣告**刻意唔閘**（宣告唔使空間）：定義只喺 `#if HUD_SLEEP_BACKOFF` 邊存在，
+//   而 gate 0 冇任何呼叫點 ⇒ 符號構造上入唔到映像。反之 TeslaSerial.cpp 入面嘅
+//   **呼叫端一律食檔內巨集** `TESLA_SCAN_GAP_MS()`／`TESLA_BACKOFF_RESET()`，唔准
+//   直接叫函數——直接叫就會喺 gate 0 留低一份冇人食嘅符號，§176 嗰套 RAM/Flash
+//   對帳即刻報銷。
+void teslaSetRadioBackoff(bool on);
+// 本輪重連起掃嘅最快間隔（ms）：無退避＝2000（原值），退避中＝階梯（上限
+// HUD_SLEEP_BACKOFF_MAX_MS）。兩道節流閘共用呢一粒數，唔准各寫一份。
+uint32_t teslaScanGapMs();
+

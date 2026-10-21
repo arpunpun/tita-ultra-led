@@ -2483,6 +2483,15 @@ void TaskDisplay(void *pvParameters) {
         const bool farewell_now = hudFarewellActive();
         // 真正要落「面板 OFF」嘅只係「熄屏判定成立 **且** 告別階段已完」嘅时候。
         const bool panel_off_request = screen_off && !farewell_now;
+#if HUD_SLEEP_BACKOFF
+        // §178 S1：熄屏政策係「面板熄咗」呢一個**結果**，射頻退避唔准自己再判一次
+        //   「而家係咪瞇緊」（§25⑦ 第二份真相口徑）⇒ 直接把呢條邊沿喂俾車況鏈。
+        //   用 `panel_off_request` 而唔用 `screen_off`：告別圖階段面板仲亮、渲染照跑，
+        //   嗰 5 s 唔准收慢射頻（否则會喺用家仲睇住「再見」嘅时候先降低重連頻率）。
+        //   方向紅線：餵出去嘅旗只有「熄／亮」兩格，任何一條喚醒證據（門開、踩煞、
+        //   哨兵、portal）都把佢拉返 active ⇒ 退避構造上只能延後重連，唔准壓住喚醒。
+        teslaSetRadioBackoff(panel_off_request);
+#endif
 
         uint8_t targetBrightness = 0;
         // mode 判據要喺 `if` 之外——下面嘅 `[DISP]` 取證行（只喺狀態轉換時印）
