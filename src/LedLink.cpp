@@ -214,7 +214,14 @@ size_t encodeEffectPreset(uint8_t* buf, size_t cap, uint8_t seq, uint8_t effectI
 #define LED_CHR_FF02  "0000FF02-0000-1000-8000-00805F9B34FB"  // notify
 
 // 節流參數
-static constexpr uint32_t LED_SCAN_ON_MS        = 10000;
+// §180 掃描窗 10 s → **3 s**：`NimBLEScan` 係單例，燈帶霸住射頻嘅**長度**直接等于
+//   車況鏈重連嘅最壞等待（實車「P→D 卡 20 秒」其中一條根：車況鏈喺燈帶窗入面
+//   `start()` 回 EALREADY＝冇窗，但舊寫法照食 2 s 節拍 ⇒ 連輸幾輪）。
+//   3 s 同車況鏈自己嗰個窗同量級 ⇒ 一家掃完下一家即刻接得上。
+//   代價（老實登記）：燈帶自掃占空由 10/(10+20)=33% 降到 3/(3+20)=13%，发现變慢；
+//   補返嚟嘅係**順風車**路（`ledLinkNoteAdvertised`：車況鏈每一輪扫描都會把命中嘅
+//   燈帶轉交），所以「無車枱架」以外嘅場景唔會靠自掃先搵到燈帶。
+static constexpr uint32_t LED_SCAN_ON_MS        = 3000;
 static constexpr uint32_t LED_SCAN_OFF_MS       = 20000;
 static constexpr uint32_t LED_CONNECT_THROTTLE  = 30000;
 static constexpr uint32_t LED_BACKOFF_INIT_MS   = 5000;
@@ -230,6 +237,10 @@ static constexpr uint32_t LED_TX_MIN_GAP_MS     = 170;
 static constexpr uint8_t  LED_TX_RETRY_MAX      = 3;
 // 俾車機掃描讓路嘅**上限**（冇上限＝枱架無車時燈帶結構性永不發起掃描，見 ledScanYieldRequired）
 static constexpr uint32_t LED_SCAN_YIELD_MAX_MS = 12000;
+// §180「車況鏈而家要射頻」讓路嘅上限：比上面嗰條長得多，因為呢條閘成立嘅常態係
+//   「泊緊車／發射器瞓咗」——真·行車優先係紅線，但唔准因此把燈帶永久鎖死
+//   （通宵泊車 ⇒ 每 60 s 放行一窗，燈帶照舊 reconnect 得到）。
+static constexpr uint32_t LED_CAR_PRIORITY_MAX_MS = 60000;
 // 直連連續幾多先放低 RAM 入面嘅目標、返去等掃描結果（NVS 一律唔自動刪）
 static constexpr uint8_t  LED_CONNECT_GIVEUP    = 4;
 
@@ -260,6 +271,10 @@ static std::string s_targetAddrStr;
 static bool     s_addrFromScan = false;
 static bool     s_seenOnAir = false;      // 本次開機有冇喺空氣中見過燈帶（區分「MAC 過期」vs「俾人搶連」）
 static uint32_t s_yieldSinceMs = 0;       // 連續俾車機掃描閂喺 IDLE 嘅起點（0＝而家唔使讓）
+// §180 車況鏈擁有權旗標（由 main.cpp 每拍餵 `TeslaSerial::carLinkWantsRadio()`）：
+//   true ⇒ 射頻歸車況鏈，燈帶唔准起新窗、已開嘅窗即刻收、亦唔准食掉 30 s 連線節拍。
+//   ⚠ 判據只准嚟自 TeslaSerial 嗰一份真相（§25⑦：第二份「好似射頻閒置」嘅條件就係分岔）。
+static bool     s_carPriority = false;
 static bool     s_forceScanOnce = false;  // `~LED=scan`：略過讓路閘一次（枱架取證用）
 static uint8_t  s_connectFails = 0;
 static bool     s_driveGate = false;
@@ -512,7 +527,11 @@ bool     ledLinkIsReady()    { return s_state == LED_READY && s_writeChr != null
 // ---- 掃描資源禮讓 -------------------------------------------------------------
 // 呢條閘原本係**無限**讓路 ⇒ 结构性死鎖：枱架冇車（linked=0）時車機鏈每 2 s 重掃、
 //   BleDiagnostics.state 恆 BLE_SCANNING，燈帶就永遠唔准發起掃描，串口連一行
-//   `[LED]` 都出唔到（2026-10-12 枱架實測）。而家分兩層：
+//   `[LED]` 都出唔到（2026-10-12 枱架實測）。而家分三層：
+//   ⓪§180 車況鏈**而家要射頻**（`carLinkWantsRadio()`：未連＋本開機收過 raw76＋封包已靜
+//     ≥3 s）⇒ 讓，上限 `LED_CAR_PRIORITY_MAX_MS` 先放行一窗。呢層係本次新增，因為舊
+//     閘只認「車機**策略**話自己忙」，而斷線後嘅 12 s 空窗（`isLinked` 都仲係 true）
+//     喺舊閘眼中等價於「唔使讓」⇒ 燈帶正正喺車況鏈最要命嘅嗰十幾秒霸住射頻。
 //   ①射頻**真的**俾人掃緊（isScanning）⇒ 硬讓（唔准搶同一粒 NimBLEScan 嘅 callback）；
 //   ②只係車機**策略**喺掃描迴圈入面（射頻其實空閒）⇒ 讓，但最多讓 LED_SCAN_YIELD_MAX_MS，
 //     逾時放行一個掃描窗，而且只准喺「車機本輪冇命中目標」時放行——
@@ -525,14 +544,16 @@ static bool ledScanYieldRequired() {
     }
     const BleDiagnostics d = g_TeslaSerial.getBleDiag();
     const bool policyBusy = (d.state == BLE_SCANNING || d.state == BLE_CONNECT_SCAN);
-    if (!policyBusy) { s_yieldSinceMs = 0; return false; }
+    if (!s_carPriority && !policyBusy) { s_yieldSinceMs = 0; return false; }
     const uint32_t now = millis();
     if (!s_yieldSinceMs) { s_yieldSinceMs = now; return true; }
     if (d.scanHit) { s_yieldSinceMs = now; return true; }   // 車機有目標要連 ⇒ 唔准放行
-    if (now - s_yieldSinceMs >= LED_SCAN_YIELD_MAX_MS) {
+    // 兩層各自嘅飢餓上限（⓪ 長過②：行車優先係紅線，但唔准把燈帶永久鎖死）。
+    const uint32_t cap = s_carPriority ? LED_CAR_PRIORITY_MAX_MS : LED_SCAN_YIELD_MAX_MS;
+    if (now - s_yieldSinceMs >= cap) {
         s_yieldSinceMs = now;           // 每次放行重新計時：係「一窗一窗」唔係永久霸佔
-        Serial.printf("[LED] 車鏈空轉逾 %lu ms 未命中 → 放行燈帶掃描一窗\n",
-                      (unsigned long)LED_SCAN_YIELD_MAX_MS);
+        Serial.printf("[LED] %s逾 %lu ms 未讓完 → 放行燈帶掃描一窗\n",
+                      s_carPriority ? "車鏈優先" : "車鏈空轉", (unsigned long)cap);
         return false;
     }
     return true;
@@ -563,7 +584,10 @@ static void ledClientTick() {
         break;
 
     case LED_SCANNING:
-        if (s_driveGate) {
+        // §180 抢占：車況鏈一有需要（未連＋封包已靜），燈帶**手上嗰個窗**即刻收。
+        //   舊寫法只認 `s_driveGate`，而斷線瞬間 `isLinked` 仲係 true／檔位仲係 P ⇒
+        //   燈帶會把成個窗掃完（舊 10 s），車況鏈就喺度等。
+        if (s_driveGate || s_carPriority) {
             if (NimBLEDevice::getScan()->isScanning()) NimBLEDevice::getScan()->stop();
             ledSetState(LED_REST);
         } else if (s_found) {
@@ -595,6 +619,10 @@ static void ledClientTick() {
             NimBLEScan* scan = NimBLEDevice::getScan();
             if (scan && scan->isScanning()) break;
         }
+        // §180 車況鏈要射頻 ⇒ 呢度唔准發起 `connect(2500)`（阻塞 2.5 s 喺 taskReadSerial
+        //   入面＝佇列唯一餵食點停擺，畫面凍喺舊幀）。⚠ 同樣**唔准食** 30 s 節拍戳：
+        //   「而家未輪到」唔係「呢次用咗」（§25⑤），食咗就係越忙越連唔到。
+        if (s_carPriority) break;
         if (s_lastConnectAttemptMs && now - s_lastConnectAttemptMs < LED_CONNECT_THROTTLE) break;
         s_lastConnectAttemptMs = now;
         if (s_client) {
@@ -734,11 +762,22 @@ void ledLinkSetDriveGate(bool busy) {
     }
 }
 
+// §180 射頻擁有權（同 `ledLinkSetDriveGate` 分開兩格，語義唔同：
+//   · drive gate＝「行緊車」⇒ 根本唔准燈帶做任何射頻動作；
+//   · car priority＝「車況鏈而家要射頻」⇒ 唔准起新窗、已開窗即刻收、唔准食連線節拍，
+//     但受 `LED_CAR_PRIORITY_MAX_MS` 上限約束（見 ledScanYieldRequired 注釋）。
+//   兩格都只准喺 taskReadSerial 每拍餵，唔准喺其他任務改（避免同狀態機 Race）。）
+void ledLinkSetCarRadioPriority(bool wanted) {
+    const bool was = s_carPriority;
+    s_carPriority = wanted;
+    if (was && !wanted) Serial.println("[LED] 車鏈唔再需要射頻 → 燈帶恢復掃描/重連");
+}
+
 // ---- 搭車機掃描嘅順風車（枱架／無車時嘅唯一可行發現路）--------------------------
 // 為咗唔使起第二個掃描：NimBLEScan 係**單例**，誰 start() 誰就佔住 callback＋interval/
-//   window（HudRadar／NaviANCS／車機鏈全部自己每輪重設，習惯咗搶）。燈帶再起一輪
-//   10 s 掃描＝直接拖慢車況鏈重連。於是改由車機嗰邊將**每一條** scan result 轉交
-//   過嚟判一次：判據同一份（ledNameHit／FFFF 服務），命中就入直連隊。
+//   window（HudRadar／NaviANCS／車機鏈全部自己每輪重設，習惯咗搶）。燈帶再起一輪掃描
+//   （§180 起 3 s，舊 10 s）＝直接拖慢車況鏈重連。於是改由車機嗰邊將**每一條** scan result
+//   轉交過嚟判一次：判據同一份（ledNameHit／FFFF 服務），命中就入直連隊。
 void ledLinkNoteAdvertised(const char* name, const char* addr, int rssi,
                            bool advertisesLedService) {
     if (!addr || !*addr) return;
@@ -768,6 +807,9 @@ static bool ledMacLooksValid(const char* s) {
 void ledLinkDebugCommand(const char* arg) {
     // `~LED`／`~LED?`／`~LED=?` ⇒ 一行講清點解連唔到（成日係閘，唔係協議）
     if (!arg || !*arg || strcmp(arg, "?") == 0) {
+        // ⚠ 呢行格式**唔准改**：`tools/hud_simulator.py` 嘅 `LED_SNAPSHOT_RE` 逐欄正則
+        //   解析緊（錨 `$`，連 selfcheck 假快照），加欄／走欄都要跟住改。
+        //   車況鏈擁有權（`carPri`）嘅取證喺 `[GEARLAG]`／`[RADIO]` 兩行，唔使喺度加欄。
         // 節拍簿記要一齊睇：`ring=` 未送幾多格、`gap=` 幾時輪到下一幀出線。
         //   只有 tx/drop 嘅話，「板唔郁」會俾人讀做「協議錯」，實情可能係閂喺節拍下限。
         unsigned ring = 0;

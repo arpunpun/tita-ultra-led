@@ -143,7 +143,6 @@ static uint16_t s_bg_pend = 0;          // 本幀 pdrawn 未結清嘅節點數
 static uint8_t  s_bg_pb = 0;            // 脈衝環有未結清痕跡
 static uint32_t s_bg_prows = 0;         // 累計推送行（÷時間軸＝推送賬）
 static uint32_t s_last_window_ms = 0;
-static uint32_t s_last_burst_ms = 0;
 static uint8_t  s_window_enabled = 1;
 static uint8_t  s_gear_p = 0;
 volatile uint8_t BleGalaxyRadar::s_burst_request = 0;
@@ -242,7 +241,7 @@ void BleGalaxyRadar::init() {
     s_ingested = 0; s_evicted = 0; s_windows = 0; s_refused = 0;
     s_bg_plots = 0; s_bg_rows = 0; s_bg_pushes = 0;      // §157 落筆賬
     s_bg_pend = 0; s_bg_pb = 0; s_bg_prows = 0;          // §158 歸因欄
-    s_last_window_ms = 0; s_last_burst_ms = 0;
+    s_last_window_ms = 0;
     s_burst_r_q8 = 0; s_burst_on = 0;
     s_pb_r_q8 = 0; s_pb_drawn = 0; s_pb_phid = 0;   // §153
     // §168 掃描場：前緣角＋結清憑據一齊歸零（池先 memset 過 ⇒ 唔准留「場已畫、簿記話未畫」）
@@ -436,22 +435,22 @@ void BleGalaxyRadar::updateFrame(uint8_t gear, uint32_t now_ms, int charging) {
     //     拔槍返 P 即刻有嘢睇。
     s_gear_p = (gear == 'P' && !charging) ? 1 : 0;
 
-    // —— 脈衝環排程（純視覺；5 秒自動一次，或 ~BLE=burst 插隊）——
+    // —— 脈衝環排程（§181 用家「P檔掃描的紅色發射框取消」⇒ **自動 5 s 一爆已經停**）——
+    //   點解保留手動：`~BLE=burst` 係 §168 枱架劇本（`tools/inject_scenarios.py` 嘅
+    //   `radar_demo` 第 ② 格）唯一能量「掃描場同脈衝同台」「粒子永遠壓喺扇上」嘅入口，
+    //   連佢一齊刪就係拆自己嘅取證面。半徑推進／self-erase 憑證／激發 coupling 一字冇郁
+    //   ⇒ 正常行車（泊車照計）構造上唔會再見到血紅環，而 `[BG] burst=`／`r=` 兩欄照有意義。
+    //   ⚠ `BG_BURST_PERIOD_MS` 由今以後 C 側冇消費者，**唔准删**：`tools/inject_scenarios.py`
+    //     現讀呢粒常數砌劇本預期值（口徑同 §115 素材留倉＋「工具刮 src 符號」條規）。
     if (s_gear_p) {
-        const bool due = (s_last_burst_ms != 0) &&
-                         ((uint32_t)(now_ms - s_last_burst_ms) >= BG_BURST_PERIOD_MS);
-        if (s_burst_request || due) {
+        if (s_burst_request) {
             s_burst_request = 0;
-            s_last_burst_ms = now_ms;
             s_burst_r_q8 = (int32_t)BG_R_DATA_MIN * 256;
             s_burst_on = 1;
-        } else if (s_last_burst_ms == 0) {
-            s_last_burst_ms = now_ms;                 // 首次入 P：5 秒計時由呢一刻起手
         }
     } else {
         s_burst_on = 0;
-        s_burst_request = 0;
-        s_last_burst_ms = 0;                          // 離開 P ⇒ 計時歸零（返 P 重新起手）
+        s_burst_request = 0;              // 離開 P ⇒ 未走完嘅波即刻收（擦照舊食憑證回放）
     }
     if (s_burst_on) {
         // 「每幀 +6 px」@60 fps 嘅**幀率無關**寫法：+360 px/s（§143 #6 口徑）

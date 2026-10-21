@@ -418,7 +418,20 @@ public:
     /** 供 Native NimBLE 掃描回調更新診斷快照與資料 */
     void addScanDiag(const char* name, const char* mac, int16_t rssi, bool matched);
     void onNimBleData(const uint8_t* pData, size_t length);
-    void startNimBleFallbackScan();
+    /**
+     * §180：回傳「有冇真起咗掃描窗」。射頻物理上已被人掃緊 ⇒ 企返原樣、**唔食 2 s 節拍戳**、
+     * 唔改單例 callback（`NimBLEScan` 係單例：喺人哋窗入面 `start()` 會回 EALREADY＝
+     * 冇重新計時長，但舊寫法照樣食咗戳，等於連輸幾輪重連 ⇒ P→D 卡 20 秒嘅其中一條根）。
+     */
+    bool startNimBleFallbackScan();
+    /**
+     * §180 射頻擁有權：車況鏈「而家」有冇需要射頻（未連＋本開機收過 raw76＋封包已靜
+     * ≥3 s）。唯一消費者係燈帶讓路閘（`LedLink`）＋ `[GEARLAG]` 取證行；
+     * 其他模組**唔准**自己砌一套「好似射頻閒置」嘅條件（§25⑦ 分岔缺陷）。
+     */
+    bool carLinkWantsRadio();
+    /** §180 本開機有冇收過至少一格 raw76（燈帶讓路閘嘅枱架逃生口判據）。 */
+    bool hasEverLinked();
     /**
      * §151 被動觀察窗（P 檔星系雷達用）：射頻擁有權仍然只有一份——窗用車況鏈**自己嗰份
      * scan callback** 起，所以窗入面每條 result 照樣餵車況鏈匹配／燈帶順風車／診斷。

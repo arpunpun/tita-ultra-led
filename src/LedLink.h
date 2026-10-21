@@ -193,6 +193,11 @@ void ledLinkTick();                  // 狀態機推進一步，不阻塞
 /** 行車／倒車連線門。true ⇒ 唔准發起掃描／連線（阻塞呼叫會釘住遙測主鏈），
  *  只准「已連線 ⇒ 推送效果」。由 taskReadSerial 依車況每 10 ms 覆寫。 */
 void ledLinkSetDriveGate(bool busy);
+/** §180 射頻擁有權門。true＝`TeslaSerial::carLinkWantsRadio()` ⇒ 車況鏈而家要射頻：
+ *  燈帶唔准起新掃描窗、已開嘅窗即刻收、亦唔准發起阻塞嘅 `connect()`（而且唔食
+ *  30 s 節拍戳）。有 `LED_CAR_PRIORITY_MAX_MS` 上限，唔准把燈帶結構性餓死。
+ *  由 taskReadSerial 每 10 ms 覆寫；判據只准嚟自 TeslaSerial，唔准第二份。 */
+void ledLinkSetCarRadioPriority(bool wanted);
 /** 車況 → 燈效仲裁＋去抖發送（同 tick 一起在 taskReadSerial 呼叫）。 */
 void ledLinkMapSignals(const TeslaCarStatus& car);
 bool ledLinkIsReady();               // 已連線且找到可寫特徵

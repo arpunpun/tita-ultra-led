@@ -1448,6 +1448,11 @@ void taskReadSerial(void *pvParameters) {
         uint32_t t_led_us = 0;
         if (led_enabled) {
             ledLinkSetDriveGate(led_drive_busy);
+            // §180 第二格門：**射頻擁有權**（判據唯一真相喺 TeslaSerial::carLinkWantsRadio）。
+            //   上面嗰條 `led_drive_busy` 食嘅係 `isLinked`，而呢格要嘅係「封包一靜就讓路」
+            //   ——`isLinked` 仲係 true 嘅嗰 12 s 空窗正正係「上車敲檔屏幕凍住」嘅時段：
+            //   車況鏈已經斷線想重連，燈帶卻因為「未標行車」而照掃照連。
+            ledLinkSetCarRadioPriority(g_TeslaSerial.carLinkWantsRadio());
             const uint32_t t_led0 = micros();
             ledLinkTick();
             t_led_us = micros() - t_led0;
@@ -2462,6 +2467,34 @@ void TaskDisplay(void *pvParameters) {
                 off_why = "raw76_off";
             else if (!is_active) off_why = long_dead ? "ev2_nopkt" : "ev1_link";
             else off_why = head_unit_off ? "ev3_frozen" : "ev4_egress";
+        }
+
+        // §180 `[GEARLAG]`：檔位邊沿一行取證（用家報「P→D 有時卡 20 秒左右」）。
+        //   點解要呢一行：呢格嘅滯後有**三條互相掩蓋**嘅可能路，靠 `[RXSTALL]`／`[LED]`
+        //   逐條睇分唔到——① 幀根本冇到（射頻俾燈帶窗佔住／發射器未醒）；② 幀到咗但
+        //   渲染任務食唔到（佇列餵食點俾阻塞呼叫釘住）；③ 幀到、渲染都冇事，係**熄屏政策**
+        //   判住唔醒（`screen_off` 未翻 false ＋ §97 出幀次序要等一等新幀先點亮）。
+        //   ⇒ 一行之內把三條各自嘅證據擺埋一齊：`gap=` 講幀有冇到、`radio=/st=` 講射頻
+        //   喺邊家手上、`soff=/why=` 講屏點解未亮。檔位邊沿本身先决條件：`telemEventKey`
+        //   已包含 gear ⇒ 套用路徑構造上係即時嘅，所以真正要量嘅就係上述三條。
+        //   成本：只喺檔位改變嗰一拍印一行（最壞 1 行/敲檔），唔參與任何決策。
+        {
+            static char s_gearlag_prev = 0;
+            if (car.gear != s_gearlag_prev) {
+                const BleDiagnostics lag_diag = g_TeslaSerial.getBleDiag();
+                Serial.printf("[GEARLAG] %c>%c gap=%ums link=%d ever=%d radio=%d st=%s "
+                              "soff=%d why=%s spd=%d\n",
+                              (s_gearlag_prev ? s_gearlag_prev : '?'), car.gear,
+                              (unsigned)(car.lastUpdateMs ?
+                                         hud_elapsed_ms(car.lastUpdateMs, now_ms) : 0xFFFFFFFFu),
+                              car.isLinked ? 1 : 0,
+                              g_TeslaSerial.hasEverLinked() ? 1 : 0,
+                              g_TeslaSerial.carLinkWantsRadio() ? 1 : 0,
+                              bleStateNamePublic((uint8_t)lag_diag.state),
+                              screen_off ? 1 : 0, (off_why && *off_why) ? off_why : "-",
+                              car.speed);
+                s_gearlag_prev = car.gear;
+            }
         }
 
         // §96 告別圖：上面所有閘行完先至改「動作」，唔改「決定」。

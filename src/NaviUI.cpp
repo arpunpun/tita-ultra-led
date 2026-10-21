@@ -13,13 +13,14 @@
 #include "lv_font_uni_280.h"
 #include "lv_font_uni_270.h"
 #include "lv_font_uni_226.h"
-#include "lv_font_uni_80.h"    // 充電版面時鐘字級（tools/gen_font_universal.py --size 80）
+// §180 用家「P檔取消時間顯示／取消中間的電量顯示」⇒ 時鐘＋中央 hero 成組刪除，`lv_font_uni_80.h`
+//   冇咗消費者；§173（隔籬批）又刪走 HOLD 渲染分支 ⇒ `lv_font_uni_105.h` 同樣零消費者。
+//   兩粒 include 一齊拆，`.c` 資產照 §115 車身圖口徑留倉，靠 gc-sections 削 flash。
 #include "lv_bg_neon_car.h"     // P 檔背景圖（tools/png_to_lvgl565.py 焗 RGB565）
-#include "lv_ic_fan.h"          // §114 車內風扇圖標（CHROMA_KEYED，黑=透明）
-#include "lv_ic_sun.h"          // §114 車外太陽圖標
+// §180 用家「取消温度顯示」：溫度膠囊（fan/sun）成組刪除 ⇒ 兩粒素材冇咗消費者，
+//   故 include 一齊拆（檔照 §115 車身圖口徑留倉，靠 gc-sections 削 flash）。
 #include "lv_icon_lightning_16.h"  // 充電閃電圖標 16x16
 #include "lv_icon_lightning_32.h"  // 充電閃電圖標 32x32
-#include "lv_icon_lightning_64.h"  // 充電閃電圖標 64x64
 #include "draw/lv_draw_triangle.h"
 #include "draw/lv_draw_line.h"
 #include "draw/lv_draw_arc.h"
@@ -212,18 +213,16 @@ static lv_obj_t* s_p_loading_box = nullptr;
 static lv_obj_t* s_p_loading_lbl = nullptr;
 static lv_obj_t* s_p_loading_sub = nullptr;
 
-// P 檔統一版面（P／P 充電共用）§170 三層：頂帶時鐘＋功率副行｜中央 SOC｜底帶續航＋剩餘時間
+// P 檔統一版面（P／P 充電共用）§170 三層 → §180 兩層：頂帶功率副行｜底帶續航＋剩餘時間
+//   §180 用家直令：取消時鐘、取消溫度、取消中央電量（hero）⇒ 本檔唔再有時鐘／SOC 數字
+//   物件；電量語意由 SOC 進度環（s_arc_charging／canvas）單獨承載。
 static lv_obj_t* s_p_charging_box = nullptr;
 static lv_obj_t* s_arc_charging = nullptr;
-static lv_obj_t* s_charge_val_label = nullptr;
-static lv_obj_t* s_charge_lightning = nullptr;  // 閃電圖標（64x64 RGB565+A8，§102 實量墨跡 x=13..50）
-static lv_obj_t* s_charge_pct_label = nullptr;  // §121「%」細字（montserrat_28，數字右；恆跟成組置中）
-static lv_obj_t* s_charge_power_lbl = nullptr;  // §170 頂帶第 2 行：功率副行「NNN kW」（ms_22，食 accent 色＝AC/DC 標記）
+static lv_obj_t* s_charge_power_lbl = nullptr;  // §170 頂帶功率副行「NNN kW」（ms_22，食 accent 色＝AC/DC 標記）
 static lv_obj_t* s_charge_power_icon = nullptr; // §170 副行前嘅 16×16 閃電（墨跡 x=4..12）
 static lv_obj_t* s_charge_time_lbl = nullptr;   // §170 底帶第 2 行：「24 min」（§174 刪 `remaining`）／COMPLETE／STOPPED
 static lv_obj_t* s_charge_range_lbl = nullptr;
 static lv_obj_t* s_charge_km_lbl = nullptr;    // 「KM」細字（montserrat_28，§170 起食 accent 色）
-static lv_obj_t* s_charge_clock_lbl = nullptr;   // 時鐘「HH:MM」單段（§170 改 ms_48；§91② 曾用 uni_80）
 static int       s_charge_ring_soc = -1;   // 進度環快取（-1 = 未寫過；只准喺變更時寫）
 // §106 彗星帶：head_q4 = 頭位（1/4°，循環 0..1439 = 360°×4）；
 //   s_charge_ring_anim = 而家係咪彗星模式（false = 靜態 SOC 實弧）。
@@ -968,9 +967,9 @@ static inline uint32_t hudFollowDt(uint32_t now, uint32_t& prev_ms, uint32_t max
 // §優化#8 小 bbox 動畫白名單（提議 #8；開關 `HUD_UI_SMOOTH_ANIM`，預設 1）
 // ----------------------------------------------------------------------------
 // 白名單（用家批覆原文：「只准對小 Bounding Box 物件（檔位 chips、溫度膠囊 Y 軸
-//   位移、小型狀態／warning box 顯隱或位移）引入 lv_anim_t」）——本批只接兩處：
+//   位移、小型狀態／warning box 顯隱或位移）引入 lv_anim_t」）——本批只接一處：
 //   · 檔位徽章縮放    `s_gear_box`          48×44
-//   · 溫度膠囊槽位位移 `s_temp_pill_in/out`  88×26（只郁 Y）
+//   （item 2「溫度膠囊槽位位移」§180 連同膠囊本身一齊退場：用家「取消温度顯示」。）
 //   其餘「小型 box 顯隱」一律**冇接**：本檔得返嘅顯隱點係安全脈動類（AP 環／AP 頂帶
 //   ／AEB／哨兵／R 邊框／BSM 弧），§128 已立例「警告可見度唔換流暢度」，加淡入
 //   等於俾急警告慢一截；而 §140 角標（21×23）嘅狀態來源就係 `LV_OBJ_FLAG_HIDDEN`
@@ -1001,7 +1000,7 @@ static inline uint32_t hudFollowDt(uint32_t now, uint32_t& prev_ms, uint32_t max
 // ⚠ 數字（車速／kW／胎壓／續航）一律**唔准**改食 lv_anim：照用 NaviRoll，理由見
 //   :185 嗰條（lv_anim 逐幀 set_text ⇒ 逐幀堆積配置＋label 重量文字）。
 // ============================================================================
-static const lv_coord_t HUD_ANIM_MAX_SIDE = 128;   // 白名單幾何上限（48×44／88×26 喺度內；140／466 一律拒）
+static const lv_coord_t HUD_ANIM_MAX_SIDE = 128;   // 白名單幾何上限（48×44 喺度內；140／466 一律拒）
 
 #if HUD_UI_SMOOTH_ANIM
 // 面積守門：尺寸未知（未 layout，寬高 0）都算不合格 ⇒ 退回即時寫入，唔准當「細物件」。
@@ -1045,18 +1044,9 @@ static void hudAnimGearZoom(void* var, int32_t v)
     lv_obj_set_style_transform_zoom((lv_obj_t*)var, (lv_coord_t)v, 0);
 }
 
-// 槽位滑動時長：太短（≤60 ms）喺 137–153 ms 幀距下根本得返一格＝等同瞬間跳，
-//   白費 anim 開銷；太長（≥200 ms）喺 P↔R 連續換檔時會拖尾。
-static const uint32_t HUD_PILL_SLOT_MS = 120;
-// ⚠ 值域係 **align 偏移**，唔係絕對 y：LVGL 8.3 `lv_obj_set_y`（`lv_obj_pos.c:66-78`）
-//   寫嘅係 style Y 屬性，而 style Y 喺 `lv_obj_refr_pos`（:629-708）先同
-//   `LV_ALIGN_CENTER` 基準相加換成坐標 ⇒ 餵絕對 y 等於「偏移＝絕對 y」嘅錯位。
-//   （呼叫端配 `lv_obj_get_style_y()` 讀同一個域，唔好同 `lv_obj_get_y()`
-//    （:519-535，返絕對坐標）混用。）
-static void hudAnimPillY(void* var, int32_t v)
-{
-    lv_obj_set_y((lv_obj_t*)var, (lv_coord_t)v);
-}
+// 槽位滑動時長＋`hudAnimPillY`：§180 用家「取消温度顯示」⇒ 溫度膠囊成組刪除，
+//   白名單 item 2（P↔非P 換槽 Y 位移）構造上冇咗載體，故一齊拆走，唔留「有 exec
+//   冇呼叫者」嘅死碼（§24④ 口徑：閘 0 時連 unused function 都唔留）。
 #endif  // HUD_UI_SMOOTH_ANIM
 
 // ---- 全域幀預算閘（`HUD_FRAME_GOVERNOR`，預設 0＝產線行為逐位元唔改）--------
@@ -1428,11 +1418,8 @@ static lv_obj_t* s_limit_label = nullptr;
 // §114 溫度膠囊（取代 §112 三段標籤）：藍膠囊＝車內（風扇圖標）、橙膠囊＝車外（太陽），
 //   擺返頂帶 y−160；膠囊內數字 §145 起恆白（§112 temp_band_color 色帶已取消，
 //   語義只由膠囊底色承載：藍=車內、橙=車外）。
-static lv_obj_t* s_temp_pill_in = nullptr;   // 藍（車內）
-static lv_obj_t* s_temp_pill_out = nullptr;  // 橙（車外）
-static lv_obj_t* s_temp_lbl_in = nullptr;
-static lv_obj_t* s_temp_lbl_out = nullptr;
-static bool      s_temp_grp_hidden = true;   // 頂帶閘（充電版面）成組可見態
+// §180 用家「取消温度顯示」：溫度膠囊成組刪除（物件＋更新段＋NaviUI.h 槽位常數），
+//   車內外溫度照舊解碼落 `TeslaCarStatus`（Raw76Codec 係唯一寫入者），冇渲染消費者。
 static lv_obj_t* s_light_label = nullptr;   // 車燈文字指示（恆隱藏，圖形由 s_light_arc 承載）
 static int s_light_last_pack = -1;          // bit2=HI bit1=LO bit0=FOG；-1＝未寫過
 static lv_obj_t* s_light_arc = nullptr; // 車燈上方 90° 弧（3px 同色）
@@ -1441,8 +1428,6 @@ static lv_obj_t* s_brake_light_arc = nullptr; // brakeLightStatus 底部半圓�
 static int16_t  s_limit_last = -1;         // 上次顯示嘅限速值（-1＝隱藏）；改變先重寫
 static bool     s_limit_flash_on = false;  // 超速閃爍相位（紅白交替）
 static uint32_t s_limit_flash_tick = 0;    // 上次轉相時間（lv_tick_get ms）
-static int8_t   s_temp_in_last = INT8_MIN;  // 上次車內溫度整數 °C
-static int8_t   s_temp_out_last = INT8_MIN; // 上次車外溫度整數 °C
 
 // 加速／回收回饋用**小面積**載體：s_effort_bar（466×16 底部條帶，僅佔全幀畫素
 //  ~3.4%）。整屏 amber/green 漸變要畫喺 s_bg_layer（466×466）⇒ 每次狀態跨越＝一次
@@ -3008,59 +2993,11 @@ void NaviUI::init() {
     lv_obj_align(s_limit_label, LV_ALIGN_CENTER, 0, -158);
     lv_obj_add_flag(s_limit_label, LV_OBJ_FLAG_HIDDEN);
 
-    // §114 車內外溫度膠囊（參考圖雙色 pill）：藍＝車內（風扇＋「22°C」）喺左、
-    //   橙＝車外（太陽＋「28°C」）喺右。圖標 CHROMA_KEYED（黑=透明）直接貼漸變底；
-    //   膠囊內數字恆白（§145 取消 §112 temp_band_color 色帶；底色係唯一色語意）。
-    //   幾何（§157b 加字加大：96×30 @ CENTER(∓52,−160)，字 ms16→ms22）：
-    //   x 左 137..232／右 234..329、y 頂槽 58..88（舊 60..86）——中心距 104
-    //   ⇒ 中縫 8 px 照守；P 槽（y313..343）純黑真空帶照常食
-    //   （車身墨跡到 304、續航行 ms48 墨跡頂 346 ⇒ 上下縫 ~9／3 px，
-    //   ms22 line box 唔裁）。左緣開始壓住 FL/FR 胎壓膠囊（x 77..159/307..389，
-    //   y 81..109），y 重疊 81..88 八行、又係圓角外緣，視覺輕微。
-    //   盒避開 AP 方向盤圖標；限速牌停用中，佢重開时要連同本行一併搬
-    {
-        auto make_temp_pill = [](lv_obj_t** lbl_out, const void* icon_src,
-                                 lv_color_t bg1, lv_color_t bg2, lv_color_t bdr,
-                                 int x_off) -> lv_obj_t* {
-            lv_obj_t* pill = lv_obj_create(lv_scr_act());
-            lv_obj_set_size(pill, TEMP_PILL_W, TEMP_PILL_H);
-            make_clean_box(pill);
-            lv_obj_set_style_radius(pill, TEMP_PILL_H / 2, 0);
-            lv_obj_set_style_bg_color(pill, bg1, 0);
-            lv_obj_set_style_bg_grad_color(pill, bg2, 0);
-            lv_obj_set_style_bg_grad_dir(pill, LV_GRAD_DIR_HOR, 0);
-            // §119（§107b 教過：LV_DITHER_GRADIENT 只係編譯開關，dither 係 per-object
-            //  樣板、默認 NONE）：72px 橫漸變無呢行就有帶狀風險；aeb/pedal/ap 都有，
-            //  §114 新加的膠囊當時漏咗。ORDERED＝固定 Bayer 矩陣、零動態分配。
-            lv_obj_set_style_bg_dither_mode(pill, LV_DITHER_ORDERED, 0);
-            lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, 0);
-            lv_obj_set_style_border_color(pill, bdr, 0);
-            lv_obj_set_style_border_width(pill, 2, 0);
-            lv_obj_set_style_border_opa(pill, LV_OPA_COVER, 0);
-            lv_obj_t* ic = lv_img_create(pill);
-            lv_img_set_src(ic, icon_src);
-            lv_obj_align(ic, LV_ALIGN_LEFT_MID, 6, 0);
-            *lbl_out = lv_label_create(pill);
-            // §157b 用家「P 檔顯示溫度嘅文字加大」：ms16→ms22（膠囊同步 96×30，
-            //   見 NaviUI.h TEMP_PILL_*）。P 槽同頂槽共用呢兩個物件，靜態字型
-            //   唔使行任何運行期換字路（§173 起 HOLD 顯示已整體退場）。
-            lv_obj_set_style_text_font(*lbl_out, &lv_font_montserrat_22, 0);
-            lv_obj_set_style_text_color(*lbl_out, lv_color_white(), 0);
-            lv_label_set_text(*lbl_out, "");
-            lv_obj_align(*lbl_out, LV_ALIGN_RIGHT_MID, -7, 0);
-            lv_obj_align(pill, LV_ALIGN_CENTER, x_off, TEMP_PILL_Y_TOP);
-            lv_obj_add_flag(pill, LV_OBJ_FLAG_HIDDEN);
-            return pill;
-        };
-        s_temp_pill_in = make_temp_pill(
-            &s_temp_lbl_in, &lv_ic_fan,
-            lv_color_make(0x2A, 0x6E, 0xA6), lv_color_make(0x0E, 0x2E, 0x45),
-            lv_color_make(0x8C, 0xC6, 0xF0), -TEMP_PILL_X_OFF);
-        s_temp_pill_out = make_temp_pill(
-            &s_temp_lbl_out, &lv_ic_sun,
-            lv_color_make(0x4A, 0x2A, 0x08), lv_color_make(0xB9, 0x6A, 0x16),
-            lv_color_make(0xF0, 0xB2, 0x67), TEMP_PILL_X_OFF);
-    }
+    // §114 車內外溫度膠囊（藍＝車內／橙＝車外）：§180 用家「取消温度顯示」⇒ 成組刪除
+    //   （舊 §117④ 叫佢 P 檔常駐、§116④c 有頂槽／P 槽兩格，全部一齊退場；
+    //   D／R 早就一律唔顯示，N 檔頂槽亦隨本組消失）。
+    //   帳：删咗 2 粒膠囊物件＋2 粒 label＋2 個圖標消費者 ⇒ 頂帶（限速牌／車燈弧）
+    //   同 P 檔中段嘅 y 幾何全部唔郁，冇槽位要重新夾位。
 
     // 車燈狀態指示圖標：pack 口徑 C==4 近光、y==1 遠光、T==1 前霧燈。
     //   擺位喺中軸帶右側（x 半寬 64，最遠像素 r≈183 <215）。
@@ -3357,24 +3294,9 @@ void NaviUI::init() {
         lv_obj_set_style_arc_color(s_arc_charging, lv_color_make(255, 149, 10), LV_PART_INDICATOR);
     }
 
-    s_charge_val_label = lv_label_create(s_p_charging_box);
-    // §92③ 充電 Hero 縮細：uni_105 → **uni_80**（line box 76→59）。上面要留位給時鐘、
-    //   下面係背景車身圖 ⇒ 105 已係當刻最細嘅可用級數（uni 級距：80/105/166/226/270/297）。
-    lv_obj_set_style_text_font(s_charge_val_label, &lv_font_uni_80, 0);
-    lv_obj_set_style_text_color(s_charge_val_label, lv_color_white(), 0);
-    lv_label_set_text(s_charge_val_label, "");
-
-    // 閃電圖標（64x64 ARGB8888）。§121：版面改「在前、數字、%喺尾」。
-    s_charge_lightning = lv_img_create(s_p_charging_box);
-    lv_img_set_src(s_charge_lightning, &lv_icon_lightning_64);
-    lv_obj_set_size(s_charge_lightning, 64, 64);
-
-    // §121 用家指令：加回「%」，比 uni_80 數字細 ⇒ 獨立 montserrat_28 標籤。
-    //   文字恆「%」（寫一次）、恆白（同 §110① 口徑）；顯隱跟 s_p_charging_box 成組。
-    s_charge_pct_label = lv_label_create(s_p_charging_box);
-    lv_obj_set_style_text_font(s_charge_pct_label, &lv_font_montserrat_28, 0);
-    lv_obj_set_style_text_color(s_charge_pct_label, lv_color_white(), 0);
-    lv_label_set_text(s_charge_pct_label, "%");
+    // §180 中央電量 hero（uni_80 數字＋64 閃電＋「%」）成組刪除（用家「取消中間的電量
+    //   顯示」）。電量語意由 SOC 進度環（上面 canvas／降級時嘅 s_arc_charging INDICATOR）
+    //   單獨承載 ⇒ 環帶 191..250 嗰格幾何唔再有任何 label。
 
     // §170 頂帶第 2 行「功率副行」：`⚡ NNN kW`（ms_22＋16px 閃電）。
     //   顏色就係語意載體：DC（≥ HUD_DC_PROXY_KW）冰青 #00E5FF／AC 霓虹綠 #00E676——
@@ -3407,12 +3329,8 @@ void NaviUI::init() {
     lv_label_set_text(s_charge_time_lbl, "");
     lv_obj_align(s_charge_time_lbl, LV_ALIGN_TOP_MID, 0, CHG_Y_TIME);
 
-    // 時鐘：單段「HH:MM」改 **ms_48**（§170 規格頂帶 32..82 就係為呢個尺寸留嘅位）。
-    //   水平置中喺更新段按實際文字寬度計；y 用 TOP_MID 偏移恆 30 ⇒ 只郁 x。
-    s_charge_clock_lbl = lv_label_create(s_p_charging_box);
-    lv_obj_set_style_text_font(s_charge_clock_lbl, &lv_font_montserrat_48, 0);
-    lv_obj_set_style_text_color(s_charge_clock_lbl, lv_color_white(), 0);
-    lv_label_set_text(s_charge_clock_lbl, "");
+    // §180 時鐘（頂帶「HH:MM」ms_48）刪除：用家「P檔取消時間顯示」⇒ 頂帶得返功率副行
+    //   （CHG_Y_POWER 84..108）。车機時間欄照舊解碼、照落取證行，冇渲染消費者。
 
     // 續航里程：48px，擺 CHG_Y_RANGE（§170 底帶第 1 行 332..384）；水平置中同样喺
     //   更新段按實際文字寬度計（呢度 set_pos 只係初始近似值），只喺變更時寫。
@@ -4372,111 +4290,10 @@ void NaviUI::update(const TeslaCarStatus& car) {
             navi_show(s_limit_label);
         }
 
-        // §114 溫度膠囊：藍(車內)／橙(車外)兩粒，數字恆白（§145 取消 §112 色帶）；
-        //   write-only-on-change：整數 °C 無變 → 零寫入。
-        //   §116④c/④d 口徑嘅後續（§117④ 用家實車指令）：
-        //   · P 檔**常駐**——泊車同充電中都顯示，槽位改 y312..338（車身圖墨跡底 304
-        //     同續航行墨跡頂 346 之間嘅純黑真空帶）。
-        //   · **D 檔一律唔顯示**（舊 §117 前只喺 AP 頂帶 active 時收，用家：行車中
-        //     成日見到溫度冇意義）。
-        //   · **R 檔一律唔顯示**（用家 2026-10-18「R 檔時取消溫度顯示」，同 D 檔同一
-        //     口徑：倒車時溫度冇意義）。N 檔照舊留頂槽 y60..85。
-        //   槽位切換只喺 P↔非P 邊沿寫一次（每粒一次 align）；收放仍由 s_temp_grp_hidden
-        //   成組記錄，個別顯隱只喺成組可見時先郁（保留 §112 write-only-on-change 語意）。
-        //   §140b⑥：呢度**唔加**任何 clamp／回繞補救——`Raw76Codec.cpp:523+` 係溫度
-        //   欄唯一寫入者，佢已保證不變量「`*TempValid ⇒ |°C| ≤ 127`」⇒ 下面嘅
-        //   `(int8_t)lroundf()` 構造上唔可能回繞，亦唔可能撞入 `INT8_MIN` 呢個
-        //   「冇效」sentinel 域。要改溫度取值範圍只准改寫入端嗰一條閘。
-        int8_t tin  = car.insideTempValid  ? (int8_t)lroundf(car.insideTempC)  : INT8_MIN;
-        int8_t tout = car.outsideTempValid ? (int8_t)lroundf(car.outsideTempC) : INT8_MIN;
-        bool out_ok = (tout != INT8_MIN);
-        bool in_ok  = (tin  != INT8_MIN);
-        const bool use_p_slot = (car.gear == 'P');
-        bool want_hidden = !(out_ok || in_ok) || (car.gear == 'D') || (car.gear == 'R');
-        // 槽位判定讀「物件自己嘅位置」而唔係靜態旗標：熄屏／UI 重建會重建頂槽膠囊，
-        //  旗標會留低「已喺 P 槽」令新物件永遠唔落槽（同 §116③ 檔位徽章同一防線）。
-#if HUD_UI_SMOOTH_ANIM
-        // §優化#8 白名單 item 2：P↔非P 換槽由「瞬間跳」改做 120 ms ease_out 滑動。
-        //   ⚠ gate 同 anim 全程食 **align 偏移域**（見 `hudAnimPillY` 上方嘅
-        //     `lv_obj_pos.c:66-78`／`lv_obj_refr_pos:629-708` 說明），唔同於舊寫法
-        //     用 `lv_obj_get_y()` 嘅絕對坐標域——兩域混用會令 gate 永遠唔齊、
-        //     每一幀重新啟動 anim（呢個就係本次最難踩中嘅地雷）。
-        //   ⚠ 終點必齊：`lv_anim_path_ease_out`（`lv_anim.c:241-253`）喺
-        //     `act_time==time` 時 `lv_map`→1024、`lv_bezier3(1024,…)`（`lv_math.c:83-97`）
-        //     逐項精確返 1024 ⇒ `end_value` 原值落地，gate 随住收口。
-        //   ⚠ 慢幀自動降級：anim 值推进用牆鐘（`lv_anim.c:354`），而 exec 只喺
-        //     `new_value != current_value` 先 call（:390）⇒ 幀距 137–153 ms（§141 實測）
-        //     之下本動畫得返 1–2 格，視覺自然退回「舊嘅瞬間跳」，唔使另起閘門。
-        //   成本（合併推送口徑）：每格髒框＝膠囊 26 px＋該格位移 ⇒ 全寬 rounder 之下
-        //     約 (26+Δ)×466×2 B；只喺換檔邊沿發生，唔係逐幀常態。
-        const lv_coord_t want_pill_off = use_p_slot ? TEMP_PILL_Y_P : TEMP_PILL_Y_TOP;
-        const lv_coord_t cur_pill_off  = lv_obj_get_style_y(s_temp_pill_in, 0);
-        if (cur_pill_off != want_pill_off) {
-            // 兩粒必須同步 ⇒ 先齊齊過白名單閘；任何一粒唔合格 ⇒ 兩粒一齊退回舊寫法
-            //  （唔准出现「一粒滑、一粒跳」）。
-            const bool admit = hudAnimAdmit(s_temp_pill_in,  "temp pill slot") &&
-                               hudAnimAdmit(s_temp_pill_out, "temp pill slot");
-            // 已有一支飛緊、而且終點就係而家呢格 ⇒ 唔准重啟（每幀重啟＝永遠滑唔到尾）。
-            const lv_anim_t* run = lv_anim_get(s_temp_pill_in, hudAnimPillY);
-            const bool in_flight = (run != nullptr && run->end_value == want_pill_off);
-            bool moved = false;
-            if (admit && !in_flight) {
-                // `from` 讀當前偏移而唔係舊槽位常數：中途反轉（P→R→P）要由而家嘅位置接手。
-                moved = hudAnimTo(s_temp_pill_in,  hudAnimPillY, cur_pill_off, want_pill_off,
-                                  HUD_PILL_SLOT_MS, 0u, lv_anim_path_ease_out, "temp pill slot in") &&
-                        hudAnimTo(s_temp_pill_out, hudAnimPillY,
-                                  lv_obj_get_style_y(s_temp_pill_out, 0), want_pill_off,
-                                  HUD_PILL_SLOT_MS, 0u, lv_anim_path_ease_out, "temp pill slot out");
-                if (!moved) {   // 第二粒啟動失敗（LV 堆唔夠）⇒ 收返第一粒，兩粒一齊即時落槽
-                    lv_anim_del(s_temp_pill_in,  hudAnimPillY);
-                    lv_anim_del(s_temp_pill_out, hudAnimPillY);
-                }
-            }
-            if (!moved) {
-                lv_obj_align(s_temp_pill_in,  LV_ALIGN_CENTER, -TEMP_PILL_X_OFF, want_pill_off);
-                lv_obj_align(s_temp_pill_out, LV_ALIGN_CENTER,  TEMP_PILL_X_OFF, want_pill_off);
-            }
-        }
-#else
-        const lv_coord_t want_pill_y =
-            233 + (use_p_slot ? TEMP_PILL_Y_P : TEMP_PILL_Y_TOP) - TEMP_PILL_H / 2;
-        if (lv_obj_get_y(s_temp_pill_in) != want_pill_y) {
-            lv_obj_align(s_temp_pill_in,  LV_ALIGN_CENTER, -TEMP_PILL_X_OFF,
-                         use_p_slot ? TEMP_PILL_Y_P : TEMP_PILL_Y_TOP);
-            lv_obj_align(s_temp_pill_out, LV_ALIGN_CENTER,  TEMP_PILL_X_OFF,
-                         use_p_slot ? TEMP_PILL_Y_P : TEMP_PILL_Y_TOP);
-        }
-#endif
-        if (tin != s_temp_in_last || tout != s_temp_out_last) {
-            s_temp_in_last = tin;
-            s_temp_out_last = tout;
-            char buf[12];
-            // ⚠ 「\xb0C」係陷阱：hex escape 貪食 ⇒ 解析成 0xB0C 越界（clang 直接報錯、
-            //   xtensa-gcc 只 warning 並截低字节 0x0C），畫面睇落「24」冇度數。
-            //   正寫法：字面量串接把 escape 斷開（§116④ 修 §114 殘留缺陷）。
-            if (in_ok) {
-                snprintf(buf, sizeof(buf), "%d\xb0" "C", (int)tin);
-                navi_label_set_text(s_temp_lbl_in, buf);
-            }
-            if (out_ok) {
-                snprintf(buf, sizeof(buf), "%d\xb0" "C", (int)tout);
-                navi_label_set_text(s_temp_lbl_out, buf);
-            }
-            if (!want_hidden) {   // 成組可見才郁個別顯隱（充電態由下面成組閘統一收）
-                if (in_ok) navi_show(s_temp_pill_in); else lv_obj_add_flag(s_temp_pill_in, LV_OBJ_FLAG_HIDDEN);
-                if (out_ok) navi_show(s_temp_pill_out); else lv_obj_add_flag(s_temp_pill_out, LV_OBJ_FLAG_HIDDEN);
-            }
-        }
-        if (want_hidden != s_temp_grp_hidden) {
-            s_temp_grp_hidden = want_hidden;
-            if (want_hidden) {
-                lv_obj_add_flag(s_temp_pill_in, LV_OBJ_FLAG_HIDDEN);
-                lv_obj_add_flag(s_temp_pill_out, LV_OBJ_FLAG_HIDDEN);
-            } else {
-                if (in_ok) navi_show(s_temp_pill_in);
-                if (out_ok) navi_show(s_temp_pill_out);
-            }
-        }
+        // §180 溫度膠囊更新段已連同建立段一齊刪除（用家「取消温度顯示」，全檔位）。
+        //   帳：本段係 `insideTempValid/C` ＋ `outsideTempValid/C` 兩格唯一渲染消費者
+        //   ⇒ 刪除後溫度欄喺 `TeslaCarStatus` 照解碼、照落 `[RAW76] tmp=/` 取證行，
+        //   但冇物件寫入 ⇒ 頂帶 y 幾何（限速牌／車燈弧）冇重新夾位。
 
         // 車燈＝上方 90° 單弧：3px 同色；全熄 ⇒ 收弧。pack 不變 ⇒ 零寫入。
         //  FOG 冇官方邊框語義，保留細字文字提示。
@@ -5515,62 +5332,10 @@ void NaviUI::update(const TeslaCarStatus& car) {
             lv_obj_add_flag(s_p_loading_box, LV_OBJ_FLAG_HIDDEN);
             navi_show(s_p_charging_box);
 
-            // ---- Hero：閃電＋SOC＋%（§121 次序）----
-            char val_buf[16];
-            snprintf(val_buf, sizeof(val_buf), "%d", car.batterySoc);
-            const lv_font_t* soc_font = &lv_font_uni_80;
-            navi_set_text_font(s_charge_val_label, soc_font);
-            navi_label_set_text(s_charge_val_label, val_buf);
-            // 「閃電＋數字＋%」成組中心化（§121 用家指令：閃電改放數字**前面**、
-            //  加回比數字細嘅「%」）。⚠ 兩處都會令「睇落嘅縫」比個數大，要逐個扣返：
-            //   ① `lv_txt_get_width` 返嘅係 **advance**（含右側 side bearing）⇒ 用最後一個
-            //      字嘅**墨跡右緣**（`offset_x + box_w`）錨定；
-            //   ② `lv_icon_lightning_64`（64×64）嘅閃電墨跡 **§102 重生成後實量 x=13..50**
-            //      （左右各 13 px 全透明邊；舊版 15..48 係 premultiplied 缺席時嘅 LANCZOS
-            //      halo 令外緣 alpha 過早衰減所致。tools/png_to_argb8888.py 現已走
-            //      premultiply→LANCZOS→unpremultiply，花屏根因見 §102 commit note。）
-            // 中心化用「墨跡對墨跡」嘅總寬，先至真係食到 icon_gap。
-            lv_coord_t w_val = lv_txt_get_width(val_buf, strlen(val_buf), soc_font, 0, LV_TEXT_FLAG_NONE);
-            const lv_coord_t icon_w = 64;
-            const lv_coord_t icon_pad_x = 13;   // §102 premultiplied 素材墨跡左右透明邊
-            const lv_coord_t icon_gap = 2;      // 8 → 2（且改食墨跡，唔食 advance）
-            const lv_coord_t icon_ink_w = icon_w - 2 * icon_pad_x;  // 38（墨跡闊）
-            const lv_coord_t pct_gap = 2;       // §121 數字墨跡右緣 →「%」
-            lv_coord_t ink_right = w_val;       // 攞唔到字形 ⇒ 退回 advance（唔准算出負 gap）
-            lv_font_glyph_dsc_t gd;
-            if (lv_font_get_glyph_dsc(soc_font, &gd, (uint32_t)val_buf[strlen(val_buf) - 1], 0)) {
-                const lv_coord_t last_adv = (lv_coord_t)(gd.adv_w >> 4);
-                ink_right = w_val - last_adv + gd.ofs_x + (lv_coord_t)gd.box_w;
-                if (ink_right <= 0 || ink_right > w_val + 8) ink_right = w_val;
-            }
-            const lv_coord_t pct_w = lv_txt_get_width("%", 1, &lv_font_montserrat_28, 0,
-                                                      LV_TEXT_FLAG_NONE);
-            // §116④b 用家指令：未插槍（`!isChargingNow && chargeStatusCode==0`）⇒
-            //   64×64 閃電圖標冇意義（佢講緊「入緊電」），收埋並用「數字＋%」嘅墨跡
-            //   寬重新置中；插槍即復原。位置／顯隱照舊經讀回比較閘門。
-            const bool gun_plugged = !(car.chargeStatusCode == 0u && !car.isChargingNow);
-            const lv_coord_t group_w = (gun_plugged ? icon_ink_w + icon_gap : 0)
-                                       + ink_right + pct_gap + pct_w;
-            lv_coord_t start_x = (466 - group_w) / 2;
-            lv_coord_t x_num = start_x + (gun_plugged ? icon_ink_w + icon_gap : 0);
-            lv_coord_t y_num = CHG_Y_SOC;
-            navi_set_pos(s_charge_val_label, x_num, y_num);
-            if (gun_plugged) {
-                // 閃電改喺數字**前面**：要錨嘅係墨跡**右緣**（= object_x + (64−13)），
-                //   令佢 = 數字位 − icon_gap ⇒ object_x = x_num − gap − (icon_w − icon_pad_x)。
-                //   ⚠ 唔可以鏡像右擺時嘅「− icon_pad_x」（嗰邊錨墨跡左緣）——用 13 會令
-                //   成幅 64 圖壓入數字 35+ px（§121 首版重疊教訓）。
-                navi_set_pos(s_charge_lightning,
-                             x_num - icon_gap - (icon_w - icon_pad_x), y_num);
-                navi_show(s_charge_lightning);
-            } else {
-                lv_obj_add_flag(s_charge_lightning, LV_OBJ_FLAG_HIDDEN);
-            }
-            // 「%」基線對齊數字：label 原點→基線 = line_height − base_line
-            //   （uni_80：59−1=58；montserrat_28：30−5=25 ⇒ 同 y 會移低 33 px）。
-            navi_set_pos(s_charge_pct_label, x_num + ink_right + pct_gap,
-                         y_num + (lv_font_uni_80.line_height - lv_font_uni_80.base_line)
-                               - (lv_font_montserrat_28.line_height - lv_font_montserrat_28.base_line));
+            // §180 中央 hero 更新段刪除（用家「取消中間的電量顯示」）：SOC 數字／64 閃電／
+            //   「%」三粒成組冇物件 ⇒ 舊 §116④b「未插槍收閃電、成組墨跡重新置中」同 §121
+            //   「數字→基線」對齊嗰兩套幾何計算一齊退場（全部只服務 hero，冇共用消費者）。
+            //   電量仍由下面嘅進度環承載 ⇒ `car.batterySoc` 照食，載體由「數字＋%」變環。
 
             // 「緊喺入電」用 `actively_charging` 而唔係 `isChargingNow`：後者
             //  COMPLETE(4)／STOPPED(5)都照樣 true，狀態字話「完成／停止」時動畫就要企住。
@@ -5876,14 +5641,8 @@ void NaviUI::update(const TeslaCarStatus& car) {
                 if (lv_color_to32(lv_obj_get_style_text_color(s_charge_km_lbl, 0))
                     != lv_color_to32(chg_accent))
                     lv_obj_set_style_text_color(s_charge_km_lbl, chg_accent, 0);
-                // 時鐘：§170 規格頂帶 32..82 ⇒ 改 ms_48，幾何置中。
-                char clk_buf[8];
-                snprintf(clk_buf, sizeof(clk_buf), "%02d:%02d", car.hour, car.minute);
-                navi_label_set_text(s_charge_clock_lbl, clk_buf);
-                lv_coord_t w_clk = lv_txt_get_width(clk_buf, strlen(clk_buf),
-                                                    &lv_font_montserrat_48, 0,
-                                                    LV_TEXT_FLAG_NONE);
-                navi_set_pos(s_charge_clock_lbl, (466 - w_clk) / 2, CHG_Y_CLOCK);
+                // §180 時鐘更新段刪除（用家「P檔取消時間顯示」）：本段本來就只係
+                //   「按實際文字寬計置中 x」，無其他消費者共用 ⇒ 頂帶 y 30..82 空咗。
             }
         } else {
             // 開機未連線→ Loading 動畫層（科技感＋CONNECTING）。
