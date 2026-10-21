@@ -1197,6 +1197,14 @@ class AppV2(v1.App):
         self.probe = v1.LedLinkProbe()
         self._ltx_seen = 0
         self._ltx = None
+        # §179一批 V1 `_arm()` 嘅留痕欄，讀方係 inherited `poll_stat()`。V2 唔行
+        #   `v1.App.__init__`（上面嗰段自己逐粒對帳），少登記一粒就係 Connect 第一拍
+        #   `AttributeError: 'AppV2' object has no attribute 'poll_err'`（本檔實測重現過）：
+        #   `toggle_conn` 係**直接**叫 `poll_stat()`（唔經 `_arm`）⇒ 冇人接 ⇒ 成條狀態鏈
+        #   構造上起唔到，而顶欄照寫「注入中 @ port」——Hz／自動時間戳／§111 模擬 kW
+        #   全部送唔到 Sender，屬「面板睇落正常但 injection 參數 freezes」嗰類最難取證形態。
+        #   呢條契約由 selfcheck 9f 釘住（V1 init 登記嘅 self.* ⇒ V2 要有同等登記）。
+        self.poll_err = None
 
         self._apply_theme(root)
 
@@ -1605,7 +1613,10 @@ class AppV2(v1.App):
         #   slider（判詞③ 20–30 km/h 彎道嘅正檔）枱架永遠吐 0，得返跑劇本先見到反應。
         #   呢條 100 ms 心跳只喺**冇跑劇本**時頂上（有劇本 ⇒ _sc_apply 食緊同一份狀態，
         #   兩邊一齊喂就會把同一幀推兩遍＝τ 變一半，屬第二種口徑事故）。
-        self.root.after(100, self._ag_manual_tick)
+        # 輪詢鏈一律經 V1 `_arm()`（§179一批 口徑）：直接排 `root.after` 嘅鏈，任何一次
+        #   拋錯就係成條鏈永久靜默，而面板照睇落「正常跑緊」——呢條心跳死咗，姿態鏡像
+        #   會凍喺最後一幀，用家會當「板上冇反應」來讀（selfcheck 9e 有閘盯住）。
+        self._arm(100, self._ag_manual_tick, "_ag_manual_tick")
         ttk.Label(f, foreground="#888", justify="left", text=(
             "邊界登記：AG_LAT_SIGN／AG_ROLL_K_Q16／AG_PITCH_PX_PER_G／AG_DISP_CEIL_Q8／AG_FB_MIN_Q8 係裸 #define"
             "（改唔到串口，只可重燒）；\n"
@@ -1653,7 +1664,7 @@ class AppV2(v1.App):
                 self.sc_lbl.configure(text="跑完（控件留返最後值）", foreground="#07a")
                 return
         self._sc_apply(sc["fn"](min(1.0, p)), dt_ms)
-        self.root.after(50, self._sc_tick)
+        self._arm(50, self._sc_tick, "_sc_tick")
 
     def _sc_apply(self, vals, dt_ms):
         """通用欄位套用：key＝面板顯示單位；gear／$特鑰各行行自己路徑；
@@ -1703,7 +1714,7 @@ class AppV2(v1.App):
         """冇跑劇本時先頂上；跑緊就交返畀 _sc_apply（一份狀態、一條路徑）。"""
         if not getattr(self, "_sc", None):
             self._ag_step(100)
-        self.root.after(100, self._ag_manual_tick)
+        self._arm(100, self._ag_manual_tick, "_ag_manual_tick")
 
     def _ag_render(self):
         m = self.ag_mirror
@@ -2016,7 +2027,7 @@ class AppV2(v1.App):
                 self.bf_status.configure(
                     text=f"{job.label}: " + ("SUCCESS" if ok else f"FAIL rc={job.rc}"),
                     foreground="#07a" if ok else "#c00")
-        self.root.after(250, self._bf_poll)
+        self._arm(250, self._bf_poll, "_bf_poll")
 
     def _bg_poll(self):
         """餵食水位同 §26 _ltx_poll 同一個口徑：log_total/log_base 絕對序號起錨，
@@ -2057,7 +2068,7 @@ class AppV2(v1.App):
                     self.bg_log.delete("1.0", f"{shown - 300}.0")
                 self.bg_log.see("end")
                 self.bg_log.configure(state="disabled")
-        self.root.after(250, self._bg_poll)
+        self._arm(250, self._bg_poll, "_bg_poll")
 
 
 # ============================================================================
@@ -2429,6 +2440,72 @@ def _v2_selfcheck() -> int:
           and BG_PRESET_FIELDS.get("chargeStatus") in bg_safe,
           f"preset gear={BG_PRESET_FIELDS.get('gear')} "
           f"chargeStatus={BG_PRESET_FIELDS.get('chargeStatus')} 固件檔位={bg_gear}")
+    # 9e) §179一批 口徑跟手：V2 四條 Tk 輪詢鏈（`_ag_manual_tick`／`_sc_tick`／`_bf_poll`／
+    #     `_bg_poll`）嘅 re-arm 一律食 V1 `App._arm()`，唔准再直接排 `self.root.after`。
+    #     點解要閘：舊形態係 `after(...)` 排喺每條鏈嘅**最後一句**、前面冇任何保護 ⇒
+    #     任何一次拋錯（widget 被拆、Sender 欄位俾讀線程改到一半）就係成條鏈永久靜默，
+    #     而顶欄照寫「注入中／跑緊」——姿態鏡像凍喺最後一幀會被讀成「板上冇反應」，
+    #     雷達 tab 凍死會被讀成「板吐咗零行」，全部係本專案最難取證嗰類假綠。
+    #     ⚠ 本檔 `__bg_poll` 嗰段註解早就承認「after() 喺尾先排，拋錯即雷達 tab 永久凍死」，
+    #     但當時只修咗 IndexError 嗰個源头，鏈層保護一直欠住 ⇒ 呢度結構＋行為兩邊都釘：
+    #     結構（源文唔准有直接 after、四條鏈都要有 `_arm(..., "名")` 嗰句）＋行為
+    #     （毒死一拍都要留痕喺 `poll_err`、並**恰好一次**補排下一拍，唔准雙排）。
+    #     ⚠ 唔開 Tk、唔開串口（食 9b 嗰套假 widget／假 ring），同 §179 各條閘同一條界線。
+    #     ⚠ 針要砌出嚟（下面嗰句係拆字拼嘅）：字面寫喺源文 ⇒ 呢條閘會捉到自己呢一行，
+    #       實測 first run 就假紅一次（直接 after=1）。拼字先至講到「除咗本條掃描以外，
+    #       全檔冇人再用直接排程」。
+    v2_src = Path(__file__).resolve().read_text(encoding="utf-8", errors="replace")
+    # 兩支針都要拆字砌：字面寫落源文 ⇒ 掃描會捉到自己呢一行（實測 first run 假紅過一次，
+    #   舊帳照留在呢度：`direct after=1`）。
+    direct_after = [l for l in v2_src.splitlines() if ("self.root." + "after(") in l]
+    arm_lines = [l for l in v2_src.splitlines() if ("self._arm" + "(") in l]
+    missing = [n for n in ("_ag_manual_tick", "_sc_tick", "_bf_poll", "_bg_poll")
+               if not any(n in l for l in arm_lines)]
+    # 排程位要**恰好** 5 格：四條鏈尾＋AG 心跳起手。加一條鏈就要同時改呢格，唔准默默
+    #   （跌穿即代表有人刪咗某條鏈嘅 re-arm ⇒ 嗰條鏈行完一拍就永久靜默）。
+    check("§179 V2 輪詢鏈 re-arm 全部經 _arm()（冇直接 root.after）",
+          not direct_after and not missing and len(arm_lines) == 5,
+          f"直接 after={len(direct_after)} 缺鏈={missing} 排程位={len(arm_lines)}")
+
+    class _RecRoot:
+        def __init__(self): self.jobs = []
+        def after(self, ms, fn): self.jobs.append((ms, fn))
+
+    poisoned = type("_Poison", (), {"log_total": "唔係數", "log_base": 0,
+                                    "log_lines": []})()
+    pe_app = AppV2.__new__(AppV2)
+    pe_app.root, pe_app.bg_log, pe_app.bg_state_lbl = _RecRoot(), _Out(), _Lbl()
+    pe_app._bg_seen, pe_app._bg_skipped = 0, 0
+    pe_app.poll_err, pe_app.sender = None, poisoned
+    pe_app._arm(250, pe_app._bg_poll, "_bg_poll")   # 排第一拍（同 `__init__` 嗰手同形）
+    pe_app.root.jobs[-1][1]()                       # 行呢拍：`log_total` 係字串 ⇒ 必拋
+    check("§179 毒死一拍唔准靜默：留痕＋恰好一次補排下一拍",
+          len(pe_app.root.jobs) == 2 and bool(pe_app.poll_err)
+          and "_bg_poll" in str(pe_app.poll_err),
+          f"jobs={len(pe_app.root.jobs)} err={str(pe_app.poll_err)[:70]}")
+    pe_app.sender.log_total = 0                     # 解 poison ⇒ 同一條鏈要照樣行得落
+    pe_app.root.jobs[-1][1]()
+    check("§179 補返嗰拍真係接返落去（唔係排咗個死拍当過）",
+          len(pe_app.root.jobs) == 3, f"jobs={len(pe_app.root.jobs)}")
+    # 9f) V1↔V2 「inherited 方法食嘅属性有冇登記」契約（上面 9e 嗰手補嘅數要有人守）：
+    #     `AppV2` 唔 call `v1.App.__init__`，佢自己重寫嗰段运行期狀態 ⇒ V1 init 登記嘅
+    #     每一粒 `self.*`，只要 V2 有用到對應 inherited 方法，就必須喺 V2 都有同等登記。
+    #     實測帳：本條上船之前 V2 独缺 `poll_err` 一粒 ⇒ Connect 第一拍 `poll_stat()` 就
+    #     AttributeError、狀態鏈構造上起唔到（`toggle_conn` 直接叫，唔經 `_arm`，冇人接）。
+    #     ⚠ 動態登記都要認：`temp_lbl_in`／`temp_lbl_out` 係 `setattr(self, f"...")` 落嘅，
+    #     只認 `self.X =` 嗰種寫法會報假紅（呢條閘第一次寫就踩過，照留帳）。
+    v1_i_src = inspect.getsource(v1.App.__init__)
+    v2_c_src = inspect.getsource(AppV2)
+    v1_attrs = set(re.findall(r"self\.(\w+)\s*=", v1_i_src))
+    v2_static = set(re.findall(r"self\.(\w+)\s*=", v2_c_src))
+    v2_dyn_prefixes = [p for p in re.findall(r'setattr\(\s*self\s*,\s*f?"([^"{]*)\{', v2_c_src)]
+    drift = sorted(a for a in v1_attrs
+                   if a not in v2_static
+                   and not any(re.fullmatch(re.escape(p) + r"\w+", a) for p in v2_dyn_prefixes))
+    # 覆蓋下限：V1 init 嗰段改到用嚟抽唔到屬性（改名／換寫法）⇒ drift 會空轉變假綠。
+    check("§179 V2 登記齊 V1 App.__init__ 嘅运行期 self.*（inherited 唔食未登記屬性）",
+          not drift and len(v1_attrs) >= 30,
+          f"V1 init={len(v1_attrs)} 動態登記前綴={v2_dyn_prefixes} 缺={drift}")
     # 10) 構建／燒錄面（唔碰真硬件：只測派生同閘邏輯）
     ini_text = (REPO_ROOT / "platformio.ini").read_text(encoding="utf-8")
     envs = parse_pio_envs(ini_text)
