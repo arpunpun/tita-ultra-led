@@ -145,7 +145,7 @@ static inline void navi_label_set_text(lv_obj_t* obj, const char* text)
 //  旗標本體同預設值喺 src/HudFeatures.h。
 #include "HudFeatures.h"
 #if HUD_AERO_GYRO
-#include "AeroGyro.h"        // §172 D 檔姿態環（tick 掛喺 gmeter 段之後，取代已刪除嘅粒子流）
+#include "AeroGyro.h"        // §180 D 檔深淵階梯色塊（tick 掛喺 gmeter 段之後，取代已刪除嘅粒子流）
 #endif
 #if HUD_BLEGALAXY
 #include "BleGalaxyRadar.h"   // §151 P 檔背景星系雷達（tick 掛喺姿態環之後，同一路徑）
@@ -4996,11 +4996,11 @@ void NaviUI::update(const TeslaCarStatus& car) {
 #endif  // HUD_GMETER
 
 #if HUD_AERO_GYRO
-    // §172 D 檔「戰鬥機陀螺儀姿態環」tick（掛點＝本檔唯一呼叫點，唔准出現第二處）：
+    // §180 D 檔「深淵階梯色塊同心圓」tick（掛點＝本檔唯一呼叫點，唔准出現第二處）：
     //   updateTelemetry 只推幾何、唔碰 buffer；有幀上屏由 flush 三掛鉤 composite() 搭順風車，
     //   閒置幀先由 present() 用環直寫同款全寬 Y-band 補推（§106g 紅線）。
-    //   ⚠ 冇 speed 參數：規格書 drawMode7AeroGyro 構造上唔食車速（橫 G 只推旋轉、
-    //     縱向 G 只推平移、|G| 只推色），唔准為咗「接線似返成舊 CS」補一粒假輸入。
+    //   ⚠ 冇 speed 參數：規格書 drawMode1SteppedWells 構造上唔食車速（橫 G 只推 X 平移、
+    //     縱向 G 只推 Y 平移、|G| 只推調色盤），唔准為咗「接線似返成舊 CS」補一粒假輸入。
     // §159 G 來源＝「raw76 真值優先＋推算兜底」（呢條係板上已證嘅決定，唔隨粒子流死）：
     //   實車判詞②「只有向前加速有 G force 反應」＋③「20–30 km/h 轉彎完全冇反應」講嘅係
     //   raw76 橫向嗰欄構造上近零 ⇒ 由「舵角＋車速」補一份同刻度嘅數。
@@ -5074,24 +5074,31 @@ void NaviUI::update(const TeslaCarStatus& car) {
     //   · rl=/rr=（總線 raw tic）同 el=/er=（仲裁**之後**嘅目標）一齊睇 ⇒
     //     「刻度 ÷30 啱唔啱」同「呢一幀究竟係 raw76 定兜底上場」兩條數一次過對帳
     //     （el≈rl ⇒ raw76 食住；el 同 rl 冇關 ⇒ 兜底頂上去，改 AG_FB_MIN_Q8 就睇呢兩欄）；
-    //   · bank=（Q16 環形角，±7041 ≡ ±1.5 G ⇒ 38.7°）必須跟 **er=**（仲裁後橫向）連續爬；
-    //   · pitch=（px，1 G ⇒ 55）必須跟 **el=** 連續爬；
-    //   · 兩者交叉（加速郁到 bank／彎道郁到 pitch）就係接錯線，唔係調參問題；
-    //   · fam= 0=青 1=綠（回收）2=琥珀 3=紅，翻檔閘值照規格書（|G|>0.55／>0.95、gY<−0.45）；
-    //   · rows= ×0.06 ms（§131）＝本模組推送賬（構造下界 413 行 ≈ 24.8 ms），
-    //     px= 係光柵嘗試格數（讀後歸零 ⇒ 即「格/秒」）；
-    //   · 有冇拖累前景照 [FRAMESTAT] render p50，唔准靠目測。
+    //   · vx=（px，橫向 G 推成場沿 X 平移）必須跟 **er=** 連續爬；
+    //   · vy=（px，縱向 G 推成場沿 Y 平移）必須跟 **el=** 連續爬；
+    //   · 兩者交叉（加速郁到 vx／彎道郁到 vy）就係接錯線，唔係調參問題；
+    //   · |v| 唔准超過 AG_WELL_SHIFT_CAP_PX（103 px）⇒ 過咗就係圓盤嵌套塌（色帶順序翻轉）；
+    //     S(gMag) 兩段律（用家拍板）：g ≤ 0.25 ⇒ 140 px/G、之上退回 55 px/G＋21.25 ⇒
+    //     0.1/0.25/0.5/1.0/1.5 G 對 14/35/48.75/76.25/103.75（末位鉗 103）；
+    //   · fam= 0=青 1=綠（回收 g_lon≤−0.30）2=紫（重電 g_lon≥+0.55）3=紅金（|G|>0.92，
+    //     退檔 0.88 ⇒ 遲滞）；翻色嗰幀係**全場重畫**，rows= 會一次性頂到全屏，唔好當留渣；
+    //   · lvl= 1..16 係**分幀建場**進度（每級 AG_STAGE_ROWS 行）⇒ 入場期間 rows=≈30 行、
+    //     穩態先至係動態賬；靜止幀構造上 rows=0（舊姿態環係**每幀恆 413 行**）；
+    //   · rows= ×0.06 ms（§131）＝本模組推送賬，px= 係落筆格數（讀後歸零 ⇒ 即「格/秒」）；
+    //   · isq= 係**逐幀一次**整數開根號嘅秒計（gMag 只喺呢度開一次，唔落逐格路徑）：
+    //     判詞係 `isq= ≤ 幀率`，超過＝有人喺逐格路徑開根號＝鐵律 2 爆，唔准當「差啲咋」。
     static uint32_t s_ag_log_ms = 0;
     if (s_ag_log_ms == 0 || (uint32_t)(now - s_ag_log_ms) >= 1000u) {
         s_ag_log_ms = now;
-        Serial.printf("[AG] lon=%d lat=%d lvl=%d act=%d rl=%d rr=%d el=%d er=%d bank=%d pitch=%d fam=%d rows=%d px=%lu\n",
+        Serial.printf("[AG] lon=%d lat=%d lvl=%d act=%d rl=%d rr=%d el=%d er=%d vx=%d vy=%d fam=%d rows=%d px=%lu isq=%lu\n",
                       AeroGyro::gLonQ8(), AeroGyro::gLatQ8(),
                       AeroGyro::level(), AeroGyro::isActive() ? 1 : 0,
                       (int)car.accelLongitudinal, (int)car.accelLateral,
                       AeroGyro::effLonQ8() * 15 / 128, AeroGyro::effLatQ8() * 15 / 128,
-                      AeroGyro::bankQ16(), AeroGyro::pitchPx(), AeroGyro::family(),
+                      AeroGyro::shiftX(), AeroGyro::shiftY(), AeroGyro::family(),
                       AeroGyro::lastBandRows(),
-                      (unsigned long)AeroGyro::drainPixelStat());
+                      (unsigned long)AeroGyro::drainPixelStat(),
+                      (unsigned long)AeroGyro::drainIsqrtCalls());
     }
 #endif  // HUD_DEBUG_UI
 #endif  // HUD_AERO_GYRO
