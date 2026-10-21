@@ -661,9 +661,10 @@ def _s172_gyro_demo_seq():
     ⚠ §159 訊號來源（真值優先＋推算兜底）：每格 `rl/rr` 係**總線真值**，`er=` 先係落屏嗰格
       ⇒ ⑤b 格故意 `rr=0` 但舵角＋車速有數，答「raw76 耳背嘅時候環郁唔郁」呢條板上判詞
       （用家原話③「20–30 km/h 轉彎完全冇反應」嘅修法就喺餵方，唔喺環入面）。
-    ⚠ 跨格邊界會有一下 pitch 衝擊而**預期值唔計**：車速由 A 檔改到 B 檔嗰一幀，固件算到
-      Δv 衝量（fb_lon），400 ms 後歸零（GM_SAMPLE_HOLD_MS）⇒ 呢個係設計唔係 bug，
-      判詞只喺**穩定態**對帳（每格末段先攞數）。
+    ⚠ 「跨格邊界會有一下 pitch 衝擊」呢句**板級唔成立**（§172b 實測改口徑）：`Δv·849/dt` 只喺
+      |raw_q8| < AG_FB_MIN_Q8 先有資格上位，而本劇本每格都帶非零 raw ⇒ 真值構造上贏，
+      邊界睇到嘅只有 EMA 追態（例如 ⑤b→⑥ 首行 `lat=95 bank=-1741`＝上格橫向回落）。
+      判詞照舊只喺**穩定態**對帳（每格末段先攞數）；要量衝量得另外排「rl=0 rr=0 而車速跳變」嗰格。
     ⚠ 除 ①／②（v≤15 有光毯）外，全程 speed > 15 ⇒ `show_fsd` 閘門閉，屏上只剩
       姿態環＋中軸版面，先至分得到「邊粒推翻滾、邊粒推平移」。
 
@@ -694,9 +695,11 @@ def _s172_gyro_demo_seq():
         col = f" 落筆色=粗0x{cols[0]:04X}" if cols else " 落筆色=（讀唔到固件色表）"
         print(f"[gyro] {label}: gear=D v={spd}舵={steer_deg:+.0f}° rl={lon:+4d} rr={lat:+4d}  "
               f"兜底 fb_lat={fb_lat:+3d} tic  "
-              f"預期 el={m.eff_lon_q8 * 15 // 128:+3d} er={m.eff_lat_q8 * 15 // 128:+3d} tic"
+              f"預期 el={hv.ag_tic_disp(m.eff_lon_q8):+3d} er={hv.ag_tic_disp(m.eff_lat_q8):+3d} tic"
               f"(固件鉗±768q8)  "
-              f"pitch={m.pitch_px:+d}px bank={m.bank_deg_signed:+.1f}°(q16={m.bank_q16}) "
+              f"pitch={m.pitch_px:+d}px "
+              f"bank={hv.ag_bank_disp_q16(m.bank_q16):+d}（板上欄；環形 q16={m.bank_q16} "
+              f"≡ {m.bank_deg_signed:+.1f}°） "
               f"fam={m.fam}（{m.fam_name}）幼刻度={'有' if m.minor_on else '冇'}"
               f"{col}｜[AG] rows 恆 ≥{m.band_rows_floor}")
         st = base(gear=4, uiSpeed=spd, steeringAngle=steer(steer_deg),
@@ -731,6 +734,7 @@ def _s172_gyro_demo_seq():
     # ⑤b §159 兜底格：**總線 rr=0（耳背）**＋舵角滿＋v=40 ⇒ 橫向由「舵角＋車速」頂上。
     #     呢格先係用家判詞③「20–30 km/h 轉彎完全冇反應」嘅收口證據欄：`er=` 有數、
     #     `bank=` 要頂到 ±1.5 G 顯示極；`er=0` 就係餵方接錯線（唔係環畫錯）。
+    #     §172b 板上已量到：`rr=0 er=90 lat=768 bank=-7041 fam=3 pitch=0`（見 tech-brief §8b）。
     yield from step(6.0, 40, steer_deg=360.0,
                     label="⑤b 兜底上位 v=40 rr=0 舵=+360")
     # ⑥ 用家參考圖嗰一档：160 km/h @ +1.35 G（rl=+41）⇒ pitch 未頂鉗、色＝紅

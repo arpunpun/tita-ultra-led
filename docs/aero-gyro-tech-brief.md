@@ -21,6 +21,9 @@
 > 真碼 host 鉗：`tools/gyro_ring_host.cpp`／`.sh`（直接編固件嗰兩檔本體，唔開第二份真相）。
 > §159「raw76 真值優先＋推算兜底」由 CyberStarfield 時代嘅 `src/NaviUI.cpp` 餵方段**繼承俾本模組**
 > （用家已板級簽收過，唔隨粒子流死）⇒ 見 §3.2／`el=` `er=` 兩欄。
+> **板級狀態**：`57e89de`（§172 重放後）已 `-charge` 映像 app-only 燒落板，`gyro_demo` 十格跑完，
+> 板上 `[AG]` 穩定態同 V2 鏡像**逐字一致**（含 ⑤b 兜底上位）⇒ 見 §8b；未收口嘅三條全部係
+> **用家目測判詞**（翻滾方向／工作點斜率／0 G 靜場），唔再係「冇板上數」。
 
 ---
 
@@ -219,8 +222,11 @@ host **閘⑥b** 用真碼食呢條鏈，六條子判詞全綠：冇兜底 == �
 `pitch` == 直接餵同一 tic（82 px）；淨橫向兜底推 `|bank|` 0→7041；兩軸獨立（`er=384` 而 `el` 唔郁）；
 退 D 後 `lvl/pitch/bank/el/er` 齊零。
 
-⚠ 呢條閘答唔到嘅嘢要講明：枱架注入嘅 raw76 幀本身帶 `rl/rr` ⇒ 兜底**構造上永遠唔會上位**，
-板級 `el=/er=` 只證「有真值時仲裁照讓位」。實車橫向總線有冇數仍未證（同 §177 對 `[CS]` 嗰句同口徑）。
+⚠ 呢條 host 閘答唔到嘅嘢要講明：佢只證「仲裁式本身啱」，唔證「板上有場會行到兜底」。
+**§172 已喺板上補咗呢一半**：`gyro_demo` ⑤b 格 deliberately 注入 `rr=0`＋舵 360°＋v=40 ⇒
+板上讀到 `rr=0 er=90 lat=768 bank=-7041`（見 §8b）⇒ 「總線冇數而環照郁」係**板級實數**。
+仍未證嘅淨低一條：**實車**橫向總線有冇數（即真車彎道嘅 `rr` 係咪常年近零 ⇒ 兜底幾時先需要出場），
+呢條同 §177 對 `[CS]` 嗰句同口徑：**唔准當實車總線有數**，要實車 log 先至答到。
 
 ---
 
@@ -320,11 +326,11 @@ struct AgCred { uint32_t fid; int16_t y0, y1; uint16_t bank_q16; int16_t pitch_p
 |---|---|
 | `rl=` `rr=` ⇄ `lon=` `lat=` | 四欄互相对帳 ⇒ 刻度 ÷30 啱唔啱睇 |
 | `el=` `er=` | §159 仲裁**輸出**（ tic 回乘，`eff*Q8()*15/128` ）：`el≈rl` ⇒ raw76 食住；`el` 同 `rl` 冇關 ⇒ 兜底頂上去，改 `AG_FB_MIN_Q8` 就睇呢兩欄（⚠ 回乘係向零截，讀到差 1 tic 屬表示法唔屬物理） |
-| `bank=` | 必須跟 **`rr=`**（橫向）連續爬；`pitch=` 必須跟 **`rl=`**（縱向）連續爬，**兩者唔准串線**（呢條就係本版主判詞） |
+| `bank=` | 必須跟 **`er=`**（仲裁**後**嘅橫向）連續爬；`pitch=` 必須跟 **`el=`** 連續爬，**兩者唔准串線**（呢條就係本版主判詞）。⚠ 唔好寫成「跟 `rr=`」：⑤b 已證總線 `rr=0` 而 `bank=-7041`，靠嘅係兜底 ⇒ 判詞食 `el/er` 先收得到口（`src/NaviUI.cpp` `[AG]` 嗰段註解同一口徑） |
 | `pitch=` 範圍 | 對住 `AG_DISP_CEIL_Q8·55/256 = ±82` 睇；唔對稱即 `ag_odd` 失效 |
 | `fam=` 0..3 | 「紅喺幾多 G 先至食到」睇呢欄同 `rl`／`rr` 嘅對照（0.95² 閘） |
-| `rows=` | ×0.06 ms（§131）＝本模組推送賬；構造下界 413 行 ≈ 24.8 ms |
-| `px=`（每秒 ÷ 幀率） | 每幀光柵嘗試格數＝光柵賬（host 端口先至有實數，板上係重量） |
+| `rows=` | ×0.06 ms（§131）＝本模組推送賬；構造下界 413 行 ≈ 24.8 ms（板上十格恆 413，見 §8b） |
+| `px=`（每秒 ÷ 幀率） | 每幀光柵嘗試格數＝光柵賬（板上係每秒格數，要除返幀率；host 先有逐幀實數 3,276.0 格/幀） |
 | `lvl=` `act=` | 淡入/淡出有冇 2 s 斜坡；退 D 之後 `lvl=` 必回 0 |
 
 **枱架行程**：`tools/inject_scenarios.py gyro_demo`（十格，`[gyro]` 判詞行）——
@@ -336,13 +342,58 @@ struct AgCred { uint32_t fid; int16_t y0, y1; uint16_t bank_q16; int16_t pitch_p
 每格預期值由 `_ag_expect()` **現算**（食 V2 嗰份 `AgGPMirror`），落筆色由
 `ag_frame_colors()` 現讀固件 LUT ⇒ 全檔唔准抄死數字。⚠ ⑨ 格結尾 +2.0 s 俾淡出跑完
 （`AG_LEVELS 16 ÷ AG_FADE_STEP_PER_S 8 = 2 s`），唔係「唔舍得等」。
-⚠ 跨格邊界會有一下 `pitch` 衝擊而預期值唔計：`Δv·849/dt` 係脈衝式餵方，
-`GM_SAMPLE_HOLD_MS 400` 之後先歸零（呢條屬形態帳，唔係錯判詞）。
+⚠ 「跨格邊界會有一下 `pitch` 衝擊而預期值唔計」呢句**喺板級唔成立**：`Δv·849/dt` 要
+`|raw_q8| < AG_FB_MIN_Q8` 先有資格上位，而本劇本每格都帶非零 raw ⇒ 真值構造上贏，邊界睇到嘅
+只有 EMA 追態（板上實數見 §10 #9）。要量呢下脈衝得另外排一格「`rl=0 rr=0` 而車速跳變」。
 `g_force_steps`（§149 年代個）照留，只把預期欄改食 `_ag_expect_q8()`（固件鉗 ±768）。
 
 **取證簿記閘**：`_EVID_DEMO_SCENARIOS` 已收 `gyro_demo`，`DEMO_EVID_TAGS` 對住 `("AG",)`，
 行鍵 `AG172_LINE_KEYS = (lon,lat,lvl,act,rl,rr,el,er,bank,pitch,fam,rows,px)`（十三欄）
 ⇒ 劇本跑完冇 `[AG]` 行／欄漏一格都係假綠（同 CF／BG 一套口徑）。
+
+---
+
+## 8b. 板上實數（2026-10-21，`esp32-s3-devkitc-1-charge` 映像，`gyro_demo` 十格跑完）
+
+口徑：下表每一格取**該格末段穩定態**嗰行 `[AG]`（跨格邊界嗰一下脈衝屬形態帳，見 §8 尾＋§10 #9）。
+「現算」欄係 `_ag_expect()` 經 V2 `AgGPMirror` 現場算出嘅預期，**唔係抄死** ⇒ 板上＝現算就係
+「固件同鏡像逐字一致」，唔使再靠對眼睇趨勢。
+
+| 格 | 板上 `[AG]` 穩定態 | 現算預期 | 判 |
+|---|---|---|---|
+| ① 淡入 v=8 rl0 rr0 | `lvl` 2→11→16，`el/er/bank/pitch/fam` 全 0，`rows=413` | 同 | G=0 唔憑空翻檔 ✓ |
+| ② 城市 0→60 rl=+4 | `el=3 er=0 bank=0 pitch=7 fam=0` | `pitch=+7`／青 | 細 G 讀到，色唔准翻 ✓ |
+| ③ tip-in rl=+17 | `el=16 pitch=31 fam=2` `bank=0` | `el=+16 pitch=+31 fam=2` | ✓ |
+| ④ 全油門 rl=+25 | `el=24 pitch=45 fam=2` `bank=0` | 同 | ✓ |
+| ⑤ 彎道 rr=+17 rl=0 | `er=16 bank=-2658 pitch=0 fam=2` | `er=+16 bank(環形q16)=62878 ≡ -2658 ≡ -14.6°` | 橫 G **只**翻盤 ✓ |
+| ⑤b 兜底 v=40 rr=**0** 舵+360 | `rr=0 er=90 lat=768 bank=-7041 pitch=0 fam=3` | `er=+90 bank=-7041 ≡ -38.7°`（±1.5 G 顯示極） | **§159 餵方板上上位** ✓ |
+| ⑥ 參考圖 v=160 rl=+41 | `el=40 pitch=74 fam=3 bank=0` | 同 | 1.35 G ⇒ 74 px＝1.35×55 ✓ |
+| ⑦ 回收 rl=−19 | `lon=-162 el=-18 pitch=-34 fam=1` | `el=-18`（鏡像照 C 向零截斷） | 綠＋低頭，同 ⑥ 分得開 ✓ |
+| ⑧ 超量程 rl=+127 | `el=90 lon=768 pitch=82 fam=3` | `pitch=+82 == rl+90 時嘅 +82` | 總線鉗 ±768q8 ＋顯示鉗齊食到 ✓ |
+| ⑨ 退 P | `lvl=0 act=0 rows=0 px=0` | self-erase | 殘影收口 ✓（`rows` 由 413 → 0） |
+
+兩條要講明嘅表示法（都唔係物理帳，但唔講就係假 MISMATCH）：
+- `bank=` 板上印 `bankQ16()` ＝ `(int16_t)` 折返嘅**有符最短角**，而環形原值係 0..65535
+  ⇒ 62878 ≡ −2658。`[gyro]` 預期欄同 V2 面板已改印板上嗰個形式（`ag_bank_disp_q16()`，
+  算式委派同一份，唔留第二條折返式）。
+- `el=`／`er=` 係 q8 **回乘 tic**：固件 `eff*Q8()*15/128` 係 C 向零截斷 ⇒ −19 tic 落 −18。
+  鏡像舊版用 Python `//`（floor）印咗 −19，差嗰一格係**預期欄寫錯方向**，已改做 `cdiv` 口徑，
+  並由 V2 selfcheck 新閘「§159 取整口徑」釘住（`q8=-162 ⇒ disp=-18`，負正對稱）。
+
+**冷場交棒（`[SWITCH]`，`src/main.cpp`）**：本輪兩行齊——
+`P>D first=69 bg=430 ag=1705`／`D>P first=0 bg=-1 ag=-1`。
+判詞：`first=69 ms` ⇒ 檔位邊緣到第一次 flush 冇阻塞；`ag=1705 ms` 係 `lvl` 0→16 全程
+（設計值 `AG_LEVELS 16 ÷ AG_FADE_STEP_PER_S 8 = 2.0 s`，實測 1.7 s ⇒ dt 累積同幀距鉗位食咗
+少少，形態吻合）。⚠ 呢個 1,705 ms 就係 §10 #8 嗰粒「AG 冇繼承 §173 對 CS 做過嘅淡入加敏」
+嘅板上實數——**量到咗，但「2 s 交棒算唔算慢」仍係用家手感判詞，唔准當已拍板**。
+`D>P` 兩欄 −1 係「唔適用」（退 P 唔等淡入／淡出唔入簿記），唔係量唔到。
+
+**成本账（板上）**：`rows=` 十格全程**恆 413**（0 G 都係 413，構造下界，唔會因形態變窄）
+⇒ ×0.06 ms（§131）＝**24.8 ms/推送**；`px=` 穩定態中位數 12.4–14.6 ×10⁴ 格/秒，
+除以 host 實測 3,276.0 格/幀 ⇒ **板上光柵節奏 ≈37–45 幀/秒**（推算，唔係直接量到：
+`-charge` 映像冇 `[FRAMESTAT] render p50`，要逐幀實數就轉 `-gyro-rdiag`）。
+⚠ ① 格 0 G 同 ④ 格 0.83 G 嘅 `px=` 冇差別 ⇒ **靜場照食全额光柵**（光柵係「每幀固定
+一條圓環＋24 條刻度＋7 級梯」，同 G 有冇數無關）；呢條就係 §10 #4「0 G 環係靜嘅」背後嘅成本真相。
 
 ---
 
@@ -384,7 +435,7 @@ struct AgCred { uint32_t fid; int16_t y0, y1; uint16_t bank_q16; int16_t pitch_p
 
 | 工具 | rc | 關鍵數 |
 |---|---|---|
-| `tools/hud_simulator_v2.py` | 0 | OK 行 **96**、MISMATCH 0；`ag_mirror_vs_firmware()` compared=**52**、bad=0、殭屍欄=0（豁免 `AG_FRAME_DT_MIN/MAX`）；§159 餵方鏡像 6 粒常數逐格對帳（`FB_LON_TIC_PER_MS 849`／`GM_*`／`FSD_STEER_CEIL_DEG 360`）；色表 counts **AG (5,65)／BG (5,51)／CF (2,32)** missing=[]；16 粒 env 斷言全過 |
+| `tools/hud_simulator_v2.py` | 0 | OK 行 **96**（§172b 補板級後 **97**，見 §8b 兩條表示法口徑）、MISMATCH 0；`ag_mirror_vs_firmware()` compared=**52**、bad=0、殭屍欄=0（豁免 `AG_FRAME_DT_MIN/MAX`）；§159 餵方鏡像 6 粒常數逐格對帳（`FB_LON_TIC_PER_MS 849`／`GM_*`／`FSD_STEER_CEIL_DEG 360`）；色表 counts **AG (5,65)／BG (5,51)／CF (2,32)** missing=[]；16 粒 env 斷言全過 |
 | `tools/inject_scenarios.py` | 0 | scenarios=**48** states=**4955** silent_ticks=537 fields_known=128；閘 ⑧「AG 鏡像常數」下限 35（實算 52）；閘 ⑦ 委托 V1 |
 | `tools/hud_simulator.py`（V1，被 V2 委托） | 0 | LED compared=84 三閘＋ltx 十三閘；`[cfg]` compared=**13**（§175 拆走 `chg=` 之後跟固件 printf 改口徑） |
 | `tools/gyro_ring_host.sh` | 0 | 20 條 PASS（含六條退場形態 ×2 面＋⑥b），見上面帳 |
@@ -417,24 +468,31 @@ struct AgCred { uint32_t fid; int16_t y0, y1; uint16_t bank_q16; int16_t pitch_p
    但视觉上要邊個由用家拍板。
 4. **0 G 巡航成個環係靜嘅**（姿態儀本職）⇒「想要動效」只可以靠加減速推俯仰，
    唔准喺呢度私自加第二條車速賬。呢條同 §0 根一直接冲突，要用家明確改口先至有得做。
-5. **未燒未枱架之前，上面所有 `rows=`／`px=` 係 host 模型數**；板上實數要重燒先攞到。
+5. ~~**未燒未枱架之前，上面所有 `rows=`／`px=` 係 host 模型數**~~ ⇒ **已收口**：`57e89de` 已燒板、
+   `gyro_demo` 十格跑完，板上穩定態同鏡像**逐字一致**（含 `bank=-2658`／`-7041`、`el=-18`、
+   `pitch=82`），`rows=` 恆 413、`px=` 12.4–14.6 ×10⁴ 格/秒，全部見 §8b。
+   ⚠ 唯留一條：**光柵「格/幀」板上係推算**（`px=` 係每秒格數，除以 host 3,276 格/幀先有幀率），
+   逐幀實數要轉 `-gyro-rdiag` 食 `[FRAMESTAT] render p50`。
 6. **V2 面板只鏡像形態、唔鏡像像素**：`tools/hud_web/lib/hud/sim/*.ts` 未做 AG 渲染
    （`render.ts` 只改咗檔頭嗰句「G 視覺改由 AeroGyro 姿態環承接」）⇒ 枱架目測以板上為準。
    紅線 8 其餘五檔（`docs/effects-by-gear.md`、`docs/fsd-carpet-tech-brief.md`、
    `naviui-spec-behavior.md`、README、`tools/fsd_bbox_sim.py`）已掃過：**冇 CS／粒子流殘字**，
    亦唔需要 AG 欄（呢五檔唔描述 D 檔背景場）。
-7. **§159 兜底喺板上從未上位**：枱架注入嘅 raw76 幀本身帶 `rl/rr` ⇒ 仲裁構造上永遠揀真值，
-   `el=/er=` 只證「有真值時照讓位」。實車橫向總線有冇數（即「彎道有冇反應」到底靠唔靠得住兜底）
-   仍未證，呢條同 §177 對 `[CS]` 嗰句同一口徑：**唔准當實車總線有數**。
-   判詞格＝`gyro_demo` ⑤b（注入幀淨縱向、橫向靠 `v²·tanδ/L` 餵），板上要睇 `rr=0` 而 `er≠0`。
+7. ~~**§159 兜底喺板上從未上位**~~ ⇒ **枱架層面已證**：⑤b 格 deliberately 注入 `rr=0`＋舵 360°＋v=40
+   ⇒ 板上 `rr=0 er=90 lat=768 bank=-7041 fam=3`（見 §8b）＝「總線冇數而環照郁」收口。
+   ⚠ 未答嘅淨返一half：**實車**橫向總線有冇數（真車彎道 `rr` 係咪常年近零 ⇒ 兜底幾時先需要出場）；
+   呢條唔係枱架問題，要實車 log。**唔准當實車總線有數**（同 §177 對 `[CS]` 嗰句同口徑）。
 8. **AG 冇繼承 §173 對 CS 做過嘅淡入加敏**（CS 8→32 級/秒 ⇒ 0.5 s；AG 照 `AG_FADE_STEP_PER_S 8`
    ×16 級＝**2.0 s**）⇒ `main.cpp` `[SWITCH]` 嗰格由 `cs=` 改名 `ag=` 之後，「交棒 delay 第三條
-   載體」呢條假設喺接手者身上**重新開返**。量法：冷場（`lvl=0`）切 D，讀 `[SWITCH] ag=` 嗰個 ms；
-   ⚠ §177 嗰手量到 147 ms 係「已喺 lvl=8 半場起步」，唔係 0→16 全程，**唔准直接引用做答案**。
-   抬到 32 與唔抬，要用家拍板（呢粒係手感，唔係 bug）。
-9. **跨格邊界嘅兜底脈衝未板上量**：`Δv·849/dt` 係脈衝式餵方，`GM_SAMPLE_HOLD_MS 400` 之後先歸零
-   ⇒ 兩格之間會有一下 `pitch` 衝擊而 `_ag_expect()` 唔計（inject 檔頭已登記呢條）。
-   判詞＝板上 `gyro_demo` 逐格邊界抽 `[AG]`，同現算值比只有嗰一下例外，先至算收口。
+   載體」呢條假設喺接手者身上**重新開返**。**板上已量到**：`[SWITCH] P>D first=69 bg=430 ag=1705`
+   ⇒ 0→16 全程 **1,705 ms**（設計 2.0 s，形態吻合；`first=69 ms` 話俾你知唔係推送阻塞，
+   慢就慢喺淡入斜率本身）。⚠ §177 嗰手量到 147 ms 係「已喺 lvl=8 半場起步」，唔係 0→16 全程，
+   **唔准直接引用做答案**。抬到 32 與唔抬，要用家拍板（呢粒係手感，唔係 bug）。
+9. **跨格邊界嘅兜底脈衝：本劇本構造上量唔到**（舊版寫法以為「板上抽一下先至收口」，
+   抽完發現唔得）。原因係仲裁本身：`Δv·849/dt` 只喺 `|raw_q8| < AG_FB_MIN_Q8` 先有資格上位，
+   而 `gyro_demo` 每一格都帶**非零 raw** ⇒ 邊界嗰一下脈衝構造上俾真值蓋住。
+   板上實數（⑤b→⑥ 首行 `lat=95 bank=-1741` ＝上格橫向 EMA 回落；⑥ `pitch 64→74` ＝追態）
+   全部係 **EMA 追態**，冇一格係 fb 脈衝 ⇒ 呢條要另外排一格「`rl=0 rr=0` 而車速跳變」先量得到。
 
 ## 10b. 建置實數（沙箱重砌＋對住 `origin/master` 逐粒歸因）
 
@@ -462,6 +520,10 @@ struct AgCred { uint32_t fid; int16_t y0, y1; uint16_t bank_q16; int16_t pitch_p
 沙箱內另外實測：`bash tools/gyro_ring_host.sh` rc=0（20 條 PASS＋帳逐字同 §9）、
 `hud_simulator --selfcheck`／`hud_simulator_v2 --selfcheck`／`inject_scenarios --selfcheck`
 全部 rc=0（compared=52、scenarios=48 states=4955 fields_known=128）、三粒 py `py_compile` OK。
+
+⚠ **§172b（板級對帳，2026-10-21）改動只喺工具＋文書，固件零改** ⇒ 上面三條 env 建置數照効，
+唔使重燒去「證明」數字冇變；工具側新增一條 selfcheck 閘（V2 OK 96→97），
+`gyro_ring_host.sh` 重跑照 rc=0／20 條 PASS／未收口 0 條。板上行程同實數見 §8b。
 
 ⚠ `-charge` 照砌係有原因嘅：§171 把 `ChargeEnergyField::haloR()` 連核心呼吸環一齊刪走，
 而 `[CF]` 判詞行嗰邊要同步拆 `halo=` 欄（`src/NaviUI.cpp`）⇒ 兩邊拆開 commit 就構造上編唔過
@@ -498,6 +560,12 @@ struct AgCred { uint32_t fid; int16_t y0, y1; uint16_t bank_q16; int16_t pitch_p
   `[g149]`／`[gyro]` 印出嘅「預期」就係錯判詞——呢條閘存在嘅理由就係唔准靠目測。
 - `_ag_expect_q8(raw)`（inject）＝`clampi(cdiv(raw·128, 15), −768, +768)`，食 V2 嗰份鏡像常數，
   唔准喺 inject 文案抄死「17 tic = 0.57 G」呢類第二份真相。
+- **取證欄表示法helpers**（`tools/hud_simulator_v2.py`，§172b 板級對帳補）：
+  `ag_tic_disp(q8)`＝固件 `[AG] el=/er=` 嗰條 `eff*Q8()*15/128`（C 向零截斷，算式委派 `cdiv`），
+  `ag_bank_disp_q16(bank)`＝固件 `bankQ16()` 嗰個 `(int16_t)` 折返；兩粒都只負責**印字**，
+  唔入物理路徑。存在嘅理由：板級實測 `rl=-19 ⇒ el=-18` 而舊鏡像印 −19、
+  板上 `bank=-2658` 而舊預期欄印環形 62878 ⇒ 用家要自己做折返就係判詞有handicap。
+  selfcheck「§159 取整口徑」釘住 `-162 ⇒ -18`＋正負對稱＋固件 printf 原文喺度。
 - `gyro_ring_host.cpp` 編**固件本體**（唔係抄本）⇒ 真碼十條閘（①–⑨ ＋ ⑥b）；
   `tools/host_stubs/esp_attr.h`
   只清 `DRAM_ATTR`，唔准喺呢度加任何 `-D` 改物理／幾何常數。

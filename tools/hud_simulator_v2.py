@@ -707,6 +707,20 @@ def ag_tier_index(top, tier):
 _AG_LUT_BY_FAM = ("s_lut_cyan", "s_lut_green", "s_lut_amber", "s_lut_red")
 
 
+def ag_tic_disp(q8):
+    """固件 `[AG] el=/er=` 欄嘅算式係 `eff*Q8() * 15 / 128` ⇒ C 整數除法**向零截斷**。
+    §172 枱架實測：rl=−19 ⇒ q8=−162 ⇒ 板上 −18，Python `//` floor 出 −19 ⇒ 差一格係
+    預期值寫错咗方向（唔係固件錯），故呢度照 C 口徑（取整規則用 `cdiv`，唔准開第二份）。"""
+    return cdiv(int(q8) * 15, 128)
+
+
+def ag_bank_disp_q16(bank_q16):
+    """固件 `AeroGyro::bankQ16()` ＝ `(int)(int16_t)s_bank_q16` ⇒ 板上 `[AG] bank=` 係**有符最短角**
+    （62878 ≡ −2658 ≡ −14.6°）。預期欄要同板上逐字對，唔准逼用家自己做 ±32768 折返。"""
+    a = int(bank_q16) & 0xFFFF
+    return a - 65536 if a >= 32768 else a
+
+
 def ag_frame_colors(level, fam):
     """回 (粗, 翼, 環) 三格色值；讀唔到表／level<1 ⇒ None（面板要講「讀唔到」，唔准當 0x0000）。
     ⚠ 四張表嘅**順序**呢度係鏡像；表名改咗就回 None，由面板講出嚟（唔准抄死色值頂數）。"""
@@ -1682,7 +1696,7 @@ class AppV2(v1.App):
         self.ag_lbls["g_lat"].configure(text=f"{m.g_lat:+.3f} G (q8={m.g_lat_q8})")
         # 仲裁欄：el/er 用 tic 講（同板上 [AG] 嗰兩欄同一份換算），fb 係餵方輸入
         self.ag_lbls["eff"].configure(
-            text=f"el={m.eff_lon_q8 * 15 // 128:+d} tic｜er={m.eff_lat_q8 * 15 // 128:+d} tic"
+            text=f"el={ag_tic_disp(m.eff_lon_q8):+d} tic｜er={ag_tic_disp(m.eff_lat_q8):+d} tic"
                  f"（閘 |raw|<AG_FB_MIN_Q8={AG_FB_MIN_Q8} 先食兜底）")
         self.ag_lbls["fb"].configure(
             text=f"fb_lon={self.ag_fb['lon']:+d}｜fb_lat={self.ag_fb['lat']:+d} tic"
@@ -1690,10 +1704,11 @@ class AppV2(v1.App):
         # 俯仰＝沿旋轉後豎軸平移嘅 px；顯示鉗 ±1.5 G 所以極值由常數派生（唔准抄死 82）
         self.ag_lbls["pitch"].configure(
             text=f"{m.pitch_px:+d} px（極 ±{m.pitch_max_px}＝±1.5 G 顯示鉗）")
-        # 翻滾＝成個刻度盤繞圓心旋轉；Q16 環形角同板上 [AG] bank= 同一份口徑
+        # 翻滾＝成個刻度盤繞圓心旋轉；**主欄照板上 `[AG] bank=` 嗰個有符最短角**
+        #   （固件 `bankQ16()` 做 `(int16_t)` 折返 ⇒ 62878 ≡ −2658），環形原值留喺括號做旁證
         self.ag_lbls["bank"].configure(
-            text=f"{m.bank_q16:5d} q16（{m.bank_deg_signed:+.1f}°，極 ±"
-                 f"{m.bank_max_q16 * 360.0 / 65536.0:.1f}°）")
+            text=f"{ag_bank_disp_q16(m.bank_q16):6d}（板上欄）＝{m.bank_q16:5d} q16 環形"
+                 f"｜{m.bank_deg_signed:+.1f}°，極 ±{m.bank_max_q16 * 360.0 / 65536.0:.1f}°")
         self.ag_lbls["fam"].configure(
             text=f"{m.fam} {m.fam_name}" + ("｜幼刻度未到有" if not m.minor_on else "｜幼刻度已有"))
         # 查表即色：色值**現讀固件四張 LUT**（本檔冇抄第二份），同 level/tier 一齊派生
@@ -2113,8 +2128,9 @@ def _v2_selfcheck() -> int:
         return mm
 
     def _q16_signed(a):
-        """固件 s_bank_q16 係 uint16 環形角；本閘只講「偏左定偏右」⇒ 折返 ±32768 講 signed。"""
-        return a - 65536 if a >= 32768 else a
+        """固件 s_bank_q16 係 uint16 環形角；本閘只講「偏左定偏右」⇒ 折返 ±32768 講 signed。
+        算式一律委派 `ag_bank_disp_q16()`（＝固件 `bankQ16()`），呢度唔留第二份折返。"""
+        return ag_bank_disp_q16(a)
 
     # 6) 俯仰：**只食縱 G**（1.0 G ⇒ 55 px，HTML pitchPx=g·55 逐字）＋奇函數對稱＋顯示鉗。
     #    ⚠ 「奇函數」呢條唔係审美：直接 `(disp·k)>>8` 因算術右移向下取整 ⇒ 負半邊多 1 格，
@@ -2235,6 +2251,14 @@ def _v2_selfcheck() -> int:
     check("固件仲裁欄喺度（|raw|>=AG_FB_MIN_Q8 逐軸兩條式；鏡像先至有根據）",
           n_fb_gate >= 2 and "s_eff_lon_q8 = " in ag_cpp and "s_fb_lon" in ag_cpp,
           f"AG_FB_MIN_Q8 出現 {n_fb_gate} 次")
+    # §172 枱架實測：rl=−19 ⇒ 板上 el=−18，而鏡像用 Python floor 印咗 −19 ⇒ 預期欄本身寫錯
+    #   （固件係 C 向零截斷）。呢條閘就係鎖住「el=/er= 兩欄嘅取整方向」，唔准再靠肉眼對。
+    q19n = clampi(cdiv(-19 * AG_ACCEL_NUM_Q8, AG_ACCEL_DEN), -AG_G_CEIL_Q8, AG_G_CEIL_Q8)
+    check("§159 取整口徑：el=/er= 欄照固件向零截斷（−19 tic ⇒ −18，唔係 floor 嘅 −19）",
+          ag_tic_disp(q19n) == -18 and ag_tic_disp(-q19n) == 18 and
+          "AeroGyro::effLonQ8() * 15 / 128" in (REPO_ROOT / "src" / "NaviUI.cpp")
+          .read_text(encoding="utf-8", errors="replace"),
+          f"q8={q19n} disp={ag_tic_disp(q19n)}")
     # 7b) 幾何偏序（全部由固件常數派生）：中央淨空 ⇒ 梯級構造上入唔到數字區；刻度由環向內生；
     #     三檔 tier 次序＝落筆次序「亮者先行」嘅根據（黑像素閘先到先得 ⇒ 次序錯就係讀感錯）。
     check("幾何偏序：中央淨空 < 翼內端 < 梯外端 < 地平線外端 < 圓盤閘",

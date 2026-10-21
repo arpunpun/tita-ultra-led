@@ -1173,10 +1173,13 @@ def fw_view(raw: dict, temp_mux: bool = False) -> dict:
     v["tpmsPressure"] = (f"{bar:.2f} bar" if 0 < p < TPMS_RAW_EXCLUSIVE else str(p),
                          f"輪={TPMS_WHEELS[loc]}｜0<raw<200 先收，×0.025 bar"
                          if loc <= TPMS_MAX_LOCATION else "⚠ location>3 ⇒ 固件唔收")
-    # G-Force／電機（codec 盲點破解段註解；HUD_AUX_BADGES=0 ⇒ 唔上屏）
+    # G-Force／電機（codec 盲點破解段註解）
+    # ⚠ 兩段唔同判詞：G 兩格係 §172 姿態環嘅**直接輸入**（食值唔食變化率），而電機四格
+    #   先至係 `HUD_AUX_BADGES=0` 嗰段「注入照送、唔上屏」。
     for k in ("accelLongitudinal", "accelLateral"):
         v[k] = (f"{raw.get(k, 0) / ACCEL_PER_G:+.2f} G",
-                f"raw/{ACCEL_PER_G} ≈ G（食變化率嘅取樣窗先會觸發）")
+                f"raw/{ACCEL_PER_G} ≈ G ⇒ §172 姿態環（HUD_AERO_GYRO，僅 -gyro/-charge 映像）"
+                "直接食呢兩格值；舊 GMeter「要食變化率先觸發」口徑已 §148 隨球標退場")
     for k, off, unit in (("frontPower", MOTOR_POWER_OFFSET, "kW"),
                          ("rearPower", MOTOR_POWER_OFFSET, "kW"),
                          ("frontTorque", MOTOR_TORQUE_OFFSET, "Nm"),
@@ -1860,7 +1863,8 @@ class App:
         self.slider(misc, "剎車溫度 brakeTemp raw（°C=raw-40）", "brakeTemp", 0, 1023)
 
         ttk.Label(misc, text="—— G-Force 動態傳感器（÷30≈0.X G）——").pack(anchor="w", pady=(8, 0))
-        # ★ 盲點破解（2026-10-10）：accelLongitudinal/Lateral 可用繪製 G-Force 球標
+        # ★ 盲點破解（2026-10-10）：accelLongitudinal/Lateral 而家係 §172 姿態環（AeroGyro）
+        #   嘅直接輸入（舊 G-Force 球標已 §148 撤回；兩粒閘預設 0 ⇒ 只有 -gyro/-charge 映像上屏）。
         self.slider(misc, "縱向 G-Force accelLongitudinal（signed，÷30≈G）",
                     "accelLongitudinal", -128, 127)
         self.slider(misc, "橫向 G-Force accelLateral（signed，÷30≈G）",
@@ -2676,7 +2680,8 @@ class App:
             self.stat_lbl.configure(text="揀咗串口先")
             return
         try:
-            self.sender = Sender(port, tpms_cfg=self.snapshot_tpms())
+            self.sender = Sender(port, tpms_cfg=self.snapshot_tpms(),
+                                 temp_cfg=self.snapshot_temp())
             # ⚠ 面板狀態要喺 start() 前落車：Sender.state 初始係 DEFAULTS，
             #   唔 push 嘅話 Connect 前掣嘅 preset 要等第一次拖控件先生效
             #   （頭幾幀會渲染 DEFAULTS，同面板顯示對唔住）。
@@ -3225,8 +3230,15 @@ class App:
             return
         now, last = self._log_at
         total = s.log_total
-        rate = (total - last) / (now - last) if now - last > 0.5 else None
-        self._log_at = (time.time(), total)
+        if total < last:
+            # 新 Sender（Disconnect→Connect）會將 log_total 歸零 ⇒ 旧水位之下嘅差值係負數，
+            #   印出「-10.0 行/秒」呢種構造上唔可能存在嘅讀數（幀距/節流判詞會照佢講嘢）。
+            #   重新起錨即可，呢一輪唔報速率。
+            self._log_at = (time.time(), total)
+            rate = None
+        else:
+            rate = (total - last) / (now - last) if now - last > 0.5 else None
+            self._log_at = (time.time(), total)
         rtxt = f"{rate:5.1f} 行/秒" if rate is not None else "  --/-- 行/秒"
         self.log_stat_lbl.configure(
             text=(f"板行累計 {total}｜buffer {len(s.log_lines)}（上限 {s.log_max_lines}）｜"
