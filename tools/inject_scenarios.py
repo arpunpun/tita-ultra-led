@@ -1115,8 +1115,8 @@ def _s168_radar_demo_seq():
     yield {"_cmd": "~BLE=burst", "_hold": int(6 * TICK)}
     yield {"_cmd": "~BLE=burst", "_hold": int(7 * TICK)}
     sweep_s = ((c["BG_R_OUT"] - 1) - c["BG_R_DATA_MIN"]) / c["BG_BURST_SPEED_PX_S"]
-    print(f"[bg168] ② 脈衝插隊 ×2（相隔 6 s，期間照唔注入；自動週期 "
-          f"{c['BG_BURST_PERIOD_MS']} ms ⇒ 就算唔落 cmd 每 5 s 都照樣有一波）")
+    print(f"[bg168] ② 脈衝插隊 ×2（相隔 6 s，期間照唔注入；⚠ **§181 起自動排程已停** ⇒ "
+          f"`BG_BURST_PERIOD_MS={c['BG_BURST_PERIOD_MS']}` 只係舊規格殘留，唔落 cmd 就**永遠冇波**）")
     print(f"[bg168]   預期：burst=1、r 由 {c['BG_R_DATA_MIN']}→{c['BG_R_OUT'] - 1} px"
           f"（{c['BG_BURST_SPEED_PX_S']} px/s ⇒ 成場掃一圈 ≈{sweep_s:.2f} s）、"
           f"掃到嘅粒閃白＋腫一格（激發窗 {c['BG_EXCITE_HOLD_MS']} ms，前緣 blip 共用）；"

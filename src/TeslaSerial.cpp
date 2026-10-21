@@ -99,6 +99,16 @@ static uint32_t s_lastNimbleScanMs = 0;
 static NimBLEClient* s_titaNimbleClient = nullptr;
 static NimBLEAddress s_targetNimbleAddress;
 static volatile bool s_pendingNimbleConnect = false;
+// §180 射頻擁有權兩粒取證＋決策欄（P→D 卡 20 秒呢单事故）：
+//   · `s_hasEverLinked`：本開機有冇收過**至少一個** raw76 幀。燈帶讓路閘要用佢做
+//     「枱架永遠冇車 ⇒ 唔准把燈帶餓死」嘅反證（2026-10-12 死鎖教訓同一條根：
+//     讓路閘一旦構造上永遠成立，隔籬條鏈就永遠唔會有人起掃描）。
+//   · `s_scanRefusedBusy`：車況鏈想掃、但射頻**物理上**俾人佔緊嘅次數。
+static bool     s_hasEverLinked = false;
+static uint32_t s_scanRefusedBusy = 0;
+static uint32_t s_scanRefusedLastLogMs = 0;
+// 「封包已靜」嘅唯一門檻（ms）：重連 watchdog 同燈帶讓路閘都食呢一粒，唔准各寫 3000。
+static constexpr uint32_t CAR_RX_STALE_MS = 3000;
 
 const char* const STOCK_TX_NAMES[] = {
     STOCK_TX_NAME_TITA,
@@ -682,6 +692,7 @@ void TeslaSerial::ingestRaw76(const uint8_t* data, size_t len) {
     s_car.lastUpdateMs = millis();
     m_lastSuccessPacketMs = millis();
     TESLA_BACKOFF_RESET();     // §178：食到一幀就證明射頻搵到嘢 ⇒ 階梯即刻返 2 s
+    s_hasEverLinked = true;    // §180：本開機收過至少一格 raw76 ⇒ 射頻歸車況鏈優先
     diagSetState(BLE_LINKED);
 
     // 檔位仲裁鏡像（同 raw76ApplyTo 逐值一致；Basis 標明判決來源，調試用）
@@ -848,9 +859,11 @@ void TeslaSerial::update() {
     // ==========================================================================
     if (m_bootConnectPending && !s_car.isLinked) {
         m_bootConnectPending = false;
-        m_lastReconnectAttemptMs = now;
         Serial.println("[TeslaSerial] Initial connect attempt (post-boot, non-blocking setup)...");
-        startNimBleFallbackScan();
+        // §180：開機第一輪都唔准「假起掃」⇒ 射頻俾人佔（例如 LED 開機即掃）時回滾戳，
+        //   交俾下面嘅 watchdog 分支下一拍即刻再試（`>2000 ms` 條件即時成立）。
+        if (startNimBleFallbackScan()) m_lastReconnectAttemptMs = now;
+        else                            m_lastReconnectAttemptMs = 0;
         return;
     }
 
@@ -863,13 +876,23 @@ void TeslaSerial::update() {
         || (!s_car.isLinked
             && now - m_lastReconnectAttemptMs > TESLA_SCAN_GAP_MS())) {
         m_forceReconnect = false;
-        m_lastReconnectAttemptMs = now;
         if (forceAttempt
-            || hud_elapsed_ms(m_lastSuccessPacketMs, now) > 3000) {
-            Serial.printf("[TeslaSerial] Reconnect attempt (%s)...\n",
-                          forceAttempt ? "manual ~R" : "watchdog");
-            if (forceAttempt) TESLA_BACKOFF_RESET();   // ~R ⇒ 由最快嗰格重新上船
-            startNimBleFallbackScan();
+            || hud_elapsed_ms(m_lastSuccessPacketMs, now) >= CAR_RX_STALE_MS) {
+            // 「嘗試」一行做 1 Hz 節流：§180 之後唔食戳嘅拒絕會每拍（10 ms）返嚟，
+            //   無節流就係刷屏（而刷屏本身喺 taskReadSerial 入面係真嘅阻塞成本）。
+            static uint32_t s_attempt_log_ms = 0;
+            if (forceAttempt || (uint32_t)(now - s_attempt_log_ms) >= 1000u) {
+                s_attempt_log_ms = now;
+                Serial.printf("[TeslaSerial] Reconnect attempt (%s)...\n",
+                              forceAttempt ? "manual ~R" : "watchdog");
+            }
+            if (forceAttempt) TESLA_BACKOFF_RESET();   // §178：~R ⇒ 由最快嗰格重新上船
+            // ★ §180：節拍戳只喺「窗真開咗」先寫。回 false＝「而家未輪到」，
+            //   唔係「呢次嘗試用咗」（§25⑤）⇒ 唔食戳，下一拍（10 ms）即刻再試，
+            //   射頻一空出嚟就有人起掃，唔使再等成 2 s／成個燈帶窗。
+            //   ⚠ 呢格唔食戳**唔等於**繞過 §178 退避：真正嘅「最快相隔」喺
+            //   startNimBleFallbackScan() 入面食 `TESLA_SCAN_GAP_MS()`，階梯照舊有效。
+            if (startNimBleFallbackScan()) m_lastReconnectAttemptMs = now;
         }
     }
 }
@@ -914,32 +937,88 @@ void TeslaSerial::addScanDiag(const char* name, const char* mac, int16_t rssi, b
 //   `new TITAAdvertisedDeviceCallbacks()` 而 deleteCallbacks=false ⇒ 每 2 秒漏一粒。
 static TITAAdvertisedDeviceCallbacks s_titaScanCallbacks;
 
-void TeslaSerial::startNimBleFallbackScan() {
-    if (s_radioPaused) return;          // §124：config mode 唔碰 BLE 棧
-    if (s_nimbleClientConnected || s_nimbleClientConnecting) return;
-
-    uint32_t now = millis();
-    const uint32_t gap_ms = TESLA_SCAN_GAP_MS();   // §178：同重連引擎同一粒數
-    if (now - s_lastNimbleScanMs < gap_ms) return;
-    s_lastNimbleScanMs = now;
+// §180：回傳「有冇真起咗掃描窗」，呼叫端（重連引擎）只准喺 true 先食節拍戳。
+//   ⚠ 舊寫法係**先食戳、後 start()**：`pScan->start()` 喺「射頻已經俾人掃緊」時
+//     回 EALREADY ⇒ NimBLE 只清重複_cache_、**唔會重新計時長**（NimBLEScan.cpp:361-364），
+//     即「掃描窗根本没開」；但節拍戳已經俾食咗，而 `setAdvertisedDeviceCallbacks`
+//     已經把單例嘅 callback 搶咗過嚟（隔籬嗰邊掃緊卻食住我哋嘅 callback ⇒ 佢睇唔到
+//     自己嘅候選）。實車形態：燈帶掃描窗 10 s ⇒ 車況鏈最多連輸 5 輪＝**十幾秒零掃描**，
+//     正正對住用家報嘅「P→D 有時卡 20 秒」。
+//   ⇒ 兩條紀律：① 射頻物理俾人佔 ⇒ **直接企返**，唔准食戳、唔准改 callback；
+//     ② 未輪到 ≠ 用咗（§25⑤ 反向 throttling 同一條規）。
+//   §178 退避照守：呢度個「最快相隔」一定要食 `TESLA_SCAN_GAP_MS()`（同重連引擎
+//     嗰道同一粒數），唔准写死 2000 ⇒ 寫死就係第二份真相，熄屏退避構造上食唔到。
+bool TeslaSerial::startNimBleFallbackScan() {
+    if (s_radioPaused) return false;      // §124：config mode 唔碰 BLE 棧
+    if (s_nimbleClientConnected || s_nimbleClientConnecting) return false;
 
     if (!NimBLEDevice::getInitialized()) {
         NimBLEDevice::init("TITA-HUD-NAVI");
         NimBLEDevice::setMTU(512);
     }
+    NimBLEScan* pScan = NimBLEDevice::getScan();
+    if (pScan == nullptr) return false;
+
+    const uint32_t now = millis();
+    if (pScan->isScanning()) {            // 閘 ⓪：射頻真俾人佔（LED 窗／上一輪未收）
+        s_scanRefusedBusy++;
+        if (now - s_scanRefusedLastLogMs >= 1000) {   // 1 Hz 節流，閒時零流量
+            s_scanRefusedLastLogMs = now;
+            Serial.printf("[RADIO] car-scan 讓路：射頻被佔 ref=%u ever=%d pktgap=%ums\n",
+                          (unsigned)s_scanRefusedBusy, s_hasEverLinked ? 1 : 0,
+                          (unsigned)(m_lastSuccessPacketMs ?
+                                     hud_elapsed_ms(m_lastSuccessPacketMs, now) : 0u));
+        }
+        return false;
+    }
+    // §178＋§180 合併點：呢道入口節流一定要食 `TESLA_SCAN_GAP_MS()`（同重連引擎
+    //   :877 嗰道同一粒數）——寫死 2000 就係第二份「最快相隔」，熄屏退避喺呢度食唔到。
+    //   ⚠ 變數名照留 `gap_ms`：`tools/hud_simulator_v2.py` 條 §178 結構閘係逐字食
+    //   「`const uint32_t gap_ms = TESLA_SCAN_GAP_MS();`＋`s_lastNimbleScanMs < gap_ms`」，
+    //   改咗先至令到舊閘假紅（鐵律 8：固件改口徑要同鏡像一齊改，呢度冇必要改）。
+    const uint32_t gap_ms = TESLA_SCAN_GAP_MS();
+    if (now - s_lastNimbleScanMs < gap_ms) return false;
+    s_lastNimbleScanMs = now;             // ★ 只有「而家真起掃」先至食得到節拍戳
 
     diagSetState(BLE_SCANNING);
     // §178：真起咗一輪先升格（唔係「打算起」）⇒ 未連線期間先 2 s、再 4/8/10 s；
     //   食到一幀或退避解除會由 TESLA_BACKOFF_RESET()／teslaSetRadioBackoff() 歸零。
     TESLA_BACKOFF_STEP_UP();
     Serial.println("[TeslaBleHost] Native NimBLE active scanning for 'TITA' transmitter (3s)...");
-    NimBLEScan* pScan = NimBLEDevice::getScan();
     pScan->setAdvertisedDeviceCallbacks(&s_titaScanCallbacks, false);
     pScan->setActiveScan(true);
     pScan->setInterval(160);   // 100 ms (unit 0.625 ms)
     pScan->setWindow(80);      // 50 ms
-    pScan->start(3, nullptr, false);
+    // §180：`start()` 失敗（EBUSY／host reset）都唔准當成功 ⇒ 戳已經食咗係事實，
+    //   但至少 [RADIO] 有一行講緊「呢輪冇窗」。
+    const bool started = pScan->start(3, nullptr, false);
+    if (!started) Serial.println("[RADIO] car-scan start() 失敗（呢輪冇掃描窗）");
+    return started;
 }
+
+// §180 射頻擁有權查詢（燈帶讓路閘＋`[GEARLAG]` 取證都用呢一份真相，唔准各砌一套）：
+//   「車況鏈**而家**需唔需要射頻」＝冇連線／冇連線中 ＋ 有幀要等（本開機收過 raw76）
+//   ＋ 封包已靜 ≥ CAR_RX_STALE_MS。三個消費者食同一個答案，先至唔會出現
+//   「LED 以為空閒、車況鏈其實喺等」呢類分岔（§25⑦ 形態）。
+//   ⚠ 刻意唔用 `s_car.isLinked` 做判據：呢格要 12 s 無封包先翻 false（上面「監聽超時」
+//     嗰條），而让路要喺封包一靜落嚟就生效——差嗰 9 秒正正係用家報嘅「卡咗先至郁」。
+bool TeslaSerial::carLinkWantsRadio() {
+    if (s_radioPaused) return false;
+    // 連線中／已連 ⇒ 車況鏈而家唔需要「額外」個射頻窗（佢已經攞住咗）。
+    if (s_nimbleClientConnected || s_nimbleClientConnecting) return false;
+    // 掃描命中、等住喺 taskReadSerial 執行 connect ⇒ 射頻一定唔准俾第二家食。
+    if (s_pendingNimbleConnect) return true;
+    // 枱架逃生口：本開機從未收過 raw76 ⇒ 車況鏈構造上冇嘢要連，唔准霸住射頻
+    //   （2026-10-12 死鎖教訓：否則燈帶永遠唔會有人起掃描）。
+    if (!s_hasEverLinked) return false;
+    // ★ 判據用「**封包有冇靜**」而唔係「GATT 有冇連」：USB 信封注入（`A5A55A`）同
+    //   BLE notify 行同一條 `ingestRaw76`，注入中照樣有 fresh 幀 ⇒ 車況鏈唔使射頻，
+    //   燈帶應該可以继续掃。門檻食**同一粒** CAR_RX_STALE_MS（重連 watchdog 用嗰粒），
+    //   唔准兩邊各寫一份 3000 ⇒ 兩份「封包已靜」定義迟早分岔。
+    return hud_elapsed_ms(m_lastSuccessPacketMs, millis()) >= CAR_RX_STALE_MS;
+}
+
+bool TeslaSerial::hasEverLinked() { return s_hasEverLinked; }
 
 // ============================================================================
 // §151 被動觀察窗（P 檔星系雷達用）——射頻擁有權仍然只有一份
