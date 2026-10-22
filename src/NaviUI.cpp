@@ -824,6 +824,17 @@ static void heading_update_position(lv_obj_t* obj, uint16_t heading)
 // §138：訊號衛生閘＝實測 lock-to-lock 全行程 ±360°。佢**唔參與彎度計算**（斜率照食
 //   FSD_PRACTICAL_LOCK_DEG），只防 corrupt／超程舵角把光毯彎到反轉（90° 以上開始倒卷）。
 #define FSD_STEER_CEIL_DEG 360.0f
+// §182 對照旋鈕 `HUD_FSD_AA`（用家「先做零 AA 對照格」）：**只作用喺光柵化邊**，
+//  唔食段數——`FSD_SAMPLES` 無論旗標都係 24，所以兩條映像嘅**幾何折角完全一樣**，
+//  得返「亞像素交會＋邊線羽化＋PAD」係變數。判詞口徑：若對照格已經唔見折角、
+//  而斜邊仍有 1 px 階梯 ⇒ 階梯屬光柵、收益喺 AA 嗰一半；若兩格斜邊一樣靚 ⇒
+//  折角先係主因，羽化係多付嘅成本，要返去削（連 `FSD_BB_PAD` 一齊退回 3）。
+//  ⚠ 呢條旗標唔係功能開關，係**計量儀器**：A/B 收完就要連 env 一齊拆，唔准留做
+//    「出貨可選 AA」（兩條路徑留倉就係第二份真相，§179 常量歸一嗰條紀律）。
+//  定義一定要喺所有食佢嘅 `#if` **之前**（編譯期求值，唔係連結期）。
+#ifndef HUD_FSD_AA
+#define HUD_FSD_AA 1
+#endif
 static lv_point_t s_fsd_pts_c[FSD_SAMPLES + 1];
 static lv_point_t s_fsd_pts_l[FSD_SAMPLES + 1];
 static lv_point_t s_fsd_pts_r[FSD_SAMPLES + 1];
@@ -831,11 +842,16 @@ static lv_point_t s_fsd_pts_r[FSD_SAMPLES + 1];
 //  （標尺端點、箭嘴錨點、`s_fsd_geom_bb` 全部食佢哋，口徑一字冇改），掃描線另外
 //  食呢份 Q8 ⇒ 頂點唔使先 snap 落整格再算交會（舊口徑有兩次量化：頂點一次、跨欄
 //  一次，斜邊就係咁執到 1 px 階梯）。成本：(FSD_SAMPLES+1)×2×8 B = 400 B .bss。
+//  ⚠ 成份緩衝只喺 `HUD_FSD_AA=1` 存在（對照格要連呢 400 B 都退返，唔准留一份冇人食嘅真相）。
+#if HUD_FSD_AA
 static int32_t s_fsd_edge_q8[2][FSD_SAMPLES + 1][2];   // [0]=左 [1]=右，[i][0]=x_q8 [i][1]=y_q8
+#endif
 // §182：光毯幾何外接矩形餘裕（`s_fsd_geom_bb` 外扩量，見 `updateFsdGeometry` 末段）。
 //  3（§129 口徑）＋ 2（邊線羽化 taps）＝ 5。呢個數同時係「局部清零／弄污面積」嘅上限，
 //  所以唔准隨意加寬；改佢一定要同改 `tools/fsd_bbox_sim.py` 嘅 PAD。
-static const int16_t FSD_BB_PAD = 5;
+//  ⚠ PAD 跟住 AA 而唔係獨立旋鈕：taps 畫到邊、餘裕就要收到邊（少一格就係 §140b 形態
+//    殘影）。`HUD_FSD_AA=0` ⇒ 冇 taps ⇒ 照舊 3。
+static const int16_t FSD_BB_PAD = HUD_FSD_AA ? 5 : 3;
 static lv_point_t s_fsd_cross_pts[5][2];
 // 尾部箭嘴錨點（一層加大 V 形）。
 //  [0]=頂、[1]/[2]=兩翼（單層加大翼長＋張角）。
@@ -1823,12 +1839,14 @@ static void updateFsdGeometry(float steeringAngleDeg, bool isR) {
         s_fsd_pts_l[i].y = (lv_coord_t)roundf(cy + halfW * ny);
         s_fsd_pts_r[i].x = (lv_coord_t)roundf(cx - halfW * nx);
         s_fsd_pts_r[i].y = (lv_coord_t)roundf(cy - halfW * ny);
+#if HUD_FSD_AA
         // §182：同一對浮點數，另外存一份未 snap 嘅 Q8 俾掃描線用（lroundf 只喺呢度
         //   行一次，之後成條光柵化迴圈全部整數運算）。
         s_fsd_edge_q8[0][i][0] = (int32_t)lroundf((cx + halfW * nx) * 256.0f);
         s_fsd_edge_q8[0][i][1] = (int32_t)lroundf((cy + halfW * ny) * 256.0f);
         s_fsd_edge_q8[1][i][0] = (int32_t)lroundf((cx - halfW * nx) * 256.0f);
         s_fsd_edge_q8[1][i][1] = (int32_t)lroundf((cy - halfW * ny) * 256.0f);
+#endif
     }
 
     // 5 道橫向距離標尺
@@ -2260,6 +2278,23 @@ static inline void fsd_q8_of(const lv_point_t* p, int32_t out[2]) {
     out[1] = (int32_t)p->y << 8;
 }
 
+// §182 帶緣頂點取樣（對照旋鈕唯一落刀點）：AA 開 ⇒ 食未 snap 嘅 Q8；AA 熄 ⇒ 由整數
+//   `s_fsd_pts_l/r[]` 乘返 256 ⇒ 頂點全部企喺整格中心，跨欄規則唔郁 ⇒ 等同「舊映像＋24 段」。
+//   ⚠ 誠實帳：旧 `fsd_cv_poly` 用 float 交會、本路用整數除法，兩者最多差 1/256 px；
+//     只有當交會正好落喺「像素中心 ±0.5」邊界嗰一刻先會揀唔同格，構造上極少見，
+//     但**唔准當已證** ⇒ 判詞以目視＋`[FSD86] clip=` 對帳為準，唔准引用「逐位元相同」。
+//   ⚠ 呢度唔准再加第三份口徑（例如「AA 熄但保留半格偏移」）——對照組嘅價值就喺
+//     「除咗 AA，其他一個 bit 冇改」。
+static inline void fsd_edge_get(int side, int i, int32_t out[2]) {
+#if HUD_FSD_AA
+    out[0] = s_fsd_edge_q8[side][i][0];
+    out[1] = s_fsd_edge_q8[side][i][1];
+#else
+    const lv_point_t* p = (side == 0) ? &s_fsd_pts_l[i] : &s_fsd_pts_r[i];
+    fsd_q8_of(p, out);
+#endif
+}
+
 // 寬度 w 嘅「線」⇒ 垂直偏移組成嘅窄四邊形；端頭各沿方向延長 1 px 近似圓帽。
 //   §182：四隻角唔再 `lroundf` 落整格（舊口徑呢度係第三層量化），改留 Q8；
 //   f60/f25 非空 ⇒ 兩側補 2 px 預乘實色羽化帶（只俾兩條霓虹邊線用，見呼叫端）。
@@ -2340,15 +2375,15 @@ static void fsd_canvas_render(void) {
     fsd_dither_lut((uint8_t)carpet_r8, (uint8_t)carpet_g8, (uint8_t)carpet_b8, carpet_lut);
 
     for (int i = 0; i < FSD_SAMPLES; i++) {           // 1. 底帶：FSD_SAMPLES 個逐段凸梯形（§182＝24）
-        // §182：底帶食 Q8 邊界（唔使再先 snap 落整格），跨欄規則同一條 ⇒ 像素集合同
-        //   舊口徑一致；羽化只加喺第 2 組（霓虹邊線），因為底帶 opa 只得 80/110，
-        //   佢嘅 1 px 階梯本身睇唔見，而且永远畀 3 px 邊線蓋住。
-        fsd_qquad_t quad = {
-            { s_fsd_edge_q8[0][i][0],      s_fsd_edge_q8[0][i][1] },
-            { s_fsd_edge_q8[1][i][0],      s_fsd_edge_q8[1][i][1] },
-            { s_fsd_edge_q8[1][i + 1][0],  s_fsd_edge_q8[1][i + 1][1] },
-            { s_fsd_edge_q8[0][i + 1][0],  s_fsd_edge_q8[0][i + 1][1] },
-        };
+        // §182：底帶頂點經 `fsd_edge_get()` 攞（AA 開＝未 snap 嘅 Q8；AA 熄＝整數頂點 ×256
+        //   ＝舊口徑），跨欄規則同一條 ⇒ 像素集合對照格可逐格對帳。羽化只加喺第 2 組
+        //   （霓虹邊線），因為底帶 opa 只得 80/110，佢嘅 1 px 階梯本身睇唔見，
+        //   而且永远畀 3 px 邊線蓋住。
+        fsd_qquad_t quad;
+        fsd_edge_get(0, i, quad[0]);
+        fsd_edge_get(1, i, quad[1]);
+        fsd_edge_get(1, i + 1, quad[2]);
+        fsd_edge_get(0, i + 1, quad[3]);
         fsd_cv_band_q8(quad, carpet_lut,
                        (uint8_t)scale_opa(seg_opa(opa_near, opa_far, i)));
     }
@@ -2366,12 +2401,18 @@ static void fsd_canvas_render(void) {
     //   （AeroGyro／GalaxyRadar／ChargeField）嘅黑像素先寫閘自動喺光毯邊界讓路。
     //   每段重建一對 LUT（2×64 格）因為 a 逐段遞淡——呢度係本次主要新增成本，
     //   實數要睇 `[FSD86] edge=`（估算 +0.2~0.5 ms／次光柵化，未量）。
+    //   ⚠ 對照格（`HUD_FSD_AA=0`）：兩份 LUT 連同三次除法和成個預乘迴圈一齊拆，
+    //     呼叫端傳 `nullptr` ⇒ `fsd_cv_poly_q8` 行到 `if (f60 == nullptr) continue`
+    //     就收筆，跨欄以外一格像素都唔會落筆（呢條係「零羽化」嘅證據線，唔准留半成品）。
+#if HUD_FSD_AA
     const uint8_t edge_r8 = (uint8_t)((edge_col.ch.red * 255u + 15u) / 31u);
     const uint8_t edge_g8 = (uint8_t)((edge_col.ch.green * 255u + 31u) / 63u);
     const uint8_t edge_b8 = (uint8_t)((edge_col.ch.blue * 255u + 15u) / 31u);
     uint16_t fe60[64], fe25[64];
+#endif
     for (int i = 0; i < FSD_SAMPLES; i++) {           // 2. 兩側霓虹邊線（寬 3）
         const uint16_t a = scale_opa(seg_opa(edge_near, edge_far, i));
+#if HUD_FSD_AA
         const uint8_t pr = (uint8_t)((uint32_t)edge_r8 * a / 255u);   // 預乘落純黑
         const uint8_t pg = (uint8_t)((uint32_t)edge_g8 * a / 255u);
         const uint8_t pb = (uint8_t)((uint32_t)edge_b8 * a / 255u);
@@ -2381,8 +2422,19 @@ static void fsd_canvas_render(void) {
         fsd_feather_lut((uint8_t)((uint32_t)pr * 25u / 100u),
                         (uint8_t)((uint32_t)pg * 25u / 100u),
                         (uint8_t)((uint32_t)pb * 25u / 100u), fe25);
-        fsd_cv_line_q8(s_fsd_edge_q8[0][i], s_fsd_edge_q8[0][i + 1], 3, edge_col, a, fe60, fe25);
-        fsd_cv_line_q8(s_fsd_edge_q8[1][i], s_fsd_edge_q8[1][i + 1], 3, edge_col, a, fe60, fe25);
+        const uint16_t* const f60 = fe60;
+        const uint16_t* const f25 = fe25;
+#else
+        const uint16_t* const f60 = nullptr;
+        const uint16_t* const f25 = nullptr;
+#endif
+        int32_t p0[2], p1[2];
+        fsd_edge_get(0, i, p0);
+        fsd_edge_get(0, i + 1, p1);
+        fsd_cv_line_q8(p0, p1, 3, edge_col, a, f60, f25);
+        fsd_edge_get(1, i, p0);
+        fsd_edge_get(1, i + 1, p1);
+        fsd_cv_line_q8(p0, p1, 3, edge_col, a, f60, f25);
     }
 #if HUD_DEBUG_UI
     t86_b = micros() - t86_t0;

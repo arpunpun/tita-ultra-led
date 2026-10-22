@@ -77,6 +77,8 @@ bool show_fsd = (car.gear == 'R')                                   // R 檔恆�
 
 ⚠ **羽化用「預乘實色」唔係風格選擇，係直寫模組咬合契約**：`fsd_feather_lut()` 出 64 相位 RGB565 表、`fsd_cv_px_solid()` 以 **alpha=255** 直寫（唔讀 dst、唔靠全屏 RMW 混合），且全零時把最強通道 LSB 抬返 1 ⇒ 羽化每一格必然 `!= 0x0000`。點解：`AeroGyro.cpp:136`／`BleGalaxyRadar.cpp:521`／`ChargeEnergyField.cpp:243` 全部係 `if (*px == 0) *px = col;`，而複寫次序（`main.cpp:1071-1094`）係 **LVGL 先複寫、直寫模組後落筆** ⇒ 只要羽化某一格量化返 `0x0000`，光毯斜邊就會俾底層粒子啃走一格。取捨要登記：呢 2 px 外環係**實色遮罩**而唔係真透射，背景亮時睇落係「暗一圈」而唔係「半透明」——呢條係用家明文指定嘅口徑（換取唔撞 §7 紅線同直寫閘穩定性）。
 
+⚠ **對照旋鈕 `HUD_FSD_AA`（計量儀器，唔係功能開關；2026-10-22 用家「先做零 AA 對照格」）**：上面第 2＋3 件事（Q8 頂點來源＋羽化 LUT）同 §4.4 嘅 `FSD_BB_PAD` 全部由呢一條**編譯期**旗標驅動，`=0` 時 `s_fsd_edge_q8[]` 整份唔存在（連 400 B .bss）、`updateFsdGeometry` 唔填表、兩條邊線以 `nullptr` 呼叫 ⇒ `fsd_cv_poly_q8` 喺跨欄之後即刻收筆、PAD 退回 3。**唯一样冇改嘅係段數**：`FSD_SAMPLES` 無論旗標都係 24，死區／插值／節流／讓幀／標尺／箭嘴一字冇改 ⇒ 對照格同出貨格嘅**幾何折角逐格相同**，用嚟分「流暢度改善邊部分屬段數、邊部分屬羽化」。落刀點集中喺 `fsd_edge_get()` 一粒 getter ＋呼叫端兩處 `#if`，唔准開第三份口徑（例如「AA 熄但保留半格偏移」——對照組嘅價值就喺除咗 AA 其他一個 bit 冇改）。具名 env `esp32-s3-devkitc-1-fsd-noaa`（同 default 得一個變數 `-DHUD_FSD_AA=0`）。⚠ **A/B 收完就要連 flag＋env 一齊拆走**：兩條光柵化路徑留倉＝第二份真相，屬 §179 常量歸一紀律明令禁止嘅形態，亦唔准當「出貨可選 AA」。
+
 `fsd_canvas_render`（順序同舊 cb 完全對齊；函數行號會漂移，錨點用符號名）：
 
 | 圖元 | 寬 | 近端色 | opa 近→遠（未乘全域 fade） |
@@ -148,11 +150,13 @@ bool show_fsd = (car.gear == 'R')                                   // R 檔恆�
 
 **§182 抗鋸齒收數點睇**（本次唯一有物理意義嘅性能帳）：`[FSD86] edge=`（邊線組累計 ms——羽化 LUT ＋ 48 條呼叫全部掛喺呢格，估算 +0.2~0.5 ms／次光柵化，**未量**）、`clip=`（羽化會令實畫 kpx 微升）、`bb/bbpx`（應同 `python3 tools/fsd_bbox_sim.py` 最壞幀 **148,188 px／68.2%** 對帳，偏幾個 px 即公式抄錯／PAD 漂移）；成幀側睇 `[FLUSH_STAT] t_max` 同 `[UI] p=`。⚠ 有兩個方向性陷阱：①「唔卡」唔等於「冇鋸齒」，反之段數加倍喺本環境構造上換唔到 fps（成本綁面積），所以**性能同外觀要用唔同兩格判**；②羽化做冇做，`[FSD86]` 睇唔到，只能實車目視 ⇒ 效果判詞照用家口徑**一格一停**（舵角 0／30／90／180／260／360 逐格睇斜邊同折角）。
 
+**⚠ 上述②「只能實車目視」而家有多一條對照路**（2026-10-22 用家拍板「先做零 AA 對照格」）：烧 `esp32-s3-devkitc-1-fsd-noaa`（`-DHUD_FSD_AA=0`）同 default **各跑同一條 `carpet_sweep_d`／`carpet_sweep_r`／`carpet_tail_s138`**，兩邊得「AA 有冇」一個變數。構造性預期（可用来證旗標有冇食落去，唔使等目視）：對照格 `bbpx` 應該落返 **~147,256 px／67.8%**（`fsd_bbox_sim` 已算：24 段＋PAD3 同 12 段＋PAD3 逐字相同）、`edge=` 應該**細過** default（冇每段一對 LUT＋冇 taps）。兩個數只要有一格對唔上 ⇒ 旗標冇生效，目視判詞作廢。兩段目視判詞之後：若對照格斜邊仍有 1 px 階梯 ⇒ 收益屬 AA；若兩格一樣靚 ⇒ 折角先係主因，連 PAD 一齊退回 3 並把 flag／env 拆走（§11 第 8 條）。
+
 ---
 
 ## 9. 模拟器與文件鏡像（治理 §10：數值必須兩邊逐字一致）
 
-- **Web 模拟器**：`tools/hud_web/lib/hud/sim/fsd.ts` 係光毯**幾何／時序**嘅逐行鏡像（顯示閘、fade、死區、插值、退避、讓一幀、圖元參數全部同常數）。`drive.ts` 透過 `fsdOpa()` 食「光毯喺唔喺屏」閘（單位錨／Tile 口徑）。SVG 用單條 path fill（canvas/SVG 支援非凸，唔使拆梯形）。⚠ **鏡像有結構性天花板**：SVG 有原生 AA ⇒ 模擬器**永遠睇唔到**固件嗰 1 px 階梯／Q8 效果。所以 §182 本次只同步咗 `FSD_SAMPLES`／標尺 `FSD_X_IDX_FIRST`／箭嘴 `FSD_ARROW_MIN_IDX` 三格常數，羽化同 Q8 **喺模擬器構造上無法驗證**；模擬器綠 ≠ 實機綠，抗鋸齒判詞必須落實車。
+- **Web 模拟器**：`tools/hud_web/lib/hud/sim/fsd.ts` 係光毯**幾何／時序**嘅逐行鏡像（顯示閘、fade、死區、插值、退避、讓一幀、圖元參數全部同常數）。`drive.ts` 透過 `fsdOpa()` 食「光毯喺唔喺屏」閘（單位錨／Tile 口徑）。SVG 用單條 path fill（canvas/SVG 支援非凸，唔使拆梯形）。⚠ **鏡像有結構性天花板**：SVG 有原生 AA ⇒ 模擬器**永遠睇唔到**固件嗰 1 px 階梯／Q8 效果。所以 §182 本次只同步咗 `FSD_SAMPLES`／標尺 `FSD_X_IDX_FIRST`／箭嘴 `FSD_ARROW_MIN_IDX` 三格常數，羽化同 Q8 **喺模擬器構造上無法驗證**；模擬器綠 ≠ 實機綠，抗鋸齒判詞必須落實車。⚠ 對照旋鈕 `HUD_FSD_AA` **冇鏡像、亦唔准加鏡像**：佢只揀固件光柵化路徑，SVG 兩條映像逐字一樣 ⇒ 喺 `fsd.ts` 再立一份旗標就係第二份真相。
 - **外接矩形預測器**：`tools/fsd_bbox_sim.py` 用同一條公式喺 host 先計 `bb/bbpx`（同步點寫喺檔頭：`SAMPLES`／`PAD`／箭嘴搜索下限）。呢粒唔係 golden test，係「實車 `bb=` 同預期差幾個 px 即公式漂移」嘅取證锚。
 - **規格書單一事實源**：`docs/effects-by-gear.md` §5.2（數值直接抄工作區代碼）＋ 該檔 §0.x 逐批判據表（§182 喺 §0.8）；行為規格另見 `tools/hud_web/docs/naviui-spec-behavior.md`。
 - 改固件任何光毯常數 ⇒ 同一 commit 改 `fsd.ts` ＋ 兩份文檔 ＋ `fsd_bbox_sim.py`（如果郁到幾何／PAD）。證據表喺 `docs/effects-by-gear.md`，**唔係 README**（README 無逐 § 章節）。
@@ -174,5 +178,6 @@ bool show_fsd = (car.gear == 'R')                                   // R 檔恆�
 3. 任何「更快」方案 → 檢查有冇撞 §7 紅線＋§6 互斥契約；用 `[FSD86]`/`[FLUSH_STAT]` 實數傾，唔好靠直覺。
 4. 任何調參 → 记住 BACKOFF_GAP(300) > 地板成本(~245)、死區係噪音閘、淡出必須即時歸零。
 5. 收毯出口（`s_fsd_opa==0` ⇒ HIDDEN）→ 一定要同時 `memset(s_fsd_cbuf, 0, FSD_CV_BYTES)` ＋ 閂空 `s_fsd_dirty_prev`（§140b）。新增任何「不顯示光毯」路徑都係第二個出口，唔准只加 HIDDEN 旗標。
-6. 加／改任何圖元 → 先問兩條 §182 問：① 佢會唔會畫出 `FSD_BB_PAD`（§182＝5）之外？出咗即係殘影＋唔會 blit。② 佢落喺 draw buffer 嘅像素會唔會變 `0x0000`？會即係俾直寫模組（AeroGyro／GalaxyRadar／ChargeField）嘅「黑像素先寫閘」啃走。
+6. 加／改任何圖元 → 先問兩條 §182 問：① 佢會唔會畫出 `FSD_BB_PAD`（§182＝5，`HUD_FSD_AA=0` ⇒ 3）之外？出咗即係殘影＋唔會 blit。② 佢落喺 draw buffer 嘅像素會唔會變 `0x0000`？會即係俾直寫模組（AeroGyro／GalaxyRadar／ChargeField）嘅「黑像素先寫閘」啃走。
 7. 落機 → 一次 flash、22 s、一條 serial；證據齊先同用家講「done」。
+8. ⚠ `HUD_FSD_AA`／`-fsd-noaa` 係** temporary 計量儀器**（見 §4.2 末段）：A/B 目視判詞一收齊，就要把 flag、`#if` 兩處、`s_fsd_edge_q8` 嗰份緩衝同 env 一齊拆走。判詞未收之前唔准拿佢做新預設、亦唔准喺佢上面再加第三條渲染路徑。
