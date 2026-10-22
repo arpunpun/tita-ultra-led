@@ -12,7 +12,11 @@
 // ⚠ §148（2026-10-18）：用家直令「D檔刪除左下角的 G force」⇒ G 球由本合成退場
 //   （`gmeterStep`／`renderGmeter` 取消掛鉤），同韌體 `HUD_GMETER` 預設改 0 同步；
 //   `gmeter.ts` 檔保留係因為韌體碼亦保留喺閘後面（重開＝-DHUD_GMETER=1，先修 sim 再掛）。
-//   G 視覺改由 AeroGyro 姿態環承接（§172；韌體 fb 直寫路徑，sim 未鏡像——枱架目測以板上為準）。
+//   G 視覺曾經由 AeroGyro 姿態環承接（§172；韌體 fb 直寫路徑，sim 從未鏡像）。
+// ⚠ §184（2026-10-22）：用家直令「全面刪除 g force 效果」⇒ `src/AeroGyro.{cpp,h}` 連檔拆走、
+//   `-gyro`／`-gyro-rdiag` 兩條 env 移除 ⇒ 固件側構造上已冇任何 G 載體（G 球 §148 退場、姿態環
+//   §184 退場）。`car.accelLongitudinal/accelLateral` 兩欄照屬 raw76 協議帳（解碼喺 Raw76Codec），
+//   sim 唔准拿佢哋砌第二份 G 效果——嗰份真相已經唔存在。
 import { CX, CY, R_PANEL, SCREEN } from "./geom";
 import { chargeViewActive, renderChargeView } from "./charge";
 import { renderLoadingView } from "./loading";

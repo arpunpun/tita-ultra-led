@@ -1265,7 +1265,8 @@ class AppV2(v1.App):
             return
         hud = [t for t in e["flags"] if t.startswith("-DHUD") or "LED_LINK" in t]
         ext = f"（extends←{e['extends']}）" if e["extends"] else ""
-        # 揀中環境嘅旗標摘要直接講喺 status 行（邊條 env 開咗 HUD_AERO_GYRO 一眼看到）
+        # 揀中環境嘅旗標摘要直接講喺 status 行（邊條 env 開咗 HUD_BLEGALAXY／HUD_CHARGE_FIELD
+        #   一眼看到；§184 起 HUD_AERO_GYRO 連檔冇咗，任何 env 都唔應該再出現呢粒旗）
         self.bf_status.configure(
             text="揀咗: " + e["name"] + ext + ": "
                  + (" ".join(hud) if hud else "冇 HUD_* 自訂旗標"))
