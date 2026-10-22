@@ -824,7 +824,7 @@ def _gear_sweep_seq(hold=6.0):
 #   ⇒ 面板本身唔慢，慢要慢喺鏈路。本條把探針變成**可重放劇本**：逐格講清「呢一格嘅數
 #   喺邊條取證行」，25 s 先可以分段歸因（熄屏政策／喚醒安全網／交棒淡入／鏈路積壓），
 #   而唔係用眼睇一句「慢咗」。
-#   ⚠ 全部時限**現讀固件**（`_p_policy_consts()`）⇒ 本檔唔准抄「5 秒／8 秒／180 秒」。
+#   ⚠ 全部時限**現讀固件**（`_p_policy_consts()`＋`_radio_consts()`）⇒ 本檔唔准抄「5 秒／8 秒／180 秒／3 秒」。
 #   ⚠ 唔使 -gyro 都跑到 ⑤／⑥ 以外嘅全部判詞；只有 ⑤ 嘅 `ag=` 同 `[AG]` 欄要
 #     `HUD_AERO_GYRO=1`——default env 構造上印 `-1`，而 `-1`＝「本次唔適用」唔係「未收齊」
 #     （`0` 先係 3 s 窗口收唔齊，讀法見 `src/main.cpp` `[SWITCH]` 嗰段欄位語義）。
@@ -866,9 +866,32 @@ def _p_policy_consts():
     return out
 
 
+# §180 射頻擁有權嘅兩粒時限（判「呢一輪有冇真攞到掃描窗」要用實際窗長對帳 `gap=`）：
+#   寫死「3 秒／3000」就係第二份真相 ⇒ 一律現讀源碼，讀唔到即抛（正則一失效判詞就變錯數）。
+_RADIO_CONST_SPECS = (("LED_SCAN_ON_MS", "src/LedLink.cpp"),
+                      ("CAR_RX_STALE_MS", "src/TeslaSerial.cpp"))
+
+
+def _radio_consts():
+    """現讀 §180 射頻讓路鏈嘅兩粒 `static constexpr uint32_t`：
+      · `LED_SCAN_ON_MS`＝燈帶單次掃描窗長（10 s→3 s 呢一改就係本劇全部 `gap=` 判詞嘅尺）；
+      · `CAR_RX_STALE_MS`＝封包靜幾耐先算「車機要返射頻」。
+    ⚠ 缺欄即抛 KeyError：改名／搬檔 ⇒ 判詞冇基準，唔准靜靜食預設。"""
+    out = {}
+    for name, rel in _RADIO_CONST_SPECS:
+        path = Path(__file__).resolve().parent.parent / rel
+        m = re.search(r"static\s+constexpr\s+uint32_t\s+" + name + r"\s*=\s*(\d+)",
+                      path.read_text(encoding="utf-8", errors="replace"))
+        if not m:
+            raise KeyError(f"{name} 喺 {rel} 讀唔到（改名／搬檔 ⇒ 本劇本射頻判詞作廢）")
+        out[name] = int(m.group(1))
+    return out
+
+
 def _s179_p_chain_seq():
     """§179 P 檔鏈路八格行程（判詞＝板上取證行＋用家目視，串口行唔係目測替代品）。"""
     c = _p_policy_consts()
+    r = _radio_consts()
     fade_ms = 1000 * hv.AG_LEVELS // hv.AG_FADE_STEP_PER_S   # 淡入＝淡出，同一組常數
     # 熄屏段要長過告別圖，否則構造上睇唔到「落熄屏指令」嗰一行
     off_s = max(8.0, c["HUD_FAREWELL_MS"] / 1000.0 + 4.0)
@@ -890,6 +913,9 @@ def _s179_p_chain_seq():
           f"斷流熄屏={c['link_idle_off_s']}s 無封包熄屏={c['no_pkt_force_off_s']}s "
           f"指紋凍結={c['data_frozen_off_s']}s 落車={c['egress_off_s']}s "
           f"套用節流={c['telem_apply_min_ms']}ms｜AG 淡入設計值={fade_ms}ms")
+    print(f"[p179] 射頻基準（現讀固件）：燈帶掃描窗={r['LED_SCAN_ON_MS']}ms "
+          f"車機索還封包靜默閘={r['CAR_RX_STALE_MS']}ms"
+          "⇒ 兩粒就係 ⑤／⑧ 嗰兩格 `gap=` 嘅尺（窗長一改，判詞阈值跟住改，唔准抄死）")
 
     # ① P 亮屏基線
     print("[p179] ① P 亮屏基線：預期 `[UI]` 行 gear=P、linked=1＋`[AG] lvl=0 act=0 rows=0 px=0`"
@@ -931,6 +957,17 @@ def _s179_p_chain_seq():
           "｜同一刻 `[Tesla] ... Gear: D | Basis: CAN-D` 要喺 1 Hz 取證窗內出現："
           f"面板已亮但 `[UI]` 行 gear= 遲过呢個數 ⇒ 慢喺鏈路；有 `[FREEZE] idle=` 行 ⇒ "
           "慢喺調度（iter 超閘），兩者判詞唔同，唔准混做「卡住」")
+    # §180 之後呢一格唔使再靠「逐條睇其他行再猜」：板自己吐一行把三條路嘅證據擺埋一齊。
+    print(f"[p179] ⑤′ 射頻歸因（§180 新增，呢格先係「25 秒」嘅主判格）：檔位邊沿一刻板上出 "
+          f"`[GEARLAG] P>D gap= link= ever= radio= st= soff= why= spd=` ⇒ 讀法三段：① "
+          f"`gap=`（邊沿一刻距上一粒封包嘅毫秒）對住燈帶窗 {r['LED_SCAN_ON_MS']}ms——"
+          f"gap≈窗長（或 `radio=1`）⇒ 慢喺射頻，幀根本冇到；② `gap=` 細（幀到咗）但 `soff=1` "
+          f"＋`why=` 有字 ⇒ 慢喺熄屏政策（屏判住唔醒；`why=-` 就係屏已亮，唔係冇數）；③ "
+          f"`gap=` 細、`soff=0` 而面板照舊 ⇒ 先係渲染／佇列鏈，`st=` 只係旁證（BLE 而家喺邊個狀態）"
+          f"｜旁證 `[RADIO] car-scan 讓路：射頻被佔 ref= ever= pktgap=`（1 Hz 節流）："
+          f"`ref=` 逐拍爬＝車機嗰邊真俾人霸住窗；呢一行**唔出先係正常**（冇人霸就唔使講讓路），"
+          f"唔准讀做「取證壞」；`radio=1` 而 `pktgap=` 未過 {r['CAR_RX_STALE_MS']}ms ⇒ 擁有權判詞改過"
+          "⚠ `[LED]` 行格式唔准食呢啲數（車況 priority 嘅證據一律放 `[GEARLAG]`）")
     yield from hold(d_s, gear=4, uiSpeed=40, displayOn=1, accelLongitudinal=4,
                     accelLateral=0)
 
@@ -954,7 +991,10 @@ def _s179_p_chain_seq():
     print("[p179] ⑧ 重連行車：封包一返嚟 ⇒ `[UI]` 行 linked=1＋`[SWITCH] P>D first=`。"
           "呢格先係 25 秒最像嘅形狀：**鏈路返到**先至有數落狀態模型，面板無辜。"
           "量法＝第一行帶 `Gear: D` 嘅 `[Tesla]` 對住邊沿嘅 host 時間差 ⇒ "
-          "差幾耐就係鏈路積壓幾耐（唔准改口做「渲染慢」）")
+          "差幾耐就係鏈路積壓幾耐（唔准改口做「渲染慢」）"
+          "｜⑤′ 嗰三段喺呢格照用，而且係主場：`[GEARLAG]` 嗰行 `link=`／`ever=` "
+          "就係「幀有冇到」嘅第一手，`ever=0`＋`radio=1` ⇒ 枱架從未連過而車機又未起掃，"
+          "呢個形態係**正常讓路**唔係卡死（§180 枱架逃生口）")
     yield from hold(6.0, gear=4, uiSpeed=30, displayOn=1)
 
     print("[p179] 完：八格逐格有取證行；用家嗰 25 秒要邊格嘅數先判得到喺邊一層 ⇒ "

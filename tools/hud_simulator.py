@@ -202,6 +202,9 @@ TAG_OVERFLOW_KEY = "其他(逾上限匯總)"
 LOG_CRASH_RE = re.compile(
     r'Guru Meditation|abort\(\)|panic|Stack canary|__assert_func|Invalid image block|'
     r"can't boot|boot:0x0 \(DOWNLOAD|Rx timeout|download mode")
+# 取證行速（行/秒）嘅最短量測窗口：低於呢個長度分母細到被 poll 抖動吃掉，讀數冇意義。
+#   `_log_status()` 同 selfcheck 嗰條速率閘共用呢粒，唔准各寫一份 0.5。
+LOG_RATE_MIN_WINDOW_S = 0.5
 
 # ============================================================================
 # §124 用家配置（NVS）鏡像：欄位定義由 src/HudConfig.cpp 嘅 kCfgFields 即時解析
@@ -3350,17 +3353,27 @@ class App:
             self.log_stat_lbl.configure(text="未連接串口", foreground="#888")
             self.log_tagcount_lbl.configure(text="")
             return
-        now, last = self._log_at
+        anchor_at, anchor_total = self._log_at
+        cur = time.time()
         total = s.log_total
-        if total < last:
+        # ⚠ 分母必須係「而家 − 上次起錨時刻」。舊寫法食 `(now - last)`，而 `_log_at`
+        #   嘅兩格係 (wall clock, log_total)——兩個唔同單位相減 ⇒ 分母永遠係 epoch 級
+        #   （~1.79e9），rate 恆約 1e-7，面板永遠印「0.0 行/秒」。呢條係取證面自己
+        #   講假話：用家照呢個數判「板上吐得慢」，而構造上佢永遠慢。
+        elapsed = cur - anchor_at
+        if total < anchor_total:
             # 新 Sender（Disconnect→Connect）會將 log_total 歸零 ⇒ 旧水位之下嘅差值係負數，
             #   印出「-10.0 行/秒」呢種構造上唔可能存在嘅讀數（幀距/節流判詞會照佢講嘢）。
             #   重新起錨即可，呢一輪唔報速率。
-            self._log_at = (time.time(), total)
+            self._log_at = (cur, total)
             rate = None
+        elif elapsed > LOG_RATE_MIN_WINDOW_S:
+            rate = (total - anchor_total) / elapsed
+            self._log_at = (cur, total)
         else:
-            rate = (total - last) / (now - last) if now - last > 0.5 else None
-            self._log_at = (time.time(), total)
+            # 窗口未夠長 ⇒ 呢一輪唔報，但**唔准起新錨**（起咗就永遠凑唔夠
+            #   LOG_RATE_MIN_WINDOW_S，速率讀數會永久停留喺 --/--）。
+            rate = None
         rtxt = f"{rate:5.1f} 行/秒" if rate is not None else "  --/-- 行/秒"
         self.log_stat_lbl.configure(
             text=(f"板行累計 {total}｜buffer {len(s.log_lines)}（上限 {s.log_max_lines}）｜"
@@ -4167,6 +4180,61 @@ def _ltx_selfcheck() -> int:
     print(f"[ltx] LED 截頭兜底重畫: {'OK' if ok5 else 'MISMATCH'} rows={app2.led_log.rows} "
           f"seen={app2._led_seen}")
     bad += 0 if ok5 else 1
+
+    # —— `_log_status()` 行速算式閘（取證面「行/秒」呢格嘅讀數契約）——
+    #   舊寫法分母食 `(now - last)`＝wall clock 減 log_total（兩個唔同單位相減），
+    #   分母永遠係 epoch 級 ⇒ rate 恆 1e-7、面板永遠印「0.0 行/秒」。呢個唔係「冇讀到
+    #   嘢」而係「讀到一個構造上永遠慢嘅假數」：用家會照呢格判板吐得慢。
+    #   判詞：①間隔 1 s、累計 37 行 ⇒ 讀數必須落喺 30~45（舊算式即刻 0.0）；
+    #   ②窗口未夠 LOG_RATE_MIN_WINDOW_S ⇒ 報 --/-- **且唔准起新錨**（起咗就永遠凑唔夠，
+    #     呢格會構造性永久 --/--）；③新 Sender（total 歸零）⇒ 報 --/--。
+    #   唔開真 port：假 sender 只求 log_total/log_lines/log_tags/log_crash 四格齊。
+    class _StatLbl:
+        def __init__(self): self.text = ""
+        def configure(self, **kw): self.text = kw.get("text", self.text)
+    class _StatSender:
+        def __init__(self, total):
+            self.log_total = total
+            self.log_lines = ["x"] * total
+            self.log_max_lines = 3000
+            self.log_crash = 0
+            self.tx_frames = 0
+            self.reader_error = None
+            self.log_tags = {"RAW76": total}
+    app3 = App.__new__(App)
+    app3.log_stat_lbl = _StatLbl()
+    app3.log_tagcount_lbl = _StatLbl()
+    app3._log_shown_rows = 0
+    app3.sender = _StatSender(37)
+    app3._log_at = (time.time() - 1.0, 0)
+    app3._log_status()
+    m_rate = re.search(r"(-?\d+\.\d) 行/秒", app3.log_stat_lbl.text)
+    rate_val = float(m_rate.group(1)) if m_rate else -1.0
+    ok_lr = 30.0 <= rate_val <= 45.0
+    print(f"[ltx] 取證行速算式（1 s/37 行 ⇒ ~37 行/秒，舊算式恆 0.0）: "
+          f"{'OK' if ok_lr else 'MISMATCH'} rate={rate_val} text={app3.log_stat_lbl.text[:70]}")
+    bad += 0 if ok_lr else 1
+
+    # ②短窗口：唔報＋唔起錨 ⇒ 下一拍湊夠長度先至報得出嚟（起咗錨就永遠 --/--）
+    app3._log_at = (time.time(), 0)
+    app3._log_status()
+    short_ok = "  --/-- 行/秒" in app3.log_stat_lbl.text
+    still_anchored = app3._log_at[1] == 0 and (time.time() - app3._log_at[0]) < 0.4
+    ok_ls = short_ok and still_anchored
+    print(f"[ltx] 短窗口唔報、亦唔准起新錨: {'OK' if ok_ls else 'MISMATCH'} "
+          f"no_rate={short_ok} anchor_kept={still_anchored}")
+    bad += 0 if ok_ls else 1
+
+    # ③新 Sender：log_total 歸零 ⇒ 唔准印負數速率（「-10.0 行/秒」構造上唔可能存在），
+    #   重新起錨、呢一輪唔報就係全部。
+    app3.sender = _StatSender(0)
+    app3._log_at = (time.time() - 1.0, 999)
+    app3._log_status()
+    neg_rate = re.search(r"-\d+\.\d 行/秒", app3.log_stat_lbl.text)
+    ok_ln = "  --/-- 行/秒" in app3.log_stat_lbl.text and neg_rate is None
+    print(f"[ltx] 新 Sender total 歸零唔准印負速率: "
+          f"{'OK' if ok_ln else 'MISMATCH'} text={app3.log_stat_lbl.text[:70]}")
+    bad += 0 if ok_ln else 1
 
     # 收窗路徑：`_on_close` 要嘛經過 `toggle_conn` 嗰條 join（確定放串口），要嘛
     #   喺放嘅過程炸咗都要 destroy（唔准為報錯留低未關嘅窗）。呢度唔開真 port，
