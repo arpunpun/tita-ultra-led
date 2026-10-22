@@ -472,17 +472,16 @@ out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
 - 限速牌：`const int16_t lim = -1;` ⇒ 停用。
 - 警告文字膠囊：**源碼冇**（所有警示均為弧/帶/閃框視覺）。
 
-### 3.24 【§S3】D 檔動態 G 值球（`HUD_GMETER=1` **預設開**；建立 L3088-3111，update L4819-4945）
+### 3.24 【§S3】D 檔動態 G 值球——**§148 撤回、§184c 連檔拆走（2026-10-22）**
 
-- 靶心 72×72 @CENTER(−101,+119) ⇒ x96..167／y316..387（`gmeter_draw_cb` L693-743 一次 `DRAW_MAIN`：1.0 G 外圈／0.5 G 內圈／十字 ⇒ **純刻度唔係數據**）；動態只有 8×8 點（L3102-3110）。
-- 閘門（四條，逐位鏡像 L4850-4852）：`gear=='D'` ∧ `speed>25` ∧ `s_fsd_opa==0` ∧ `s_tpms_cap[2]`（RL 胎壓 82×28 @CENTER(−115,+125) ⇒ x77..158／y344..371）HIDDEN。⚠ `s_fsd_opa` 食**上一幀**值（淡出段喺本段之後，L4834-4835 明文），同 `gov_tick()`（呼叫點 L3584）一口徑 ⇒ 淡出尾巴最多慢一幀讓位，唔係永久重疊。
-- 縱向（L4879-4901）：`G_lon = (Δkm/h ÷ 3.6) / ((Δt/1000) · 9.81)`，只喺**整數車速變化**嗰一刻取樣；Δt 鉗 `GM_MIN_DT_MS 50 .. GM_MAX_DT_MS 500`，`Δt>500` ⇒ `s_gm_lon_raw_ms=0`（陳舊對當冇數據，唔造假 G）；樣本新鮮期 `GM_SAMPLE_HOLD_MS 400`，過後 target 歸 0；`HudFollow` 半衰期 400 ms（**用實際 dt**，跟隨器 L918-936／`hudFollowDt` L941-947，同 §143 #6 口徑 ⇒ 手感唔俾 93–153 ms 幀距改寫）。
-- 橫向（L4903-4915）：`δ_front = steer / GM_STEER_RATIO 10.3`，`G_lat = v²·tan(δ_front°)/(GM_WHEELBASE_M 2.875 · 9.81)`；每幀算、半衰期 250 ms；舵角上限複用 `FSD_STEER_CEIL_DEG`（L803，唔砌第二份訊號衛生閘）。
-- 合成（L4917-4932）：`gx=G_lat`、`gy=−G_lon`（加速＝上）；`|G|>1` ⇒ **整條向量等比縮落圓上**（`k=1/mag`），唔准逐分量鉗（會畫出「斜但唔減速」嘅假角）；`px=round(gx·GM_RING_PX 28)`、`py=round(gy·28)`，`px/py` 未跨整數格 ⇒ **零寫入**（紅線 2）。
-- 取證（`HUD_DEBUG_UI`，L4933-4942）：1 Hz `[GM] glon= glat= px= py= steer= v= dt=`（`glon/glat` 係 ×100 整數）。
-- ⚠ 兩條未收口（都唔准喺 sim 度偷偷修正）：舵角**刻度** 1°/tic 未同實車對數；**符號口徑待實車對調**（枱架只能證「舵角＋ ⇒ 點向右」，見 §117⑦ 羅盤同款翻轉取證）。
-- 常數：`NaviUI.h` L126-149（§S3 段，`GM_BOX_SIZE 72` … `GM_MAX_DT_MS 500`）。
-- sim 鏡像：`sim/gmeter.ts`（常數 L13-25、`gmeterOn()` L82、閘門 L89-97、`gmeterStep()` L100-、`renderGmeter()` L173-）；胎壓可見性唔抄第二份判據，直接食 `sim/overlay.ts::tpmsCapShown()`（L392-394，判據本體 `tpmsState()` L380-390）。
+- 用家直令「全面刪除 g force 效果」⇒ 本章原本描述嘅靶心（72×72、兩圈＋十字）＋8×8 動態點、
+  縱向 Δv 差分／橫向舵角推導、`[GM]` 取證行、`NaviUI.h` 成組 `GM_*` 常數、sim 鏡像
+  `sim/gmeter.ts` **全部退場**。旗標 `HUD_GMETER` 已冇定義／冇消費者（`-DHUD_GMETER=1`
+  都唔會生返粒球），`[GM]` 行構造上唔會再吐。
+- 唔准用「G 球」「靶心」等名義重開；`car.accelLongitudinal/accelLateral` 照屬 raw76 協議帳
+  （`Raw76Codec` 解碼），但唔准拿佢哋砌第二份 G 視覺。
+- 復舊：`git show 532a738^:src/NaviUI.cpp`（§S3 四段）、`:src/NaviUI.h`（GM_*）、
+  `:src/HudFeatures.h`、`:tools/hud_web/lib/hud/sim/gmeter.ts`。
 
 ## 4. NaviRoll 精確規格（NaviRoll.cpp 全文 L24-95）
 
@@ -529,4 +528,4 @@ out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
 8. **km↔mile 切換**：充電續航恆 "km"；主速恆 km/h；`unitIsMph` 只影響 FSD defer 啟發式（`eff_speed_75j`），唔影響顯示。
 9. **警告文字膠囊**、**HK 車牌/斑馬線**：源碼冇。
 10. **BMS 6 粒流水點**：註釋明文已取消（L3986）。
-11. 【§S】**G 球橫向符號／舵角刻度**：兩條都只有枱架證據（「舵角＋ ⇒ 點向右」），實車符號未對調取證 ⇒ sim 照抄固件口徑，唔准自己擰反（見 §3.24）。
+11. ~~【§S】**G 球橫向符號／舵角刻度**~~：**§184c 結案**——G 球連檔拆走（§148 撤回、§184c 收代碼），兩條未收口隨載體失效；`steeringAngle` 刻度若另有消費者要判，只准靠實車對數，唔准喺 sim 單邊擰反。

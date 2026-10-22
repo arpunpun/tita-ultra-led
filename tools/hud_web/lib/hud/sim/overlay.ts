@@ -2,8 +2,9 @@
 // 逐行照抄 src/NaviUI.cpp（行號以而家源碼為準；§116 落完之後本檔全部重新核對）：
 //  AP 頂帶 L4816-4851／AEB L4853-4884／交通燈圓 L3295-3443／
 //  腳踏功率層 L3228-3294／TPMS 膠囊 L4735-4817／哨兵閃 L3444-3493。
-// ⚠ 上面嗰串行號係 §116 對過嘅版本，只有「TPMS 膠囊」喺 §S3 呢批重新核對過（G 球閘門
-//   直接食胎壓膠囊嘅可見性，唔准引用錯行）；其餘區間仍未逐條重量，睺嗰啲之前先 grep 確認。
+// ⚠ 上面嗰串行號係 §116 對過嘅版本，「TPMS 膠囊」另喺 §S3 重新核對過（當時 G 球閘門
+//   直接食胎壓膠囊嘅可見性；§184c 起 G 球連檔拆走，但膠囊可見性仍然係判詞閘，唔准引用錯行）；
+//   其餘區間仍未逐條重量，睺嗰啲之前先 grep 確認。
 // 模組內次序 = 韌體 z-order（render.ts 註解 §0）：aeb → pedal → traffic_light →
 //  ap_warning_box →（rim／drive 層喺 render.ts 先後呼叫）→ TPMS → … → lv_layer_top（哨兵閃）。
 // ⚠ §128 起：閃爍相位**唔再**由 s.now 牆鐘推算，一律經 geom.ts 嘅 blinkHoldStep
@@ -372,9 +373,9 @@ let tpmsDEnterMs = 0;         // s_tpms_d_enter_ms
 const sTpmsHold = newBlinkHold();
 
 /** 四角胎壓逐粒嘅分級＋可見性（`low`/`high`/`valid` 判據同 `navi_show(cap)` 閘）。
- *  一份判據、兩個消費者：`renderTpms` 攞埋 `low/high/valid` 畫色帶，`gmeter.ts` 只食
- *  `shown` ⇒ 門檻字面量（2.5／3.2 Bar）全檔得返一份，唔准再抄第二份（紅線 8）。
- *  ⚠ §S3 G 值球閘門直接食呢個 `shown`（韌體嗰邊係 `lv_obj_has_flag(s_tpms_cap[2], HIDDEN)`）。
+ *  一份判據、兩個消費者：`renderTpms` 攞埋 `low/high/valid` 畫色帶；`shown` 曾經俾
+ *  `gmeter.ts` 食（§184c 連檔拆走，sim 而家冇第二個消費者）⇒ 門檻字面量（2.5／3.2 Bar）
+ *  照舊全檔得返一份，唔准再抄第二份（紅線 8）。
  *  ⚠ 本函式**零狀態寫入**（得讀 selfCheck）⇒ 邊個先叫都一樣；檔位邊沿計時仍然
  *   只由 `renderTpms` 每幀推一次（推雨次會令 5 s 窗口計錯）。 */
 function tpmsState(i: number, m: PanelModel, now: number) {

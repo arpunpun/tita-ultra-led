@@ -863,6 +863,25 @@ static void hudRingPushRect(int x0, int y0, int x1, int y1) {
             if (w_us > s_sl_wait_us_max) s_sl_wait_us_max = w_us;
         }
     }
+    // §184c（移植自 rings 線「#10 黑線」）：`writePixels` 係由 PSRAM 直接 DMA 讀，
+    //   而充電環／充電場／星系雷達嘅直寫自推係 **CPU 寫** ⇒ 未寫回就推嘅係「舊內容」
+    //   （上面 flush／composite 路徑 :1086／:1142／:1195 一直有做呢一步，自推路徑
+    //   構造上冇 ⇒ 推出去嘅帶正正係「跟住亮帶走嘅黑凹口」）。
+    //   ⚠ 只寫回「直接把 fb 段交俾 DMA」嘅分支：staging 嗰條路係 CPU memcpy 讀 cache，
+    //   本來就睇到自己啱啱寫過嘅行，多寫一回係純賠時（故唔准順手加落去）。
+    if (s_rg_mode == RG_FULLFRAME) {
+        Cache_WriteBack_Addr((uint32_t)fb,
+                             (uint32_t)SCREEN_WIDTH * SCREEN_HEIGHT * sizeof(uint16_t));
+    } else if (s_rg_mode == RG_YBAND) {
+        // 全寬 ⇒ [y0..y1] 喺 fb 係一段連續位址，一次寫回（同下面推送同一段）
+        Cache_WriteBack_Addr((uint32_t)&fb[(uint32_t)y0 * SCREEN_WIDTH],
+                             (uint32_t)npx * sizeof(uint16_t));
+    } else if (npx > (uint32_t)(sizeof(s_rg_scratch) / sizeof(s_rg_scratch[0]))) {
+        for (uint16_t r = 0; r < h; r++) {
+            Cache_WriteBack_Addr((uint32_t)&fb[(uint32_t)(y0 + r) * SCREEN_WIDTH + x0],
+                                 (uint32_t)w * sizeof(uint16_t));
+        }
+    }
     const uint32_t t_push = micros();
     tft->startWrite();
     tft->writeAddrWindow(x0, y0, w, h);

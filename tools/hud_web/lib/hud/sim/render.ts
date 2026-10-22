@@ -7,15 +7,13 @@
 //
 // 圖層 z-order（spec §0，由底到頂）：
 //   bg → aeb → pedal → traffic_light → ap_warning_box → rim（大燈/煞車/AP/BSM/轉向/車門）
-//   → drive（speed_box/fsd/loading/charging → §S3 G 球【§148 已退場】）→ TPMS → limit/temp → 門弧
+//   → drive（speed_box/fsd/loading/charging）→ TPMS → limit/temp → 門弧
 //   → lv_layer_top（gear/heading/sentry）。
-// ⚠ §148（2026-10-18）：用家直令「D檔刪除左下角的 G force」⇒ G 球由本合成退場
-//   （`gmeterStep`／`renderGmeter` 取消掛鉤），同韌體 `HUD_GMETER` 預設改 0 同步；
-//   `gmeter.ts` 檔保留係因為韌體碼亦保留喺閘後面（重開＝-DHUD_GMETER=1，先修 sim 再掛）。
-//   G 視覺曾經由 AeroGyro 姿態環承接（§172；韌體 fb 直寫路徑，sim 從未鏡像）。
-// ⚠ §184（2026-10-22）：用家直令「全面刪除 g force 效果」⇒ `src/AeroGyro.{cpp,h}` 連檔拆走、
-//   `-gyro`／`-gyro-rdiag` 兩條 env 移除 ⇒ 固件側構造上已冇任何 G 載體（G 球 §148 退場、姿態環
-//   §184 退場）。`car.accelLongitudinal/accelLateral` 兩欄照屬 raw76 協議帳（解碼喺 Raw76Codec），
+// ⚠ §184c（2026-10-22）用家直令「全面刪除 g force 效果」⇒ G 球（§S3）連 sim 鏡像
+//   `gmeter.ts` 一齊拆走（§148 已取消掛鉤、預設 0；本次收埋檔本體）⇒ 固件同 sim
+//   兩邊構造上都冇 G 載體。
+//   G 視覺曾經由 AeroGyro 姿態環承接（§172；韌體 fb 直寫路徑，sim 從未鏡像，§184 連檔拆走）。
+//   `car.accelLongitudinal/accelLateral` 兩欄照屬 raw76 協議帳（解碼喺 Raw76Codec），
 //   sim 唔准拿佢哋砌第二份 G 效果——嗰份真相已經唔存在。
 import { CX, CY, R_PANEL, SCREEN } from "./geom";
 import { chargeViewActive, renderChargeView } from "./charge";

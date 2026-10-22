@@ -128,30 +128,13 @@
 #define CHG_AC_RGB          0x00E676
 
 // ============================================================================
-// §S3 D 檔動態 G 值球（`HUD_GMETER`；Porsche Sport Chrono 口徑，冇 0–100 計時器）
+// §S3 D 檔動態 G 值球——§184c 連檔拆走（2026-10-22）
 // ----------------------------------------------------------------------------
-// 擺位：左下 C 位 72×72，@CENTER 偏移 (−101, +119) ⇒ 盒 x 96..167／y 316..387。
-//   圓幕校驗：球心 (132,352) 距屏心 r=√(101²+119²)≈156，加半徑 36 ⇒ 最外墨 192 <213 ✓。
-//   同下排左胎壓膠囊（RL x77..159／y344..372）重疊 ⇒ 唔係 coincidence：膠囊可見即讓位
-//   （見 update 段閘門）。同車速三位數極端墨跡（底 334／左 128）約 12 px 角部摩擦，
-//   由「數字優先」承擔：球建立喺 s_speed_box 之前，z 序永遠輸俾速度。
-// 物理口徑：方向盤角（car.steeringAngle，1°/tic）÷ 齒比 10.3 得前輪角；
-//   G_lat = v² · tan(δ_front) / (L · 9.81)，L 用 Tesla 軸距 2.875 m。
-//   ⚠ 舵角刻度仍未同實車 app 對數（TeslaSerial.h:267 登記），球先按 1°/tic 落；
-//     訊號衛生閘複用 FSD_STEER_CEIL_DEG（360°），唔另砌第二個上限。
+// 用家直令「全面刪除 g force 效果」⇒ GM_BOX_*／GM_DOT_*／GM_RING_PX／GM_STEER_RATIO／
+//   GM_WHEELBASE_M／GM_*_HALF_MS／GM_SAMPLE_HOLD_MS／GM_MIN_DT_MS／GM_MAX_DT_MS
+//   成組常數連消費者一齊退場（§148 已預設 0，本次收埋代碼）。
+// 復舊：`git show 532a738^:src/NaviUI.h`（GM_* 全組）。
 // ============================================================================
-#define GM_BOX_SIZE        72     // 靶心盒（靜態面全部喺 draw cb 一次畫完）
-#define GM_BOX_DX          (-101) // @CENTER x 偏移
-#define GM_BOX_DY          119    // @CENTER y 偏移
-#define GM_DOT_SIZE        8      // 動態點（唯一會逐幀郁嘅物件）
-#define GM_RING_PX         28     // 1.0 G ↔ 28 px（28+4=32 < 36 ⇒ 點永遠唔出圈）
-#define GM_STEER_RATIO     10.3f  // 方向盤齒比
-#define GM_WHEELBASE_M     2.875f // 軸距（Model 3/Y）
-#define GM_LON_HALF_MS     400.0f // 縱向跟隨器半衰期（積分器效應：衝量退得慢）
-#define GM_LAT_HALF_MS     250.0f // 橫向跟隨器半衰期（連續量，跟手為先）
-#define GM_SAMPLE_HOLD_MS  400u   // 一次 Δv 樣本嘅新鮮期，過咗 target 歸零
-#define GM_MIN_DT_MS       50u    // Δt 下限：低於呢度算唔到導數（10 Hz 枱架＝100 ms）
-#define GM_MAX_DT_MS       500u   // Δt 上限：隔太耐嘅兩格唔准當「急加速」
 
 // ============================================================================
 // 全屏失效來源計數（取證用；成本＝每次觸發一次自增，無分支無 I/O）
