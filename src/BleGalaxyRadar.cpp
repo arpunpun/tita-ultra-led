@@ -29,16 +29,43 @@
 #define BG_COS(th)   hud_cos_q14(th)
 
 // ----------------------------------------------------------------------------
-// 1) 5 品牌 × 6 級實色表（鐵律 4：查表即色，冇混合、冇運行期砌色）
+// 1) 品牌色 × 多變體 × 6 級實色表（鐵律 4：查表即色，冇混合、冇運行期砌色）
 //    [0]＝核心最亮，[1..5]＝彗星拖尾由亮至暗（編譯期一次性焗死，來源：規格書 §1）
+//    §185 用家「星系雷達加多啲顏色」：每個品牌 3 條色系（陌生星塵 4 條暗色系），
+//    同一部機永遠同一條（由 id 高位 hash 揀，見 bg_pal_of）⇒ 唔會一段廣告換一次色。
+//    ⚠ 下表 96 色逐格核過：互相唔重複，亦唔撞掃描扇／脈衝環／度尺環／激發白
+//      （self-erase 只認得自己寫過嘅色；撞色就係 §152 嗰類條碼根因）。
 // ----------------------------------------------------------------------------
-DRAM_ATTR static const uint16_t BG_LUT[BRAND_COUNT][BG_LEVELS] = {
-    { 0x07FF, 0x04F3, 0x032C, 0x0208, 0x0145, 0x00C3 },  // APPLE  極亮冰晶電光青
-    { 0xFD20, 0x9B20, 0x6200, 0x4160, 0x28E0, 0x1880 },  // XIAOMI 高亮活力琥珀橙
-    { 0x07E8, 0x04E5, 0x0323, 0x0202, 0x0141, 0x00C1 },  // GOOGLE 高亮霓虹翠綠
-    { 0xF81F, 0x9813, 0x600C, 0x4008, 0x2805, 0x1803 },  // OTHER  中高亮星光紫
-    { 0x2965, 0x18E3, 0x1082, 0x0861, 0x0841, 0x0821 }   // UNKNOWN 暗灰藍星塵
+#define BG_PAL_COUNT 16
+DRAM_ATTR static const uint16_t BG_LUT[BG_PAL_COUNT][BG_LEVELS] = {
+    { 0x07FF, 0x04F3, 0x032C, 0x0208, 0x0145, 0x00C3 },  // APPLE   0 極亮冰晶電光青
+    { 0x345F, 0x22B3, 0x11AC, 0x1128, 0x00A5, 0x0063 },  // APPLE   1 冰藍
+    { 0x879A, 0x54B0, 0x330A, 0x21E7, 0x1944, 0x10C2 },  // APPLE   2 薄荷
+    { 0xFD20, 0x9B20, 0x6200, 0x4160, 0x28E0, 0x1880 },  // XIAOMI  0 高亮活力琥珀橙
+    { 0xFF4A, 0x9C86, 0x62E4, 0x41E3, 0x2922, 0x18C1 },  // XIAOMI  1 金色
+    { 0xFB4C, 0x9A07, 0x6145, 0x40E3, 0x2882, 0x1841 },  // XIAOMI  2 珊瑚橙
+    { 0x07E8, 0x04E5, 0x0323, 0x0202, 0x0141, 0x00C1 },  // GOOGLE  0 高亮霓虹翠綠
+    { 0xA7E0, 0x64E0, 0x4320, 0x2A00, 0x1940, 0x10C0 },  // GOOGLE  1 青檸
+    { 0x05B2, 0x038B, 0x0247, 0x0165, 0x00E3, 0x0082 },  // GOOGLE  2 翡翠
+    { 0xF81F, 0x9813, 0x600C, 0x4008, 0x2805, 0x1803 },  // OTHER   0 中高亮星光紫
+    { 0xF918, 0x98AF, 0x606A, 0x4046, 0x2824, 0x1822 },  // OTHER   1 洋紅
+    { 0x815F, 0x50D3, 0x308C, 0x2068, 0x1845, 0x1023 },  // OTHER   2 靛藍
+    { 0x2965, 0x18E3, 0x1082, 0x0861, 0x0841, 0x0821 },  // UNKNOWN 0 暗灰藍星塵
+    { 0x0989, 0x08E6, 0x00A4, 0x0062, 0x0041, 0x0001 },  // UNKNOWN 1 暗青
+    { 0x388B, 0x2047, 0x1844, 0x0823, 0x0822, 0x0801 },  // UNKNOWN 2 暗紫
+    { 0x6101, 0x38A1, 0x2860, 0x1840, 0x1020, 0x0820 }   // UNKNOWN 3 暗琥珀
 };
+// 品牌 → 色系起點／條數。色系揀邊條**只准**食 `bg_pal_of()`（畫同擦都要同一條）。
+DRAM_ATTR static const uint8_t BG_PAL_BASE[BRAND_COUNT] = { 0, 3, 6, 9, 12 };
+DRAM_ATTR static const uint8_t BG_PAL_N[BRAND_COUNT]    = { 3, 3, 3, 3, 4 };
+
+// 同一部機永遠同一條色系：id 係 FNV-1a(MAC) 摘要，低 16 bit 已經用嚟做初始 θ，
+//   呢度食高位 ⇒ 色相同相位唔會綁死。⚠ 擦上幀痕跡時用 (pbrand, id) 重算同一條，
+//   所以色系係「(品牌, 身份) 嘅純函數」——唔准改成運行期輪換，否則擦唔返舊色。
+static inline uint8_t bg_pal_of(uint8_t brand, uint32_t id) {
+    const uint8_t b = (brand < BRAND_COUNT) ? brand : BRAND_UNKNOWN;
+    return (uint8_t)(BG_PAL_BASE[b] + (uint8_t)((id >> 16) % BG_PAL_N[b]));
+}
 // 脈衝衝擊波：血紅 6 級（波前最亮，向內兩圈回聲遞減）
 DRAM_ATTR static const uint16_t BG_LUT_BURST[BG_LEVELS] = {
     0xF800, 0x9800, 0x6000, 0x4000, 0x2800, 0x1800
@@ -53,15 +80,15 @@ DRAM_ATTR static const uint8_t BG_CORE_MODE[BRAND_COUNT] = { 2, 2, 2, 1, 0 };
 //   mode 2→8 px、mode 1→5 px、mode 0→3 px ⇒ 「陌生星塵唔准大過自家手機」條舊紀律照住。
 DRAM_ATTR static const uint8_t BG_RAD_CAP[3] = { 3, 5, 8 };
 // §168 雷達掃描扇：前緣（級 0）最亮、向後 12 級遞暗到貼近純黑。呢度係**實色表**唔係
-//   混合（鐵律 4）；青色系同 5 個品牌色全部唔重疊 ⇒ self-erase 嘅 `*px == col` 判據
+//   混合（鐵律 4）；青色系同 16 條品牌色系全部唔重疊 ⇒ self-erase 嘅 `*px == col` 判據
 //   構造上唔會誤擦粒子（擦扇擦到粒子色就係 §152 嗰類條碼根因）。
 DRAM_ATTR static const uint16_t BG_LUT_SWEEP[BG_SWEEP_LEVELS] = {
     0x3464, 0x2B9E, 0x22F9, 0x1A54, 0x19D0, 0x116C, 0x1109,
     0x08C7, 0x08A5, 0x0884, 0x0863, 0x0042, 0x0021
 };
 //   分帶參考環（r = 118／170）用更暗嘅一級：只係「度尺」唔係主角。
-//   ⚠ 0x0A84 係逐格核過先揀嘅：5 個品牌 LUT／脈衝 LUT／掃描 LUT／激發白全部冇呢個值。
-//     舊稿一度用 0x0861，而佢正好 == BG_LUT[UNKNOWN][3]（光暈色）⇒ 同位像素會互相擦走，
+//   ⚠ 0x0A84 係逐格核過先揀嘅：16 條品牌色系／脈衝 LUT／掃描 LUT／激發白全部冇呢個值。
+//     舊稿一度用 0x0861，而佢正好 == UNKNOWN 灰藍色系第 3 級（光暈色）⇒ 同位像素會互相擦走，
 //     「場色唔係粒子色」呢條前提立刻失效（唔係审美問題，係 self-erase 硬閘）。
 #define BG_COLOR_TIER_RING  0x0A84
 
@@ -555,10 +582,11 @@ static void bg_ring_at(uint16_t* buf, int y_base, int y_first, int y_last,
 //     尾格會成世喺圓盤覆蓋範圍內，閘 ②（黑像素先寫）構造上畫唔到 ⇒ 大粒睇落冇尾。
 static void bg_node_pixels(uint16_t* buf, int y_base, int y_first, int y_last,
                            uint16_t theta, int32_t r_q8,
-                           uint8_t brand, uint8_t level, uint8_t excite, uint8_t rad,
+                           uint8_t brand, uint32_t id,
+                           uint8_t level, uint8_t excite, uint8_t rad,
                            int erase, int* lo, int* hi) {
     const uint8_t b = (brand < BRAND_COUNT) ? brand : BRAND_UNKNOWN;
-    const uint16_t* lut = BG_LUT[b];
+    const uint16_t* lut = BG_LUT[bg_pal_of(b, id)];
     const int cap = (int)level - 1;                    // 淡入/淡出＝拖尾逐 k 開閘
     const int tl = BG_TRAIL_LEN[b];
     const int32_t r = r_q8 >> 8;
@@ -622,7 +650,7 @@ static void bg_burst_pixels(uint16_t* buf, int y_base, int y_first, int y_last,
 //   只記 s_pw_prev 一粒 uint16，唔使記像素清單（同 §153「記意圖、唔記輸出」一條紀律）。
 //   ⚠ 用條唔用實心扇：實心 32° 扇 ≈ 13,300 px／幀（結清再 ×2），係成屏光柵賬嘅數倍；
 //     輻條角向隔 2.46°、徑向隔 3 px ⇒ 外沿空隙 9 px、內沿 2 px，暗色之下肉眼讀做半透扇。
-//   ⚠ 色全部食品牌 LUT 以外嘅青級／暗藍級：閘 ② 係「黑像素先寫」、結清係「色對得上先擦」
+//   ⚠ 色全部食品牌色系以外嘅青級／暗藍級：閘 ② 係「黑像素先寫」、結清係「色對得上先擦」
 //     ⇒ 扇色一但同粒子色重疊就會擦走別人像素（§152 條碼嗰類根因），呢條係硬閘唔係审美。
 static void bg_field_pixels(uint16_t* buf, int y_base, int y_first, int y_last,
                             uint16_t lead, int erase, int* lo, int* hi) {
@@ -665,7 +693,7 @@ static void bg_paint_slice(uint16_t* buf, int y_base, int y_first, int y_last, u
         if (nd.pdrawn && nd.phid != s_bg_frame_id) {
             int lo = BG_SCREEN, hi = -1;
             bg_node_pixels(buf, y_base, y_first, y_last, nd.ptheta, nd.pr_q8,
-                           nd.pbrand, nd.plevel, nd.pexcite, nd.prad, 1, &lo, &hi);
+                           nd.pbrand, nd.id, nd.plevel, nd.pexcite, nd.prad, 1, &lo, &hi);
             if (hi < lo || (lo >= y_first && hi <= y_last)) nd.pdrawn = 0;
         }
         if (nd.id == 0 || nd.level == 0 || !nd.visible) continue;
@@ -674,7 +702,7 @@ static void bg_paint_slice(uint16_t* buf, int y_base, int y_first, int y_last, u
         if (nd.pdrawn && nd.phid != s_bg_frame_id) continue;
         const uint8_t exc = (nd.excite_until_ms != 0 && now < nd.excite_until_ms) ? 1 : 0;
         bg_node_pixels(buf, y_base, y_first, y_last, nd.theta, nd.r_q8,
-                       nd.brand, nd.level, exc, nd.rad, 0, nullptr, nullptr);
+                       nd.brand, nd.id, nd.level, exc, nd.rad, 0, nullptr, nullptr);
         // 記低本幀意圖（多次呼叫冪等：同色＋黑像素先寫閘 ⇒ 邊個先畫都一樣）
         nd.ptheta = nd.theta; nd.pr_q8 = nd.r_q8;
         nd.pbrand = nd.brand; nd.plevel = nd.level; nd.pexcite = exc;
@@ -685,7 +713,7 @@ static void bg_paint_slice(uint16_t* buf, int y_base, int y_first, int y_last, u
     // —— §168 掃描場（度尺環＋輻條扇）：先擦上幀前緣嘅場，再畫本幀 ——
     //   場喺粒子**之後**先畫：閘 ②（黑像素先寫）⇒ 粒子永遠壓喺扇上面，掃描線唔會啃走
     //   圓盤；結清同款道理（色對唔住就唔擦），所以場一但同粒子重疊，最多少擦一格場色，
-    //   下一幀粒子結清之後場自然補返（唔會 leak：場色逐格核過，5 個品牌 LUT／脈衝／
+    //   下一幀粒子結清之後場自然補返（唔會 leak：場色逐格核過，16 條品牌色系／脈衝／
     //   掃描 LUT 之間零重疊，見 BG_LUT_SWEEP 與 BG_COLOR_TIER_RING 註）。
     //   ⚠ 收斂紅線同節點一樣照抄，而且紅線必須在**擦之後**先判：擦成功（成條喺呢刀之內）
     //     ⇒ 同一幀就要畫新場； Snapshot 住「擦之前」嘅 pending 黎閘繪製 ⇒ 場會一幀擦、
@@ -725,13 +753,13 @@ static bool bg_active_band(int* y0o, int* y1o, uint32_t now) {
         if (nd.pdrawn && nd.phid != s_bg_frame_id) {     // 待擦
             pend++;
             bg_node_pixels(nullptr, 0, 0, BG_SCREEN - 1, nd.ptheta, nd.pr_q8,
-                           nd.pbrand, nd.plevel, nd.pexcite, nd.prad, 1, &y0, &y1);
+                           nd.pbrand, nd.id, nd.plevel, nd.pexcite, nd.prad, 1, &y0, &y1);
         }
         if (nd.id == 0 || nd.level == 0 || !nd.visible) continue;
         if (nd.pdrawn && nd.phid != s_bg_frame_id) continue;    // 呢幀構造上唔會畫 ⇒ 唔使計
         const uint8_t exc = (nd.excite_until_ms != 0 && now < nd.excite_until_ms) ? 1 : 0;
         bg_node_pixels(nullptr, 0, 0, BG_SCREEN - 1, nd.theta, nd.r_q8,
-                       nd.brand, nd.level, exc, nd.rad, 0, &y0, &y1);  // 待畫
+                       nd.brand, nd.id, nd.level, exc, nd.rad, 0, &y0, &y1);  // 待畫
     }
     if (s_pb_drawn && s_pb_phid != s_bg_frame_id) {
         const int r = (int)(s_pb_r_q8 >> 8);
