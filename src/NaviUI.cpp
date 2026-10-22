@@ -145,11 +145,8 @@ static inline void navi_label_set_text(lv_obj_t* obj, const char* text)
 // 生產／調試面開關：HUD_DEBUG_UI（調試面）、HUD_AUX_BADGES（F6/F7 版面取捨）
 //  旗標本體同預設值喺 src/HudFeatures.h。
 #include "HudFeatures.h"
-#if HUD_AERO_GYRO
-#include "AeroGyro.h"        // §172 D 檔姿態環（tick 掛喺 gmeter 段之後，取代已刪除嘅粒子流）
-#endif
 #if HUD_BLEGALAXY
-#include "BleGalaxyRadar.h"   // §151 P 檔背景星系雷達（tick 掛喺姿態環之後，同一路徑）
+#include "BleGalaxyRadar.h"   // §151 P 檔背景星系雷達（tick 掛喺 gmeter 段之後，同一路徑）
 #endif
 #if HUD_CHARGE_FIELD
 #include "ChargeEnergyField.h" // §170 充電背景向心場（tick 掛喺 BG 段之後；前景三層排版同檔）
@@ -222,6 +219,7 @@ static lv_obj_t* s_charge_power_lbl = nullptr;  // §170 頂帶功率副行「NN
 static lv_obj_t* s_charge_power_icon = nullptr; // §170 副行前嘅 16×16 閃電（墨跡 x=4..12）
 static lv_obj_t* s_charge_time_lbl = nullptr;   // §170 底帶第 2 行：「24 min」（§174 刪 `remaining`）／COMPLETE／STOPPED
 static lv_obj_t* s_charge_range_lbl = nullptr;
+static lv_obj_t* s_p_gear_label = nullptr;   // §183 P 檔中央主字「P」（uni_280，同 D 檔速數字級）
 static lv_obj_t* s_charge_km_lbl = nullptr;    // 「KM」細字（montserrat_28，§170 起食 accent 色）
 static int       s_charge_ring_soc = -1;   // 進度環快取（-1 = 未寫過；只准喺變更時寫）
 // §106 彗星帶：head_q4 = 頭位（1/4°，循環 0..1439 = 360°×4）；
@@ -2128,8 +2126,9 @@ static inline void fsd_cv_px(int x, int y, uint8_t r, uint8_t g, uint8_t b, uint
 // §182 羽化帶专属 LUT：同 `fsd_dither_lut` 一樣出 64 個相位嘅 RGB565，但兩處唔同：
 //   ① 傳入嘅 r/g/b 已係**預乘**（premultiply 落純黑）後嘅 8-bit 色；
 //   ② 最暗一格都唔准量化成 `0x0000`——佢係直寫模組「黑像素先寫閘」嘅契約線：
-//      `AeroGyro.cpp:136`／`BleGalaxyRadar.cpp:521`／`ChargeEnergyField.cpp:243` 全部
-//      係 `if (*px == 0) *px = col;`，而複寫次序（`main.cpp:1071-1094`）係 LVGL 先
+//      `BleGalaxyRadar.cpp:521`／`ChargeEnergyField.cpp:243` 全部
+//      係 `if (*px == 0) *px = col;`（§184：第三家 `AeroGyro.cpp` 已連檔刪走），
+//      而複寫次序（`main.cpp` flush 三掛鉤）係 LVGL 先
 //      複寫、直寫模組後落筆 ⇒ 只要羽化某一格喺 draw buffer 變返 0x0000，光毯斜邊
 //      就會俾底層粒子啃走一格。故全零時把**最強通道**嘅 LSB 抬返 1。
 static inline void fsd_feather_lut(uint8_t r, uint8_t g, uint8_t b, uint16_t lut[64]) {
@@ -2398,7 +2397,7 @@ static void fsd_canvas_render(void) {
     // §182 兩側霓虹邊線：Q8 頂點＋面積覆蓋率 ⇒ 斜邊由「主色 → 60% → 25% → 黑」
     //   連續收邊。羽化帶用**預乘實色**（a=255 落 buffer，見 `fsd_feather_lut`），
     //   唔靠 LVGL 逐像素 RMW ⇒ ①斜邊冇 1 px 階梯 ②`*px != 0x0000` ⇒ 直寫模組
-    //   （AeroGyro／GalaxyRadar／ChargeField）嘅黑像素先寫閘自動喺光毯邊界讓路。
+    //   （GalaxyRadar／ChargeField）嘅黑像素先寫閘自動喺光毯邊界讓路。
     //   每段重建一對 LUT（2×64 格）因為 a 逐段遞淡——呢度係本次主要新增成本，
     //   實數要睇 `[FSD86] edge=`（估算 +0.2~0.5 ms／次光柵化，未量）。
     //   ⚠ 對照格（`HUD_FSD_AA=0`）：兩份 LUT 連同三次除法和成個預乘迴圈一齊拆，
@@ -3547,6 +3546,27 @@ void NaviUI::init() {
     lv_label_set_text(s_charge_km_lbl, "km");
 
     // （6 粒流水點已刪除 ⇒ 充電動態全部由 canvas 漸變環承擔）
+
+    // §183 用家「P 檔加番 P 字。好似速度字咁大」：§180 削走中央 hero（SOC 數字＋64 閃電
+    //   ＋「%」）之後騰空嘅帶，改由單字「P」承載。字體＋基線偏移逐項照抄 D 檔主速數
+    //   （uni_280 ＋ @CENTER(0,−7)）⇒ P／D 兩檔主字用同一把尺，唔另設字級。
+    //   'P' 係 uni_280 **現成字面**：cmap .range_start=32 ＋ unicode_list 有 0x30 ⇒ U+0050，
+    //   glyph id 19（box 157×198、adv 2512/16=157 px，src/lv_font_uni_280.c:18236 起）
+    //   ⇒ 唔使重採樣、唔使加字體成本。
+    //   几何對帳：盒 466×466 置中 ⇒ 墨跡 y 127..325、x 155..312，極值角
+    //   r=√(79²+106²)≈132 ⇒ 上（`⚡ kW` 84..108）／下（續航 332..384）／外環（218..224）
+    //   三個消費者構造上全部撞唔到。
+    // ⚠ 掛喺 s_p_charging_box 而唔係 s_speed_box：可見性因此由**一條**現有閘決定
+    //   （「P 檔 ∧ 有車況資料」，見 update 段 p_main_view；未連線 Loading 階段根本唔知
+    //   檔位 ⇒ 唔准印 P），本粒零逐幀寫入（字串建立時寫死一次，update 段冇消費者）。
+    //   唔准搬到 s_speed_box：嗰邊有 tile／label 交還狀態機（:763）＋滾動器 `changed()`
+    //   閘（:5914）——多一個非數字字面就會帶出「P→D 留底字」同「盒一展現就连住舊數字上屏」
+    //   兩類病（N 檔嗰手 resync 補釘正係呢條命嘅先例）。
+    s_p_gear_label = lv_label_create(s_p_charging_box);
+    lv_obj_set_style_text_font(s_p_gear_label, &lv_font_uni_280, 0);
+    lv_obj_set_style_text_color(s_p_gear_label, lv_color_white(), 0);
+    lv_label_set_text(s_p_gear_label, "P");
+    lv_obj_align(s_p_gear_label, LV_ALIGN_CENTER, 0, -7);
 
     // ================= R 檔：倒車超聲波雷達專屬版面 =================
     s_r_reverse_box = lv_obj_create(s_drive_layer);
@@ -5012,106 +5032,10 @@ void NaviUI::update(const TeslaCarStatus& car) {
     }
 #endif  // HUD_GMETER
 
-#if HUD_AERO_GYRO
-    // §172 D 檔「戰鬥機陀螺儀姿態環」tick（掛點＝本檔唯一呼叫點，唔准出現第二處）：
-    //   updateTelemetry 只推幾何、唔碰 buffer；有幀上屏由 flush 三掛鉤 composite() 搭順風車，
-    //   閒置幀先由 present() 用環直寫同款全寬 Y-band 補推（§106g 紅線）。
-    //   ⚠ 冇 speed 參數：規格書 drawMode7AeroGyro 構造上唔食車速（橫 G 只推旋轉、
-    //     縱向 G 只推平移、|G| 只推色），唔准為咗「接線似返成舊 CS」補一粒假輸入。
-    // §159 G 來源＝「raw76 真值優先＋推算兜底」（呢條係板上已證嘅決定，唔隨粒子流死）：
-    //   實車判詞②「只有向前加速有 G force 反應」＋③「20–30 km/h 轉彎完全冇反應」講嘅係
-    //   raw76 橫向嗰欄構造上近零 ⇒ 由「舵角＋車速」補一份同刻度嘅數。
-    //   ⚠ 仲裁（一次取大）寫死喺 AeroGyro.cpp，呢度唔准判邊個贏／唔准自己 EMA：
-    //     EMA 喺環入面做一次就夠，做兩次＝τ 翻倍＝又一份口徑。
-    //   ⚠ 呢度複用 GM_*／FSD_STEER_CEIL_DEG 三組常數（NaviUI.h 全部**冇** #if 保護，
-    //     §148 撤回嘅係 G 球設計唔係刻度）⇒ 同一條物理式，唔砌第二份。
-    {
-        static int      s_ag_fb_v_prev = -1;
-        static uint32_t s_ag_fb_v_seen_ms = 0;
-        static int8_t   s_ag_fb_lon = 0;
-        static uint32_t s_ag_fb_lon_ms = 0;
-        static int8_t   s_ag_fb_lat = 0;
-
-        if (car.gear != 'D') {
-            // 環未跑 ⇒ 釋放樣本＋歸零：下次入場由「冇推算值」起手，
-            //   唔准帶住上一段行程嘅陳舊 Δv（§141 登記過「跨隱藏期陳舊值」呢類陷阱）。
-            s_ag_fb_v_prev = -1;
-            s_ag_fb_v_seen_ms = 0;
-            s_ag_fb_lon = 0;
-            s_ag_fb_lon_ms = 0;
-            s_ag_fb_lat = 0;
-        } else {
-            // —— 縱向：Δv/Δt（車速欄係整數 km/h ⇒ 天生係「衝量」，過咗新鮮期當冇數）——
-            //   tic = G·30 = (Δv/3.6)/(dt/1000·9.81)·30 = Δv·849.1/dt ⇒ 整數式 Δv·849/dt
-            //   （截斷誤差 0.01% 級，屬調參級；唔准為呢 0.01% 落浮點）。
-            if ((int)car.speed != s_ag_fb_v_prev) {
-                if (s_ag_fb_v_prev >= 0 && s_ag_fb_v_seen_ms != 0) {
-                    const uint32_t dtv = (uint32_t)(now - s_ag_fb_v_seen_ms);
-                    if (dtv >= GM_MIN_DT_MS && dtv <= GM_MAX_DT_MS) {
-                        int32_t tic = ((int32_t)car.speed - s_ag_fb_v_prev) * 849 / (int32_t)dtv;
-                        if (tic > 127) tic = 127; else if (tic < -127) tic = -127;
-                        s_ag_fb_lon = (int8_t)tic;
-                        s_ag_fb_lon_ms = now;
-                    } else if (dtv > GM_MAX_DT_MS) {
-                        s_ag_fb_lon_ms = 0;      // 陳舊對（熄屏返嚟）：寧可冇數，唔造假 G
-                    }
-                }
-                s_ag_fb_v_prev = (int)car.speed;
-                s_ag_fb_v_seen_ms = now;
-            }
-            if (s_ag_fb_lon_ms != 0 &&
-                (uint32_t)(now - s_ag_fb_lon_ms) >= GM_SAMPLE_HOLD_MS) {
-                s_ag_fb_lon = 0;                 // 衝量退場：一次 Δv 唔准講成持續 G
-                s_ag_fb_lon_ms = 0;
-            }
-            // —— 橫向：v²·tanδ/L（連續量 ⇒ 每幀算，穩態過彎舵角恆定都照樣有數）——
-            //   ⚠ 唔准用「舵角有冇變化」判新唔新鮮（穩態彎＝冇變化＝會構造上誤殺）。
-            float steer = (float)car.steeringAngle;
-            if (steer > FSD_STEER_CEIL_DEG) steer = FSD_STEER_CEIL_DEG;      // 訊號衛生（紅線 3：
-            else if (steer < -FSD_STEER_CEIL_DEG) steer = -FSD_STEER_CEIL_DEG;  // 只借用，唔碰光毯幾何）
-            const float v_mps = (float)car.speed / 3.6f;
-            const float delta_front = steer / GM_STEER_RATIO;               // 前輪角（度）
-            float g_lat = (v_mps * v_mps) *
-                          tanf(delta_front * 0.01745329252f) /
-                          (GM_WHEELBASE_M * 9.81f);
-            if (g_lat > 3.0f) g_lat = 3.0f;        // 同 AG_G_CEIL_Q8（±3.0 G）同寬 ⇒ tic ≤ 90
-            else if (g_lat < -3.0f) g_lat = -3.0f;
-            //   符號口徑（餵方定義，環唔再反）：舵角＋＝向右彎＝橫 G＋；
-            //   環嘅翻向由 AG_LAT_SIGN 一粒旋鈕管（枱架改唔到，要重燒）。
-            s_ag_fb_lat = ((int)car.speed < AG_FB_MIN_SPEED_KMH)
-                        ? 0 : (int8_t)(g_lat * 30.0f);
-        }
-        AeroGyro::set_g_fallback(s_ag_fb_lon, s_ag_fb_lat);
-    }
-    AeroGyro::updateTelemetry((uint8_t)car.gear, now,
-                              car.accelLongitudinal, car.accelLateral);
-    AeroGyro::present(now);
-#if HUD_DEBUG_UI
-    // 1 Hz 取證：本模組嘅主判詞係「三口徑互唔串線」——
-    //   · rl=/rr=（總線 raw tic）同 el=/er=（仲裁**之後**嘅目標）一齊睇 ⇒
-    //     「刻度 ÷30 啱唔啱」同「呢一幀究竟係 raw76 定兜底上場」兩條數一次過對帳
-    //     （el≈rl ⇒ raw76 食住；el 同 rl 冇關 ⇒ 兜底頂上去，改 AG_FB_MIN_Q8 就睇呢兩欄）；
-    //   · bank=（Q16 環形角，±7041 ≡ ±1.5 G ⇒ 38.7°）必須跟 **er=**（仲裁後橫向）連續爬；
-    //   · pitch=（px，1 G ⇒ 55）必須跟 **el=** 連續爬；
-    //   · 兩者交叉（加速郁到 bank／彎道郁到 pitch）就係接錯線，唔係調參問題；
-    //   · fam= 0=青 1=綠（回收）2=琥珀 3=紅，翻檔閘值照規格書（|G|>0.55／>0.95、gY<−0.45）；
-    //   · rows= ×0.06 ms（§131）＝本模組推送賬（構造下界 413 行 ≈ 24.8 ms），
-    //     px= 係光柵嘗試格數（讀後歸零 ⇒ 即「格/秒」）；
-    //   · 有冇拖累前景照 [FRAMESTAT] render p50，唔准靠目測。
-    static uint32_t s_ag_log_ms = 0;
-    if (s_ag_log_ms == 0 || (uint32_t)(now - s_ag_log_ms) >= 1000u) {
-        s_ag_log_ms = now;
-        Serial.printf("[AG] lon=%d lat=%d lvl=%d act=%d rl=%d rr=%d el=%d er=%d bank=%d pitch=%d fam=%d rows=%d px=%lu\n",
-                      AeroGyro::gLonQ8(), AeroGyro::gLatQ8(),
-                      AeroGyro::level(), AeroGyro::isActive() ? 1 : 0,
-                      (int)car.accelLongitudinal, (int)car.accelLateral,
-                      AeroGyro::effLonQ8() * 15 / 128, AeroGyro::effLatQ8() * 15 / 128,
-                      AeroGyro::bankQ16(), AeroGyro::pitchPx(), AeroGyro::family(),
-                      AeroGyro::lastBandRows(),
-                      (unsigned long)AeroGyro::drainPixelStat());
-    }
-#endif  // HUD_DEBUG_UI
-#endif  // HUD_AERO_GYRO
+    // §184（2026-10-22）用家直令「全面刪除 g force 效果」⇒ 呢段原係 HUD_AERO_GYRO 姿態環
+    //   tick（raw76 真值優先＋舵角/車速推算兜底＋1 Hz [AG] 取證行）。模組連檔拆走，
+    //   G 視覺喺 D 檔構造上冇載體；car.accelLongitudinal/accelLateral 兩欄仍係 raw76
+    //   協議欄位（解碼帳照留喺 Raw76Codec），唔准拿佢哋砌第二份 G 效果。
 
 #if HUD_BLEGALAXY
     // §151 P 檔背景「藍牙星系粒子流」tick（本檔唯一呼叫點，唔准出現第二處）：

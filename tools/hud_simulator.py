@@ -1231,12 +1231,13 @@ def fw_view(raw: dict, temp_mux: bool = False) -> dict:
                          f"輪={TPMS_WHEELS[loc]}｜0<raw<200 先收，×0.025 bar"
                          if loc <= TPMS_MAX_LOCATION else "⚠ location>3 ⇒ 固件唔收")
     # G-Force／電機（codec 盲點破解段註解）
-    # ⚠ 兩段唔同判詞：G 兩格係 §172 姿態環嘅**直接輸入**（食值唔食變化率），而電機四格
-    #   先至係 `HUD_AUX_BADGES=0` 嗰段「注入照送、唔上屏」。
+    # ⚠ 兩段唔同判詞：G 兩格係 raw76 **協議欄位**（注入照送、解碼帳照計），但 §184 起
+    #   固件冇任何 G 視覺載體（HUD_AERO_GYRO 姿態環連檔拆走）；電機四格則一直係
+    #   `HUD_AUX_BADGES=0` 嗰段「注入照送、唔上屏」。
     for k in ("accelLongitudinal", "accelLateral"):
         v[k] = (f"{raw.get(k, 0) / ACCEL_PER_G:+.2f} G",
-                f"raw/{ACCEL_PER_G} ≈ G ⇒ §172 姿態環（HUD_AERO_GYRO，僅 -gyro/-charge 映像）"
-                "直接食呢兩格值；舊 GMeter「要食變化率先觸發」口徑已 §148 隨球標退場")
+                f"raw/{ACCEL_PER_G} ≈ G ⇒ §184 起呢兩格喺固件**冇載體**（姿態環已連檔刪走，"
+                "舊 GMeter「要食變化率先觸發」口徑已 §148 隨球標退場）；欄位照屬協議帳")
     for k, off, unit in (("frontPower", MOTOR_POWER_OFFSET, "kW"),
                          ("rearPower", MOTOR_POWER_OFFSET, "kW"),
                          ("frontTorque", MOTOR_TORQUE_OFFSET, "Nm"),
@@ -1955,11 +1956,12 @@ class App:
         self.slider(misc, "剎車溫度 brakeTemp raw（°C=raw-40）", "brakeTemp", 0, 1023)
 
         ttk.Label(misc, text="—— G-Force 動態傳感器（÷30≈0.X G）——").pack(anchor="w", pady=(8, 0))
-        # ★ 盲點破解（2026-10-10）：accelLongitudinal/Lateral 而家係 §172 姿態環（AeroGyro）
-        #   嘅直接輸入（舊 G-Force 球標已 §148 撤回；兩粒閘預設 0 ⇒ 只有 -gyro/-charge 映像上屏）。
-        self.slider(misc, "縱向 G-Force accelLongitudinal（signed，÷30≈G）",
+        # ⚠ §184（2026-10-22）用家直令「全面刪除 g force 效果」⇒ 呢兩格喺固件**冇載體**：
+        #   HUD_AERO_GYRO 姿態環連檔拆走、舊 G-Force 球標已 §148 撤回。滑桿保留只做信令層
+        #   注入（欄位仍係 raw76 協議帳一部分），唔准當「上屏嘅 G 視覺」。
+        self.slider(misc, "縱向 G-Force accelLongitudinal（signed，÷30≈G）⇒ §184 唔上屏",
                     "accelLongitudinal", -128, 127)
-        self.slider(misc, "橫向 G-Force accelLateral（signed，÷30≈G）",
+        self.slider(misc, "橫向 G-Force accelLateral（signed，÷30≈G）⇒ §184 唔上屏",
                     "accelLateral", -128, 127)
 
         ttk.Label(misc, text="—— 電機功率/扭矩（盲點公式）——").pack(anchor="w", pady=(8, 0))

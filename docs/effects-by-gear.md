@@ -198,7 +198,7 @@ lv_layer_top:
 ## 2. 【P 檔】充電版面
 
 **進入條件**：`gear=='P'` 且 `isChargingNow || chargeStatusCode∈[1..5]` ⇒ `s_p_charging_box`；从未 link 過 ⇒ `s_p_loading_box`。`NaviUI.cpp:368,4205-4222`
-**檔位徽章**：P 檔**全程隱藏**（充電版面就係 P 嘅介面）。`NaviUI.cpp:4745-4750`
+**檔位徽章**：48×44 粒小徽章 P 檔**照舊全程隱藏**；§183 用家「P 檔加番 P 字。好似速度字咁大」⇒ 檔位改由**中央主字**承載（見 §2.2「主字 P」行）。`NaviUI.cpp` `gear_badge_hide` 嗰條閘一字冇郁
 
 ### 2.1 充電環（本專案最反覆迭代嘅效果）
 
@@ -235,6 +235,7 @@ lv_layer_top:
 | 續航 | `CHG_Y_RANGE 332`（§170：382→332） | 數字 montserrat_**48** 白 ＋「km」ms28 食 accent，gap 6 px，組合置中；行盒 332..384 ⇒ 極值角 r≈162 ✓ |
 | 剩餘時間 | `CHG_Y_TIME 392`（§170 新增行） | ms_22：`CHARGE COMPLETE`／`CHARGE STOPPED`／`%d min remaining`／`%d hr %d min remaining`；行盒 392..416，最長 ≈205 寬 ⇒ 極值角 r≈209 ✓（呢條界就係本行唔准用 ms_28 嘅理由） |
 | 電量 | — | **只有 SOC 進度環**（§2.1 canvas 彗星帶／降級時 INDICATOR 實弧）。§180 用家「取消中間的電量顯示」⇒ 中央 hero 成組刪除 |
+| **主字 P**（§183） | `@CENTER(0,−7)` ⇒ 墨跡 **y 127..325、x 155..312**（極值角 r≈132） | 單字 `P`，`lv_font_uni_280` 恆白——**字體＋基線偏移逐項照抄 D 檔主速數** ⇒ P／D 兩檔主字同一把尺，冇另設字級。'P' 係 uni_280 現成字面（cmap `range_start=32`＋`unicode_list` 有 `0x30` ⇒ U+0050，glyph id 19：box 157×198、adv 157 px）⇒ 唔使重採樣。物件 `s_p_gear_label` 掛喺 `s_p_charging_box` ⇒ 可見性由**現有成組閘**（「P 檔 ∧ 有車況資料」）決定，未連線 Loading 階段唔知檔位所以唔印；字串喺建立時寫死一次，**update 段零消費者、零逐幀寫入**。成本（`-e esp32-s3-devkitc-1` 沙箱對帳 `fed2f2b`＋只加呢一粒）：RAM **146,280 B 一字冇郁**（靜態面得返 4 B 指標，食咗對齊）、Flash **2,377,729 B**（同 §182b 記錄 2,377,657 差 +72 B，屬本倉 build 時間戳＋尾段 digest 嘅已知帶）。⚠ 唔准把佢搬入 `s_speed_box`：嗰邊有 tile／label 交還狀態機（`speed_tiles_release()`）＋滾動器 `changed()` 閘，多一個非數字字面就會帶出「P→D 留底字」同「盒一展現就连住舊數字上屏」兩類病（N 檔嗰手 `resync()` 補釘正係呢條命嘅先例） |
 | ~~時鐘~~ | ~~`CHG_Y_CLOCK 30`~~ | **§180 刪除**（用家「P檔取消時間顯示」）。`car.hour/minute` 照解碼，仍然只俾夜間政策（`main.cpp` `night_start_hour`）同 `[Tesla] Time:` 取證行食 |
 | ~~SOC Hero~~ | ~~`CHG_Y_SOC 191`~~ | **§180 刪除**：uni_80 數字＋64×64 閃電＋ms_28「%」三粒成組冇咗 ⇒ §116④b「未插槍收閃電、成組墨跡重新置中」同 §121 基線對齊嗰套幾何一齊退場 |
 | ~~車身底圖~~ | ~~@ (0,90)~~ | 已喺 2026-10-19（§115→刪除）拆走，P 檔背景恆純黑 |
