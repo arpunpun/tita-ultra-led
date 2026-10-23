@@ -19,9 +19,9 @@ HUD 枱架模擬器 V2 — 介面全面重塑（深色主题＋新分組），�
         變磚案）、自動閂返自己 Sender 交還串口、lsof／pgrep 見第三者即拒（搶枱架案）、
         --no-compress 唔帶 -z（argparse 打架案）；成敗只判 exit code 唔准 grep 輸出
         （假 21/21 案）；每次 job 開頭落一格 git HEAD ⇒ 「燒出嚟嘅係邊份樹」有數得下。
-      ④ 劇本包 10 條：行車工況 4（城市衝街停/高速巡航/山路連彎/泊車入位）＋
-        充電全流程＋AP 全程＋警示燈光 4（AEB/BSM/夜燈循環/胎壓突發）
-        （§184 拆走姿態環 5 條）。
+      ④ 劇本包 12 條：行車工況 4（城市衝街停/高速巡航/山路連彎/泊車入位）＋
+        P 檔 2（熄屏→喚醒→交棒／駐車位數・門・插槍）＋充電全流程＋AP 全程＋
+        警示燈光 4（AEB/BSM/夜燈循環/胎壓突發）（§184 拆走姿態環 5 條）。
   * ⚠ 劇本引擎係**疊加語義**：每 tick 只寫劇本列明嘅欄入现有 tk 變數（其他欄持原值），
     再 push() 行 V1 唯一幀路徑 ⇒ 唔會喺工具度另砌幀路；用家隨時人手接手拉 bar，
     「幀解碼對帳」對劇本輸出同樣生效。
@@ -542,7 +542,30 @@ SCENARIOS = [
         (3.0, {"gear": "D", "uiSpeed": 40, "accelLongitudinal": _ticks(0.13)}),
         (3.0, {"gear": "P", "uiSpeed": 0, "accelLongitudinal": 0}),
     ])),
-    # ---- ②充電全流程（$sim_kw 特鑰入 sim_kw_var ⇒ poll_stat 每 500 ms 交 Sender）----
+    # ---- ②P 檔駐車（§185／§185b 電量版面嘅目視格）：SOC 8→9→10→99→100 逐格停，
+    #   專登跨「1→2 位」「2→3 位」門檻（§185 ⑦ 未收口嗰格：置中位移／100% 最闊）；
+    #   然後 FL→FR→尾箱門弧逐隻開關；插槍 chargeStatus 2/3 ⇒ P 隱藏、電量單獨置中，
+    #   拔槍 chargeStatus 0 ⇒ P 返場。⚠ 每段明寫 doorStatus*／chargeStatus／$sim_kw，
+    #   唔靠疊加語義食上一條劇本嘅殘值（上一條可以係充電 4／開住門）。
+    ("泊車|P 檔駐車", 27.0, phases([
+        (2.0, {"gear": "P", "uiSpeed": 0, "displayOn": 1, "chargeStatus": 0,
+               "uSOE": 64, "uiRange": 380, "$sim_kw": 0.0,
+               "doorStatusFL": False, "doorStatusFR": False,
+               "doorStatusRL": False, "doorStatusRR": False,
+               "doorStatusFrunk": False, "doorStatusTrunk": False}),
+        (2.0, {"uSOE": 8, "uiRange": 40}),
+        (2.0, {"uSOE": 9, "uiRange": 45}),
+        (2.0, {"uSOE": 10, "uiRange": 50}),
+        (2.0, {"uSOE": 99, "uiRange": 420}),
+        (2.0, {"uSOE": 100, "uiRange": 430}),
+        (2.0, {"uSOE": 64, "uiRange": 380, "doorStatusFL": True}),
+        (2.0, {"doorStatusFL": False, "doorStatusFR": True}),
+        (2.0, {"doorStatusFR": False, "doorStatusTrunk": True}),
+        (2.0, {"doorStatusTrunk": False, "chargeStatus": 2}),
+        (4.0, {"chargeStatus": 3, "$sim_kw": 7.5, "uSOE": 65}),
+        (3.0, {"chargeStatus": 0, "$sim_kw": 0.0, "uSOE": 64}),
+    ])),
+    # ---- ③充電全流程（$sim_kw 特鑰入 sim_kw_var ⇒ poll_stat 每 500 ms 交 Sender）----
     ("充電|全流程", 24.0, phases([
         (1.0, {"gear": "P", "uiSpeed": 0, "chargeStatus": 0, "$sim_kw": 0.0}),
         (2.0, {"chargeStatus": 2}),                      # ABOUT_TO：插槍
@@ -552,7 +575,7 @@ SCENARIOS = [
         (4.0, {"uSOE": (75, 90), "chargeHoursRemaining": (90, 10)}),
         (3.0, {"chargeStatus": 4, "$sim_kw": 0.0}),      # 充滿
     ])),
-    # ---- ③AP 全程 ----
+    # ---- ④AP 全程 ----
     ("AP|巡航到接管", 20.0, phases([
         (2.0, {"gear": "D", "uiSpeed": 0, "accState": 1, "autopilotState": 0,
                "autopilotHandsOnState": 0, "fusedSpeedLimit": 12}),
@@ -563,7 +586,7 @@ SCENARIOS = [
         (4.0, {"autopilotState": 0, "autopilotHandsOnState": 0,
                "driverBrakeApply": True, "uiSpeed": (25, 0)}),   # 人接管
     ])),
-    # ---- ④警示／燈光包 ----
+    # ---- ⑤警示／燈光包 ----
     ("警示|AEB 连环", 10.0, phases([
         (2.0, {"gear": "D", "uiSpeed": 60, "forwardCollisionWarning": 0,
                "brakeLightStatus": 0, "accelLongitudinal": 0}),

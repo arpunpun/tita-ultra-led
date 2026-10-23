@@ -388,13 +388,12 @@ out = (deg_q4 < arc_end_q4) ? tier.full : track.full;
 - 側帶：72×280 @左(0,93)/右(394,93)；6 條 12px；`fall = v*(6−i)/6`；
   v：hazard → `(isTurn ? 255 : 80)`；否則 `(lvl>=2 ? 205 : 120)`；色 lvl≥2 紅、否則黃。
 
-### 3.16 轉向弧（L3599-3630；§144② 後 NaviUI.h 已冇 `TURN_AMBER_MS`，琥珀窗口改食閃爍邊沿）
+### 3.16 轉向弧（§187 起恆綠；§144② 第一閃琥珀窗口已撤）
 - `turn_l_active = car.isTurnLeft`（§130：舊 `in_self_test || …` 已刪；`isTurnLeft` 係 raw76
   `indicator==2` 亮階段口徑，雙閃由 `isHazardActive` 餵同一條欄）⇒ 右同理。
 - 幾何：盒 72×280 @(0,93)/(394,93)（TURN_BOX_L_X 0 / R_X 394，TURN_BOX_Y 93）；弧 L 145°..215°、R 325°..395°；radius 233（TURN_ARC_FG_RADIUS），width 13（TURN_ARC_FG_WIDTH）。
-- 色：默認綠 (0x00,0xFF,0x66)。
-- 琥珀窗口（§144②）：`s_turn_l_amber` 係**邊沿狀態機**，唔係計時——① `l_session && lit_prev && !active` ⇒ 第一次「亮→滅」結算（轉綠）；② `l_session && !prev_session` ⇒ 新會話重置返琥珀；順序係先 ①後 ②，令新會話第一幀必然係琥珀。session = `turnLevel != 0 || isHazardActive`。
-- ⚠ 舊口徑（wall-clock 400 ms）已廢止：佢量嘅係「推桿後 400 ms」而唔係「第一閃」，硬件先落暗階段嗰陣第一閃整粒變綠（枱架序列 A 實測）。
+- 色：**恆綠 `(0x00,0xFF,0x66)`，第一閃起已經係綠**（§187 用家「方向燈和雙閃燈第一次會閃橙色」＋揀「全程綠色」）。
+- §144② 嗰組「會話邊沿＋亮拍邊沿」狀態機（`s_turn_*_prev`／`s_turn_*_lit_prev`／`s_turn_*_amber`）已連 `TURN_AMBER` 一併刪走；顏色同閃爍相位脫鈎，可見性仍只食 `car.isTurn*`。
 
 ### 3.17 車門弧（L3482-3494 + L2630-2649）
 - 6 區（紅芯 11px (255,30,56) + 黑底 16px）：

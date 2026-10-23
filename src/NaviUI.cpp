@@ -16,6 +16,10 @@
 // §180 用家「P檔取消時間顯示／取消中間的電量顯示」⇒ 時鐘＋中央 hero 成組刪除，`lv_font_uni_80.h`
 //   冇咗消費者；§173（隔籬批）又刪走 HOLD 渲染分支 ⇒ `lv_font_uni_105.h` 同樣零消費者。
 //   兩粒 include 一齊拆，`.c` 資產照 §115 車身圖口徑留倉，靠 gc-sections 削 flash。
+// §185 用家「充電介面中間顯示番電量」⇒ 電量數字以 uni_105（hero 同級、比舊 uni_80 大一級）
+//   返場，`lv_font_uni_105.h` 重新有消費者；uni_80 仍然零消費者，唔准為咗「同舊版一樣」
+//   再拉佢入 flash（見 docs/effects-by-gear.md §2.2 嘅字級理由）。
+#include "lv_font_uni_105.h"
 #include "lv_bg_neon_car.h"     // P 檔背景圖（tools/png_to_lvgl565.py 焗 RGB565）
 // §180 用家「取消温度顯示」：溫度膠囊（fan/sun）成組刪除 ⇒ 兩粒素材冇咗消費者，
 //   故 include 一齊拆（檔照 §115 車身圖口徑留倉，靠 gc-sections 削 flash）。
@@ -211,15 +215,20 @@ static lv_obj_t* s_p_loading_lbl = nullptr;
 static lv_obj_t* s_p_loading_sub = nullptr;
 
 // P 檔統一版面（P／P 充電共用）§170 三層 → §180 兩層：頂帶功率副行｜底帶續航＋剩餘時間
-//   §180 用家直令：取消時鐘、取消溫度、取消中央電量（hero）⇒ 本檔唔再有時鐘／SOC 數字
-//   物件；電量語意由 SOC 進度環（s_arc_charging／canvas）單獨承載。
+//   §180 用家直令：取消時鐘、取消溫度、取消中央電量（hero）。
+//   §185 用家「充電介面中間顯示番電量」：電量數字返場，但唔再疊正中心——同 §183 主字 P
+//   並排成組（中央帶＝「P 78%」），環仍然係第二條電量語意載體。
 static lv_obj_t* s_p_charging_box = nullptr;
 static lv_obj_t* s_arc_charging = nullptr;
 static lv_obj_t* s_charge_power_lbl = nullptr;  // §170 頂帶功率副行「NNN kW」（ms_22，食 accent 色＝AC/DC 標記）
 static lv_obj_t* s_charge_power_icon = nullptr; // §170 副行前嘅 16×16 閃電（墨跡 x=4..12）
 static lv_obj_t* s_charge_time_lbl = nullptr;   // §170 底帶第 2 行：「24 min」（§174 刪 `remaining`）／COMPLETE／STOPPED
 static lv_obj_t* s_charge_range_lbl = nullptr;
-static lv_obj_t* s_p_gear_label = nullptr;   // §183 P 檔中央主字「P」（uni_280，同 D 檔速數字級）
+static lv_obj_t* s_p_gear_label = nullptr;   // §183 P 檔中央主字「P」；§185c 起 uni_105（同電量數字同字級）
+static lv_obj_t* s_charge_soc_label = nullptr;  // §185 中央電量數字（uni_105，同主字 P 並排成組）
+static lv_obj_t* s_charge_pct_label = nullptr;  // §185 「%」細字（montserrat_28，基線對齊電量數字）
+static int       s_charge_soc_shown = -1;   // §185 上一次寫入嘅 SOC（-1＝未寫；init 重設）
+static bool      s_charge_soc_only = false; // 充電中＝中央帶得電量（P 隱藏）；否則維持 P 版面
 static lv_obj_t* s_charge_km_lbl = nullptr;    // 「KM」細字（montserrat_28，§170 起食 accent 色）
 static int       s_charge_ring_soc = -1;   // 進度環快取（-1 = 未寫過；只准喺變更時寫）
 // §106 彗星帶：head_q4 = 頭位（1/4°，循環 0..1439 = 360°×4）；
@@ -3007,7 +3016,7 @@ void NaviUI::init() {
     lv_obj_set_style_border_width(s_turn_l_box, 0, 0);
     lv_obj_clear_flag(s_turn_l_box, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_turn_l_box, turn_l_draw_cb, LV_EVENT_DRAW_MAIN, NULL);
-    // §101⑤：預設綠（打燈超過琥珀窗口後嘅常態色）；MAIN arc_color 係
+    // §187 起轉向／雙閃恆綠（§144② 第一閃琥珀窗口已撤）；MAIN arc_color 係
     //  turn_l_draw_cb 唯一色源，寫入只影響呢個 72×280 局部視窗。
     lv_obj_set_style_arc_color(s_turn_l_box, lv_color_make(0x00, 0xFF, 0x66), LV_PART_MAIN);
     lv_obj_add_flag(s_turn_l_box, LV_OBJ_FLAG_HIDDEN);
@@ -3414,7 +3423,9 @@ void NaviUI::init() {
 
     // §180 中央電量 hero（uni_80 數字＋64 閃電＋「%」）成組刪除（用家「取消中間的電量
     //   顯示」）。電量語意由 SOC 進度環（上面 canvas／降級時嘅 s_arc_charging INDICATOR）
-    //   單獨承載 ⇒ 環帶 191..250 嗰格幾何唔再有任何 label。
+    //   單獨承載 ⇒ 環帶 191..250 嗰格一度冇任何 label。
+    // §185 用家「充電介面中間顯示番電量」：數字＋% 返場（唔要 64 閃電、唔再獨立佔正中心），
+    //   同 §183 主字 P 並排 ⇒ 物件喺下面 P 之後建立，幾何見 NaviUI.h CHG_Y_SOC 新定義。
 
     // §170 頂帶第 2 行「功率副行」：`⚡ NNN kW`（ms_22＋16px 閃電）。
     //   顏色就係語意載體：DC（≥ HUD_DC_PROXY_KW）冰青 #00E5FF／AC 霓虹綠 #00E676——
@@ -3467,25 +3478,43 @@ void NaviUI::init() {
     // （6 粒流水點已刪除 ⇒ 充電動態全部由 canvas 漸變環承擔）
 
     // §183 用家「P 檔加番 P 字。好似速度字咁大」：§180 削走中央 hero（SOC 數字＋64 閃電
-    //   ＋「%」）之後騰空嘅帶，改由單字「P」承載。字體＋基線偏移逐項照抄 D 檔主速數
-    //   （uni_280 ＋ @CENTER(0,−7)）⇒ P／D 兩檔主字用同一把尺，唔另設字級。
-    //   'P' 係 uni_280 **現成字面**：cmap .range_start=32 ＋ unicode_list 有 0x30 ⇒ U+0050，
-    //   glyph id 19（box 157×198、adv 2512/16=157 px，src/lv_font_uni_280.c:18236 起）
+    //   ＋「%」）之後騰空嘅帶，改由單字「P」承載。
+    //   §185c 用家「P檔 字好似電量咁大」：P 改用 uni_105（同電量數字同一字級），
+    //   唔再照抄 D 檔主速數（uni_280）——中央帶而家係「P＋電量」一組，兩個成員同一把尺。
+    //   'P' 係 uni_105 **現成字面**：cmap .range_start=32 ＋ unicode_list 有 0x30 ⇒ U+0050，
+    //   glyph id 19（box 60×74、adv 960/16=60 px，src/lv_font_uni_105.c:2629 起）
     //   ⇒ 唔使重採樣、唔使加字體成本。
-    //   几何對帳：盒 466×466 置中 ⇒ 墨跡 y 127..325、x 155..312，極值角
-    //   r=√(79²+106²)≈132 ⇒ 上（`⚡ kW` 84..108）／下（續航 332..384）／外環（218..224）
-    //   三個消費者構造上全部撞唔到。
-    // ⚠ 掛喺 s_p_charging_box 而唔係 s_speed_box：可見性因此由**一條**現有閘決定
-    //   （「P 檔 ∧ 有車況資料」，見 update 段 p_main_view；未連線 Loading 階段根本唔知
-    //   檔位 ⇒ 唔准印 P），本粒零逐幀寫入（字串建立時寫死一次，update 段冇消費者）。
+    //   几何對帳：物件頂 188（line box 188..264）；P 墨跡 y 189..262、x 由 update 段按位數
+    //   重算；最闊 100% 組 x 92..374 ⇒ 墨跡最遠點 r≈144 < 218 環內緣 ✓。
+    //   §185b 充電中整粒隱藏（中央帶只留電量）；可見性照舊由同一條 p_main_view 閘決定。
+    //   字串建立時寫死一次；update 段只喺模式／SOC 變更時經讀回閘改 x。
     //   唔准搬到 s_speed_box：嗰邊有 tile／label 交還狀態機（:763）＋滾動器 `changed()`
     //   閘（:5914）——多一個非數字字面就會帶出「P→D 留底字」同「盒一展現就连住舊數字上屏」
     //   兩類病（N 檔嗰手 resync 補釘正係呢條命嘅先例）。
     s_p_gear_label = lv_label_create(s_p_charging_box);
-    lv_obj_set_style_text_font(s_p_gear_label, &lv_font_uni_280, 0);
+    lv_obj_set_style_text_font(s_p_gear_label, &lv_font_uni_105, 0);
     lv_obj_set_style_text_color(s_p_gear_label, lv_color_white(), 0);
     lv_label_set_text(s_p_gear_label, "P");
-    lv_obj_align(s_p_gear_label, LV_ALIGN_CENTER, 0, -7);
+    // ⚠ 唔准用 lv_obj_align：style_align 會同 update 段嘅 navi_set_pos 疊加
+    //   （實測 TOP_MID 再加 x0 ⇒ 最終 x = 203 + x0，P 成粒飛到數字右邊）。
+    lv_obj_set_pos(s_p_gear_label, (466 - CHG_P_ADV) / 2, CHG_Y_P_MAIN);
+
+    // §185 用家「充電介面中間顯示番電量」：電量數字＋「%」係中央帶第二個成員，同主字 P
+    //   並排（P 左、電量右）。§185c 起 P 亦係 uni_105 ⇒ 兩員同字級（P 墨跡高 74、
+    //   數字 76，baseline 同喺 y+75）；寬度 60 vs 1/2/3 位 61/122/183 成比例。
+    //   `%` 照舊 ms_28、恆白（§110①：分級語意由環色單獨承載）。
+    //   ⚠ 位置／文字全部喺 update 段按實際位數成組置中；呢度只建立。快取 -1 保證 UI
+    //     重建後首幀一定補寫（唔准靠「上次寫過」嘅殘留）。
+    s_charge_soc_label = lv_label_create(s_p_charging_box);
+    lv_obj_set_style_text_font(s_charge_soc_label, &lv_font_uni_105, 0);
+    lv_obj_set_style_text_color(s_charge_soc_label, lv_color_white(), 0);
+    lv_label_set_text(s_charge_soc_label, "");
+    s_charge_pct_label = lv_label_create(s_p_charging_box);
+    lv_obj_set_style_text_font(s_charge_pct_label, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_color(s_charge_pct_label, lv_color_white(), 0);
+    lv_label_set_text(s_charge_pct_label, "%");
+    s_charge_soc_shown = -1;
+    s_charge_soc_only  = false;
 
     // ================= R 檔：倒車超聲波雷達專屬版面 =================
     s_r_reverse_box = lv_obj_create(s_drive_layer);
@@ -4692,40 +4721,17 @@ void NaviUI::update(const TeslaCarStatus& car) {
     // §117③ 用家實車指令：恢復跟訊號閃動（取代 §101⑤「常亮唔閃」）：
     //  · 單邊／雙閃一律食 `car.isTurn*`＝raw76 indicator==2（硬件亮階段）
     //    ⇒ 同車身原廠方向燈 100% 同相位（≈1.43 Hz 明滅），唔加軟體假時鐘。
-    // §144② 用家「方向燈第一次閃會係橙色」：琥珀窗口由 wall-clock 改做**閃爍邊沿**計——
-    //  新會話（turnLevel 0→非 0，或雙閃起步）開始，到**第一次「亮→滅」**做完之前一律琥珀，
-    //  第二拍起先轉綠。舊 `TURN_AMBER_MS 400` 唔係「唔夠長」係「改唔準」：推桿嗰一刻 raw
-    //  通常先落暗階段（indicator==1），亮拍要等半拍（≈350 ms）先至開始，400 ms 喺第一閃結束
-    //  之前就已過期 ⇒ 用家睇到嘅「第一次閃」係橙定綠由硬件相位決定，唔係設計。
-    //  ⚠ 呢度唔准再食 `now` 推算閃爍：狀態來源就係可見性本身用嗰個數（`car.isTurn*`）。
+    // §187 用家「方向燈和雙閃燈第一次會閃橙色」＋揗咗「全程綠色」：撤 §144② 嗰個
+    //  「新會話第一閃琥珀」窗口——第一閃同之後每一閃都係綠，顏色同閃爍相位脫鈎。
+    //  舊琥珀窗口仲要一座「會話邊沿＋亮拍邊沿」狀態機；而家兩個弧各自只有一個色，
+    //  可見性照食 `car.isTurn*`（唔加軟體時鐘），`navi_set_arc_color` 自帶讀回閘
+    //  ⇒ 逐幀寫同一個色係零寫入。
     {
-        bool turn_l_active = car.isTurnLeft;
-        bool turn_r_active = car.isTurnRight;
-        apply_indicator(s_turn_l_box, turn_l_active);
-        apply_indicator(s_turn_r_box, turn_r_active);
-
-        // 琥珀→綠：只喺跨越（以及新會話開始）時寫色 ⇒ 每次寫入嘅都係 72×280 局部盒。
-        static bool s_turn_l_prev = false, s_turn_r_prev = false;          // 會話邊沿
-        static bool s_turn_l_lit_prev = false, s_turn_r_lit_prev = false;  // 亮拍邊沿
-        static bool s_turn_l_amber = true, s_turn_r_amber = true;         // true＝第一次完整閃未完成 ⇒ 琥珀
-        const bool l_session = (car.turnLevelLeft != 0) || car.isHazardActive;
-        const bool r_session = (car.turnLevelRight != 0) || car.isHazardActive;
-        // 順序有講究：先結算「亮→滅」，再落會話邊沿 ⇒ 新會話第一幀必然返琥珀，
-        // 唔會俾同一幀嘅結算吃掉（結算要 lit_prev，而嗰個數只能由上一個會話帶入）。
-        if (l_session && s_turn_l_lit_prev && !turn_l_active) s_turn_l_amber = false;
-        if (r_session && s_turn_r_lit_prev && !turn_r_active) s_turn_r_amber = false;
-        if (l_session && !s_turn_l_prev) s_turn_l_amber = true;
-        if (r_session && !s_turn_r_prev) s_turn_r_amber = true;
-        s_turn_l_prev = l_session;
-        s_turn_r_prev = r_session;
-        s_turn_l_lit_prev = turn_l_active;
-        s_turn_r_lit_prev = turn_r_active;
+        apply_indicator(s_turn_l_box, car.isTurnLeft);
+        apply_indicator(s_turn_r_box, car.isTurnRight);
         const lv_color_t turn_green = lv_color_make(0x00, 0xFF, 0x66);
-        const lv_color_t turn_amber = lv_color_make(255, 149, 0);
-        navi_set_arc_color(s_turn_l_box,
-            (l_session && s_turn_l_amber) ? turn_amber : turn_green);
-        navi_set_arc_color(s_turn_r_box,
-            (r_session && s_turn_r_amber) ? turn_amber : turn_green);
+        navi_set_arc_color(s_turn_l_box, turn_green);
+        navi_set_arc_color(s_turn_r_box, turn_green);
     }
 
     // 呢度原本係「車門與 BSM 盲區警報跳框文字」嘅 gate 彙總，膠囊已刪 ⇒ 只留註解。
@@ -5244,10 +5250,55 @@ void NaviUI::update(const TeslaCarStatus& car) {
             lv_obj_add_flag(s_p_loading_box, LV_OBJ_FLAG_HIDDEN);
             navi_show(s_p_charging_box);
 
-            // §180 中央 hero 更新段刪除（用家「取消中間的電量顯示」）：SOC 數字／64 閃電／
-            //   「%」三粒成組冇物件 ⇒ 舊 §116④b「未插槍收閃電、成組墨跡重新置中」同 §121
-            //   「數字→基線」對齊嗰兩套幾何計算一齊退場（全部只服務 hero，冇共用消費者）。
-            //   電量仍由下面嘅進度環承載 ⇒ `car.batterySoc` 照食，載體由「數字＋%」變環。
+            // §185 用家「充電介面中間顯示番電量」：§180 刪走嘅電量數字返場。
+            // 用家「P檔充電時不顯示P」：充電中中央帶得電量（單獨置中）；非充電維持 P 版面
+            //   （P 左、電量右，成組置中）。兩個狀態各自按實寬置中，只在模式／SOC 變更時
+            //   重算寬度＋位置，逐幀零成本。
+            const int soc_pct = car.batterySoc < 0 ? 0 : (car.batterySoc > 100 ? 100 : car.batterySoc);
+            const bool soc_only = charging_view;
+            if (soc_only != s_charge_soc_only || soc_pct != s_charge_soc_shown) {
+                s_charge_soc_only = soc_only;
+                s_charge_soc_shown = soc_pct;
+                char soc_buf[8];
+                snprintf(soc_buf, sizeof(soc_buf), "%d", soc_pct);
+                navi_label_set_text(s_charge_soc_label, soc_buf);
+                const lv_coord_t w_soc = lv_txt_get_width(soc_buf, (uint32_t)strlen(soc_buf),
+                                                          &lv_font_uni_105, 0, LV_TEXT_FLAG_NONE);
+                const lv_coord_t w_pct = lv_txt_get_width("%", 1, &lv_font_montserrat_28, 0,
+                                                          LV_TEXT_FLAG_NONE);
+                const lv_coord_t p_w = soc_only ? 0 : (CHG_P_ADV + CHG_SOC_GAP);
+                const lv_coord_t x0 = (466 - (p_w + w_soc + 2 + w_pct)) / 2;
+                navi_set_pos(s_p_gear_label, x0, CHG_Y_P_MAIN);
+                navi_set_pos(s_charge_soc_label, x0 + p_w, CHG_Y_SOC);
+                // 「%」基線對齊數字（line_height − base_line 差；舊 §121 hero 同款算式）。
+                navi_set_pos(s_charge_pct_label,
+                             x0 + p_w + w_soc + 2,
+                             CHG_Y_SOC + (lv_font_uni_105.line_height - lv_font_uni_105.base_line)
+                                         - (lv_font_montserrat_28.line_height - lv_font_montserrat_28.base_line));
+#if HUD_DEBUG_UI   // 只喺模式／SOC 變更時印：證明 P 同數字同一組、位移跟位數走
+                // act_* ＝ lv_obj_get_x 讀數，layout 未跑 ⇒ 滯後一個狀態（唔係錯位）。
+                Serial.printf("[PUI] soc_only=%d soc=%d w_soc=%d w_pct=%d "
+                              "tgt_p=%d tgt_soc=%d tgt_pct=%d "
+                              "act_p=%d act_soc=%d act_pct=%d\n",
+                              (int)soc_only, soc_pct, (int)w_soc, (int)w_pct,
+                              (int)x0, (int)(x0 + p_w), (int)(x0 + p_w + w_soc + 2),
+                              (int)lv_obj_get_x(s_p_gear_label),
+                              (int)lv_obj_get_x(s_charge_soc_label),
+                              (int)lv_obj_get_x(s_charge_pct_label));
+#endif
+            }
+            // 只喺充電中隱藏 P；電量數字＋「%」兩個模式都顯示（§185b ⑨／§185c ⑩ 規格：
+            //   非充電＝「P 左、數右」成組）。若非充電連電量組都隱藏，P 仍然停喺成組
+            //   左緣（x0 已為數字位數預留寬度）⇒ 「P 字走位」。
+            //   add_flag 對已隱藏物件免費；navi_show 自帶讀回閘 ⇒ 逐幀呼叫安全。
+            if (soc_only) {
+                lv_obj_add_flag(s_p_gear_label, LV_OBJ_FLAG_HIDDEN);
+            } else {
+                navi_show(s_p_gear_label);
+            }
+            navi_show(s_charge_soc_label);
+            navi_show(s_charge_pct_label);
+            // 電量同時由下面嘅進度環承載（§180 起係「第二載體」；數字返場冇撤銷環）。
 
             // 「緊喺入電」用 `actively_charging` 而唔係 `isChargingNow`：後者
             //  COMPLETE(4)／STOPPED(5)都照樣 true，狀態字話「完成／停止」時動畫就要企住。
@@ -5273,8 +5324,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
             //    s_arc_ap）先退回 canvas 弄污路徑。
             //  降級路徑（PSRAM 攞唔起 buffer）：改寫 s_arc_charging 實色 INDICATOR 角度。
             {
-                int soc_ring = car.batterySoc < 0 ? 0 : (car.batterySoc > 100 ? 100 : car.batterySoc);
-                const uint16_t total_q4 = (uint16_t)((uint32_t)soc_ring * 4u * 360u / 100u); // 0..1440
+                const uint16_t total_q4 = (uint16_t)((uint32_t)soc_pct * 4u * 360u / 100u); // 0..1440
                 const bool comet = actively_charging && s_ring_px && s_charge_ring_cv;
                 s_ring_animating = comet;
                 // §106b：direct 模式＝環完全由直寫路徑＋flush 時 composite 負責，
@@ -5352,7 +5402,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
                     head_q4 = (uint16_t)(s_ring_phase_deg * 4.0f);
                     if (head_q4 >= 1440u) head_q4 = 1439u;
                 }
-                const bool state_changed = (soc_ring != s_charge_ring_soc
+                const bool state_changed = (soc_pct != s_charge_ring_soc
                                             || comet != s_charge_ring_anim
                                             || head_q4 != s_charge_ring_head_q4);
 #if HUD_DEBUG_UI   // §106 臨時探針：head 前進步（q4，(−720,720]）；負數＝時間倒帶
@@ -5362,7 +5412,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
                 if (rg_dh_q4 < -720) rg_dh_q4 += 1440; else if (rg_dh_q4 > 720) rg_dh_q4 -= 1440;
 #endif
                 if (state_changed) {
-                    s_charge_ring_soc     = soc_ring;
+                    s_charge_ring_soc     = soc_pct;
                     s_charge_ring_anim    = comet;
                     s_charge_ring_head_q4 = head_q4;
                     if (s_charge_ring_cv) {
@@ -5374,10 +5424,10 @@ void NaviUI::update(const TeslaCarStatus& car) {
 #if HUD_DEBUG_UI
                         s_rg_probe_n = 0;
                         uint32_t n_changed = 0;
-                        charge_ring_repaint(soc_ring, comet, head_q4, total_q4,
+                        charge_ring_repaint(soc_pct, comet, head_q4, total_q4,
                                             fb, fb ? bbox : nullptr, &n_changed);
 #else
-                        charge_ring_repaint(soc_ring, comet, head_q4, total_q4,
+                        charge_ring_repaint(soc_pct, comet, head_q4, total_q4,
                                             fb, fb ? bbox : nullptr, nullptr);
 #endif
                         if (fb) {
@@ -5426,7 +5476,7 @@ void NaviUI::update(const TeslaCarStatus& car) {
                             if ((++rg_tm_n & 31u) == 0u &&
                                 (head_q4 < 640u || head_q4 > 840u)) {
                                 uint32_t sb = 0, sf = 0;
-                                const uint16_t trk = charge_ring_track_color(soc_ring).full;  // §110② 基準跟 tier
+                                const uint16_t trk = charge_ring_track_color(soc_pct).full;  // §110② 基準跟 tier
                                 for (uint32_t k = 0; k < s_ring_px_n; k++) {
                                     const uint32_t v = s_ring_px[k];
                                     const uint32_t deg = (v >> 18) & 0x3FFu;
@@ -5447,19 +5497,19 @@ void NaviUI::update(const TeslaCarStatus& car) {
                         // 降級路徑（冇 canvas）：實色 INDICATOR 都要食同一套分級色
                         //（呢度要嘅係 INDICATOR 層，唔可以使 navi_set_arc_color ⇒ 佢寫 MAIN）
                         lv_arc_set_angles(s_arc_charging, 0,
-                                          (uint16_t)((uint32_t)soc_ring * 360u / 100u));
-                        lv_obj_set_style_arc_color(s_arc_charging, charge_ring_color(soc_ring),
+                                          (uint16_t)((uint32_t)soc_pct * 360u / 100u));
+                        lv_obj_set_style_arc_color(s_arc_charging, charge_ring_color(soc_pct),
                                                    LV_PART_INDICATOR);
                         // §110②：降級路徑嘅 MAIN 軌跡都要跟 tier 暗色
-                        lv_obj_set_style_arc_color(s_arc_charging, charge_ring_track_color(soc_ring),
+                        lv_obj_set_style_arc_color(s_arc_charging, charge_ring_track_color(soc_pct),
                                                    LV_PART_MAIN);
                     }
                 }
             }
 
-            // ================= §170 三層排版：一行一條賬 =================
-            //   頂帶  時鐘（ms_48）／功率副行（ms_22＋閃電，accent 色＝AC／DC 標記）
-            //   中央  hero 閃電＋SOC＋%（上面嗰段）
+            // ================= 排版口徑：一行一條賬 =================
+            //   頂帶  功率副行（ms_22＋閃電，accent 色＝AC／DC 標記）            §180 起係頂帶唯一一格
+            //   中央  「P 78%」成組（§183 主字 P ＋ §185 電量數字／%）         §185 起兩員並排
             //   底帶  續航 ms_48＋「km」（accent 色）／剩餘時間 ms_22
             // 舊 §111③ 把 kW 併入狀態行、§139 再同公里數互換，兩條账挤喺同一行 ⇒ 本檔
             //   改回「功率喺頂、時間喺底」：每格只講一件事，先至唔使為咗「7.2kW CHARGE

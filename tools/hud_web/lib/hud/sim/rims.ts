@@ -74,8 +74,7 @@ const TURN_W = 13;             // NaviUI.h L29 TURN_ARC_FG_WIDTH（墨跡帶 220
 const TURN_R = 233;            // NaviUI.h L30 TURN_ARC_FG_RADIUS
 const TURN_L_A0 = 145, TURN_L_A1 = 215;  // L1765 左弧
 const TURN_R_A0 = 325, TURN_R_A1 = 395;  // L1783 右弧
-const TURN_GREEN = 0x00ff66;   // L3873 (0x00,0xFF,0x66)
-const TURN_AMBER = 0xff9500;   // L3874 (255,149,0)
+const TURN_GREEN = 0x00ff66;   // L3860 (0x00,0xFF,0x66)；§187 起轉向／雙閃恆綠
 
 // ---- 車門 6 區（建立 L2803-2820；觸發 L3735-3747）----
 // 每區：黑底 16px（L2803 等 bg）先畫、紅芯 11px (255,30,56)（L2804 等）後畫；rOuter=233。
@@ -98,16 +97,8 @@ let sBrakeShown = false;
 let sBrakeHistTs = 0;
 let sBrakeHistSpeed = 0;
 let sBrakeBand = 0xff;         // 0=淡細 1=中 2=粗亮；0xFF=未寫（L3635）
-// 轉向琥珀窗口（§144② 用家「方向燈第一次閃會係橙色」）：唔再食 wall-clock，改食**閃爍邊沿**
-// ——新會話（推桿／雙閃）起，到第一次「亮→滅」完成為止恒琥珀，第二拍先轉綠
-// （固件鏡像 NaviUI.cpp §144②；舊 `TURN_AMBER_MS 400` 量嘅係「推桿後 400 ms」而唔係「第一閃」，
-//  推桿先落暗階段嗰陣第一閃整粒變綠）。
-let sTurnLPrev = false;      // 會話邊沿
-let sTurnRPrev = false;
-let sTurnLLitPrev = false;   // 亮拍邊沿（食 isTurn*，同可見性同一個數）
-let sTurnRLitPrev = false;
-let sTurnLAmber = true;      // true＝第一次完整閃未完成 ⇒ 琥珀
-let sTurnRAmber = true;
+// §187（固件鏡像 NaviUI.cpp）：撤 §144②「新會話第一閃琥珀」窗口 ⇒ 轉向／雙閃第一閃
+// 同之後每一閃都係綠，顏色同閃爍相位脫鈎；原本嗰組會話／亮拍邊沿 statics 一併刪走。
 // §127 Exp-B AP 環閃爍最小保持狀態機（NaviUI.cpp 同口徑）：唔再用 now/period 相位推算。
 let sApBlinkPeriod = 0;     // s_ap_bl_period：上次生效嘅閃爍週期
 let sApToggleMs = 0;        // s_ap_toggle_ms：上次【實際】翻相嘅牆鐘（以真幀時間重錨）
@@ -252,26 +243,14 @@ export function renderRims(ctx: CanvasRenderingContext2D, s: SimCtx): void {
   {
     // 可見性（L3853-3854）：§117③ 回退 §101⑤——單邊／雙閃一律食 isTurn*（淨亮拍
     //  indicator==2）⇒ 同車身硬件方向燈 100% 同相位閃。冇 in_self_test（boot 由 loading 承擔）。
+    // §187：全程綠（固件已撤 §144② 第一閃琥珀窗口）；可見性照食 isTurn*。
     const activeL = m.isTurnLeft;
     const activeR = m.isTurnRight;
-    // §144② 琥珀窗口：順序照固件——先結算「亮→滅」，再落會話重置 ⇒ 新會話第一幀必然返琥珀
-    const sessionL = m.turnLevelLeft !== 0 || m.isHazardActive;    // L3864
-    const sessionR = m.turnLevelRight !== 0 || m.isHazardActive;
-    if (sessionL && sTurnLLitPrev && !activeL) sTurnLAmber = false;
-    if (sessionR && sTurnRLitPrev && !activeR) sTurnRAmber = false;
-    if (sessionL && !sTurnLPrev) sTurnLAmber = true;
-    if (sessionR && !sTurnRPrev) sTurnRAmber = true;
-    sTurnLPrev = sessionL;
-    sTurnRPrev = sessionR;
-    sTurnLLitPrev = activeL;
-    sTurnRLitPrev = activeR;
-    const colL = sessionL && sTurnLAmber ? TURN_AMBER : TURN_GREEN;
-    const colR = sessionR && sTurnRAmber ? TURN_AMBER : TURN_GREEN;
     if (activeL) {
-      strokeArc(ctx, CX, CY, TURN_R, TURN_W, TURN_L_A0, TURN_L_A1, hexColor(colL)); // L1765
+      strokeArc(ctx, CX, CY, TURN_R, TURN_W, TURN_L_A0, TURN_L_A1, hexColor(TURN_GREEN)); // L1765
     }
     if (activeR) {
-      strokeArc(ctx, CX, CY, TURN_R, TURN_W, TURN_R_A0, TURN_R_A1, hexColor(colR)); // L1783
+      strokeArc(ctx, CX, CY, TURN_R, TURN_W, TURN_R_A0, TURN_R_A1, hexColor(TURN_GREEN)); // L1783
     }
   }
 
