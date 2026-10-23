@@ -166,6 +166,7 @@ BIT_CONFLICTS, BITS_USED, BITS_TOTAL = bit_map_audit(FIELDS)
 #   「冇入清單嘅行就丟」，就变返舊版 `_read_loop()` 嗰種「唔識嘅行即掉」嘅盲點。
 # ============================================================================
 SRC_DIR = Path(__file__).resolve().parent.parent / "src"
+TOOLS_DIR = Path(__file__).resolve().parent   # 本檔同 `led_probe_host.cpp` 同目錄
 # ⚠ 標籤最短兩粒：§157 起星場／雷達的主力取證行就係 [CS]／[BG] 兩字 tag——舊寫法
 #   {2,15}（即成粒標籤最少 3 字）把佢哋兩粒構造性排除咗，V1 console 嘅 tag 下拉＋
 #   逐 tag 計數對最新兩條取證鏈全盲（板上明明吐緊，計數面睇落「冇呢粒 tag」）。
@@ -371,7 +372,10 @@ TRIG_SOURCES = [
 #           （見本檔 LED 鏡像對帳段）⇒ 「鏡像固件」唔再係人眼註解紀律
 # ============================================================================
 ZENGGE_MARKER = 0x0A
-ZENGGE_MAX_PAYLOAD = 64
+# 2026-10-24：64 → 87。E1 03 每段 4 B（`A1 h s v`），20 段 = 7 + 80 = 87 B；
+#   實測 Mac 直送 96 B 幀設備收貨兼全條 140 粒目視全紅（見 tools/hud_simulator.py
+#   嘅 zengge_encode_e103 註）。固件 MAX_PAYLOAD 同批改，兩邊口徑由 selfcheck 釘住。
+ZENGGE_MAX_PAYLOAD = 87
 
 class ZenggeEffect:
     OFF = 0
@@ -493,6 +497,256 @@ def zengge_encode_power_off(seq):
     """3B 24 熄燈"""
     payload = bytes([0x3B, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
     return zengge_encode_frame(seq, payload)
+
+
+# ---- 具名形色探針（鏡像 src/LedLink.cpp 嘅 encodeRgb74Solid／encodeA0Solid／
+#      encodeE103Hsv／encode3B25；逐格 byte 對帳去 `tools/led_probe_host.sh`）--------
+# ⚠ `0x74` 構造上只有 20 格 ⇒ 判「全帶」之前要睇實著幾長，唔准當 140 格已铺。
+ZENGGE_RGB74_PIX = 20
+ZENGGE_A0_MAX_SEG = (ZENGGE_MAX_PAYLOAD - 3) // 8          # 每段 8 B
+ZENGGE_E103_MAX_SEG = (ZENGGE_MAX_PAYLOAD - 7) // 4        # 每段 4 B＝[0xA1 hue sat val]
+
+
+def zengge_encode_rgb74(seq, r, g, b):
+    """官方 0x74：`74 + 20×[R,G,B]`（Protocol/b.java:1308-1325）— 冇段數欄、冇地址。"""
+    payload = bytes([0x74]) + bytes([r, g, b]) * ZENGGE_RGB74_PIX
+    return zengge_encode_frame(seq, payload)
+
+
+def zengge_encode_a0(seq, n, r, g, b):
+    """官方 0xA0：`A0 00 n [00 <idx> R G B 00 00 FF]×n`，**idx 由 1 數起**（a.java:49-73）。"""
+    if n < 1 or n > ZENGGE_A0_MAX_SEG:
+        return b''
+    payload = bytes([0xA0, 0x00, n])
+    for i in range(1, n + 1):
+        payload += bytes([0x00, i, r, g, b, 0x00, 0x00, 0xFF])
+    return zengge_encode_frame(seq, payload)
+
+
+def zengge_encode_e103(seq, n, hue, sat, val):
+    """E1 03 逐段 HSV：`E1 03 00 n 00 00 n` ＋ n × `[0xA1, hue, sat, val]`（A1＝段標記）。
+
+    2026-10-24 目視收口（Mac 直送、同批 byte 對帳）：
+      · `[A1 00 64 64]×14` ⇒ 頭 70% 紅、尾舊色；
+      · `[A1 00 64 64]×20`（96 B）⇒ 全條 140 粒紅。
+    舊 3 B/段流會按 [marker,h,s,v] 旋轉讀成黑／白／紅三相；idx 擺頭／擺尾都唔係呢個形。"""
+    if n < 1 or n > ZENGGE_E103_MAX_SEG:
+        return b''
+    payload = bytes([0xE1, 0x03, 0x00, n, 0x00, 0x00, n]) + bytes([0xA1, hue, sat, val]) * n
+    return zengge_encode_frame(seq, payload)
+
+
+def zengge_encode_e103_zone(seq, zone, r, g, b, brightness=100):
+    """E1 03 分區色（鏡像 `LedLink.cpp::encodeE103Zone`，固件色彩主路）。
+
+    永遠 20 段一整幀：FULL＝全條同色；LEFT＝前 10 段亮、後 10 段黑；RIGHT＝反之。
+    brightness 乘落 val（0 保持 0，非 0 至少 1 —— 同固件逐字對齊）。"""
+    hue, sat, val = rgb_to_hsv(r, g, b)
+    bri = min(int(brightness), 100)
+    scaled = val * bri // 100
+    if val and scaled == 0:
+        scaled = 1
+    n = ZENGGE_E103_MAX_SEG
+    half = n // 2
+    split = zone in (ZenggeZone.LEFT, ZenggeZone.RIGHT)
+    out = [0xE1, 0x03, 0x00, n, 0x00, 0x00, n]
+    for i in range(n):
+        lit = (not split) or (i < half if zone == ZenggeZone.LEFT else i >= half)
+        out += [0xA1, hue if lit else 0, sat if lit else 0, scaled if lit else 0]
+    return zengge_encode_frame(seq, bytes(out))
+
+
+def zengge_encode_3b25(seq, p=0x00):
+    """3B 25（12 B payload，同 param-sweep 形）。⚠ 已證＝電源翻轉，唔係「熄 effect」。"""
+    payload = bytes([0x3B, 0x25, p]) + bytes(9)
+    return zengge_encode_frame(seq, payload)
+
+
+# —— 連線狀態文字嘅節拍（V1／V2 面板共用一份；唔准喺兩邊各抄一個常數）——
+#   為什麼要工具主動問：板上 `~LED` 快照係**唯一**講得出「而家連唔連得住」嘅取證行，
+#   但佢只在有人打 `~LED` 先吐。舊面板嘅「已連線」係對**最後一行 log** 做字串匹配
+#   （`"Ready" in last`）⇒ 一条舊 `Ready` 就夠、後面斷咗線都照綠。呢組常數把
+#   「定期問板」變成結構，唔係靠用家記得掑「快照」掣。
+LED_LOG_POLL_MS = 500           # `_led_log_poll` 輪詢間隔（同一拍先畫 log、先問快照）
+LED_SNAP_REQUEST_TICKS = 10     # 每 10 拍（=5 s）向板要一格 `~LED` 快照
+LED_SNAP_FRESH_S = 12           # 快照老過兩格問距 ⇒ 標明「唔係而家」（唔准假綠）
+
+
+def led_probe_commands():
+    """`~LED` 具名探針逐條：(命令字面, 幀, 一句天花板)。GUI／取證面只用呢一份清單。
+
+    `maxlen` 守嘅係串口嗰邊嘅硬閘（`TeslaSerial s_cmdBuf[32]` ⇒ 31 字，超長成條丟），
+    唔係美觀：加長任何一條探針名或參數位都會令佢構造上發唔出。"""
+    out = [("rgb=255,0,0", zengge_encode_rgb74(0, 255, 0, 0),
+            "0x74 構造上只覆蓋 20/140 格"),
+           ("seg=1,0,255,0", zengge_encode_a0(0, 1, 0, 255, 0),
+            "0xA0 官方形·idx 由 1 起"),
+           ("segv=20,60,100,100", zengge_encode_e103(0, 20, 60, 100, 100),
+            "E1 03 A1 段標記·20 段＝全條 140 粒"),
+           ("mode=off", zengge_encode_3b25(0, 0x00),
+            "3B 25 已證係電源翻轉·要同 off 對照")]
+    bad = [c for c, _f, _n in out if len("~LED=" + c) > 31]
+    return out, bad
+
+
+def led_probe_battery():
+    """對帳電池：[(行名, 鏡像幀)]——行名係固件/鏡像兩邊嘅**唯一契約**。
+
+    `tools/led_probe_host.cpp` 逐字印同一組名（佢只准調固件嘅 encode*()，唔准自己砌
+    payload）⇒ 加一條探針要兩邊同批改，少一邊即刻紅，構造上冇「靜默少比一格」。
+    超界嗰三格期望空幀：固件 `encodeFrame` 回 0、鏡像回 `b''` ⇒ 兩邊守同一個上限。"""
+    a_max, e_max = ZENGGE_A0_MAX_SEG, ZENGGE_E103_MAX_SEG
+    return [
+        ("hsv;0,100,100,50", zengge_encode_static_hsv(0, 0, 100, 100, 50)),
+        ("power23;50", zengge_encode_power_on(0, 50)),
+        ("power24;-", zengge_encode_power_off(0)),
+        ("rgb74;255,0,0", zengge_encode_rgb74(0, 255, 0, 0)),
+        ("rgb74;0,255,0", zengge_encode_rgb74(7, 0, 255, 0)),
+        ("rgb74;0,0,255", zengge_encode_rgb74(255, 0, 0, 255)),
+        ("a0;1,255,0,0", zengge_encode_a0(0, 1, 255, 0, 0)),
+        (f"a0;{a_max},0,0,255", zengge_encode_a0(0, a_max, 0, 0, 255)),
+        (f"a0;{a_max + 1},255,255,255", zengge_encode_a0(0, a_max + 1, 255, 255, 255)),
+        ("e103;1,60,100,100", zengge_encode_e103(0, 1, 60, 100, 100)),
+        (f"e103;{e_max},0,100,100", zengge_encode_e103(0, e_max, 0, 100, 100)),
+        (f"e103;{e_max + 1},0,100,100", zengge_encode_e103(0, e_max + 1, 0, 100, 100)),
+        ("e103z;full,0,255,0,50", zengge_encode_e103_zone(0, ZenggeZone.FULL, 0, 255, 0, 50)),
+        ("e103z;left,0,255,0,100", zengge_encode_e103_zone(0, ZenggeZone.LEFT, 0, 255, 0, 100)),
+        ("e103z;right,0,255,0,100", zengge_encode_e103_zone(0, ZenggeZone.RIGHT, 0, 255, 0, 100)),
+        ("fx;1left", zengge_encode_effect_preset(0, 1)),
+        ("fx;2right", zengge_encode_effect_preset(0, 2)),
+        ("fx;16full", zengge_encode_effect_preset(0, 16)),
+        ("3b25;0", zengge_encode_3b25(0, 0x00)),
+        ("3b25;15", zengge_encode_3b25(3, 0x0F)),
+        ("color;255,0,0,50", zengge_encode_color(0, 255, 0, 0, 0x32)),
+        ("color;0,96,255,50", zengge_encode_color(0, 0, 96, 255, 0x32)),
+    ]
+
+
+def led_probe_vs_firmware(bin_path):
+    """跑**固件本體**編出嘅 host 映像，同鏡像逐 byte 對帳 ⇒ 回 (對帳格數, 唔啱清單, 行名清單)。
+
+    呢條先至係「鏡像＝固件」嘅硬證：段①構造上唔食 Arduino ⇒ 譯得咗就睇得到實際出嘅
+    byte，唔再係兩份人肉抄本。格數一齊回傳俾閘釘下限（跑唔到／掃空唔准當全綠）。"""
+    import subprocess
+    try:
+        run = subprocess.run([bin_path], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 0, [(f"跑唔到 {bin_path}（先執行 tools/led_probe_host.sh）", "-", repr(e))], []
+    if run.returncode != 0:
+        return 0, [("host 映像非零返回", run.returncode, run.stderr[-160:])], []
+    fw, caps = {}, {}
+    for line in run.stdout.splitlines():
+        if line.startswith("CAPS="):
+            for tok in line[5:].split():
+                k, _, v = tok.partition(":")
+                if v.isdigit():
+                    caps[k] = int(v)
+            continue
+        name, sep, hexs = line.partition("|")
+        if not sep or not name:
+            continue
+        try:
+            fw[name] = bytes.fromhex(hexs)
+        except ValueError:
+            fw[name] = None            # 亂 hex ⇒ 當唔啱，唔准默默跳過
+    bad = []
+    rows = led_probe_battery()
+    names = {n for n, _f in rows}
+    for name, frame in rows:
+        if name not in fw:
+            bad.append((name, "鏡像有格·固件未印", "-"))
+        elif fw[name] != frame:
+            bad.append((name, frame.hex(), str(fw[name] and fw[name].hex())))
+    for name in sorted(set(fw) - names):
+        bad.append((name, "鏡像無此格", "固件多印"))
+    want = {"PIX": ZENGGE_RGB74_PIX, "A0": ZENGGE_A0_MAX_SEG, "E1": ZENGGE_E103_MAX_SEG,
+            "PAYLOAD": ZENGGE_MAX_PAYLOAD, "FRAME": 7 + 1 + ZENGGE_MAX_PAYLOAD + 1}
+    for k, v in sorted(want.items()):
+        if caps.get(k) != v:
+            bad.append((f"容量常數 {k}", v, caps.get(k, "固件未報")))
+    return len(rows) + len(want), bad, [n for n, f in rows]
+
+
+def led_fw_func_body(cpp, name):
+    """由 `src/LedLink.cpp` 攞某個 `size_t name(...)` 嘅函數體（到行首 `}` 為止）。
+    搵唔到 ⇒ 回空字串（閘要見紅，唔准默默當「冇呢格所以通過」）。"""
+    m = re.search(r"\nsize_t " + re.escape(name) + r"\([^)]*\)\s*\{", cpp)
+    if not m:
+        return ""
+    end = cpp.find("\n}", m.end())
+    return cpp[m.end():end if end >= 0 else len(cpp)]
+
+
+def led_probe_vs_sources():
+    """探針**契約面**對帳 ⇒ 回 (格數, 唔啱清單)。
+
+    逐 byte 嗰一半歸 `tools/led_probe_host.sh`（佢譯嘅係固件本體）；呢度食嘅係
+    「冇跑 host 編譯都要見紅」嗰一半，因為鏡像路最容易靜默爛喺三格：
+      ① 固件段① 冇咗呢個 encoder（改名／拆檔）⇒ 鏡像照印、板上構造上送唔出；
+      ② `ZENGGE_MAX_PAYLOAD` ⇄ 固件 `MAX_PAYLOAD` 兩份 87 ⇒ 容量口徑分岔（超界邊境錯判）；
+      ③ host 對帳檔少咗一條探針 ⇒ 逐 byte 閘綠俾一組舊格子，新條永遠冇人對。
+    再加電池自洽：超界必須空幀、0x74 必須 70 B、每段 8/4 B 嘅斜率要對。"""
+    bad, n = [], 0
+    try:
+        hdr = (SRC_DIR / "LedLink.h").read_text(encoding="utf-8", errors="replace")
+        cpp = (SRC_DIR / "LedLink.cpp").read_text(encoding="utf-8", errors="replace")
+        host = (TOOLS_DIR / "led_probe_host.cpp").read_text(encoding="utf-8", errors="replace")
+    except OSError as e:
+        return 0, [("讀唔到 LedLink.h／LedLink.cpp／led_probe_host.cpp", "-", repr(e))]
+    fw_cap = re.search(r"MAX_PAYLOAD\s*=\s*(\d+)", hdr)
+    n += 1
+    if fw_cap is None or int(fw_cap.group(1)) != ZENGGE_MAX_PAYLOAD:
+        bad.append(("MAX_PAYLOAD", ZENGGE_MAX_PAYLOAD,
+                    fw_cap.group(1) if fw_cap else "固件冇呢粒"))
+    heads = {"encodeRgb74Solid": "0x74", "encodeA0Solid": "0xA0",
+             "encodeE103Hsv": "0xE1", "encode3B25": "0x3B"}
+    for fn, head in sorted(heads.items()):
+        n += 3
+        if f"size_t {fn}(" not in hdr:
+            bad.append((f"{fn} 宣告", "喺 LedLink.h", "搵唔到"))
+        body = led_fw_func_body(cpp, fn)
+        if not body:
+            bad.append((f"{fn} 定義", "喺 LedLink.cpp 段①", "搵唔到/改咗結構"))
+        elif f"payload[0] = {head};" not in body:
+            bad.append((f"{fn} 頭字節", head, "函數體冇呢粒"))
+        if fn not in host:
+            bad.append((f"host 對帳檔食 {fn}", "led_probe_host.cpp 有調用", "冇"))
+    # 電池自洽（鏡像自己嗰份）：超界空幀＋固定長度＋每段斜率
+    rows = dict(led_probe_battery())
+    checks = [("rgb74;255,0,0", 8 + 1 + 3 * ZENGGE_RGB74_PIX + 1),
+              ("a0;1,255,0,0", 20), ("e103;1,60,100,100", 20),
+              (f"e103;{ZENGGE_E103_MAX_SEG},0,100,100",
+               8 + 7 + 4 * ZENGGE_E103_MAX_SEG + 1),
+              ("3b25;0", 21)]
+    for name, want_len in checks:
+        n += 1
+        if len(rows.get(name, b"")) != want_len:
+            bad.append((f"鏡像 {name} 幀長", want_len, len(rows.get(name, b""))))
+    n += 1
+    if len(rows.get(f"a0;{ZENGGE_A0_MAX_SEG + 1},255,255,255", b"x")):
+        bad.append(("鏡像 a0 超界", "空幀（encodeFrame 會拒）", "照吐出幀"))
+    n += 1
+    if len(rows.get(f"e103;{ZENGGE_E103_MAX_SEG + 1},0,100,100", b"x")):
+        bad.append(("鏡像 e103 超界", "空幀（encodeFrame 會拒）", "照吐出幀"))
+    cmds, too_long = led_probe_commands()
+    n += 1
+    if too_long:
+        bad.append(("~LED 探針 31 字上限", "≤31 字（s_cmdBuf[32]）", too_long))
+    n += 1
+    if len(cmds) != 4:
+        bad.append(("探針條數", 4, len(cmds)))
+    return n, bad
+
+
+def led_probe_check_main(bin_path):
+    """`--led-probe-check` 入口：印逐格結果，有錯回非零。"""
+    n, bad, _names = led_probe_vs_firmware(bin_path)
+    for name, frame in led_probe_battery():
+        print(f"[probe] {name:26s} {len(frame):3d} B  {frame[:12].hex()}…"
+              f"{'  ← 超界（期望空幀）' if not frame else ''}")
+    print(f"[probe] 固件本體 ⇄ 鏡像逐 byte 對帳: {'OK' if not bad and n >= 20 else 'MISMATCH'} "
+          f"格={n} {bad[:6]}")
+    return 1 if bad or n < 20 else 0
 
 def charge_led_color(soc):
     """鏡像 LedLink.h chargeColor()：FX_CHARGE_FLOW 實際送嘅色跟 SOC 分級。"""
@@ -664,21 +918,76 @@ def _led_link_consts():
     return {k: int(v) for k, v in _LED_LINK_CONST_RE.findall(txt)}
 
 
-def zengge_encode_effect_preset(seq, effect_id, soc=None):
-    """效果預設 → 3B A1 靜態色。
+_LED_PRINT_RE = re.compile(r'Serial\.print(?:f|ln)?\(\s*((?:"(?:[^"\\]|\\.)*"\s*)+)')
+_LED_FMT_SPEC_RE = re.compile(r"%[-+ #0]*[\d*]*(?:hh|h|ll|l|z|t|j)?(?P<conv>[diuoxXfFeEgGAcsSpn])")
 
-    韌體（ledLinkMapSignals）行全部效果→靜態色，kPresets 嘅 zone/mode/timing
-    唔會落幀 ⇒ 呢度唔收 zone/timing override。CHARGE_FLOW 嘅色由 chargeColor(SOC)
-    覆寫預設綠，要重現板實際所送請傳 soc（= uSOE 顯示值）。"""
+def _led_wildcard(mm):
+    """一粒 `%` specifier → 佢**類型**對應嘅萬用段（唔係一律 `.+?`）。
+
+    口徑要收窄先至有用：`retry=%u` 用 `.+?` 會連「0 ackmax=0 ms」都食落 ⇒ 兩條 cmd 行嘅
+    樣板互相歧義，帳目閘（0h）就判唔到「呢格樣板其實講緊另一行」。`%u` 得数字、`%d` 帶號
+    （rssi 就係呢粒）、`%02x` 得 hex、`%s` 先係任意字。"""
+    c = mm.group("conv")
+    if c in "di":
+        return r"(?s:[-+]?\d+)"      # rssi=%d 係帶號嘅（唔准當純数字 ⇒ 樣板會食唔住自己個行）
+    if c == "u":
+        return r"(?s:\d+)"
+    if c in "xX":
+        return r"(?s:[0-9a-fA-F]+)"
+    if c in "fFeEgGa":
+        return r"(?s:[-+0-9.eE]+)"
+    if c == "c":
+        return r"(?s:.)"
+    if c == "p":
+        return r"(?s:0x[0-9a-fA-F]+)"
+    if c == "n":
+        return r"(?s:)"
+    return r"(?s:.+?)"
+
+def led_fw_evidence_patterns():
+    """現讀 `src/LedLink.cpp` 全部 `[LED]` Serial 輸出 → [(格式字面, 樣板 regex)]。
+
+    每粒 `%` 換成一粒類型對應嘅萬用段、靜態段逐字 escape 後釘死 ⇒ 板改字（例如「未讓完」
+    寫成「未命中」）樣板即刻食唔住。唔用「前綴比對」係因為固件有 `[LED] %s逾 %lu ms 未讓完 → …`
+    呢類**靜態文案喺中間**嘅行：前綴一律等於 `[LED] `，改字照樣綠。
+    只取第一粒參數係字面嘅 `Serial.print*`；相鄰字面（快照／txgiveup 嗰類）先拼齊再拆。
+    `%%`（轉義百分號）本檔暫時冇，遇到要多寫一步，唔准默默當萬用段。"""
+    try:
+        txt = (SRC_DIR / "LedLink.cpp").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    out = []
+    for m in _LED_PRINT_RE.finditer(txt):
+        lit = "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(1)))
+        if not lit.startswith("[LED]"):
+            continue
+        body = lit[:-2] if lit.endswith("\\n") else lit
+        parts, pos = [], 0
+        for mm in _LED_FMT_SPEC_RE.finditer(body):
+            parts.append(re.escape(body[pos:mm.start()]))
+            parts.append(_led_wildcard(mm))
+            pos = mm.end()
+        parts.append(re.escape(body[pos:]))
+        out.append((body, re.compile("^" + "".join(parts) + "$")))
+    return out
+
+
+def zengge_encode_effect_preset(seq, effect_id, soc=None):
+    """效果預設 → E1 03 分區色（鏡像 `encodeEffectPreset` → `encodeE103Zone`）。
+
+    韌體（ledLinkMapSignals）行全部效果→E1 03 靜態幀，kPresets 嘅 zone **會**落幀
+    （左右轉／BSM 只亮半條）；mode/timing 仍然唔落。效果亮度固定 100（唔跟螢幕光暗）。
+    CHARGE_FLOW 嘅色由 chargeColor(SOC) 覆寫預設綠，要重現板實際所送請傳 soc。
+    FX_OFF（0）唔係色幀：韌體行 `ledLinkStopAll()` ⇒ 鏡像返 3B 24 熄燈。"""
     if effect_id == 0:
-        return zengge_encode_color(seq, 0, 0, 0, 0x32)
+        return zengge_encode_power_off(seq)
     p = ZENGGE_PRESETS.get(effect_id)
     if not p:
         return b''
-    _zone, (r, g, b) = p
+    zone, (r, g, b) = p
     if effect_id == ZenggeEffect.CHARGE_FLOW and soc is not None:
         r, g, b = charge_led_color(soc)
-    return zengge_encode_color(seq, r, g, b, 0x32)
+    return zengge_encode_e103_zone(seq, zone, r, g, b, 100)
 
 # LED 效果 → 觸發佢需要嘅 car 信號（GUI preset 用）
 # 格式：{effect_id: (label, state_dict)}
@@ -719,7 +1028,7 @@ LED_EFFECT_PRESETS = {
 
 # ------------------------------------------------- 燈帶連線取證（README §25／§26）
 # 呢度只解**鏈路事實**（st=／ready=／sub=／gate=／onAir=／tx／drop／retried／ack／
-#   ring／gap／yield／notify），唔判顏色亦唔判燈珠：docs/ZENGGE_IOTBT_PROTOCOL.md §12
+#   ring／gap／yield／ho／notify），唔判顏色亦唔判燈珠：docs/ZENGGE_IOTBT_PROTOCOL.md §12
 #   嗰條「命令有 ack、燈珠從未顯示要求嘅顏色」屬**像素層**，一錘定音係用家手機廠商 App
 #   嘅 A/B ⇒ 本工具永遠唔准拿 `notify: raw=` 嘅 echo 當「燈珠變咗色」（呢個誤讀 §12 已犯過一次）。
 # ⚠ 正則逐條照 `src/LedLink.cpp` 嘅 Serial 輸出抄（錨點用函數名，唔寫行號：行號隨後續改動
@@ -728,7 +1037,7 @@ LED_EFFECT_PRESETS = {
 LED_SNAPSHOT_RE = re.compile(                       # ledLinkDebugCommand() 快照行
     r"^\[LED\] st=(\S+)\((\d+) ms\) tgt=(\S+) ready=(\d) sub=(\d) gate=(\d) "
     r"onAir=(\d) fromScan=(\d) fails=(\d+) tx=(\d+) drop=(\d+) retried=(\d+) "
-    r"ack=(\d+)/(\d+) ms ring=(\d+) gap=(\d+) ms yield=(\d+) ms$")
+    r"ack=(\d+)/(\d+) ms ring=(\d+) gap=(\d+) ms yield=(\d+) ms ho=(\d+)$")
 LED_STATE_RE = re.compile(r"^\[LED\] 狀態 (\S+) → (\S+)$")          # ledSetState()
 LED_CAND_RE = re.compile(r"^\[LED\] 候選燈帶: (\S+) \((\S+) rssi=(-?\d+)\)$")  # ledAdoptTarget()
 LED_CONN_TRY_RE = re.compile(r"^\[LED\] 連線燈帶 (\S+)\.\.\.$")      # ledClientTick() CONNECTING
@@ -756,7 +1065,7 @@ def ltx_cmd_ready(text):
     m = LED_CMD_ECHO_RE.search(text or "")
     return None if m is None else m.group(1) == "1"
 LED_BADCMD_RE = re.compile(r"^\[LED\] cmd: 格式 ")                    # ledLinkDebugCommand()
-LED_YIELD_RE = re.compile(r"^\[LED\] 車鏈空轉逾 (\d+) ms 未命中 → 放行燈帶掃描一窗$")  # ledScanYieldRequired()
+LED_YIELD_RE = re.compile(r"^\[LED\] (?:車鏈空轉|車鏈優先)逾 (\d+) ms 未讓完 → 放行燈帶掃描一窗$")  # ledScanYieldRequired()
 LED_GIVEUP_RE = re.compile(r"^\[LED\] 直連連續 (\d+) 次失敗 → 放低目標")   # ledClientTick()
 LED_GATE_OFF_RE = re.compile(r"^\[LED\] 行車門解除")                  # ledLinkSetDriveGate()
 # 新舊兩代排環嘅分水嶺：固件送出失敗時會落名講呢一行（ledDrainRing 重送滿 LED_TX_RETRY_MAX）。
@@ -764,6 +1073,11 @@ LED_TXGIVEUP_RE = re.compile(r"^\[LED\] 寫入連續失敗 (\d+) 次 → 放棄�
                              r"drop=(\d+) ackmax=(\d+) ms$")
 # 斷鏈作廢未送嘅幀（ledRingFlush）：呢行係「drop 升咗但冇寫失敗」嘅另一條解釋，唔准混。
 LED_RINGFLUSH_RE = re.compile(r"^\[LED\] 未送 (\d+) 格作廢（(\S+?)）drop=(\d+)$")
+# §186 連線等唔到射頻空檔、等滿上限後向車鏈請求收窗（ledClientTick CONNECTING）。
+#   呢行係「板由始至终連唔上燈帶」嘅**唯一正面證據**：冇佢，枱架會將「無界等空檔」
+#   讀做「協議錯／MAC 錯」，而實情係車況鏈（冇車都）一輪接一輪霸住 NimBLEScan 單例。
+LED_HANDOVER_RE = re.compile(r"^\[LED\] 射頻空檔等咗 (\d+) ms（車鏈無聲明）→ 請求收窗 "
+                             r"handover=(\d+)$")
 
 
 class LedLinkProbe:
@@ -777,10 +1091,12 @@ class LedLinkProbe:
         self.snap = {}           # 最新快照欄位（st/tgt/ready/…）
         self.snap_line = ""      # 原文（貼喺判詞後面做證據）
         self.snap_at = ""
+        self.snap_mono = None    # 快照到嘅一刻（monotonic）：面板要講「幾多秒前」，
+                                 #   唔准把舊快照當而家——連線斷咗但快照留低係最常見嘅假綠
         self.ev = {"snap": 0, "scan": 0, "cand": 0, "conn": 0, "ok1": 0, "ok0": 0,
                    "ready": 0, "subok": 0, "subbad": 0, "nochr": 0, "notify": 0,
                    "cmd": 0, "badcmd": 0, "connfail": 0, "yield": 0, "giveup": 0, "gateoff": 0,
-                   "txgiveup": 0, "ringflush": 0, "unknown_fmt": 0}
+                   "txgiveup": 0, "ringflush": 0, "unknown_fmt": 0, "handover": 0}
         self.lines = []          # [(stamp, text)] 全部 LED 相關原文（上限 400）
         self.max_lines = 400
         self.last_block_us = None
@@ -794,9 +1110,10 @@ class LedLinkProbe:
         if m:
             k = ("st", "held_ms", "tgt", "ready", "sub", "gate", "onAir",
                  "fromScan", "fails", "tx", "drop", "retried",
-                 "ack_ms", "ack_max_ms", "ring", "gap_ms", "yield_ms")
+                 "ack_ms", "ack_max_ms", "ring", "gap_ms", "yield_ms", "ho")
             self.snap = dict(zip(k, m.groups()))
             self.snap_line, self.snap_at = text, stamp
+            self.snap_mono = time.monotonic()
             self.ev["snap"] += 1
             self._keep(stamp, text)
             return
@@ -838,6 +1155,8 @@ class LedLinkProbe:
             self.last_txgiveup = text
         elif LED_RINGFLUSH_RE.match(text):
             self.ev["ringflush"] += 1    # drop 升咗但冇寫失敗嘅另一條解釋：斷鏈作廢未送幀
+        elif LED_HANDOVER_RE.match(text):
+            self.ev["handover"] += 1     # §186：連線等唔到空檔、已向車鏈請求收窗（最快每 LED_CONNECT_WAIT_MAX_MS 一次）
         elif LED_CREATEFAIL_RE.match(text):
             self.ev["connfail"] += 1
         elif LED_NOCHR_RE.match(text):
@@ -849,6 +1168,125 @@ class LedLinkProbe:
         self.lines.append((stamp, text))
         if len(self.lines) > self.max_lines:
             del self.lines[:len(self.lines) - self.max_lines]
+
+
+# ---- 〔帳目〕固件 `[LED]` 取證行 ⇄ 本檔正則（閘 0h 食）--------------------------------
+# 板上每一行 `[LED]` 輸出只有兩種合法去向：
+#   ① 判詞面解析 ⇒ 一粒正則 ＋ 一格「今日字面」合成樣板 ＋ 一個可觀察量（`ev` 欄或 snap）；
+#   ② 明文承認「只留原文、唔解析」⇒ 喺 KEPT 度講明點解唔讀。
+# 兩邊都冇嘅行＝板講緊嘅嘢判詞面構造上睇唔到，而佢會以「冇證據」嘅面孔出現（§186 加
+#   「射頻空檔等咗…請求收窗」嗰手就係呢個形態：冇帳目 ⇒ 用家會將「等唔到射頻空檔」讀做
+#   「協議錯／MAC 錯」）。反向都要紅：樣板食唔住任何一格固件行 ⇒ 固件已改字／已拆行。
+# ⚠ 呢度係**行級**帳目（有冇人認領），欄位級對帳照舊归 0d／0f，唔准互相頂數。
+LED_EVIDENCE_PARSED = [
+    ("LED_STATE_RE", "[LED] 狀態 IDLE → SCANNING", "scan"),
+    ("LED_CAND_RE", "[LED] 候選燈帶: IOTBTCD0 (08:65:F0:20:8C:D0 rssi=-71)", "cand"),
+    ("LED_NOTIFY_UNKNOWN_RE", "[LED] notify（未識格式 12 B）: 0a 00 11 22", "unknown_fmt"),
+    ("LED_NOTIFY_RE", "[LED] notify: power=on raw=0a ff 80 nled=140", "notify"),
+    ("LED_SUB_OK_RE", "[LED] FF02 訂閱成功", "subok"),
+    ("LED_SUB_BAD_RE", "[LED] FF02 訂閱失敗（設備可能唔接受命令）", "subbad"),
+    ("LED_READY_RE", "[LED] 就緒 svc=0000FFFF-0000-1000-8000-00805F9B34FB "
+                     "chr=0000FF01-0000-1000-8000-00805F9B34FB", "ready"),
+    ("LED_NOCHR_RE", "[LED] 找不到 FFFF 服務", "nochr"),
+    ("LED_NOCHR_RE", "[LED] 找不到 FF01 可寫特徵", "nochr"),
+    ("LED_NOCHR_RE", "[LED] 找不到 FF02 通知特徵", "nochr"),
+    ("LED_NOCHR_RE", "[LED] 找不到可寫特徵（不是 Zengge IOTBT 燈帶？）", "nochr"),
+    ("LED_RINGFLUSH_RE", "[LED] 未送 3 格作廢（鏈斷）drop=7", "ringflush"),
+    ("LED_TXGIVEUP_RE", "[LED] 寫入連續失敗 3 次 → 放棄呢格（20 B seq=0A）drop=4 ackmax=140 ms",
+     "txgiveup"),
+    # 561 嗰格係 `[LED] %s逾 …`：同一行兩種渲染，兩格樣板都要食（正則有交替，少一格即紅）
+    ("LED_YIELD_RE", "[LED] 車鏈空轉逾 12000 ms 未讓完 → 放行燈帶掃描一窗", "yield"),
+    ("LED_YIELD_RE", "[LED] 車鏈優先逾 30000 ms 未讓完 → 放行燈帶掃描一窗", "yield"),
+    ("LED_CONN_TRY_RE", "[LED] 連線燈帶 08:65:F0:20:8C:D0...", "conn"),
+    ("LED_CREATEFAIL_RE", "[LED] createClient 失敗（NimBLE 未就绪／內部 RAM 唔夠）", "connfail"),
+    ("LED_GIVEUP_RE", "[LED] 直連連續 3 次失敗 → 放低目標（NVS 保留，等掃描重新命中）（呢集唔再自動重連）",
+     "giveup"),
+    ("LED_GATE_OFF_RE", "[LED] 行車門解除 → 允許掃描/重連（P 檔泊定）", "gateoff"),
+    ("LED_SNAPSHOT_RE", "[LED] st=READY(1 ms) tgt=AA:BB ready=1 sub=1 gate=0 onAir=1 fromScan=1 "
+                        "fails=0 tx=9 drop=1 retried=2 ack=118/140 ms ring=3 gap=40 ms yield=0 ms ho=0",
+     "snap"),
+    ("LED_CMD_RE", "[LED] cmd: ~LED=scan → 下一次 IDLE 強制開一窗掃描（略過讓路閘一次）", "cmd"),
+    ("LED_CMD_RE", "[LED] cmd: ~LED=clr → 已刪 NVS MAC（人手明確指令先至刪）", "cmd"),
+    ("LED_CMD_RE", "[LED] cmd: ~LED=ON → 已入環（ready=1 tx=9 drop=0 retry=0）", "cmd"),
+    ("LED_CMD_RE", "[LED] cmd: ~LED=hsv=120,100,100,100 → 已入環（ready=1 tx=1 drop=0 retry=0 ackmax=0 ms）",
+     "cmd"),
+    # 四條具名形色探針共用一粒结果行字面（`ledPrintProbeSent`）⇒ 帳目只認領一格；
+    #   樣板入面嗰粒「70 B」係固件自己報嘅幀長，同 0x74 對帳電池（16 格）同一個數。
+    ("LED_CMD_RE", "[LED] cmd: ~LED=rgb=255,0,0 → 已入環（ready=1 tx=2 drop=0 retry=0 ackmax=119 ms）"
+                   "·70 B 幀·0x74·構造上只覆蓋 20/140 格", "cmd"),
+    ("LED_CMD_RE", "[LED] cmd: ~LED=mode=off → 已入環（ready=1 tx=3 drop=0 retry=0 ackmax=119 ms）"
+                   "·21 B 幀·3B 25 p=00·已證係電源翻轉·要同 ~LED=off 對照", "cmd"),
+    ("LED_CMD_RE", "[LED] cmd: ~LED=08:65:F0:20:8C:D0 → 釘住目標直連（下次節拍即試，射頻空閒先至連得到）",
+     "cmd"),
+    ("LED_BADCMD_RE", "[LED] cmd: 格式 ~LED=hsv=<0..255>,<0..100>,<0..100>[,<0..100>]，收到 '~LED=hsv='",
+     "badcmd"),
+    ("LED_BADCMD_RE", "[LED] cmd: 格式 ~LED=rgb=<r>,<g>,<b>｜seg=<1..10>,<r>,<g>,<b>｜"
+                      "segv=<1..20>,<h>,<s>,<v>｜mode=off（r/g/b/h 0..255、s/v 0..100），"
+                      "收到 '~LED=seg=11,255,255,255'", "badcmd"),
+    ("LED_BADCMD_RE", "[LED] cmd: 格式 ~LED(=?|scan|clr|on|off|hsv=<h>,<s>,<v>[,<bri>]|"
+                      "rgb=<r>,<g>,<b>|seg=<n>,<r>,<g>,<b>|segv=<n>,<h>,<s>,<v>|mode=off|"
+                      "<xx:xx:xx:xx:xx:xx>)，收到 '~LED=xyz'", "badcmd"),
+    ("LED_HANDOVER_RE", "[LED] 射頻空檔等咗 20001 ms（車鏈無聲明）→ 請求收窗 handover=1",
+     "handover"),
+]
+LED_EVIDENCE_KEPT = [
+    ("notify 太短", "[LED] notify（錨定命中但太短）", "冇欄位可讀：得返一句「唔夠長」嘅診斷"),
+    ("Ready banner", "[LED] Ready — 等待燈效推送",
+     "錨點由 tools/monitor_led.py 嘅 READY_TAG 食；判詞面計嘅係 就緒 svc=／snap.ready=，唔准重複計數"),
+    ("NVS 記住燈帶", "[LED] NVS 記住燈帶 08:65:F0:20:8C:D0 → 直連模式",
+     "目標來源已經反映喺快照 tgt=／fromScan=，呢行只係开机時嘅旁白"),
+    ("Client mode enabled", "[LED] Client mode enabled (Zengge IOTBT)", "一次性啓動旁白，冇鏈路事實"),
+    ("車鏈讓返射頻", "[LED] 車鏈唔再需要射頻 → 燈帶恢復掃描/重連",
+     "係 carLinkWantsRadio() 翻 false 嘅旁白；實際让路證據喺 ④／`yield=`，唔准當第二份放行證據"),
+]
+
+
+def led_evidence_ledger_vs_firmware():
+    """固件 `[LED]` 每一格輸出 ⇄ 帳目（PARSED＋KEPT）逐格對帳。
+
+    回 `(n_fw, n_parsed, n_kept, bad[])`。紅嘅四種形態全部要落名：
+      ① 固件有、帳目冇 ⇒ 判詞面睇唔到呢行（最貴嘅失效：用家讀做「板冇講」）；
+      ② 樣板食唔住任何一格固件行 ⇒ 固件改咗字／拆咗行，抄手過時；
+      ③ 一格固件行同時被解析同 KEPT 認領 ⇒ 第二份真相；
+      ④ 樣板正則食唔住自己個樣板，或 `feed()` 未將佢路由到講明嘅可觀察量（elif 鏈順序／
+         前綴撞咗 ⇒ 正則係「寫咗但永遠唔會升」嘅死欄）。"""
+    fw = led_fw_evidence_patterns()
+    bad = []
+    claim = {}                      # fw 格號 → {認領者名}
+    kind = {}                       # fw 格號 → {"parsed"|"kept"}
+    for rname, sample, obs in LED_EVIDENCE_PARSED:
+        hits = [i for i, (_, pat) in enumerate(fw) if pat.match(sample)]
+        if len(hits) != 1:
+            bad.append(f"{rname} 樣板食到 {len(hits)} 格固件行: {sample[:44]!r}")
+            continue
+        i = hits[0]
+        claim.setdefault(i, set()).add(rname)
+        kind.setdefault(i, set()).add("parsed")
+        R = globals().get(rname)
+        if R is None or not R.match(sample):
+            bad.append(f"{rname} 食唔住自己嘅樣板: {sample[:44]!r}")
+            continue
+        p = LedLinkProbe()
+        p.feed("t", sample)
+        got = (1 if (obs == "snap" and p.snap) else p.ev.get(obs, -1))
+        if got != 1:
+            bad.append(f"{rname}: feed() 未路由到 ev[{obs!r}]（got={got}）⇒ 正則寫咗但唔會升")
+        if not any(tx == sample for _, tx in p.lines):
+            bad.append(f"{rname}: 原文未入 probe.lines（判詞冇得貼）: {sample[:32]!r}")
+    for label, sample, _why in LED_EVIDENCE_KEPT:
+        hits = [i for i, (_, pat) in enumerate(fw) if pat.match(sample)]
+        if len(hits) != 1:
+            bad.append(f"KEPT[{label}] 樣板食到 {len(hits)} 格固件行: {sample[:44]!r}")
+            continue
+        i = hits[0]
+        claim.setdefault(i, set()).add(label)
+        kind.setdefault(i, set()).add("kept")
+    for i, (lit, _) in enumerate(fw):
+        if i not in claim:
+            bad.append(f"固件行未入帳目（判詞面睇唔到）: {lit[:52]!r}")
+        elif "parsed" in kind[i] and "kept" in kind[i]:
+            bad.append(f"同一格固件行有兩份真相: {lit[:52]!r} ← {sorted(claim[i])}")
+    return len(fw), len(LED_EVIDENCE_PARSED), len(LED_EVIDENCE_KEPT), bad
 
 
 # ---------------------------------------------------------------- 默認车况
@@ -1688,6 +2126,9 @@ class App:
         self._log_at = (time.time(), 0)   # (上次 poll 時間, 上次 log_total) ⇒ 行速
         self._refreshers = []   # preset 之後重畫 label
         self._led_seen = 0      # 已入 Text widget 嘅 led_total 水位
+        # 連線狀態文字嘅自問節拍（`led_snap_request`）：tick 計數＋排入失敗留痕
+        self._led_snap_tick = 0
+        self._led_snap_err = ""
         # §124 配置頁：[CFG] 增量水位＋「上次套用落板嘅一組值」（diff 用）
         self._cfg_seen = 0
         self._cfg_applied = None
@@ -1751,6 +2192,19 @@ class App:
                    command=lambda: self.send_seam(True)).pack(side="left", padx=3)
         ttk.Button(row4, text="停止 ~SEAM=OFF", width=16,
                    command=lambda: self.send_seam(False)).pack(side="left", padx=3)
+        # —— 任意 `~` 命令（取證用；面板啲掣每粒嘅參數都係固定值，但判「色族通唔通」
+        #    經常要改中間嗰個數：`~LED=seg=1,…` 只鋪 7 粒，段 1 落喺睇唔到嗰端就永遠
+        #    「完全冇」；同族 `seg=7` 一次鋪 49 粒先有意思。⚠ 只係「排入」，
+        #    有冇落線一律睇板自己嘅 echo／回讀行）——
+        row5 = ttk.Frame(pf); row5.pack(anchor="w")
+        ttk.Label(row5, text="任意 ~ 命令:").pack(side="left")
+        self.tilde_var = tk.StringVar(value="~LED=seg=7,0,255,0")
+        _te = ttk.Entry(row5, textvariable=self.tilde_var, width=26)
+        _te.pack(side="left", padx=4)
+        ttk.Button(row5, text="送", width=4,
+                   command=lambda: self.send_text_cmd(self.tilde_var.get().strip())
+                   ).pack(side="left")
+        _te.bind("<Return>", lambda _e: self.send_text_cmd(self.tilde_var.get().strip()))
 
         nb = ttk.Notebook(root); nb.pack(fill="both", expand=True, padx=8, pady=4)
         drive = ttk.Frame(nb); nb.add(drive, text="行車 / 顯示光暗")
@@ -2024,6 +2478,16 @@ class App:
                 ttk.Button(r, text=label, width=14,
                            command=lambda k=key: self.led_preset(k)).pack(side="left", padx=2, pady=1)
 
+        # -- 形色探針（繞過映射層，直接叫固件自己條推送路徑出幀）--
+        ttk.Label(ledtab, text="—— 形色探針（~LED 具名命令·唔經 ledLinkMapSignals）——").pack(anchor="w", pady=(6, 0))
+        ttk.Label(ledtab, foreground="#a40", justify="left", text=(
+            "上面「燈效測試」經 `ledLinkMapSignals()` 編成 **E1 03**（20 段 A1 標記）；2026-10-24\n"
+            "上板目視：`~LED=segv=20,60,100,100` ⇒ 全條 140 粒綠 ⇒ 呢排而家真係出到色。\n"
+            "下面探針係逐條形色對照（0x74／0xA0／E1 03／3B 25），用嚟分「色路唔通」定「映射層冇派單」。"
+        )).pack(anchor="w", padx=4)
+        pr = ttk.Frame(ledtab); pr.pack(fill="x", padx=4)
+        self.led_probe_buttons(pr)
+
         # -- Zengge frame 預覽 --
         ttk.Label(ledtab, text="—— Zengge 幀預覽（Python 編碼 ＝ 韌體應送嘅 hex）——").pack(anchor="w", pady=(8, 0))
         pf = ttk.Frame(ledtab); pf.pack(fill="x", padx=4)
@@ -2036,15 +2500,6 @@ class App:
         self.tl_fx_cb.set("0 OFF")
         self.tl_fx_cb.bind("<<ComboboxSelected>>", lambda _e: self._tl_update())
         self.tl_fx_cb.pack(side="left", padx=4)
-
-        ttk.Label(pf, text="Zone:").pack(side="left", padx=(8, 0))
-        self.tl_zone_var = tk.IntVar(value=0)
-        tl_zone_choices = [(z, ZenggeZone.NAMES.get(z, str(z))) for z in range(6)]
-        self.tl_zone_cb = ttk.Combobox(pf, width=10, state="readonly",
-                                       values=[f"{z} {nm}" for z, nm in tl_zone_choices])
-        self.tl_zone_cb.set("0 FULL")
-        self.tl_zone_cb.bind("<<ComboboxSelected>>", lambda _e: self._tl_update())
-        self.tl_zone_cb.pack(side="left", padx=4)
 
         self.tl_hex_lbl = ttk.Label(ledtab, text="Frame: (未產生)",
                                     font=("Menlo", 11), foreground="#333")
@@ -2063,6 +2518,8 @@ class App:
                    command=self._led_clear_log).pack(side="left")
         self.led_status_lbl = ttk.Label(btn_f, text="未連接", foreground="#888")
         self.led_status_lbl.pack(side="left", padx=8)
+        # 連線狀態一行＝固件 `~LED` 快照逐欄（工具每 5 s 主動問，唔使記得掑掣）
+        self.led_link_label(lf, anchor="w")
         self._led_log_poll()
 
         self.build_log_tab(logtab)
@@ -2308,15 +2765,135 @@ class App:
         if name == "hard_brake" and self.sender:
             self.sender.set_ramp("uiSpeed", 20, 0.5)
 
+    # ---------------- 形色探針＋連線狀態文字（V1／V2 兩個面板共用）----------------
+    def led_probe_feed(self):
+        """由取證 ring 增量餵 `self.probe`（V1 `_ltx_poll` 同 V2 `_led_log_poll` 共用）。
+
+        水位 `self._ltx_seen` 全檔只有一個 ⇒ 兩條輪詢鏈同時跑（V1 兩個 tab 齊開）都只
+        食一次，構造上唔會雙計 scan/notify。V2 冇 §26 連線測試 tab、唔行 `_ltx_poll`，
+        要靠呢句先有快照——冇佢，V2 嘅連線狀態文字會構造性停在「未取證」。"""
+        s = self.sender
+        if not s:
+            return
+        total, base = s.log_total, s.log_base
+        if total < self._ltx_seen:
+            # 新 Sender ⇒ log_total/log_base 一齊歸零：重新起錨，**唔計**丟行（唔係截頭）
+            self._ltx_seen = base
+        elif base > self._ltx_seen:
+            # 截頭：`[base-1]` 之前嘅行已經俾 ring 丟走 ⇒ 老實登記幾多行睇唔到，
+            #   再由 base 繼續食留存行（舊寫法呢度連留存行都唔餵 ⇒ 判詞會誤報「板上冇講」）
+            self.probe.skipped += base - self._ltx_seen
+            self._ltx_seen = base
+        new = total - self._ltx_seen
+        if new <= 0:
+            return
+        # ⚠ 前錨＋封頂（照 §166① `_log_poll` 同口徑，並修返舊 overflow 分支由
+        #   0 食起嘅錯：lo>0 時喂成個 list 會把已餵過嘅行再餵一次）：total 起錨
+        #   之後讀線程仲喺度 append，食晒 `rows[lo:]` 會將新行提前入 probe，而
+        #   水位又回退唔到 ⇒ 下一輪同一行再計一次，scan/notify 計數翻倍＝判詞錯。
+        lo = self._ltx_seen - base
+        rows = s.log_lines[lo:lo + new]
+        missing = lo + new - len(rows)
+        if missing > 0:
+            # ring 溢出食走咗未餵嘅行 ⇒ 老實登記，唔准假裝「板上冇講」
+            self.probe.skipped += missing
+        for st, tx in rows:
+            if "[LED]" in tx or "[BLEBLOCK]" in tx:
+                self.probe.feed(st, tx)
+        self._ltx_seen = total
+
+    def led_probe_buttons(self, parent):
+        """一排 `~LED=` 具名形色探針（V1／V2 共用；清單只准嚟自 `led_probe_commands()`）。
+
+        點解要同「燈效測試」分開擺：嗰排經 `ledLinkMapSignals()` 編成 **E1 03**
+        （20 段 A1 標記，2026-10-24 已目視全條出到色）；呢排係逐條形色對照，
+        繞過映射層、直接叫固件佢自己條推送路徑出 0x74／0xA0／E1 03／3B 25，
+        用嚟分得開「色路唔通」定「映射層冇派單」。"""
+        rows, too_long = led_probe_commands()
+        if too_long:
+            ttk.Label(parent, text=f"⚠ 探針超出 31 字串口上限：{too_long}",
+                      foreground="#f00").pack(anchor="w")
+        for cmd, _frame, note in rows:
+            ttk.Button(parent, text=cmd, width=22,
+                       command=lambda c=cmd, n=note: self.led_send_probe(c, n)
+                       ).pack(side="left", padx=2, pady=1)
+        # 電源兩粒（`3B 23/24`）：**唔帶色**，唯一用途係把「而家係唔係開燈態」變成可操作嘅格。
+        #   為什麼一定要擺喺同一排：色命令唔會開燈，熄燈態下任何色都係「完全冇反應」——
+        #   呢個係已經寫入口徑嘅假紅源（見 memory「判顏色類格之前先確認開燈態」），
+        #   之前 V2 面板冇呢兩粒 ⇒ 用家構造上冇辨法排除它。
+        for cmd, label in (("on", "開燈 on"), ("off", "熄燈 off")):
+            ttk.Button(parent, text=label, width=10,
+                       command=lambda c=cmd: self.led_send_probe(c, "3B 23/24 電源·唔帶色")
+                       ).pack(side="left", padx=2, pady=1)
+        self.led_probe_note_lbl = ttk.Label(parent, text="", foreground="#888")
+        self.led_probe_note_lbl.pack(anchor="w")
+
+    def led_send_probe(self, cmd, note):
+        """送一格探針：先講明「呢条形嘅天花板」，唔准把「冇反應」讀做「命令冇送」。"""
+        if getattr(self, "led_probe_note_lbl", None) is not None:
+            self.led_probe_note_lbl.configure(
+                text=f"~LED={cmd} ⇒ {note}；判詞只睇板上目視＋固件 echo 行，ack 唔算數")
+        self.send_text_cmd("~LED=" + cmd)
+
+    def led_link_label(self, parent, **pack_kw):
+        """一行文字＝固件自報嘅燈帶連線狀態（食 `~LED` 快照，唔係工具猜）。"""
+        self.led_link_lbl = ttk.Label(parent, text="燈帶連線：未取證（等第一格 [LED] st= 快照）",
+                                      foreground="#888")
+        self.led_link_lbl.pack(**pack_kw)
+
+    def led_link_status_update(self):
+        """狀態文字＝固件自己吐嘅 `~LED` 快照逐欄照抄（唔加任何工具側推論）。
+
+        ⚠ 只准食 `self.probe.snap`（唯一餵食源喺 `_ltx_poll`）；呢度再 parse 一次
+          `[LED]` 原文就係第二份真相。"""
+        lbl = getattr(self, "led_link_lbl", None)
+        if lbl is None:
+            return
+        sp = self.probe.snap
+        err = getattr(self, "_led_snap_err", "")
+        if not sp:
+            lbl.configure(text="燈帶連線：未取證（等板回第一格 ~LED 快照）"
+                                + ("｜未連接串口，問唔到板" if not self.sender else "")
+                                + (f"｜排入 ~LED 失敗: {err}" if err else ""),
+                          foreground="#888")
+            return
+        age = (None if self.probe.snap_mono is None
+               else max(0, int(time.monotonic() - self.probe.snap_mono)))
+        live = (bool(self.sender) and sp["st"] == "READY" and sp["ready"] == "1"
+                and (age is None or age <= LED_SNAP_FRESH_S))
+        lbl.configure(foreground=("#0c0" if live else "#f80"),
+                      text=(f"燈帶連線：st={sp['st']}({int(sp['held_ms']) // 1000} s) "
+                            f"ready={sp['ready']} sub={sp['sub']} tgt={sp['tgt']} "
+                            f"tx={sp['tx']} drop={sp['drop']} retry={sp['retried']} "
+                            f"ring={sp['ring']} gap={sp['gap_ms']}ms ho={sp['ho']}"
+                            + (f"｜快照 {age} s 前" if age is not None else "")
+                            + ("" if live else
+                               "｜⚠ 唔係而家（" +
+                               ("串口未連接" if not self.sender else "快照過期／未連住") + "）")
+                            + (f"｜排入 ~LED 失敗: {err}" if err else "")))
+
+    def led_snap_request(self):
+        """每 `LED_SNAP_REQUEST_TICKS` 拍排一格 `~LED`（問板「你而家點連」）。
+
+        行徑照 `send_text_cmd`：只當「已排入」，真正落線喺發送線程；判「板有冇答」
+        一律睇有冇新快照入 `probe.snap`，唔准把排入成功當連線證據。"""
+        self._led_snap_tick += 1
+        if self._led_snap_tick % LED_SNAP_REQUEST_TICKS != 1:
+            return
+        try:
+            self.sender.send_cmd("~LED")
+            self._led_snap_err = ""
+        except Exception as e:
+            # 寫串口拋嘢 ⇒ 留喺狀態文字上面，下一拍照跟問（唔准静默停問）
+            self._led_snap_err = repr(e)
+
     def _tl_update(self):
         """更新 Zengge frame hex 預覽。"""
         try:
             fx_text = self.tl_fx_cb.get()
             fx_id = int(fx_text.split()[0])
-            zone_text = self.tl_zone_cb.get()
-            zone_id = int(zone_text.split()[0])
         except (ValueError, AttributeError):
-            fx_id, zone_id = 0, 0
+            fx_id = 0
         # CHARGE_FLOW 睇 SOC 分級色（鏡像韌體 chargeColor）；uSOE 欄 7bit，
         #   但韌體只收 1..100 落 batterySoc ⇒ 超出就唔傳 soc（用預設綠）。
         soc = None
@@ -2332,8 +2909,10 @@ class App:
             hex_str = frame.hex().upper()
             spaced = " ".join(hex_str[i:i+2] for i in range(0, len(hex_str), 2))
             fx_name = ZenggeEffect.NAMES.get(fx_id, f"FX_{fx_id}")
-            zone_name = ZenggeZone.NAMES.get(zone_id, str(zone_id))
-            note = f"{fx_name} zone={zone_name}（zone/mode 唔落幀：全效果→靜態色）"
+            used_zone = ZENGGE_PRESETS.get(fx_id, (ZenggeZone.FULL, None))[0]
+            zone_name = ZenggeZone.NAMES.get(used_zone, str(used_zone))
+            note = (f"{fx_name} zone={zone_name}（E1 03·20 段 A1 標記；"
+                    f"zone 用 kPresets 自帶，只對左右轉／BSM 落幀）")
             if soc is not None:
                 note += f" soc={soc}→{charge_led_color(soc)}"
             self.tl_hex_lbl.configure(
@@ -2402,22 +2981,25 @@ class App:
                 self.led_log.see("end")
                 self.led_log.configure(state="disabled")
             if lines:
+                # ⚠ 呢格從「字串匹配最後一行」升級做**尾行摘要**，判「連唔連得住」一律睇
+                #   下面 `led_link_lbl`（食固件 `~LED` 快照）。舊寫法 `"Ready" in last → 已連線`
+                #   係一條舊 log 就綠一世：斷線後最後一行永遠留低「Ready — 等待燈效推送」，
+                #   同 §168「面板睇落正常」嗰類失效同一形。
                 last = lines[-1]
-                if "Ready" in last:
-                    self.led_status_lbl.configure(text="已連線", foreground="#0f0")
-                elif "失敗" in last or "找不到" in last:
-                    self.led_status_lbl.configure(text="連線失敗", foreground="#f00")
-                elif "候選" in last:
-                    self.led_status_lbl.configure(text="掃描中…", foreground="#ff0")
-                elif "行車門" in last:
-                    self.led_status_lbl.configure(text="行車門鎖", foreground="#f80")
-                else:
-                    self.led_status_lbl.configure(text="連線中…", foreground="#0af")
+                txt = last if len(last) <= 88 else "…" + last[-87:]
+                self.led_status_lbl.configure(text="log 尾行 " + txt, foreground="#888")
             else:
                 self.led_status_lbl.configure(text="暫無 [LED] log", foreground="#888")
+            # 連線狀態文字：先餵 probe（同 §26 鏈共用水位）→ 照節拍問板一格快照 → 畫。
+            #   順序要咁：本拍問嘅快照最快下一拍先入 probe，第一格會遲 500 ms，
+            #   結構上可接受（換「用家記得自己掑快照掣」唔划算）。
+            self.led_probe_feed()
+            self.led_snap_request()
+            self.led_link_status_update()
         else:
             self.led_status_lbl.configure(text="未連接串口", foreground="#888")
-        self._arm(500, self._led_log_poll, "_led_log_poll")
+            self.led_link_status_update()
+        self._arm(LED_LOG_POLL_MS, self._led_log_poll, "_led_log_poll")
 
     # ---------------- §26 燈帶連線測試 ----------------
     def build_led_test_tab(self, tab):
@@ -2601,7 +3183,10 @@ class App:
                                "（BLE 點對點），唔係 MAC 錯；閂晒 Mac 側連線再跑。")
                       if p.ev["ok0"] > a["base"]["ok0"] else None),
                  tmo_v=("FAIL", "35 s 內未見過 [LED] 連線燈帶…／led_connect= ⇒ 根本未進入連線分支。"
-                               "睺 ④ 有冇開到窗、tgt 有冇來源、gate 有冇鎖。"),
+                               "睺 ④ 有冇開到窗、tgt 有冇來源、gate 有冇鎖。"
+                               f"若已入 CONNECTING 但俾車況鏈霸住射頻，§186 會喺 {lc.get('LED_CONNECT_WAIT_MAX_MS','—')} ms "
+                               f"後落名請求收窗（累计 handover={p.ev['handover']}、快照 ho= 欄）⇒ 有 handover 行＝"
+                               "「等空檔」有實據，唔准再讀做「協議錯／MAC 錯」。"),
                  note="⚠ 呢條呼叫喺 taskReadSerial（Core 1／pri 5），`connect(2500)` 上限 2.5 s 係**阻塞**；led_connect 接近 2.5 s 就係壓住車況 RX 嘅證據。"
                       "⚠ §本批起排環改做 write-with-response，同一條任務會多一個阻塞點（NimBLE 嗰邊等 ack＝`portMAX_DELAY`，"
                       f"靠回包／斷鏈先醒）⇒ 固件用「每 tick 最多一幀＋LED_TX_MIN_GAP_MS({_lcv('LED_TX_MIN_GAP_MS')})」收口，"
@@ -2735,42 +3320,16 @@ class App:
 
     def _ltx_poll(self):
         """250 ms：由取證 buffer 增量餵 probe（唔另開串口），再推序列一步。"""
-        s = self.sender
-        if s:
-            total, base = s.log_total, s.log_base
-            if total < self._ltx_seen:
-                # 新 Sender ⇒ log_total/log_base 一齊歸零：重新起錨，**唔計**丟行（唔係截頭）
-                self._ltx_seen = base
-            elif base > self._ltx_seen:
-                # 截頭：`[base-1]` 之前嘅行已經俾 ring 丟走 ⇒ 老實登記幾多行睇唔到，
-                #   再由 base 繼續食留存行（舊寫法呢度連留存行都唔餵 ⇒ 判詞會誤報「板上冇講」）
-                self.probe.skipped += base - self._ltx_seen
-                self._ltx_seen = base
-            new = total - self._ltx_seen
-            if new > 0:
-                # ⚠ 前錨＋封頂（照 §166① `_log_poll` 同口徑，並修返舊 overflow 分支由
-                #   0 食起嘅錯：lo>0 時喂成個 list 會把已餵過嘅行再餵一次）：total 起錨
-                #   之後讀線程仲喺度 append，食晒 `rows[lo:]` 會將新行提前入 probe，而
-                #   水位又回退唔到 ⇒ 下一輪同一行再計一次，scan/notify 計數翻倍＝判詞錯。
-                lo = self._ltx_seen - base
-                rows = s.log_lines[lo:lo + new]
-                missing = lo + new - len(rows)
-                if missing > 0:
-                    # ring 溢出食走咗未餵嘅行 ⇒ 老實登記，唔准假裝「板上冇講」
-                    self.probe.skipped += missing
-                for st, tx in rows:
-                    if "[LED]" in tx or "[BLEBLOCK]" in tx:
-                        self.probe.feed(st, tx)
-                self._ltx_seen = total
-            if self.probe.snap:
-                sp = self.probe.snap
-                self.ltx_snap_lbl.configure(
-                    text=(f"最新快照 @{self.probe.snap_at}｜st={sp['st']}({sp['held_ms']}ms) "
-                          f"tgt={sp['tgt']} ready={sp['ready']} sub={sp['sub']} gate={sp['gate']} "
-                          f"onAir={sp['onAir']} fromScan={sp['fromScan']} fails={sp['fails']} "
-                          f"tx={sp['tx']} drop={sp['drop']} retried={sp['retried']} "
-                          f"ack={sp['ack_ms']}/{sp['ack_max_ms']}ms ring={sp['ring']} "
-                          f"gap={sp['gap_ms']}ms yield={sp['yield_ms']}ms"))
+        self.led_probe_feed()
+        if self.probe.snap:
+            sp = self.probe.snap
+            self.ltx_snap_lbl.configure(
+                text=(f"最新快照 @{self.probe.snap_at}｜st={sp['st']}({sp['held_ms']}ms) "
+                      f"tgt={sp['tgt']} ready={sp['ready']} sub={sp['sub']} gate={sp['gate']} "
+                      f"onAir={sp['onAir']} fromScan={sp['fromScan']} fails={sp['fails']} "
+                      f"tx={sp['tx']} drop={sp['drop']} retried={sp['retried']} "
+                      f"ack={sp['ack_ms']}/{sp['ack_max_ms']}ms ring={sp['ring']} "
+                      f"gap={sp['gap_ms']}ms yield={sp['yield_ms']}ms ho={sp['ho']}"))
         if self._ltx:
             self._ltx_tick()
         self._arm(250, self._ltx_poll, "_ltx_poll")
@@ -3770,7 +4329,7 @@ def _ltx_selfcheck() -> int:
         ("A 全程順利（掃描→連線→訂閱→入環→notify）",
          [
              ["[LED] st=IDLE(120 ms) tgt=(未定) ready=0 sub=0 gate=0 onAir=0 "
-              "fromScan=0 fails=0 tx=0 drop=0 retried=0 ack=0/0 ms ring=0 gap=0 ms yield=0 ms"],
+              "fromScan=0 fails=0 tx=0 drop=0 retried=0 ack=0/0 ms ring=0 gap=0 ms yield=0 ms ho=0"],
              [],          # ② gate=0 ⇒ PASS（食 ① 嗰份快照）
              [],          # ③ tgt=(未定) ⇒ INFO
              ["[LED] cmd: ~LED=scan → 下一次 IDLE 強制開一窗掃描（略過讓路閘一次）",
@@ -3793,7 +4352,7 @@ def _ltx_selfcheck() -> int:
         ("C 俾 Mac 搶連（gate=0、onAir=0、connect ok=0）",
          [
              ["[LED] st=IDLE(840 ms) tgt=08:65:F0:20:8C:D0 ready=0 sub=0 gate=0 onAir=0 "
-              "fromScan=1 fails=2 tx=0 drop=0 retried=0 ack=0/0 ms ring=0 gap=0 ms yield=0 ms"],
+              "fromScan=1 fails=2 tx=0 drop=0 retried=0 ack=0/0 ms ring=0 gap=0 ms yield=0 ms ho=0"],
              [], [],
              ["[LED] cmd: ~LED=scan → 下一次 IDLE 強制開一窗掃描（略過讓路閘一次）",
               "[LED] 狀態 IDLE → SCANNING"],
@@ -3810,7 +4369,7 @@ def _ltx_selfcheck() -> int:
         ("D 連到但唔係 Zengge（找不到服務）／冇 notify（report-on-change）",
          [
              ["[LED] st=IDLE(50 ms) tgt=(未定) ready=0 sub=0 gate=1 onAir=1 "
-              "fromScan=0 fails=0 tx=0 drop=0 retried=0 ack=0/0 ms ring=0 gap=0 ms yield=0 ms"],
+              "fromScan=0 fails=0 tx=0 drop=0 retried=0 ack=0/0 ms ring=0 gap=0 ms yield=0 ms ho=0"],
              [], [],
              ["[LED] 狀態 IDLE → SCANNING"],
              ["[LED] 連線燈帶 08:65:F0:20:8C:D0...",
@@ -3828,7 +4387,7 @@ def _ltx_selfcheck() -> int:
         (f"E 連住、入環，但寫入攞唔到 ack（write-with-response 重送滿 {lcr('LED_TX_RETRY_MAX')} 次）",
          [
              ["[LED] st=IDLE(120 ms) tgt=(未定) ready=0 sub=0 gate=0 onAir=0 "
-              "fromScan=0 fails=0 tx=0 drop=0 retried=0 ack=0/0 ms ring=0 gap=0 ms yield=0 ms"],
+              "fromScan=0 fails=0 tx=0 drop=0 retried=0 ack=0/0 ms ring=0 gap=0 ms yield=0 ms ho=0"],
              [], [],
              ["[LED] cmd: ~LED=scan → 下一次 IDLE 強制開一窗掃描（略過讓路閘一次）",
               "[LED] 狀態 IDLE → SCANNING",
@@ -3899,24 +4458,28 @@ def _ltx_selfcheck() -> int:
         bad += 1
     # 0d) `[LED]` 取證行**欄序** ⇄ 固件（同 0b 一條道理：正則漂咗 ⇒ 判詞面會將「板講緊新欄」
     #     讀做「冇呢格」）。本批快照加咗 retried/ack/ring/gap 四粒、notify 改 raw=／nled=、
-    #     排環多咗「寫入連續失敗」同「未送 N 格作廢」兩條新行 ⇒ 全部要食得到先算有判詞面。
+    #     排環多咗「寫入連續失敗」同「未送 N 格作廢」兩條新行、§186 再多咗快照 `ho=` 欄＋
+    #     「射頻空檔等咗…請求收窗」一行 ⇒ 全部要食得到先算有判詞面。
     pr = LedLinkProbe()
     pr.feed("t", "[LED] st=READY(1 ms) tgt=AA:BB ready=1 sub=1 gate=0 onAir=1 fromScan=1 "
-                 "fails=0 tx=9 drop=1 retried=2 ack=118/140 ms ring=3 gap=40 ms yield=0 ms")
+                 "fails=0 tx=9 drop=1 retried=2 ack=118/140 ms ring=3 gap=40 ms yield=0 ms ho=0")
     pr.feed("t", "[LED] notify: power=on raw=0a ff 80 nled=140")
     pr.feed("t", "[LED] 寫入連續失敗 3 次 → 放棄呢格（20 B seq=0A）drop=4 ackmax=140 ms")
     pr.feed("t", "[LED] 未送 3 格作廢（鏈斷）drop=7")
+    pr.feed("t", "[LED] 射頻空檔等咗 20001 ms（車鏈無聲明）→ 請求收窗 handover=1")
     pr.feed("t", "[LED] cmd: ~LED=ON → 已入環（ready=1 tx=9 drop=0 retry=0）")
     want_keys = {"st", "held_ms", "tgt", "ready", "sub", "gate", "onAir", "fromScan",
                  "fails", "tx", "drop", "retried", "ack_ms", "ack_max_ms", "ring",
-                 "gap_ms", "yield_ms"}
+                 "gap_ms", "yield_ms", "ho"}
     ok_probe = (set(pr.snap) == want_keys and pr.snap["ack_ms"] == "118"
                 and pr.snap["ack_max_ms"] == "140" and pr.snap["ring"] == "3"
+                and pr.snap["ho"] == "0"
                 and pr.ev["notify"] == 1 and pr.ev["txgiveup"] == 1
-                and pr.ev["ringflush"] == 1 and ltx_cmd_ready(pr.last_cmd) is True)
+                and pr.ev["ringflush"] == 1 and pr.ev["handover"] == 1
+                and ltx_cmd_ready(pr.last_cmd) is True)
     print(f"[led] [LED] 行欄序 == 固件: {'OK' if ok_probe else 'MISMATCH'} "
           f"keys={sorted(set(pr.snap) ^ want_keys)} ev="
-          f"{[pr.ev[k] for k in ('notify', 'txgiveup', 'ringflush')]}")
+          f"{[pr.ev[k] for k in ('notify', 'txgiveup', 'ringflush', 'handover')]}")
     if not ok_probe:
         bad += 1
     # 0e) `fw_view()` 嘅换算／守門常量 ⇄ 固件源文**逐格對帳**（同上面 0/0b 一條道理：
@@ -4041,6 +4604,31 @@ def _ltx_selfcheck() -> int:
           f"盲粒={tag_blind} 形態={tag_shape_bad}")
     if not ok_tag:
         bad += 1
+    # 0h) `[LED]` 取證行**帳目** ⇄ 固件（§186 老實交：呢粒閘係本批踩出嚟嘅洞先補起嘅）。
+    #     0d 只釘快照嗰一行嘅欄序、0g 只釘 tag 口徑 ⇒ 「新加一行固件輸出」呢件事構造上冇人
+    #     問：本批补咗「射頻空檔等咗…請求收窗」嘅正則，但**冇閘驗證佢食到**。漏補嘅形態係
+    #     「板上講緊等唔到射頻空檔、判詞面當佢冇講」⇒ 用家會將佢讀做「協議錯／MAC 錯」。
+    #     規則：固件每一格 `Serial.print*("[LED] …")` 都要喺 PARSED（正則＋今日字面樣板＋
+    #     可觀察量，並要真經 feed() 路由到）或 KEPT（明文承認「只留原文、唔解析」＋講明點解）
+    #     出現；樣板食唔住任何一格＝固件已改字（紅）、同一格兩份認領＝第二份真相（紅）。
+    #     覆蓋下限照 0／0b／0g 口徑：掃唔到行（固件改結構）唔准當全綠。
+    n_fw_led, n_parsed, n_kept, ledger_bad = led_evidence_ledger_vs_firmware()
+    ok_ledger = (not ledger_bad and n_fw_led >= 25 and n_parsed + n_kept >= n_fw_led)
+    print(f"[led] [LED] 取證行帳目（每格都要有人認領）: {'OK' if ok_ledger else 'MISMATCH'} "
+          f"固件行={n_fw_led} 解析={n_parsed} 只留原文={n_kept} {ledger_bad[:4]}")
+    if not ok_ledger:
+        bad += 1
+    # 0i) 具名形色探針（0x74／0xA0／E1 03／3B 25）嘅**契約面** ⇄ 固件段①（§187）。
+    #     0h 只證「板講嘅行有人認領」，唔證「呢條探針固件真有 encode」：呢批正正係
+    #     「Mac 工具印得出幀、板上條路根本唔存在」最容易復發嘅格 ⇒ 呢度釘宣告＋頭字節＋
+    #     host 對帳檔覆蓋＋容量口徑（兩份 MAX_PAYLOAD 就係兩份真相）。
+    #     逐 byte 嗰一半喺 `bash tools/led_probe_host.sh`（譯固件本體，非抄本）。
+    n_src, src_bad = led_probe_vs_sources()
+    ok_probe = (not src_bad and n_src >= 20)
+    print(f"[led] 具名探針契約面（固件段① 真有 encoder／容量同口徑）: "
+          f"{'OK' if ok_probe else 'MISMATCH'} 格={n_src} {src_bad[:4]}")
+    if not ok_probe:
+        bad += 1
     for name, script, expect in cases:
         app = App.__new__(App)
         app.sender = Sender()
@@ -4106,7 +4694,7 @@ def _ltx_selfcheck() -> int:
     bad += 0 if ok else 1
     # 截頭（ring 溢出）⇒ 要承認睇唔到幾多行，並照食留存行，唔准假裝「板上冇講」
     ring.log_max = 2
-    for i, tx in enumerate(("[LED] 車鏈空轉逾 12000 ms 未命中 → 放行燈帶掃描一窗",
+    for i, tx in enumerate(("[LED] 車鏈空轉逾 12000 ms 未讓完 → 放行燈帶掃描一窗",
                             "[LED] createClient 失敗（NimBLE 未就绪／內部 RAM 唔夠）",
                             "[LED] FF02 訂閱成功")):
         ring.push(tx)                 # 序號 3,4,5；留存 [4,5]、base=4 ⇒ 第 3 行真係睇唔到
@@ -4132,11 +4720,23 @@ def _ltx_selfcheck() -> int:
     #   判詞：正常增量由**前錨** lo=seen-base 切片（尾錨 lines[-new:] 喺 total 起錨後
     #   再 append 會食返已畫行 ⇒ 重複 notify 入判據面）；截頭截走未畫行 ⇒ 兜底全量
     #   重畫＋水位追即時 total（食舊 snapshot 就係第二次重複畫）。
+    #   §189 加多兩格：同一條 poll 現在仲要①餵 probe＋②每 LED_SNAP_REQUEST_TICKS 拍
+    #   排一格 `~LED`＋③畫連線狀態文字 ⇒ 假 sender 要照真 `Sender` 一齊有 led／log 兩面
+    #   同 `send_cmd`，唔准靠「嗰面冇事做」過閘。
     class LedRing:
         def __init__(self):
             self.led_lines, self.led_total, self.led_base = [], 0, 0
             self.led_max_lines = 4
+            self.log_lines, self.log_total, self.log_base = [], 0, 0
+            self.sent = []                    # send_cmd 落嘅字面（只證「已排入」）
+        def send_cmd(self, text):
+            self.sent.append(text)
         def push(self, text):
+            # 兩面各自嘅原文口徑照真 `Sender`：log 面留裸行（probe 食呢面），
+            #   led 面留工具打咗時間戳嘅行（面板畫呢面）。ok4/ok5 斷言嘅係裸行，
+            #   呢度加前綴會令兩條舊閘紅 ⇒ 要改就照真_sender_兩面一齊改，唔准單改一面。
+            self.log_lines.append((f"00:00:{self.log_total:02d}.000", text))
+            self.log_total += 1
             self.led_lines.append(text)
             self.led_total += 1
             over = len(self.led_lines) - self.led_max_lines
@@ -4156,6 +4756,12 @@ def _ltx_selfcheck() -> int:
                 self.rows = self.rows[int(b.split(".")[0]) - 1:]
         def see(self, _p): pass
         def index(self, _p): return f"{len(self.rows) + 1}.0"
+    class _Lbl:
+        def __init__(self):
+            self.text, self.fg = "", ""
+        def configure(self, **kw):
+            self.text = kw.get("text", self.text)
+            self.fg = kw.get("foreground", self.fg)
     lring = LedRing()
     app2 = App.__new__(App)
     app2.sender = lring
@@ -4163,6 +4769,11 @@ def _ltx_selfcheck() -> int:
     app2.led_log = _Txt()
     app2.led_status_lbl = _Null()
     app2.root = _Null()
+    app2.probe = LedLinkProbe()
+    app2._ltx_seen = 0
+    app2._led_snap_tick = 0
+    app2._led_snap_err = ""
+    app2.led_link_lbl = _Lbl()
     for tx in ("[LED] a", "[LED] b", "[LED] c", "[LED] d", "[LED] e", "[LED] f"):
         lring.push(tx)                 # cap=4 ⇒ base=2，留存 c,d,e,f（絕對 2..5）
     app2._led_seen = 2                 # 面板已畫 a,b ⇒ 正常路徑應該只補 c,d,e,f 各一次
@@ -4182,6 +4793,37 @@ def _ltx_selfcheck() -> int:
     print(f"[ltx] LED 截頭兜底重畫: {'OK' if ok5 else 'MISMATCH'} rows={app2.led_log.rows} "
           f"seen={app2._led_seen}")
     bad += 0 if ok5 else 1
+
+    # —— §189 連線狀態文字三格閘（主動問板／節拍／餵食源）——
+    #   呢度守嘅失效形態：①「已連線」由字串匹配最後一行得嚟 ⇒ 一條舊 `Ready` 綠一世；
+    #   ②用家要自己記得掑「快照」掣先有狀態；③V2 冇 §26 tab ⇒ 冇人餵 probe，連線行
+    #   構造性永久「未取證」。判詞全部算式化，唔靠目視面板。
+    ok6 = lring.sent == ["~LED"] and app2._led_snap_tick == 2
+    for _ in range(LED_SNAP_REQUEST_TICKS - 1):
+        app2._led_log_poll()           # tick 追到下一整數倍嗰拍先再問一次
+    ok7 = (lring.sent == ["~LED", "~LED"]
+           and app2._led_snap_tick == 2 + LED_SNAP_REQUEST_TICKS - 1)
+    print(f"[ledsnap] 問板節拍（第一拍即問＋之後每 {LED_SNAP_REQUEST_TICKS} 拍一格）: "
+          f"{'OK' if ok6 and ok7 else 'MISMATCH'} tick={app2._led_snap_tick} "
+          f"sent={lring.sent}")
+    bad += 0 if (ok6 and ok7) else 1
+    lring.push("[LED] st=READY(1234 ms) tgt=08:65:F0:20:8C:D0 ready=1 sub=1 gate=1 "
+               "onAir=1 fromScan=1 fails=0 tx=6 drop=0 retried=0 ack=59/121 ms "
+               "ring=0 gap=0 ms yield=0 ms ho=0")
+    app2._led_log_poll()               # 餵食源：_led_log_poll 都要餵到 probe（V2 靠呢條）
+    sp = app2.probe.snap
+    ok8 = (sp.get("st") == "READY" and sp.get("ring") == "0"
+           and "st=READY" in app2.led_link_lbl.text and app2.led_link_lbl.fg == "#0c0")
+    print(f"[ledsnap] 快照入 probe＋狀態文字照欄渲染（唔係字串猜）: "
+          f"{'OK' if ok8 else 'MISMATCH'} snap={sp.get('st')} lbl={app2.led_link_lbl.text[:60]!r}")
+    bad += 0 if ok8 else 1
+    # 斷線（sender 無）⇒ 舊快照唔准繼續綠（過期警告必須出現）
+    app2.sender = None
+    app2._led_log_poll()
+    ok9 = ("⚠" in app2.led_link_lbl.text and app2.led_link_lbl.fg == "#f80")
+    print(f"[ledsnap] 斷線後舊快照唔准假綠: {'OK' if ok9 else 'MISMATCH'} "
+          f"lbl={app2.led_link_lbl.text[:70]!r}")
+    bad += 0 if ok9 else 1
 
     # —— `_log_status()` 行速算式閘（取證面「行/秒」呢格嘅讀數契約）——
     #   舊寫法分母食 `(now - last)`＝wall clock 減 log_total（兩個唔同單位相減），
@@ -4289,6 +4931,12 @@ def _ltx_selfcheck() -> int:
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--selfcheck":
         sys.exit(1 if _ltx_selfcheck() else 0)
+    if len(sys.argv) > 1 and sys.argv[1] == "--led-probe-check":
+        # 對帳用**固件本體**編出嘅 host 映像（`tools/led_probe_host.sh` 一鍵編＋跑）
+        if len(sys.argv) < 3:
+            raise SystemExit("用法：--led-probe-check <tools/led_probe_host.bin>"
+                             "（或直接跑 tools/led_probe_host.sh）")
+        sys.exit(led_probe_check_main(sys.argv[2]))
     root = tk.Tk()
     App(root)
     root.mainloop()

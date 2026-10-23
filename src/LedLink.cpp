@@ -8,7 +8,7 @@
 //      （預設關閉 ⇒ 產線映像零變化）。
 //
 // 協議：Zengge IOTBT Segment 分支（0x0A 命令族）
-// 關鍵命令：3B A1（靜態 HSV）、3B 23/24（開/關燈）
+// 關鍵命令：E1 03（逐段 HSV·20 段＝全條）、3B 23/24（開/關燈）
 
 #include "LedLink.h"
 #include <string.h>
@@ -168,20 +168,121 @@ size_t encodePowerOff(uint8_t* buf, size_t cap, uint8_t seq) {
     return encodeFrame(buf, cap, seq, payload, 12);
 }
 
-// 效果預設 → 3B A1 靜態色（暫時所有效果都映射到靜態色）
+// ------------------------------------------------------------------------------
+// 具名探針編碼器（0x74／0xA0／E1 03／3B 25）
+// 為咗加呢四條：`3B A1` 喺**持續連線**下像素零反應（紅／無彩白／文檔 combo 紅三格判詞都
+// 「完全冇反應」），而 Mac 側逐條工具證唔到固件嗰邊嘅編碼器 ⇒ 只能把候選形色路放落
+// 固件、經 `~LED` 逐格送。位形全部照 `tools/led_fx_console.py`（官方 APK 反編譯口徑），
+// 信封一律用現行 `encodeFrame()`（v0 header，設備已證食呢種）。
+// ------------------------------------------------------------------------------
+// 0x74：`74 + 20×[R,G,B]`（Protocol/b.java:1308-1325 i0()）— 冇段數欄、冇地址。
+// ⚠ 「全帶同色」只係 builder 嘅意圖：條幀構造上**只有 20 格**（140 格帶嘅 20/140），
+//   判詞要睇實著幾長，唔准拿「亮咗一截」當全帶成功。payload 61 B ⇒ frame 70 B ≤ 73。
+size_t encodeRgb74Solid(uint8_t* buf, size_t cap, uint8_t seq,
+                        uint8_t r, uint8_t g, uint8_t b) {
+    uint8_t payload[1 + LED_RGB74_PIX * 3];
+    payload[0] = 0x74;
+    for (size_t i = 0; i < LED_RGB74_PIX; i++) {
+        payload[1 + i * 3 + 0] = r;
+        payload[1 + i * 3 + 1] = g;
+        payload[1 + i * 3 + 2] = b;
+    }
+    return encodeFrame(buf, cap, seq, payload, sizeof(payload));
+}
+
+// 0xA0：`A0 00 n [00 <idx> R G B 00 00 FF]×n`（Protocol/a.java:49-73；**idx 由 1 數起**）。
+// 每段 8 B ⇒ 單包上限 n≤10（3 + 8n ≤ MAX_PAYLOAD；官方 builder 名義 7）；呢條只照官方形，唔准混入舊「idx 由 0」讀法。
+size_t encodeA0Solid(uint8_t* buf, size_t cap, uint8_t seq, uint8_t n,
+                     uint8_t r, uint8_t g, uint8_t b) {
+    if (n == 0 || n > LED_A0_MAX_SEG) return 0;
+    uint8_t payload[MAX_PAYLOAD];
+    payload[0] = 0xA0; payload[1] = 0x00; payload[2] = n;
+    size_t k = 3;
+    for (uint8_t i = 0; i < n; i++) {
+        payload[k++] = 0x00; payload[k++] = (uint8_t)(i + 1);
+        payload[k++] = r;    payload[k++] = g;   payload[k++] = b;
+        payload[k++] = 0x00; payload[k++] = 0x00; payload[k++] = 0xFF;
+    }
+    return encodeFrame(buf, cap, seq, payload, k);
+}
+
+// E1 03：`E1 03 00 n 00 00 n [A1 hue sat val]×n`。
+// ⚠ 呢個形頭係**我哋自己嘅構造**（反編譯話官方 app 冇 `E1 03` 色命令：0xE1 只喺 0xE1 0F 頭出現）。
+// ⚠ 每段係 **4 B**，第一粒 `0xA1` 係**段標記**（docs §4.2 嗰行形頭先至係啱嘅）：
+//   設備按 `[marker, hue, sat, val]` 讀。2026-10-24 三輪目視收口（Mac 直送、同批 byte 對帳）：
+//     · `[A1 00 64 64]×14` ⇒ 頭 70% 紅、尾段舊色；
+//     · `[A1 00 64 64]×20`（96 B）⇒ **全條 140 粒紅**。
+//   舊 3 B/段流（`h s v` 週期）落去會旋轉成 `(00,64,64)/(64,64,00)/(64,00,64)`
+//   ⇒ 黑／白／紅三相輪替；idx 擺頭／擺尾兩種猜法都同 notify 對唔上。
+// 4 B/段 ⇒ 單包上限 n≤20（整條 140 粒，MAX_PAYLOAD 87）。
+size_t encodeE103Hsv(uint8_t* buf, size_t cap, uint8_t seq, uint8_t n,
+                     uint8_t hue, uint8_t sat, uint8_t val) {
+    if (n == 0 || n > LED_E103_MAX_SEG) return 0;
+    uint8_t payload[MAX_PAYLOAD];
+    payload[0] = 0xE1; payload[1] = 0x03; payload[2] = 0x00;
+    payload[3] = n;   payload[4] = 0x00; payload[5] = 0x00; payload[6] = n;
+    size_t k = 7;
+    for (uint8_t i = 0; i < n; i++) {
+        payload[k++] = 0xA1; payload[k++] = hue; payload[k++] = sat; payload[k++] = val;
+    }
+    return encodeFrame(buf, cap, seq, payload, k);
+}
+
+// E1 03 分區色：固件色彩主路（效果／恆亮底色／左右半條）。
+// 永遠 20 段一整幀：0x74 只覆蓋 20 格、3B A1 零反應，得呢條證到「全條 140 粒」。
+// 未亮嘅一半寫 `[A1 00 00 00]`（val=0 ⇒ 黑），唔好靠「唔送」當熄：舊色會留低。
+size_t encodeE103Zone(uint8_t* buf, size_t cap, uint8_t seq, uint8_t zone,
+                      uint8_t r, uint8_t g, uint8_t b, uint8_t brightness) {
+    const HsvColor hsv = rgbToHsv(r, g, b);
+    const uint8_t bri = brightness > 100 ? 100 : brightness;
+    uint8_t val = (uint8_t)((uint16_t)hsv.v * bri / 100u);
+    if (hsv.v && val == 0) val = 1;         // 低亮度（≤1%）唔准變黑，否則同「熄」分唔開
+    const uint8_t n = LED_E103_MAX_SEG;
+    const uint8_t half = (uint8_t)(n / 2);
+    const bool split = (zone == ZONE_LEFT || zone == ZONE_RIGHT);
+    uint8_t payload[MAX_PAYLOAD];
+    payload[0] = 0xE1; payload[1] = 0x03; payload[2] = 0x00;
+    payload[3] = n;   payload[4] = 0x00; payload[5] = 0x00; payload[6] = n;
+    size_t k = 7;
+    for (uint8_t i = 0; i < n; i++) {
+        const bool lit = !split || (zone == ZONE_LEFT ? i < half : i >= half);
+        payload[k++] = 0xA1;
+        payload[k++] = lit ? hsv.h : 0;
+        payload[k++] = lit ? hsv.s : 0;
+        payload[k++] = lit ? val   : 0;
+    }
+    return encodeFrame(buf, cap, seq, payload, k);
+}
+
+// 3B 25：`3B 25 <p> 00×9`（同 2026-10-12 `--param-sweep` 逐格嘅 Shape，p 掃 00..0f）。
+// ⚠ 嗰輪已獨立證 `3B 25` ＝**電源翻轉**（每次令 report +4 喺 23/24 之間跳、參數無差異）
+//   ⇒ 呢格嘅全部價值係「板上同 `~LED=off` 對照」：两者一樣 ⇒ effect mode 熄唔到手，
+//   病根唔喺「控制器霸住動效」，唔准把「著咗熄咗」讀做動效已停。
+size_t encode3B25(uint8_t* buf, size_t cap, uint8_t seq, uint8_t p) {
+    uint8_t payload[12];
+    payload[0] = 0x3B;
+    payload[1] = 0x25;
+    payload[2] = p;
+    for (size_t i = 3; i < 12; i++) payload[i] = 0x00;
+    return encodeFrame(buf, cap, seq, payload, 12);
+}
+
+// 效果預設 → E1 03 分區色。
+// 邊個 zone 落幀：BSM（`sideOnly`）用執行期嗰邊（左／右）；其餘用 kPresets 自帶
+//   （左右轉嘅預設就係 LEFT／RIGHT），FULL 效果唔准因為 UI 揀咗左右就只亮半條。
 size_t encodeEffectPreset(uint8_t* buf, size_t cap, uint8_t seq, uint8_t effectId,
                           uint8_t zoneOverride, const uint8_t* rgbOverride,
-                          uint16_t timingOverride) {
+                          uint16_t timingOverride, uint8_t brightness) {
     EffectSpec fx;
     if (!effectDefaults(effectId, &fx)) return 0;
     const PresetRow* p = findPreset(effectId);
-    if (p && p->sideOnly) {
-        if (zoneOverride != ZONE_LEFT && zoneOverride != ZONE_RIGHT) return 0;
-    }
+    const bool side = (zoneOverride == ZONE_LEFT || zoneOverride == ZONE_RIGHT);
+    if (p && p->sideOnly && !side) return 0;
     uint8_t r = fx.r, g = fx.g, b = fx.b;
     if (rgbOverride) { r = rgbOverride[0]; g = rgbOverride[1]; b = rgbOverride[2]; }
-    // 亮度固定 50%（0x32），日後可從 car.displayBrightness 動態調整
-    return encodeSetColor(buf, cap, seq, r, g, b, 0x32);
+    // 分區取邊：sideOnly（BSM）用執行期嗰邊；其餘用 kPresets 自帶 zone（左右轉=LEFT/RIGHT）。
+    const uint8_t zone = (p && p->sideOnly) ? zoneOverride : (p ? p->zone : ZONE_FULL);
+    return encodeE103Zone(buf, cap, seq, zone, r, g, b, brightness);
 }
 
 }  // namespace led
@@ -243,6 +344,8 @@ static constexpr uint32_t LED_SCAN_YIELD_MAX_MS = 12000;
 static constexpr uint32_t LED_CAR_PRIORITY_MAX_MS = 60000;
 // 直連連續幾多先放低 RAM 入面嘅目標、返去等掃描結果（NVS 一律唔自動刪）
 static constexpr uint8_t  LED_CONNECT_GIVEUP    = 4;
+// `connect()` 等「射頻物理空檔」嘅上限（§186，枱架無車形態实证）。
+static constexpr uint32_t LED_CONNECT_WAIT_MAX_MS = 20000;
 
 enum LedState : uint8_t { LED_OFF = 0, LED_IDLE, LED_SCANNING, LED_CONNECTING,
                           LED_READY, LED_BACKOFF, LED_REST };
@@ -277,6 +380,11 @@ static uint32_t s_yieldSinceMs = 0;       // 連續俾車機掃描閂喺 IDLE �
 static bool     s_carPriority = false;
 static bool     s_forceScanOnce = false;  // `~LED=scan`：略過讓路閘一次（枱架取證用）
 static uint8_t  s_connectFails = 0;
+// §186 連線等有空檔嘅取證：`s_lastHandoverMs` 記「對上次向車鏈請求收窗」嘅時刻
+//   （0＝未請求過；排程見 ledClientTick CONNECTING 嗰段 ⇒ 最快每 LED_CONNECT_WAIT_MAX_MS 一次，
+//   唔准每拍 stop()）；`s_connectHandovers` 係累計數。
+static uint32_t s_lastHandoverMs = 0;
+static uint32_t s_connectHandovers = 0;
 static bool     s_driveGate = false;
 static bool     s_notifySubscribed = false;
 // 最近一次**實際送出去**嘅幀（keepalive 重發用）。黑色 keepalive 會把
@@ -505,10 +613,12 @@ bool ledLinkSend(const uint8_t* frame, size_t len) {
 }
 
 bool ledLinkPlayEffect(uint8_t effectId, uint8_t zoneOverride,
-                       const uint8_t* rgbOverride, uint16_t timingOverride) {
+                       const uint8_t* rgbOverride, uint16_t timingOverride,
+                       uint8_t brightness) {
     uint8_t buf[led::MAX_FRAME];
     const size_t n = led::encodeEffectPreset(buf, sizeof(buf), s_seq++, effectId,
-                                             zoneOverride, rgbOverride, timingOverride);
+                                             zoneOverride, rgbOverride, timingOverride,
+                                             brightness);
     if (!n) return false;
     return ledLinkSend(buf, n);
 }
@@ -617,7 +727,34 @@ static void ledClientTick() {
         //   否則每次射頻忙都食掉 30 s 節拍 ⇒ 忙得越密越連唔到（反向 throttling）。
         {
             NimBLEScan* scan = NimBLEDevice::getScan();
-            if (scan && scan->isScanning()) break;
+            if (scan && scan->isScanning()) {
+                // §186 有界等：車鏈**冇聲明**（`s_carPriority`=0 ⇒ `carLinkWantsRadio()`
+                //   行 `!s_hasEverLinked` 逃生口，或封包仍 fresh）卻仍然霸住射頻，係枱架
+                //   冇車嘅常態：重連引擎一輪接一輪開 3 s 窗 ⇒ `isScanning()` 永真 ⇒ 上面
+                //   嗰條 `break` 構造上永遠等唔到空檔（2026-10-12 死鎖嘅連線階段第二版：
+                //   掃描側有 `LED_SCAN_YIELD_MAX_MS` 上限，連線側原本冇）。到上限就請求
+                //   收窗一次、本集只准一次，然後照 `break` 交返畀下一拍（唔准喺呢一拍
+                //   即連：`stop()` 返嚟未必即刻放控制器）。
+                //   ⚠ 唔食 `s_carPriority`=1 呢邊：車鏈有聲明（搵到車、等緊 connect、
+                //   封包已靜要重連）時照讓，行車中構造上唔會踩落去。
+                //   ⚠ 排程用「距上次請求 ≥ 上限」而唔係「本集 CONNECTING 未請求過」：
+                //     枱架實測（2026-10-23，新映像第一輪）證明一次唔夠——收窗嗰一刻
+                //     `LED_CONNECT_THROTTLE`（30 s）仲未到期 ⇒ 嗰格窗口白白行空，車鏈 0.7 s
+                //     後開返新窗；一集 CONNECTING 可以餓到永遠唔結。照時距排 ⇒ 每 20 s 一定有
+                //     一格空檔，節拍一到就連得到（唔准為咗快而拆咗 30 s 節拍：connect 係 2.5 s
+                //     阻塞呼叫，食住車況 RX 嗰條紅線照舊）。
+                if (!s_carPriority
+                    && now - s_stateMs >= LED_CONNECT_WAIT_MAX_MS
+                    && now - s_lastHandoverMs >= LED_CONNECT_WAIT_MAX_MS) {
+                    s_lastHandoverMs = now;
+                    scan->stop();
+                    s_connectHandovers++;
+                    Serial.printf("[LED] 射頻空檔等咗 %lu ms（車鏈無聲明）→ 請求收窗 handover=%u\n",
+                                  (unsigned long)(now - s_stateMs),
+                                  (unsigned)s_connectHandovers);
+                }
+                break;
+            }
         }
         // §180 車況鏈要射頻 ⇒ 呢度唔准發起 `connect(2500)`（阻塞 2.5 s 喺 taskReadSerial
         //   入面＝佇列唯一餵食點停擺，畫面凍喺舊幀）。⚠ 同樣**唔准食** 30 s 節拍戳：
@@ -804,6 +941,48 @@ static bool ledMacLooksValid(const char* s) {
     return s[17] == '\0';
 }
 
+// 十進制 CSV 小解析（唔准 malloc、唔准浮點；成條指令 31 字上限係串口嗰邊嘅硬閘）。
+// ⚠ 起點必須係 `p`：第一格之前冇任何 delimiter，`e` 喺嗰一刻仲係 nullptr——
+//   枱架 2026-10-24 就係踩呢格（`strtoul(NULL,…)` 直接把板 reset 一次，`~LED=rgb=` 連
+//   echo 都印唔出，判詞會讀做「0x74 冇反應」）。空位（`,,`）會令 e==q ⇒ 判敗，唔准補 0。
+static bool ledParseDec(const char* p, uint8_t cnt, unsigned long lo, unsigned long hi,
+                        unsigned long* out) {
+    if (!p || !*p) return false;
+    char* e = nullptr;
+    const char* q = p;
+    for (uint8_t i = 0; i < cnt; ++i) {
+        if (i) {
+            if (*e != ',') return false;
+            q = e + 1;
+        }
+        const unsigned long v = strtoul(q, &e, 10);
+        if (e == q || v < lo || v > hi) return false;
+        out[i] = v;
+    }
+    return *e == '\0';
+}
+
+// 探針結果行：四條探針共用**一粒**格式字面 ⇒ 取證帳目（`tools/hud_simulator.py` 閘 0h）
+//   只認領一行，唔使每加一條探針就補一條正則。簿記要揈喺 `（ready=…）` 嗰舊（同
+//   `~LED=hsv=` 同形 ⇒ 判詞面嘅 `LED_CMD_ECHO_RE` 先至食得到「入咗環但冇連線」）；
+//   `note` 講嗰条形嘅**已知天花板**，唔准靠判詞讀者自己記得「0x74 得 20 格」。
+static void ledPrintProbeSent(const char* tag, const char* args, size_t n, bool ok,
+                              const char* note) {
+    Serial.printf("[LED] cmd: ~LED=%s=%s → %s（ready=%d tx=%u drop=%u retry=%u ackmax=%lu ms）"
+                  "·%u B 幀·%s\n",
+                  tag, args, ok ? "已入環" : "入環失敗（幀無效）",
+                  ledLinkIsReady() ? 1 : 0,
+                  (unsigned)s_txCount, (unsigned)s_txDropped, (unsigned)s_txRetried,
+                  (unsigned long)s_txAckMax, (unsigned)n, note);
+}
+
+static void ledPrintProbeUsage(const char* arg) {
+    Serial.printf("[LED] cmd: 格式 ~LED=rgb=<r>,<g>,<b>｜seg=<1..%u>,<r>,<g>,<b>｜"
+                  "segv=<1..%u>,<h>,<s>,<v>｜mode=off（r/g/b/h 0..255、s/v 0..100），"
+                  "收到 '~LED=%s'\n",
+                  (unsigned)led::LED_A0_MAX_SEG, (unsigned)led::LED_E103_MAX_SEG, arg);
+}
+
 void ledLinkDebugCommand(const char* arg) {
     // `~LED`／`~LED?`／`~LED=?` ⇒ 一行講清點解連唔到（成日係閘，唔係協議）
     if (!arg || !*arg || strcmp(arg, "?") == 0) {
@@ -812,13 +991,14 @@ void ledLinkDebugCommand(const char* arg) {
         //   車況鏈擁有權（`carPri`）嘅取證喺 `[GEARLAG]`／`[RADIO]` 兩行，唔使喺度加欄。
         // 節拍簿記要一齊睇：`ring=` 未送幾多格、`gap=` 幾時輪到下一幀出線。
         //   只有 tx/drop 嘅話，「板唔郁」會俾人讀做「協議錯」，實情可能係閂喺節拍下限。
+        // `ho=`＝§186 連線等空檔等滿上限、向車鏈請求收窗嘅累計（每集 CONNECTING 最多一次）。
         unsigned ring = 0;
         for (uint8_t i = s_ringTail; i != s_ringHead; i = (uint8_t)((i + 1) % 8)) ring++;
         const uint32_t now = millis();
         const long gap = (long)(s_nextTxMs - now);
         Serial.printf("[LED] st=%s(%lu ms) tgt=%s ready=%d sub=%d gate=%d "
                       "onAir=%d fromScan=%d fails=%u tx=%u drop=%u retried=%u "
-                      "ack=%lu/%lu ms ring=%u gap=%ld ms yield=%lu ms\n",
+                      "ack=%lu/%lu ms ring=%u gap=%ld ms yield=%lu ms ho=%u\n",
                       ledStateName(s_state), (unsigned long)(now - s_stateMs),
                       s_targetAddrStr.empty() ? "(未定)" : s_targetAddrStr.c_str(),
                       ledLinkIsReady() ? 1 : 0, s_notifySubscribed ? 1 : 0,
@@ -826,7 +1006,8 @@ void ledLinkDebugCommand(const char* arg) {
                       (unsigned)s_connectFails, (unsigned)s_txCount, (unsigned)s_txDropped,
                       (unsigned)s_txRetried, (unsigned long)s_txAckMs,
                       (unsigned long)s_txAckMax, ring, (long)(gap > 0 ? gap : 0),
-                      s_yieldSinceMs ? (unsigned long)(now - s_yieldSinceMs) : 0UL);
+                      s_yieldSinceMs ? (unsigned long)(now - s_yieldSinceMs) : 0UL,
+                      (unsigned)s_connectHandovers);
         return;
     }
     if (strcmp(arg, "SCAN") == 0) {
@@ -890,10 +1071,65 @@ void ledLinkDebugCommand(const char* arg) {
                       (unsigned long)s_txAckMax);
         return;
     }
+    // ---- 具名形色探針（`3B A1` 喺板上出唔到色 ⇒ 官方形色路一律放落固件自己條推送路徑）----
+    //   點解要四條：①`0x74`＝官方 builder 嘅純 RGB 形色（同 HSV 完全唔同路），②`0xA0`＝官方
+    //   逐段 RGB（證「逐段地址有冇人識」），③`E1 03`＝我哋自己嗰個逐段 HSV 形（對照組），
+    //   ④`3B 25`＝effect mode／電源翻轉。判詞一律目視，ack 唔算數。
+    //   命令名分岔係因為 `seg`（RGB）同 `segv`（HSV）參數位置同形、無法靠欄數區分 ⇒
+    //   寧可兩個具名，都係同一格批准範圍內（「~LED=seg=…（0xA0/E1 03 逐段）」）。
+    if (strncmp(arg, "RGB=", 4) == 0) {
+        unsigned long c[3];
+        if (!ledParseDec(arg + 4, 3, 0UL, 255UL, c)) { ledPrintProbeUsage(arg); return; }
+        uint8_t buf[led::MAX_FRAME];
+        const size_t n = led::encodeRgb74Solid(buf, sizeof(buf), s_seq++,
+                                              (uint8_t)c[0], (uint8_t)c[1], (uint8_t)c[2]);
+        ledPrintProbeSent("rgb", arg + 4, n, n && ledLinkSend(buf, n),
+                          "0x74·構造上只覆蓋 20/140 格");
+        return;
+    }
+    if (strncmp(arg, "SEG=", 4) == 0) {
+        unsigned long c[4];
+        if (!ledParseDec(arg + 4, 4, 0UL, 255UL, c)
+            || c[0] < 1UL || c[0] > (unsigned long)led::LED_A0_MAX_SEG) {
+            ledPrintProbeUsage(arg);
+            return;
+        }
+        uint8_t buf[led::MAX_FRAME];
+        const size_t n = led::encodeA0Solid(buf, sizeof(buf), s_seq++, (uint8_t)c[0],
+                                            (uint8_t)c[1], (uint8_t)c[2], (uint8_t)c[3]);
+        ledPrintProbeSent("seg", arg + 4, n, n && ledLinkSend(buf, n),
+                          "0xA0·idx 由 1 數起·官方形");
+        return;
+    }
+    if (strncmp(arg, "SEGV=", 5) == 0) {
+        // 固定 4 個參數：段數、h、s、v。每段出 `A1 h s v`（A1＝段標記，2026-10-24 目視收口）。
+        unsigned long c[4];
+        if (!ledParseDec(arg + 5, 4, 0UL, 255UL, c)
+            || c[0] < 1UL || c[0] > (unsigned long)led::LED_E103_MAX_SEG
+            || c[2] > 100UL || c[3] > 100UL) {
+            ledPrintProbeUsage(arg);
+            return;
+        }
+        uint8_t buf[led::MAX_FRAME];
+        const size_t n = led::encodeE103Hsv(buf, sizeof(buf), s_seq++, (uint8_t)c[0],
+                                            (uint8_t)c[1], (uint8_t)c[2], (uint8_t)c[3]);
+        ledPrintProbeSent("segv", arg + 5, n, n && ledLinkSend(buf, n),
+                          "E1 03·A1 段標記·n=20 即全條·官方 app 冇呢條");
+        return;
+    }
+    if (strcmp(arg, "MODE=OFF") == 0) {
+        // ⚠ 已獨立證 `3B 25` ＝電源翻轉 ⇒ 呢格只係「同 ~LED=off 對照」：两者一樣 ⇒
+        //   effect mode 熄唔到手；唔准把「著咗又熄咗」讀做「動效已停、色路通咗」。
+        uint8_t buf[led::MAX_FRAME];
+        const size_t n = led::encode3B25(buf, sizeof(buf), s_seq++, 0x00);
+        ledPrintProbeSent("mode", "off", n, n && ledLinkSend(buf, n),
+                          "3B 25 p=00·已證係電源翻轉·要同 ~LED=off 對照");
+        return;
+    }
     char mac[20];
     ledLowerMac(arg, mac, sizeof(mac));
     if (!ledMacLooksValid(mac)) {
-        Serial.printf("[LED] cmd: 格式 ~LED(=?|scan|clr|on|off|hsv=<h>,<s>,<v>[,<bri>]|<xx:xx:xx:xx:xx:xx>)，收到 '~LED=%s'\n", arg);
+        Serial.printf("[LED] cmd: 格式 ~LED(=?|scan|clr|on|off|hsv=<h>,<s>,<v>[,<bri>]|rgb=<r>,<g>,<b>|seg=<n>,<r>,<g>,<b>|segv=<n>,<h>,<s>,<v>|mode=off|<xx:xx:xx:xx:xx:xx>)，收到 '~LED=%s'\n", arg);
         return;
     }
     s_targetAddrStr = mac;
@@ -954,6 +1190,11 @@ void ledLinkMapSignals(const TeslaCarStatus& car) {
         return;
     }
     if (!s_lastStripOn) {
+        // 熄→著要有一次 3B 23 邊沿：3B 23 已證會令條帶著返（`~LED=on` 目視），
+        //   淨係送色嘅話設備停喺 power=24，顏色寫入唔會自己亮。
+        uint8_t buf[led::MAX_FRAME];
+        const size_t n = led::encodePowerOn(buf, sizeof(buf), s_seq++, bri);
+        if (n) ledLinkSend(buf, n);
         s_lastBriSent = 0xFF;
         s_lastFx = SENT_STOP;
     }
@@ -961,10 +1202,12 @@ void ledLinkMapSignals(const TeslaCarStatus& car) {
     if (s_lastBriSent == 0xFF ||
         (bri > s_lastBriSent ? bri - s_lastBriSent : s_lastBriSent - bri) >= 8) {
         // 亮度變化時重發當前顏色（帶新亮度）
-        if (s_lastFx == SENT_SOLID || (s_lastFx != SENT_STOP && s_lastFx != 0xFF)) {
+        // 亮度變化只需重發「恆亮底色」：效果色（轉向／BSM／警示）跟車速工況而唔跟
+        //   螢幕光暗，亦要保留分區 ⇒ 唔准喺呢度用 FULL 蓋一次。
+        if (s_lastFx == SENT_SOLID) {
             uint8_t buf[led::MAX_FRAME];
-            size_t n = led::encodeSetColor(buf, sizeof(buf), s_seq++,
-                                          s_lastRgb[0], s_lastRgb[1], s_lastRgb[2], bri);
+            size_t n = led::encodeE103Zone(buf, sizeof(buf), s_seq++, led::ZONE_FULL,
+                                           s_lastRgb[0], s_lastRgb[1], s_lastRgb[2], bri);
             if (n) ledLinkSend(buf, n);
         }
         s_lastBriSent = bri;
@@ -1039,10 +1282,11 @@ void ledLinkMapSignals(const TeslaCarStatus& car) {
             ledLinkStopAll();
         } else if (want == SENT_SOLID) {
             uint8_t buf[led::MAX_FRAME];
-            size_t n = led::encodeSetColor(buf, sizeof(buf), s_seq++,
-                                          ambientRgb[0], ambientRgb[1], ambientRgb[2], bri);
+            size_t n = led::encodeE103Zone(buf, sizeof(buf), s_seq++, led::ZONE_FULL,
+                                           ambientRgb[0], ambientRgb[1], ambientRgb[2], bri);
             if (n) ledLinkSend(buf, n);
         } else {
+            // 效果唔食螢幕光暗（brightness 預設 100）：警示／轉向要最亮先睇得到。
             ledLinkPlayEffect(best.fx, best.zone, best.rgb);
         }
         s_lastFx = want; s_lastZone = best.zone;

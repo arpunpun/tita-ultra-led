@@ -25,21 +25,26 @@ WRITE_UUID = "0000FF01-0000-1000-8000-00805F9B34FB"
 NOTIFY_UUID = "0000FF02-0000-1000-8000-00805F9B34FB"
 
 # E1 03 段數上限由 payload 算死，唔准抄第二份真相：
-# payload = 7 B 頭 + 3 B/段 ≤ ZENGGE_MAX_PAYLOAD(64) ⇒ 19 段。
-SEG_MAX = (hs.ZENGGE_MAX_PAYLOAD - 7) // 3
+# payload = 7 B 頭 + 4 B/段（`A1` 段標記 + h,s,v）≤ ZENGGE_MAX_PAYLOAD(87) ⇒ 20 段＝整條。
+SEG_MAX = (hs.ZENGGE_MAX_PAYLOAD - 7) // 4
 
 
 def e1_03(seq, hsvs):
     """E1 03 分段 HSV：hsvs 係 [(hue, sat, val)] × n。
 
-    自己砌 envelope 而唔用 hs.zengge_encode_frame：佢有 ZENGGE_MAX_PAYLOAD=64 閘（固件
-    上限，正係 19 段嗰條帳），但 Mac 側要送 70 段（227 B，實測寫得入）就一定要越過佢。
-    越閘嘅數由呢度自己講明，唔准默默返 b'' 當冇事發生。
+    每段落設備係 **4 B：`[0xA1, hue, sat, val]`**（A1＝段標記），唔係 3 B／段。
+    2026-10-24 上板目視收口：`[A1 00 64 64]×20`（96 B）⇒ 全條 140 粒紅；舊 3 B/段流
+    會俾設備按 `[marker,h,s,v]` 旋轉讀成黑／白／紅三相（用家 2026-10-23 嗰句
+    「黑白紅 黑白紅」就係呢個）。
+
+    自己砌 envelope 而唔用 hs.zengge_encode_frame：本工具要送多段彩虹（>87 B），
+    會被固件容量閘截；越閘嘅數由呢度自己講明，唔准默默返 b'' 當冇事發生。
+    段數多過 20 唔會多亮幾段（條帶硬件得 20 段），只作越界對照。
     """
     n = len(hsvs)
     payload = bytes([0xE1, 0x03, 0x00, n, 0x00, 0x00, n])
     for h in hsvs:
-        payload += bytes(h)
+        payload += bytes([0xA1]) + bytes(h)
     body = bytes([hs.ZENGGE_MARKER]) + payload + bytes([hs.zengge_checksum(payload)])
     return (bytes([0x00, seq & 0xFF, 0x80, 0, 0, len(body) - 1, len(body)]) + body)
 
@@ -147,7 +152,7 @@ ANIMS = {
 
 
 async def _dot(c, hold, echo, ev, nseg):
-    """一粒光點（1 段）沿帶去程＋回程。nseg 係段數：19＝固件上限，70＝Mac 大 MTU 上限。
+    """一粒光點（1 段）沿帶去程＋回程。nseg 預設 20＝條帶硬件段數（全條）。
 
     ⚠ 段索引→帶上嘅物理方向係**本格要測嘅嘢**，唔准假設 0 係左端；去程回程分開印，
       咁用家一句「由邊度去邊度」就可以將索引軸同空間軸對牢。
@@ -278,7 +283,7 @@ def main() -> int:
     ap.add_argument("--every", type=float, default=0.12,
                     help="動畫格每幀間隔（秒）；Write Request 實測每幀成 119 ms ⇒ 設 0 就係吞吐上限")
     ap.add_argument("--segs", type=int, default=SEG_MAX,
-                    help=f"E1 03 段數（{SEG_MAX}＝固件 payload 上限；70＝Mac 大 MTU 實測上限，140 寫唔入）")
+                    help=f"E1 03 段數（{SEG_MAX}＝整條 ＋ payload 上限；再多只會越過硬件段數，唔會多亮）")
     a = ap.parse_args()
     if a.step == "list" or resolve(a.step)[0] is None:
         print("可用格（逐格跑，每格之後要目視判詞）：")

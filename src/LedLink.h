@@ -14,12 +14,15 @@
 //
 // 關鍵命令
 // --------
-// - 3B A1：靜態 HSV 色（繞過 effect mode，全條燈帶顯示同一顏色）
+// - E1 03：**現行色彩主路**。逐段 HSV，`E1 03 00 n 00 00 n [A1 h s v]×n`；
+//   20 段＝96 B＝整條 140 粒。2026-10-24 上板目視收口（`~LED=segv=20,60,100,100`
+//   ⇒ 全條綠）。效果色、恆亮底色、左右分區全部走呢條。
 // - 3B 23/3B 24：開燈/熄燈
-// - E1 03：Segment HSV（會被 effect mode 覆蓋，暫時唔用）
-//   ⚠ 官方 APK 反編譯（2026-10-19）喺 Java 層搵唔到呢條色命令（色全部係 RGB：0x74／
-//   0x51／0xA0，idx 由 1 數起），`0xE1` 只係 `3A E1 …` 配對子命令 ⇒ 「E1 03 HSV」係
-//   我哋自己照未外部驗證嘅 doc 砌出嚟嘅形頭，引用時要講明未收口。
+// - 3B A1：靜態 HSV 色。掛喺設備上**像素零反應**（紅／白／三格判詞全部「完全冇反應」）
+//   ⇒ 只留作 `~LED=hsv=` 對照探針，唔准再當色彩主路。
+//   ⚠ 官方 APK 反編譯（2026-10-19）喺 Java 層搵唔到 `E1 03` 色命令（色全部係 RGB：
+//   0x74／0x51／0xA0，idx 由 1 數起），`0xE1` 只係 `3A E1 …` 配對子命令 ⇒ 呢條形頭係
+//   我方自建，但**已經過實機目視**（見上），文書面要同時講明「非官方」同「已證」。
 //
 // 分層
 // ----
@@ -42,8 +45,24 @@
 namespace led {
 
 constexpr uint8_t MARKER = 0x0A;  // Segment/IOTBT 命令族標記
-constexpr size_t  MAX_PAYLOAD = 64;
-constexpr size_t  MAX_FRAME = 7 + 1 + MAX_PAYLOAD + 1;  // envelope + marker + payload + ck = 73
+// 2026-10-24：64 → 87。E1 03 每段 4 B（`A1 h s v`），要一幀鋪滿 20 段（7 + 20×4 = 87）。
+//   實測從 Mac 直送 96 B 幀（n=20）設備收貨兼**全條 140 粒目視全紅** ⇒ 容量唔再被
+//   14 段（98 粒）截斷。MAX_FRAME 跟隨 = 7 + 1 + 87 + 1 = 96；環／lastFrame 各加 ~23 B。
+constexpr size_t  MAX_PAYLOAD = 87;
+constexpr size_t  MAX_FRAME = 7 + 1 + MAX_PAYLOAD + 1;  // envelope + marker + payload + ck = 96
+
+// 具名探針嘅**單包**容量上限（全部由 MAX_PAYLOAD 推出，唔准寫死數字第二份真相）：
+//   · 0x74：官方 builder 固定 20 格（1 + 20×3 = 61 B）⇒ 條帶 140 格只 coverage 20/140。
+//   · 0xA0：每段 8 B ⇒ (87-3)/8 = 10 段（官方 builder 名義上限 7；容量放寬後探針可試 10）。
+//   · E1 03：每段 **4 B**＝`[0xA1 hue sat val]`（A1 係段標記）⇒ (87-7)/4 = 20 段＝整條。
+//     ⚠ 2026-10-24 目視收口（Mac 直送、固件同批 byte 對帳）：
+//       · `[A1 00 64 64]×14` ⇒ 頭 70% 紅、尾舊色；
+//       · `[A1 00 64 64]×20`（96 B）⇒ **全條 140 粒紅**。
+//       · 舊 3 B/段流（`h s v` 週期）畀設備按 `[marker,h,s,v]` 讀 ⇒ 「黑白紅」三相輪替；
+//         idx 擺頭／擺尾兩種猜法（`01 00 64 64` / `00 64 64 01`）都唔係呢個設備嘅形。
+constexpr size_t  LED_RGB74_PIX   = 20;
+constexpr uint8_t LED_A0_MAX_SEG  = (MAX_PAYLOAD - 3) / 8;
+constexpr uint8_t LED_E103_MAX_SEG = (MAX_PAYLOAD - 7) / 4;
 
 // 效果 ID（保留兼容原 TL$ 定義，信號映射層唔使改）
 enum Effect : uint8_t {
@@ -164,11 +183,35 @@ size_t encodePowerOn(uint8_t* buf, size_t cap, uint8_t seq, uint8_t brightness);
 /** 3B 24 熄燈 */
 size_t encodePowerOff(uint8_t* buf, size_t cap, uint8_t seq);
 
-/** 效果預設 → 3B A1 靜態色（暫時所有效果都映射到靜態色） */
+/** 0x74 官方形色（`74 + 20×[R,G,B]`，純 RGB）— 單包只覆蓋 20 格，唔等於全帶 */
+size_t encodeRgb74Solid(uint8_t* buf, size_t cap, uint8_t seq,
+                        uint8_t r, uint8_t g, uint8_t b);
+
+/** 0xA0 官方逐段 RGB（`A0 00 n [00 idx R G B 00 00 FF]×n`，idx 由 1 數起；n≤7） */
+size_t encodeA0Solid(uint8_t* buf, size_t cap, uint8_t seq, uint8_t n,
+                     uint8_t r, uint8_t g, uint8_t b);
+
+/** E1 03 自建逐段 HSV（4 B/段：`[0xA1 hue sat val]`，A1 係段標記；`E1 03 00 n 00 00 n` ＋ n 段）。
+ *  2026-10-24 目視收口：14 段 ⇒ 頭 70% 紅；20 段／96 B ⇒ 全條 140 粒紅。
+ *  n≤20 ＝ 整條（LED_E103_MAX_SEG）。 */
+size_t encodeE103Hsv(uint8_t* buf, size_t cap, uint8_t seq, uint8_t n,
+                     uint8_t hue, uint8_t sat, uint8_t val);
+
+/** E1 03 分區色（固件色彩主路）：永遠一整幀 20 段（LED_E103_MAX_SEG）。
+ *  zone=FULL ⇒ 全條同色；LEFT ⇒ 前 10 段亮、後 10 段黑；RIGHT ⇒ 反之。
+ *  brightness 0..100 乘落每段 val（0 保持 0，非 0 至少 1）。 */
+size_t encodeE103Zone(uint8_t* buf, size_t cap, uint8_t seq, uint8_t zone,
+                      uint8_t r, uint8_t g, uint8_t b, uint8_t brightness);
+
+/** 3B 25（12 B payload，同 param-sweep 形）— 已證係電源翻轉，只准用作 `~LED=off` 嘅對照 */
+size_t encode3B25(uint8_t* buf, size_t cap, uint8_t seq, uint8_t p);
+
+/** 效果預設 → E1 03 分區色（BSM 用執行期嗰邊；其餘用 kPresets 自帶 zone） */
 size_t encodeEffectPreset(uint8_t* buf, size_t cap, uint8_t seq, uint8_t effectId,
                           uint8_t zoneOverride = 0xFF,
                           const uint8_t* rgbOverride = nullptr,
-                          uint16_t timingOverride = 0xFFFF);
+                          uint16_t timingOverride = 0xFFFF,
+                          uint8_t brightness = 100);
 
 enum Event : uint8_t {
     EV_POWER_ON = 1, EV_WELCOME = 2, EV_CHARGE_START = 3,
@@ -206,7 +249,8 @@ bool ledLinkSend(const uint8_t* frame, size_t len);
 /** 便利層：查表＋發送（非同步；未連線時回 false，呼叫端自行節流重試）。 */
 bool ledLinkPlayEffect(uint8_t effectId, uint8_t zoneOverride = 0xFF,
                        const uint8_t* rgbOverride = nullptr,
-                       uint16_t timingOverride = 0xFFFF);
+                       uint16_t timingOverride = 0xFFFF,
+                       uint8_t brightness = 100);
 bool ledLinkStopAll();
 uint32_t ledLinkTxCount();
 uint32_t ledLinkTxDropped();
